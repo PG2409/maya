@@ -1,0 +1,29 @@
+/target/
+/jev.json
+/jev-memory.json
+/jev-memory.hnsw
+/jev-gate.json
+
+# Toolchains and caches
+/.rustup/
+/.cargo/
+/.toolchain/
+/.graphify/
+
+# Large model weights (keep folder structure and docs)
+/models/**/*.safetensors
+/models/**/jev-layer-*/
+
+# Transient prefix storage (keep .gitkeep and README.md)
+/jev-prefix-storage/*
+!/jev-prefix-storage/.gitkeep
+!/jev-prefix-storage/README.md
+
+# Legacy demo models (canonical demo is demo-moe-schur)
+/demo-moe/
+/demo-moe-ncm/
+/demo-moe-q8/
+/demo-moe-schur-p1-m2/
+/demo-moe-v2/
+/demo-moe-v2-ncm-l0-m4/
+/demo-moe-v2-svd-r4/

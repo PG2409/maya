@@ -1,0 +1,16 @@
+config_hash,precision,residency,prefetch,io,placement,compute,kv,decoding,guard,tok_per_sec,ttft_ms,vram_hit_pct,ram_hit_pct,nvme_mb_per_tok,pcie_mb_per_tok,waste_pct,delta_ppl_pct,top1_agree_pct
+Q4_0_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,Lru,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,35.89,129.0,83.1,0.0,1.60,1.60,0.0,0.15,100.0
+FP32_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,FP32,Lru,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,30.48,183.0,83.1,0.0,11.39,11.39,0.0,0.00,100.0
+Q8_0_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q8_0,Lru,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,33.68,138.2,83.1,0.0,3.03,3.03,0.0,0.15,100.0
+Q4_K_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_K,Lru,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,34.46,141.6,83.1,0.0,1.60,1.60,0.0,0.15,100.0
+IQ2_XXS_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,IQ2_XXS,Lru,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,33.46,144.7,83.1,0.0,0.73,0.73,0.0,0.15,100.0
+SpectralMixedTEFQ_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,SpectralMixedTEFQ,Lru,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,31.86,160.0,83.1,0.0,0.95,0.95,0.0,0.15,100.0
+Q4_0_Lfu_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,Lfu,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,32.61,141.4,83.1,0.0,1.60,1.60,0.0,0.15,100.0
+Q4_0_WTinyLfuHysteresis_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,WTinyLfuHysteresis,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,32.47,144.3,83.1,0.0,1.60,1.60,0.0,0.15,100.0
+Q4_0_LearnedPinning_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,LearnedPinning,None,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,30.70,137.1,86.2,0.0,1.31,1.31,0.0,0.15,100.0
+Q4_0_Lru_RouterLookahead_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,Lru,RouterLookahead,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,32.34,154.5,85.9,0.0,1.87,1.87,72.2,0.15,100.0
+Q4_0_Lru_MarginHesitation_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,Lru,MarginHesitation,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,32.07,143.5,83.4,0.0,1.63,1.63,100.0,0.15,100.0
+Q4_0_Lru_SchurCompassPass0_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,Lru,SchurCompassPass0,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,33.52,133.9,83.1,0.0,1.60,1.60,0.0,0.15,100.0
+Q4_0_Lru_EdmeCoActivation_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,Lru,EdmeCoActivation,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,30.89,145.3,83.1,0.0,1.60,1.60,0.0,0.15,100.0
+Q4_0_Lru_TimesFmPhasor_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,Lru,TimesFmPhasor,MmapStandard,AllGpu,FullExpert,FullKv,Greedy,None,30.28,153.2,83.1,0.0,1.60,1.60,0.0,0.15,100.0
+Q4_0_Lru_None_MmapPrefetch_AllGpu_FullExpert_FullKv_Greedy_None,Q4_0,Lru,None,MmapPrefetch,AllGpu,FullExpert,FullKv,Greedy,None,32.03,147.3,83.1,0.0,1.60,1.60,0.0,0.15,100.0

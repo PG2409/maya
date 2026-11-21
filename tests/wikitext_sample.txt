@@ -1,0 +1,3 @@
+The Valkyrie is an experimental supersonic strategic bomber designed by North American Aviation for the United States Air Force.
+It was developed to travel thousands of miles at Mach 3 while flying at high altitude to avoid interceptor aircraft.
+Mixture of experts models have become prominent in modern machine learning architectures because they scale parameters while keeping computational cost bounded.

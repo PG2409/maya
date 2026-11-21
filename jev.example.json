@@ -1,0 +1,8 @@
+{
+  "top_k": 2,
+  "ollama": "127.0.0.1:11434",
+  "encoder_model": "all-minilm:latest",
+  "cold_penalty": 0.15,
+  "gpu_load_penalty": 0.25,
+  "latency_penalty": 0.5
+}

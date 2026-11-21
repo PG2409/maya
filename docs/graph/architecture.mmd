@@ -1,0 +1,202 @@
+flowchart TD
+  %% BaseAiRouting Architecture & Dependency Graph
+  classDef module fill:#e3f2fd,stroke:#1565c0,stroke-width:2px,color:#0d47a1;
+  classDef godNode fill:#ffebee,stroke:#c62828,stroke-width:2px,font-weight:bold,color:#b71c1c;
+  classDef hub fill:#e8f5e9,stroke:#2e7d32,stroke-width:1.5px,color:#1b5e20;
+
+  subgraph demo_moe_ncm_manifest_json ["demo-moe-ncm/manifest.json"]
+    demo_moe_ncm_manifest["demo-moe-ncm/manifest.json ()"]:::hub
+  end
+
+  subgraph demo_moe_schur_p1_m2_manifest_json ["demo-moe-schur-p1-m2/manifest.json"]
+    demo_moe_schur_p1_m2_manifest["demo-moe-schur-p1-m2/manifest.json ()"]:::hub
+  end
+
+  subgraph demo_moe_schur_manifest_json ["demo-moe-schur/manifest.json"]
+    demo_moe_schur_manifest["demo-moe-schur/manifest.json ()"]:::hub
+  end
+
+  subgraph demo_moe_v2_ncm_l0_m4_manifest_json ["demo-moe-v2-ncm-l0-m4/manifest.json"]
+    demo_moe_v2_ncm_l0_m4_manifest["demo-moe-v2-ncm-l0-m4/manifest.json ()"]:::hub
+  end
+
+  subgraph demo_moe_v2_manifest_json ["demo-moe-v2/manifest.json"]
+    demo_moe_v2_manifest["demo-moe-v2/manifest.json ()"]:::hub
+  end
+
+  subgraph src_adaptive_rs ["src/adaptive.rs"]
+    src_adaptive["adaptive.rs ()"]:::hub
+  end
+
+  subgraph src_bench_rs ["src/bench.rs"]
+    src_bench["bench.rs ()"]:::hub
+  end
+
+  subgraph src_cuda_sparse_rs ["src/cuda_sparse.rs"]
+    src_cuda_sparse_cudasparseexecutor["CudaSparseExecutor ()"]:::godNode
+    src_cuda_sparse["cuda_sparse.rs ()"]:::godNode
+  end
+
+  subgraph src_edme_cognitive_rs ["src/edme/cognitive.rs"]
+    src_edme_cognitive_cognitiveintent["CognitiveIntent ()"]:::hub
+  end
+
+  subgraph src_edme_mod_rs ["src/edme/mod.rs"]
+    src_edme_mod_edmeengine["EdmeEngine ()"]:::hub
+    src_edme_mod["mod.rs ()"]:::godNode
+  end
+
+  subgraph src_edme_residency_rs ["src/edme/residency.rs"]
+    src_edme_residency_adaptiveresidencymanager["AdaptiveResidencyManager ()"]:::hub
+  end
+
+  subgraph src_import_rs ["src/import.rs"]
+    src_import["import.rs ()"]:::godNode
+  end
+
+  subgraph src_kv_cache_rs ["src/kv_cache.rs"]
+    src_kv_cache["kv_cache.rs ()"]:::godNode
+  end
+
+  subgraph src_lib_rs ["src/lib.rs"]
+    src_lib_jevinput["JevInput ()"]:::hub
+    src_lib_routerconfig["RouterConfig ()"]:::hub
+    src_lib["lib.rs ()"]:::godNode
+  end
+
+  subgraph src_main_rs ["src/main.rs"]
+    src_main_app["App ()"]:::hub
+    src_main["main.rs ()"]:::godNode
+    src_main_run["run() ()"]:::hub
+  end
+
+  subgraph src_prefix_kv_rs ["src/prefix_kv.rs"]
+    src_prefix_kv_prefixkvstore["PrefixKvStore ()"]:::hub
+    src_prefix_kv["prefix_kv.rs ()"]:::hub
+  end
+
+  subgraph src_semantic_rs ["src/semantic.rs"]
+    src_semantic_learnedgate["LearnedGate ()"]:::hub
+    src_semantic_memoryindex["MemoryIndex ()"]:::hub
+    src_semantic["semantic.rs ()"]:::hub
+  end
+
+  subgraph src_server_rs ["src/server.rs"]
+    src_server_jevdaemonstate["JevDaemonState ()"]:::hub
+    src_server["server.rs ()"]:::godNode
+  end
+
+  subgraph src_sparse_rs ["src/sparse.rs"]
+    src_sparse_sparsemodel["SparseModel ()"]:::godNode
+    src_sparse_mappedmatrix["MappedMatrix ()"]:::hub
+    src_sparse["sparse.rs ()"]:::godNode
+    src_sparse_create_demo_v2["create_demo_v2() ()"]:::hub
+    src_sparse_sparsemodel_forward_efpe[".forward_efpe() ()"]:::hub
+    src_sparse_f16_to_f32["f16_to_f32() ()"]:::hub
+  end
+
+  subgraph src_speculative_rs ["src/speculative.rs"]
+    src_speculative["speculative.rs ()"]:::hub
+  end
+
+  subgraph src_stability_rs ["src/stability.rs"]
+    src_stability["stability.rs ()"]:::hub
+  end
+
+  subgraph unknown ["unknown"]
+    cudaslice["CudaSlice ()"]:::hub
+    deserialize["deserialize (external)"]:::hub
+    serialize["serialize (external)"]:::hub
+    super["super (external)"]:::hub
+  end
+
+  src_cuda_sparse_cudasparseexecutor -->|"references"| cudaslice
+  src_sparse_sparsemodel -->|"references"| src_sparse_mappedmatrix
+  src_edme_mod_edmeengine -->|"references"| src_edme_residency_adaptiveresidencymanager
+  src_main_app -->|"references"| src_lib_routerconfig
+  src_main_app -->|"references"| src_semantic_memoryindex
+  src_main_app -->|"references"| src_semantic_learnedgate
+  src_server_jevdaemonstate -->|"references"| src_sparse_sparsemodel
+  src_server_jevdaemonstate -->|"references"| src_prefix_kv_prefixkvstore
+  src_edme_mod_edmeengine -->|"references"| src_edme_cognitive_cognitiveintent
+  src_server_jevdaemonstate -->|"references"| src_cuda_sparse_cudasparseexecutor
+  src_adaptive -->|"imports_from"| src_semantic_learnedgate
+  src_adaptive -->|"imports_from"| src_lib_jevinput
+  src_adaptive -->|"imports_from"| src_lib_routerconfig
+  src_adaptive -->|"imports_from"| super
+  src_bench -->|"imports_from"| super
+  src_bench -->|"imports_from"| src_sparse_create_demo_v2
+  src_bench -->|"imports_from"| src_sparse_sparsemodel
+  src_bench -->|"imports_from"| deserialize
+  src_bench -->|"imports_from"| serialize
+  src_cuda_sparse -->|"imports_from"| super
+  src_cuda_sparse -->|"imports_from"| src_sparse_create_demo_v2
+  src_cuda_sparse -->|"imports_from"| src_sparse_mappedmatrix
+  src_cuda_sparse -->|"imports_from"| src_sparse_sparsemodel
+  src_cuda_sparse -->|"imports_from"| cudaslice
+  src_cuda_sparse -->|"imports_from"| deserialize
+  src_cuda_sparse -->|"imports_from"| serialize
+  src_edme_mod -->|"imports_from"| super
+  src_edme_mod -->|"imports_from"| src_edme_cognitive_cognitiveintent
+  src_edme_mod -->|"imports_from"| src_edme_residency_adaptiveresidencymanager
+  src_edme_mod -->|"imports_from"| deserialize
+  src_edme_mod -->|"imports_from"| serialize
+  src_import -->|"imports_from"| super
+  src_import -->|"imports_from"| src_sparse_create_demo_v2
+  src_import -->|"imports_from"| src_sparse_sparsemodel
+  src_import -->|"imports_from"| src_sparse_f16_to_f32
+  src_import -->|"imports_from"| src_sparse_mappedmatrix
+  src_import -->|"imports_from"| deserialize
+  src_import -->|"imports_from"| serialize
+  src_kv_cache -->|"imports_from"| src_sparse_f16_to_f32
+  src_kv_cache -->|"imports_from"| deserialize
+  src_kv_cache -->|"imports_from"| serialize
+  src_kv_cache -->|"imports_from"| super
+  src_lib -->|"imports_from"| deserialize
+  src_lib -->|"imports_from"| serialize
+  src_lib -->|"imports_from"| src_sparse_sparsemodel
+  src_main -->|"imports_from"| src_semantic_learnedgate
+  src_main -->|"imports_from"| src_semantic_memoryindex
+  src_main -->|"imports_from"| src_sparse_create_demo_v2
+  src_main -->|"imports_from"| src_sparse_sparsemodel
+  src_main -->|"imports_from"| src_lib_jevinput
+  src_main -->|"imports_from"| src_lib_routerconfig
+  src_prefix_kv -->|"imports_from"| super
+  src_prefix_kv -->|"imports_from"| deserialize
+  src_prefix_kv -->|"imports_from"| serialize
+  src_semantic -->|"imports_from"| super
+  src_semantic -->|"imports_from"| deserialize
+  src_semantic -->|"imports_from"| serialize
+  src_server -->|"imports_from"| src_cuda_sparse_cudasparseexecutor
+  src_server -->|"imports_from"| src_prefix_kv_prefixkvstore
+  src_server -->|"imports_from"| src_sparse_sparsemodel
+  src_server -->|"imports_from"| super
+  src_server -->|"imports_from"| deserialize
+  src_server -->|"imports_from"| serialize
+  src_sparse -->|"imports_from"| deserialize
+  src_sparse -->|"imports_from"| serialize
+  src_sparse -->|"imports_from"| super
+  src_speculative -->|"imports_from"| src_sparse_f16_to_f32
+  src_speculative -->|"imports_from"| deserialize
+  src_speculative -->|"imports_from"| serialize
+  src_speculative -->|"imports_from"| super
+  src_stability -->|"imports_from"| deserialize
+  src_stability -->|"imports_from"| serialize
+  src_stability -->|"imports_from"| super
+  src_cuda_sparse -->|"contains"| src_cuda_sparse_cudasparseexecutor
+  src_edme_mod -->|"contains"| src_edme_mod_edmeengine
+  src_lib -->|"contains"| src_lib_jevinput
+  src_lib -->|"contains"| src_lib_routerconfig
+  src_main -->|"contains"| src_main_app
+  src_main -->|"contains"| src_main_run
+  src_prefix_kv -->|"contains"| src_prefix_kv_prefixkvstore
+  src_semantic -->|"contains"| src_semantic_learnedgate
+  src_semantic -->|"contains"| src_semantic_memoryindex
+  src_server -->|"contains"| src_server_jevdaemonstate
+  src_sparse -->|"contains"| src_sparse_sparsemodel
+  src_sparse -->|"contains"| src_sparse_mappedmatrix
+  src_sparse -->|"contains"| src_sparse_create_demo_v2
+  src_sparse -->|"contains"| src_sparse_f16_to_f32
+  src_sparse_sparsemodel -->|"method"| src_sparse_sparsemodel_forward_efpe
+  src_sparse_sparsemodel_forward_efpe -->|"references"| src_cuda_sparse_cudasparseexecutor
+  src_main_run -->|"calls"| src_sparse_create_demo_v2

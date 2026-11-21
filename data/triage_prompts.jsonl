@@ -1,0 +1,50 @@
+{"id": 1, "prompt": "calculate: 125 * 8 - 45", "category": "arithmetic", "ground_truth": "955", "tier": "system_1"}
+{"id": 2, "prompt": "calculate: (15 + 35) * 4 / 2", "category": "arithmetic", "ground_truth": "100", "tier": "system_1"}
+{"id": 3, "prompt": "calculate: 1024 / 16 + 64", "category": "arithmetic", "ground_truth": "128", "tier": "system_1"}
+{"id": 4, "prompt": "calculate: 999 + 1 - 500", "category": "arithmetic", "ground_truth": "500", "tier": "system_1"}
+{"id": 5, "prompt": "calculate: 12 * 12 + 6", "category": "arithmetic", "ground_truth": "150", "tier": "system_1"}
+{"id": 6, "prompt": "calculate: 250 * 4 / 10", "category": "arithmetic", "ground_truth": "100", "tier": "system_1"}
+{"id": 7, "prompt": "calculate: 1000 - 450 + 50", "category": "arithmetic", "ground_truth": "600", "tier": "system_1"}
+{"id": 8, "prompt": "calculate: 7 * 8 + 44", "category": "arithmetic", "ground_truth": "100", "tier": "system_1"}
+{"id": 9, "prompt": "validate json: {\"name\": \"jev\", \"active\": true}", "category": "json", "ground_truth": "valid", "tier": "system_1"}
+{"id": 10, "prompt": "validate json: {\"status\": 200, \"items\": [1, 2, 3]}", "category": "json", "ground_truth": "valid", "tier": "system_1"}
+{"id": 11, "prompt": "validate json: {\"model\": \"mixtral\", \"quant\": \"q4_k\"}", "category": "json", "ground_truth": "valid", "tier": "system_1"}
+{"id": 12, "prompt": "validate json: {\"error\": false, \"code\": 0}", "category": "json", "ground_truth": "valid", "tier": "system_1"}
+{"id": 13, "prompt": "validate json: {\"unclosed\": true", "category": "json", "ground_truth": "invalid", "tier": "system_1"}
+{"id": 14, "prompt": "validate json: {\"key\": \"value\", \"nested\": {\"ok\": 1}}", "category": "json", "ground_truth": "valid", "tier": "system_1"}
+{"id": 15, "prompt": "validate json: [1, 2, 3, 4, 5]", "category": "json", "ground_truth": "valid", "tier": "system_1"}
+{"id": 16, "prompt": "Hello there, how are you today?", "category": "chat", "ground_truth": "conversational", "tier": "system_1"}
+{"id": 17, "prompt": "Good morning! Hope you are having a productive day.", "category": "chat", "ground_truth": "conversational", "tier": "system_1"}
+{"id": 18, "prompt": "What is the capital city of France?", "category": "factoid", "ground_truth": "Paris", "tier": "system_1"}
+{"id": 19, "prompt": "Can you summarize what an operating system does?", "category": "chat", "ground_truth": "summary", "tier": "system_1"}
+{"id": 20, "prompt": "Tell me a short friendly greeting.", "category": "chat", "ground_truth": "greeting", "tier": "system_1"}
+{"id": 21, "prompt": "What is the chemical symbol for gold?", "category": "factoid", "ground_truth": "Au", "tier": "system_1"}
+{"id": 22, "prompt": "Who wrote the play Hamlet?", "category": "factoid", "ground_truth": "Shakespeare", "tier": "system_1"}
+{"id": 23, "prompt": "What is the boiling point of pure water in Celsius?", "category": "factoid", "ground_truth": "100", "tier": "system_1"}
+{"id": 24, "prompt": "What is the speed of light in vacuum approximately in m/s?", "category": "factoid", "ground_truth": "300000000", "tier": "system_1"}
+{"id": 25, "prompt": "Say hello to my team working on Rust systems.", "category": "chat", "ground_truth": "greeting", "tier": "system_1"}
+{"id": 26, "prompt": "Give me three tips for better sleep hygiene.", "category": "chat", "ground_truth": "tips", "tier": "system_1"}
+{"id": 27, "prompt": "What is the primary currency of Japan?", "category": "factoid", "ground_truth": "Yen", "tier": "system_1"}
+{"id": 28, "prompt": "Briefly describe the purpose of a CPU cache.", "category": "chat", "ground_truth": "caching", "tier": "system_1"}
+{"id": 29, "prompt": "What does SSD stand for in computer hardware?", "category": "factoid", "ground_truth": "Solid State Drive", "tier": "system_1"}
+{"id": 30, "prompt": "Thank you for the quick explanation!", "category": "chat", "ground_truth": "acknowledgment", "tier": "system_1"}
+{"id": 31, "prompt": "Write a Rust function to safely transmute a byte slice to f32 without undefined behavior.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 32, "prompt": "Implement an atomic lock-free ring buffer in Rust using AtomicUsize with Acquire-Release semantics.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 33, "prompt": "Derive the mathematical proof for Real Schur canonical decomposition of a 2x2 matrix with complex conjugate eigenvalues.", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 34, "prompt": "Write an optimized CUDA PTX assembly snippet to perform a 32-thread warp butterfly reduction.", "category": "code", "ground_truth": "ptx_code", "tier": "system_2"}
+{"id": 35, "prompt": "Explain the Lyapunov energy function V(tau) and prove asymptotic stability of the cognitive fatigue controller.", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 36, "prompt": "Write a Rust zero-allocation parser for the Model Context Protocol (MCP) JSON-RPC 2.0 framing.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 37, "prompt": "Derive the exact eigenvalue spectrum of the normalized symmetric Graph Laplacian L_sym = I - D^(-1/2) A D^(-1/2).", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 38, "prompt": "Implement a pushdown automaton (PDA) grammar masker to enforce strict JSON syntax during autoregressive generation.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 39, "prompt": "Prove why Pythagorean variance restoration gamma = sqrt(2*(||k1||^2 + ||k2||^2) / ||k1+k2||^2) preserves softmax temperature.", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 40, "prompt": "Write a Win32 asynchronous Direct I/O implementation using FILE_FLAG_NO_BUFFERING and GetOverlappedResult.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 41, "prompt": "Prove the submodular property of cache-biased draft expert union selection under matroid constraints.", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 42, "prompt": "Implement an AVX2 vectorized dot product for 4-bit quantized Q4_0 blocks in Rust with target_feature.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 43, "prompt": "Formally prove that the Real Schur rotation angle theta = atan2(beta, alpha) maintains continuity under orthogonal transformations.", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 44, "prompt": "Write a memory-mapped xxHash64 open-addressed N-gram lookup table with quadratic probing in Rust.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 45, "prompt": "Derive the PCIe roofline knee intensity I_knee = FLOPs / BW_link for an RTX 5060 over PCIe Gen 4 x16.", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 46, "prompt": "Implement a Bit-exact 5-stage binary folding butterfly reduction tree in Rust guaranteeing <= 1 ULP error.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 47, "prompt": "Prove that TimesFM multi-head self-attention decodes the emotional compass trajectory with bounded polar drift.", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 48, "prompt": "Write an unsafe Rust slice split function that guarantees zero bounds checks using assume_unchecked.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}
+{"id": 49, "prompt": "Calculate the exact Shannon entropy H = -sum(p * ln(p)) of a multinomial router distribution across 8 experts.", "category": "math_proof", "ground_truth": "math_proof", "tier": "system_2"}
+{"id": 50, "prompt": "Implement a W-TinyLFU cache admission filter with 1.25x hysteresis threshold in pure Rust.", "category": "code", "ground_truth": "rust_code", "tier": "system_2"}

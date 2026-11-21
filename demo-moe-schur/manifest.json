@@ -1,0 +1,174 @@
+{
+  "version": "",
+  "format": "jev-schur-moe-v5",
+  "dim": 4,
+  "hidden": 6,
+  "attention": "attention.f32",
+  "gate": null,
+  "top_k": 2,
+  "base_w1": null,
+  "base_w2": null,
+  "base_w3": null,
+  "svd_rank": null,
+  "num_sub_experts": null,
+  "sub_hidden": null,
+  "neuron_sparsity_threshold": null,
+  "schur_compass": "schur_compass.f32",
+  "num_compass_pairs": 1,
+  "num_subspace_blocks": 2,
+  "experts": [
+    {
+      "id": 0,
+      "w1": "expert-0-w1.f32",
+      "w2": "expert-0-w2.f32",
+      "w3": null,
+      "u1": null,
+      "v1": null,
+      "u2": null,
+      "v2": null,
+      "u3": null,
+      "v3": null,
+      "blocks_file": "expert-0-blocks.q4",
+      "look_around": [
+        {
+          "shard_id": 0,
+          "h_start": 0,
+          "h_end": 3,
+          "gamma": 0.01158514,
+          "mu": [
+            -0.6379929,
+            0.6379929,
+            0.070888095,
+            0.42532858
+          ],
+          "w1_offset": 0,
+          "w1_len": 54,
+          "w2_offset": 54,
+          "w2_len": 72,
+          "w3_offset": null,
+          "w3_len": null
+        },
+        {
+          "shard_id": 1,
+          "h_start": 3,
+          "h_end": 6,
+          "gamma": 0.05028067,
+          "mu": [
+            -7.8852045e-9,
+            0.7620006,
+            -0.12700011,
+            0.6350005
+          ],
+          "w1_offset": 126,
+          "w1_len": 54,
+          "w2_offset": 180,
+          "w2_len": 72,
+          "w3_offset": null,
+          "w3_len": null
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "w1": "expert-1-w1.f32",
+      "w2": "expert-1-w2.f32",
+      "w3": null,
+      "u1": null,
+      "v1": null,
+      "u2": null,
+      "v2": null,
+      "u3": null,
+      "v3": null,
+      "blocks_file": "expert-1-blocks.q4",
+      "look_around": [
+        {
+          "shard_id": 0,
+          "h_start": 0,
+          "h_end": 3,
+          "gamma": 0.06123758,
+          "mu": [
+            0.24353245,
+            0.4464762,
+            0.12176622,
+            0.8523635
+          ],
+          "w1_offset": 0,
+          "w1_len": 54,
+          "w2_offset": 54,
+          "w2_len": 72,
+          "w3_offset": null,
+          "w3_len": null
+        },
+        {
+          "shard_id": 1,
+          "h_start": 3,
+          "h_end": 6,
+          "gamma": 0.012830719,
+          "mu": [
+            0.68041366,
+            -0.27216545,
+            0.54433095,
+            -0.40824825
+          ],
+          "w1_offset": 126,
+          "w1_len": 54,
+          "w2_offset": 180,
+          "w2_len": 72,
+          "w3_offset": null,
+          "w3_len": null
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "w1": "expert-2-w1.f32",
+      "w2": "expert-2-w2.f32",
+      "w3": null,
+      "u1": null,
+      "v1": null,
+      "u2": null,
+      "v2": null,
+      "u3": null,
+      "v3": null,
+      "blocks_file": "expert-2-blocks.q4",
+      "look_around": [
+        {
+          "shard_id": 0,
+          "h_start": 0,
+          "h_end": 3,
+          "gamma": 0.06358505,
+          "mu": [
+            0.7548292,
+            -6.695138e-9,
+            0.64699644,
+            -0.107832745
+          ],
+          "w1_offset": 0,
+          "w1_len": 54,
+          "w2_offset": 54,
+          "w2_len": 72,
+          "w3_offset": null,
+          "w3_len": null
+        },
+        {
+          "shard_id": 1,
+          "h_start": 3,
+          "h_end": 6,
+          "gamma": 0.060858805,
+          "mu": [
+            -0.6379929,
+            0.6379929,
+            0.070888095,
+            0.42532858
+          ],
+          "w1_offset": 126,
+          "w1_len": 54,
+          "w2_offset": 180,
+          "w2_len": 72,
+          "w3_offset": null,
+          "w3_len": null
+        }
+      ]
+    }
+  ]
+}
