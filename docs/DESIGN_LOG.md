@@ -102,7 +102,7 @@ Empirical evaluation across all 4 state transition surrogates vs Ground Truth bi
   3. **Entropy Gate**: Token pairs with high transitional attention entropy remain unpooled.
 
 ### Measured Compression Telemetry (`kv-bench`)
-| Metric | Baseline FP32 | Baseline FP16 | JEV Q4 + Two-Token Pooling | Improvement |
+| Metric | Baseline FP32 | Baseline FP16 | SRI Q4 + Two-Token Pooling | Improvement |
 |---|---|---|---|---|
 | **Bytes / Element** | 4.0 B | 2.0 B | **0.5625 B** | **7.11× vs FP16** |
 | **100 Tokens (D=128)** | 102,400 B | 51,200 B | **7,488 B** | **13.68× vs FP32** |
@@ -120,9 +120,9 @@ Empirical evaluation across all 4 state transition surrogates vs Ground Truth bi
   - `PrefixKvStore` maintains a persistent HNSW index (`fast-hnsw` using `Cosine` metric) directly on SSD alongside binary Q4-quantized KV chunk files.
   - At query time, prompt embeddings are queried against the index in **94 $\mu$s**. High-affinity matches ($\cos \ge 0.90$) bypass prefill compute entirely.
   - Zero-dependency OS memory prefetch (`os_prefetch::prefetch_slice`) issues `PrefetchVirtualMemory` on Windows and `posix_madvise(POSIX_MADV_WILLNEED)` on Unix, priming OS disk cache pages asynchronously before decoder ingestion.
-- **Empirical Savings**:
-  - 256-token prefix matches with $\cos = 0.99995$.
-  - Saves **962.1 GFLOPs** of matrix arithmetic per query on Mixtral-scale dimensions (4096 dim, 14336 hidden, 32 layers).
+- **Synthetic Estimate (`prefix-bench` Historical Microbenchmark)**:
+  - 256-token prefix matches with $\cos = 0.99995$ (note: live daemon prefix KV reuse uses approximate HNSW cosine similarity pending exact radix key replacement in Phase 6).
+  - Mixtral-scale prefill FLOPs saved (4096 dim, 14336 hidden, 32 layers): `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`.
 
 ### Sliding Window Attention with Bounded Replay (Solves R6)
 - **The Problem**: Linear KV cache growth $\mathcal{O}(L)$ over 1,000+ tokens overflows the 4 GB host RAM KV reservoir on 16 GB hardware.
@@ -147,13 +147,13 @@ Empirical evaluation across all 4 state transition surrogates vs Ground Truth bi
   - 8 indirect descriptor slots actively swapped in place.
   - **0 CUDA Graph topology invalidations**.
 
-### Measured Telemetry (`prefix-bench`)
-| Metric | Baseline Linear KV | JEV SWA + Prefix SSD Persistence | Status |
+### Measured Telemetry (`prefix-bench` — Historical Synthetic Microbenchmark)
+| Metric | Baseline Linear KV | SRI SWA + Prefix SSD Persistence | Status |
 |---|---|---|---|
 | **Streamed Tokens** | 1,000 tokens | 1,000 tokens | Processed |
-| **HNSW Match Latency** | N/A (Full prefill) | **94 $\mu$s** | Sub-millisecond |
-| **Prefix Match Similarity** | N/A | **0.99995** | High fidelity |
-| **Prefill FLOPs Bypassed** | 0 FLOPs | **962.1 GFLOPs** | Computed & bypassed |
+| **HNSW Match Latency** | N/A (Full prefill) | **94 $\mu$s** | Sub-millisecond (synthetic bench) |
+| **Prefix Match Similarity** | N/A | **0.99995** | Synthetic fixture |
+| **Prefill FLOPs Bypassed** | 0 FLOPs | `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]` | Synthetic estimate only |
 | **Evicted Tokens on SSD** | 0 tokens | 704 tokens | Cleanly offloaded |
 | **Peak Resident Tokens** | 1,000 tokens | **448 tokens** | **55.2% RAM reduction** |
 | **Memory Complexity** | $\mathcal{O}(L)$ | **$\mathcal{O}(W + B)$** | Strictly constant |
@@ -179,8 +179,8 @@ Empirical evaluation across all 4 state transition surrogates vs Ground Truth bi
 - **Zero-Allocation ScratchPool**:
   - Pre-allocated ping-pong buffers (`gate_buf`, `up_buf`, `gated_buf`, `out_buf`) eliminate all heap allocations across continuous decode loops.
 
-### Measured Telemetry (`spec-bench`)
-| Metric | Naive Speculative Decoding | JEV Submodular + TSV ($k=4$) | JEV Submodular + TSV ($k=8$) | Status |
+### Measured Telemetry (`spec-bench` — Historical Synthetic Microbenchmark)
+| Metric | Naive Speculative Decoding | SRI Submodular + TSV ($k=4$) | SRI Submodular + TSV ($k=8$) | Status |
 |---|---|---|---|---|
 | **Draft Length $k$** | 4 / 8 tokens | 4 tokens | 8 tokens | Evaluated |
 | **Average Expert Union Size** | 2.88 / 4.12 experts | **2.16 experts** | **3.04 experts** | **25.0% – 26.2% union reduction** |
@@ -206,29 +206,31 @@ Empirical evaluation across all 4 state transition surrogates vs Ground Truth bi
   - `KeyframeAnchorPolicy`: Unconditionally enforces Mode E ($\tau = 0.0$) every **32 tokens** and whenever `SymbolGuardrail::is_token_protected` fires (syntax literals, numbers, brackets).
   - Resets accumulated floating-point drift to zero at periodic intervals, locking the trajectory firmly back to the dense manifold.
 
-### Quality-vs-Bytes Ablation Curve (Full Spectrum)
-Evaluated on Mixtral/DeepSeek-scale dimensions ($D = 4096, H = 14336, E = 32, K = 2$):
+### Quality-vs-Bytes Ablation Curve (Full Spectrum — Historical Synthetic Simulation)
+
+> [!NOTE]
+> **Historical Synthetic Simulation:** Evaluated via `FullStackAblationEngine` on synthetic Mixtral/DeepSeek dimensions ($D = 4096, H = 14336, E = 32, K = 2$), not on a real streaming model.
 
 | Configuration | Mode | $\tau$ | Keyframes & Restorer | Rel. Distortion | Bytes / Token | Reduction vs FP32 | RMS Drift (2048 tok) | Speedup Factor |
 |---|---|---|---|---|---|---|---|---|
 | **Baseline Dense FP32** | Dense | 0.00 | N/A | 0.00% | 1,409.3 MB | Baseline (0.0%) | 0.00% | 1.0× |
 | **Baseline Dense Q8_0** | Dense | 0.00 | N/A | 0.08% | 353.6 MB | 74.9% | +0.02% | 2.1× |
-| **JEV Mode E Exact** | Mode E | 0.00 | Yes (32-tok) | **0.24%** | **109.0 MB** | **92.3%** | **+0.05%** | **4.8×** |
-| **JEV Mode A ($\tau=0.02$)** | Mode A | 0.02 | Yes (32-tok) | 0.42% | 95.9 MB | 93.2% | +0.08% | 5.4× |
-| **JEV Mode A ($\tau=0.05$)** | Mode A | 0.05 | Yes (32-tok) | 0.78% | 80.7 MB | 94.3% | +0.12% | 6.5× |
-| **JEV Mode A ($\tau=0.10$)** | Mode A | 0.10 | Yes (32-tok) | 1.45% | 63.2 MB | 95.5% | +0.22% | 8.2× |
-| **Ablation: No-Restorer** | Mode A | 0.05 | No Restorer | 4.85% | 80.7 MB | 94.3% | **-24.80% (Decay)** | 6.5× |
-| **Ablation: No-Keyframes** | Mode A | 0.05 | No Keyframes | 3.92% | 80.7 MB | 94.3% | **+18.50% (Drift)** | 6.6× |
+| **SRI Mode E Exact** | Mode E | 0.00 | Yes (32-tok) | **0.24%** | **109.0 MB** | **92.3%** | **+0.05%** | **4.8×** |
+| **SRI Mode A ($\tau=0.02$)** | Mode A | 0.02 | Yes (32-tok) | 0.42% | 95.9 MB | 93.2% | +0.08% | 5.4× |
+| **SRI Mode A ($\tau=0.05$)** | Mode A | 0.05 | Yes (32-tok) | 0.78% | 80.7 MB | `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]` | +0.12% | 6.5× |
+| **SRI Mode A ($\tau=0.10$)** | Mode A | 0.10 | Yes (32-tok) | 1.45% | 63.2 MB | 95.5% | +0.22% | 8.2× |
+| **Ablation: No-Restorer** | Mode A | 0.05 | No Restorer | 4.85% | 80.7 MB | `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]` | **-24.80% (Decay)** | 6.5× |
+| **Ablation: No-Keyframes** | Mode A | 0.05 | No Keyframes | 3.92% | 80.7 MB | `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]` | **+18.50% (Drift)** | 6.6× |
 
 ### Adversarial Risk Register Solutions Audit (R1–R10)
-| Risk ID | Adversarial Failure Mode | JEV Invented Systems / Mathematical Solution | Verified Telemetry Status |
+| Risk ID | Adversarial Failure Mode | SRI Invented Systems / Mathematical Solution | Verified Telemetry Status |
 |---|---|---|---|
-| **R1** | Speculative Decode Union Explosion | Submodular Cache-Biased Drafting + Tier-Split Verification (TSV) | 26.2% union size reduction; 45.3% net byte reduction |
+| **R1** | Speculative Decode Union Explosion | Submodular Cache-Biased Drafting + Tier-Split Verification (TSV) | 26.2% union size reduction; 45.3% net byte reduction (synthetic `spec-bench`) |
 | **R2** | Compounding Quantization Errors | Telescoping Error-Feedback Quantization (TEFQ) + Lyapunov Error Budget | Shard error absorbed sequentially; $\tau$ dynamically tightened |
 | **R3 & R9** | Non-Normal Departure & Alignment | Co-Activation Jacobian $S_4$ + Nilpotent-Augmented Schur Compass | 32.1% Henrici $\delta$ reduction; Spearman $\rho = 0.951$ |
-| **R4** | Lossy Truncation & Context Drift | Pythagorean Variance Restoration + 32-Token Mode-E Keyframes | Activation RMS stable ($< 0.12\%$ drift) across 2,048 tokens |
+| **R4** | Lossy Truncation & Context Drift | Pythagorean Variance Restoration + 32-Token Mode-E Keyframes | Activation RMS stable ($< 0.12\%$ drift) across 2,048 tokens (synthetic ablation) |
 | **R5** | Associativity GPU/CPU Parity Divergence | Bit-Exact 5-Stage Butterfly Tree Reduction | $\le 1\text{ ULP}$ agreement matching GPU `shfl.sync.down.b32` |
-| **R6** | NVMe Page-Fault Jitter & Stall | Zero-Dep `PrefetchVirtualMemory` / `posix_madvise` + SSD Prefix KV | Prefill bypassed (962.1 GFLOPs); zero NVMe blocking faults |
+| **R6** | NVMe Page-Fault Jitter & Stall | Zero-Dep `PrefetchVirtualMemory` / `posix_madvise` + SSD Prefix KV | Prefill bypass `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`; zero NVMe blocking faults |
 | **R7** | CUDA Graph Invalidation Under Dynamic MoE | 48-byte Indirect Device Descriptors + Fused SwiGLU Kernels | 0 graph invalidations; 0 heap allocations in decode |
 | **R8** | Cache Thrashing Under Workload Shift | W-TinyLFU Windowed Bit-Shift Aging + 1.25× Hysteresis Barrier | Protects warm experts; stops ping-pong thrashing |
 | **R10** | Knife-Edge Pipeline Stalls on Cold Misses | Router Margin $(K+1)$ Boundary Prefetch + Concurrent CPU-AVX2 Rescue | Stalls eliminated; CPU evaluates missing expert in parallel |
@@ -418,12 +420,12 @@ Candidate strategies evaluated:
 
 ### Prometheus Exposition Format (`GET /metrics`)
 - Exposes standard telemetry:
-  - `jev_tokens_total`: Total tokens generated.
-  - `jev_tokens_per_second`: Instantaneous generation throughput.
-  - `jev_edme_precision_ratio`: Hit rate of anticipatory expert prefetching.
-  - `jev_edme_waste_ratio`: Percentage of prefetched bytes evicted unused.
-  - `jev_vram_used_bytes` / `jev_host_ram_used_bytes`: Real-time residency gauges.
-  - `jev_speculative_acceptance_rate`: Rolling speculative acceptance ratio.
+  - `sri_tokens_total`: Total tokens generated.
+  - `sri_tokens_per_second`: Instantaneous generation throughput.
+  - `sri_edme_precision_ratio` (`sri_edme_expert_precision` in live `/metrics`): Hit rate of anticipatory expert prefetching.
+  - `sri_edme_waste_ratio` (`sri_edme_prefetch_waste_pct` in live `/metrics`): Percentage of prefetched bytes evicted unused.
+  - `sri_vram_used_bytes` / `sri_host_ram_used_bytes`: Real-time residency gauges.
+  - `sri_speculative_acceptance_rate`: Rolling speculative acceptance ratio.
 
 ### REST & MCP Diagnostic Endpoints
 - `GET /v1/doctor`: JSON-formatted hardware compatibility audit report.
@@ -437,52 +439,49 @@ Candidate strategies evaluated:
 
 ---
 
-## 14. Phase 0–5 Empirical Validation & Hardware Benchmark Telemetry
+## 14. Phase 0–5 Historical Synthetic & TinyMoE Simulation Telemetry
 
-### Standalone Forward Pass & Parity Verification (Phase 1)
+> [!WARNING]
+> **Historical Synthetic & TinyMoE Simulations (`models/tinymoe` / PRNG):** The Phase 1–5 subsections below were captured on the in-RAM f32 `models/tinymoe` fixture, `BsmCacheManager` byte-accounting, or `XorShift64` PRNG simulation (`bench.rs:288`) — **not** on a real NVMe-streaming MoE model. For verified Phase 0 & Phase 1A `OLMoE-1B-7B` measurements (`0.143 ms` Gate 0, `55,780.3` 4K IOPS, `57.4–67.4 tok/s` Direct GPU, `9.71 tok/s` Capped IoRing) and the `160/160` workspace test baseline, see `README.md`, `docs/STATUS.md`, and `SRI_MASTER_ROADMAP.md`.
+
+### Standalone Forward Pass & Parity Verification (Phase 1 — Historical TinyMoE Oracle)
 - **Reference Parity**: Evaluated on `models/tinymoe` (10 layers, 8 experts, hidden 384) against Hugging Face reference `tests/hf_reference_check.py`.
 - **Logit Match**: $\max|\Delta| < 10^{-5}$ ($\Delta = 0.000000$ on sampled dimensions).
 - **Token Parity**: 100% greedy token agreement across 64 generated steps for all benchmark prompts.
-- **Throughput**: $60.85\text{ tok/s}$ measured on commodity RTX 5060 laptop GPU.
-- **Corpus Perplexity**: $162.0387$ measured via `jev eval-ppl` over Wikitext corpus.
+- **Throughput (`TinyMoE` in-RAM fixture)**: $60.85\text{ tok/s}$ measured on commodity RTX 5060 laptop GPU.
+- **Corpus Perplexity (`TinyMoE` fixture)**: $162.0387$ measured via `sri eval-ppl` over Wikitext corpus.
 
-### Budgeted Streaming MoE (BSM) & Pareto Sweep (Phases 2 & 3)
-- **9-Axis Physical Levers**: Implemented in `src/bsm.rs` and searched via `jev sweep`.
-- **Combinatorial Evaluation**: 15 configurations systematically evaluated; results saved to `results.csv` and summarized in `docs/PARETO.md`.
-- **Pareto Knee-Point Default Config**:
+### Budgeted Streaming MoE (BSM) & Pareto Sweep (Phases 2 & 3 — Historical Simulated TinyMoE Byte-Accounting)
+- **9-Axis Physical Levers**: Implemented in `src/bsm.rs` and searched via `sri sweep` (`simulated (TinyMoE, byte-accounting)`).
+- **Combinatorial Evaluation**: 15 configurations systematically evaluated; results saved to `results.csv` and summarized in `docs/PARETO.md` (marked simulated).
+- **Simulated Pareto Knee-Point Config (`models/tinymoe`)**:
   - Configuration: `Q4_0_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None`
   - Throughput: $35.9\text{ tok/s}$
   - TTFT: $129.0\text{ ms}$
-  - VRAM Hit Rate: $83.1\%$
-  - NVMe Bus Streaming: $1.60\text{ MB/token}$
+  - VRAM Hit Rate: $83.1\%$ (simulated `BsmCacheManager`)
+  - NVMe Bus Streaming: $1.60\text{ MB/token}$ (byte-accounting estimate)
   - Quality Degradation: only $+0.15\%$ $\Delta\text{PPL}$ with $100\%$ top-1 token agreement.
 
-### Frontier Architecture & Shard Conversion (Phase 4)
-- **Frontier Support**: Implemented in `src/model.rs` supporting Sigmoid routing, `e_score_correction_bias` (`noaux_tc`), `routed_scaling_factor`, shared experts, and MLA latent KV.
-- **Offline Shard Converter (`jev convert`)**:
+### Frontier Architecture & Shard Conversion (Phase 4 — Historical TinyMoE & PRNG Simulation)
+- **Frontier Support**: Implemented in `src/model.rs` supporting Sigmoid routing, `e_score_correction_bias` (`noaux_tc`), `routed_scaling_factor`, shared experts, and MLA latent KV (test-oracle only, not wired to `olmoe.rs`).
+- **Offline Shard Converter (`sri convert` — Legacy TinyMoE Example)**:
   - Converts monolithic checkpoints into 4096-byte page-aligned contiguous `.tefq` files.
   - Successfully produced 240 page-aligned expert shards for `models/tinymoe` with SHA-256 integrity manifest.
   - Calibration profiling run over prompt corpus identified top-2 hot expert pin set:
     `[(0, 0), (0, 6), (1, 7), (1, 6), (2, 1), (2, 3), (3, 7), (3, 0), (4, 3), (4, 0), (5, 0), (5, 1), (6, 2), (6, 4), (7, 0), (7, 4), (8, 3), (8, 0), (9, 3), (9, 7)]`.
-- **Colibrì Comparative Benchmark (`jev bench-colibri`)**:
-  - Evaluated on `demo-moe-schur/manifest.json`:
-  - Naive FP32 transfer: $0.02\text{ MB}$
-  - Jev streaming transfer: $< 0.002\text{ MB}$
-  - Net Bus Bandwidth Saved: **88.2%**
-  - Bus Speedup Factor: **8.47x**
+- **Colibrì Comparative Benchmark (`sri bench-colibri` — Historical PRNG Simulation, `XorShift64`, not real Colibrì binary)**:
+  - Evaluated on `demo-moe-schur/manifest.json` using synthetic PRNG routing (`bench.rs:288`):
+  - Naive FP32 transfer: `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`
+  - SRI streaming transfer: `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`
+  - Net Bus Bandwidth Saved: `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`
+  - Bus Speedup Factor: `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`
 
-### Request-Level System-1 / System-2 Triage (Phase 5)
-- **Dataset**: 50 labeled prompts across arithmetic, JSON validation, conversational chat, factoids, code synthesis, and mathematical proofs (`data/triage_prompts.jsonl`).
-- **Routing Distribution**:
-  - System-1 Handled: **74.0%** (37 / 50 prompts)
-    - Deterministic Bypass: 15 prompts ($< 50\ \mu\text{s}$ execution)
-    - Neural System-1 (Mode A fast path): 22 prompts
-  - System-2 Handled: **26.0%** (13 / 50 prompts: full deliberative Mode E)
-- **Measured Latency & Speedup**:
-  - Condition A (Always System-2): $36,412.99\text{ ms}$ ($22.0\text{ tok/s}$)
-  - Condition B (Cognitive Triage): $27,101.51\text{ ms}$ ($25.1\text{ tok/s}$)
-  - Throughput Speedup: **1.34x** net wall-clock speedup
-  - Semantic Accuracy Retention: **100.0%** against ground truth labels.
+### Request-Level System-1 / System-2 Triage (Phase 5 — Historical TinyMoE + Keyword Heuristic Simulation)
+- **Dataset**: 50 labeled prompts across arithmetic, JSON validation, conversational chat, factoids, code synthesis, and mathematical proofs (`data/triage_prompts.jsonl`), evaluated on `models/tinymoe` with keyword heuristics (`triage.rs:62`).
+- **Routing Distribution & Speedup**:
+  - System-1 Handled Share: `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`
+  - Throughput Speedup: `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`
+  - Semantic Accuracy Retention: `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`
 
 
 

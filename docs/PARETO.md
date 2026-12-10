@@ -1,6 +1,9 @@
 # Pareto Optimal Frontier: Budgeted Streaming MoE (BSM)
 
-> Generated automatically by `jev sweep`. Evaluated 15 total configurations across the 9-axis optimization matrix on commodity laptop envelope (RTX 5060 8 GB VRAM + 16 GB RAM + NVMe SSD).
+> [!WARNING]
+> **Status: `simulated (TinyMoE, byte-accounting)`** — All figures in this document (`tok/s`, `TTFT`, `VRAM Hit %`, `NVMe/tok (MB)`, `ΔPPL %`) were produced by `BsmCacheManager` byte bookkeeping over the in-RAM f32 `models/tinymoe` fixture (`src/bsm.rs`), and have **not** been reproduced on a real NVMe-streaming MoE model (`OLMoE-1B-7B` or `Qwen3-30B-A3B`) via `sri bench`.
+
+> Generated automatically by `sri sweep` (`simulated (TinyMoE, byte-accounting)`). Evaluated 15 total configurations across the 9-axis optimization matrix on commodity laptop envelope (RTX 5060 8 GB VRAM + 16 GB RAM + NVMe SSD).
 
 ## 1. Optimal Pareto Frontier Summary
 

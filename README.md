@@ -1,4 +1,4 @@
-# `jev`: High-Performance MoE Sparse Streaming Runtime & Cognitive Dual-System Engine
+# `sri`: High-Performance MoE Sparse Streaming Runtime & Cognitive Dual-System Engine
    
 > **A bare-metal Rust and NVIDIA PTX execution runtime engineered to run frontier Mixture-of-Experts (MoE) architectures (from 16B up to 671B–1T sparse parameters) on commodity laptop hardware (8 GB VRAM RTX 5060 + 16 GB RAM + NVMe SSD) with dense-equivalent mathematical accuracy, zero cloud dependencies, and sub-millisecond cognitive triage.**
 
@@ -7,9 +7,9 @@
 ## What Is This Project? (Executive Deep-Dive)
 
 ### 1. Plain-Language Summary
-`jev` (`baseairouting`) is an ultra-fast, 100% offline AI inference engine. Most cutting-edge AI models (like DeepSeek-V3, Mixtral-8x7B, or 500B+ MoEs) require multiple high-end server GPUs ($10,000–$40,000+) because their weights are too large to fit into consumer memory. 
+`sri` (`baseairouting`) is an ultra-fast, 100% offline AI inference engine. Most cutting-edge AI models (like DeepSeek-V3, Mixtral-8x7B, or 500B+ MoEs) require multiple high-end server GPUs ($10,000–$40,000+) because their weights are too large to fit into consumer memory. 
 
-`jev` solves this by treating neural execution as a **physics-bounded streaming and cognitive triage problem**:
+`sri` solves this by treating neural execution as a **physics-bounded streaming and cognitive triage problem**:
 - It runs massive models on a standard **laptop with an 8 GB RTX 5060 GPU and 16 GB RAM**.
 - It incorporates **Ears** (voice speech-to-text with Whisper), **Mouth** (expressive speech-to-text with Kokoro), and an intelligent **Dual-System Brain** (instant System-1 drafting + deep System-2 MoE reasoning).
 - It streams non-looped frontier MoEs (`OLMoE-1B-7B` natively and `Qwen3-30B-A3B` across its 48-layer Standard GQA MoE topology) directly over its 4-tier NVMe/RAM/STAGE/VRAM pipeline, while reserving optional **Looped Transformer (Recurrent-Depth MoE)** execution strictly for `tinymoe` and explicitly weight-tied recurrent checkpoints.
@@ -19,8 +19,8 @@ In conventional MoE inference (e.g. running DeepSeek or Mixtral), the primary ex
 $$\text{Tokens/sec} \le \frac{\text{PCIe / NVMe Bandwidth}}{\sum_{l=1}^L \sum_{e \in \text{active}(l)} \text{size}_q(e) \cdot \operatorname{miss}(e)}$$
 Streaming tens of gigabytes of expert weights across PCIe on every token stalls the GPU, collapsing generation speeds to $0.5 - 2\text{ tok/s}$.
 
-`jev` re-architects inference through three core engineering breakthroughs:
-1. **Hardware-Agnostic HAL & Budgeted Streaming MoE (BSM / `crates/jev-hal`)**: Dynamically probes live hardware (`GlobalMemoryStatusEx`, CUDA `cuMemGetInfo`, P/E-core topology, Windows `QueryIoRingCapabilities`) and enforces `AP-01..AP-13` invariants with zero hardcoded capacities. Weights are sharded into 4096-byte page-aligned `.tefq` files (`BlockQ4_K` / `BlockIQ2_XXS`). A 4-tier memory manager (`HOT` in VRAM, `AP-04` bounded double-buffered `STAGE` ring `<= 256–512 MiB`, `WARM` in unpinned Host RAM, `COLD` on NVMe SSD via registered Win11 `IoRing` `FILE_FLAG_NO_BUFFERING`) overlaps computation with non-blocking DMA transfers.
+`sri` re-architects inference through three core engineering breakthroughs:
+1. **Hardware-Agnostic HAL & Budgeted Streaming MoE (BSM / `crates/sri-hal`)**: Dynamically probes live hardware (`GlobalMemoryStatusEx`, CUDA `cuMemGetInfo`, P/E-core topology, Windows `QueryIoRingCapabilities`) and enforces `AP-01..AP-13` invariants with zero hardcoded capacities. Weights are sharded into 4096-byte page-aligned `.tefq` files (`BlockQ4_K` / `BlockIQ2_XXS`). A 4-tier memory manager (`HOT` in VRAM, `AP-04` bounded double-buffered `STAGE` ring `<= 256–512 MiB`, `WARM` in unpinned Host RAM, `COLD` on NVMe SSD via registered Win11 `IoRing` `FILE_FLAG_NO_BUFFERING`) overlaps computation with non-blocking DMA transfers.
 2. **Cognitive Dual-System Triage (System 1 + System 2)**:
    - **Pass-0 Tool Bypass ($< 50\ \mu\text{s}$)**: Pure Rust regex and AST parser intercepts arithmetic, JSON validation, and deterministic conversions without using any neural weights or VRAM.
    - **Pass-1 Semantic Intent Router**: A ModernBERT encoder (`Laya 421M`) projects queries into a 5D intent vector $D = [G, S, U, R, C]$ in $\le 12\text{ ms}$, dispatching to System-1 (fast drafter) or System-2 (deliberative MoE).
@@ -110,7 +110,7 @@ All models are stored locally in `C:\onep\models`, running 100% offline without 
 ## Quick-Start Guide: How to Run Everything
 
 ### 1. Autonomous Cognitive Terminal Chat (100% Offline, Zero Model Selection Needed)
-`jev` operates autonomously via **Cognitive Dual-System Triage**. You never need to manually select a model—every prompt is automatically appraised and routed:
+`sri` operates autonomously via **Cognitive Dual-System Triage**. You never need to manually select a model—every prompt is automatically appraised and routed:
 - **Pass-0 Tool Bypass ($< 1\text{ ms}$)**: Directly evaluates math equations (e.g. `sqrt(144) + 50`), JSON syntax validation, and radix conversions with zero neural FLOPs and zero VRAM.
 - **System-1 Fast Drafter (`Qwen 2.5 Coder 1.5B`)**: Automatically handles conversational queries, code drafting, and rapid answers at 140+ tok/s.
 - **System-2 Sparse MoE (`OLMoE-1B-7B` / `Qwen3-30B-A3B`)**: Automatically engages for multi-step algorithmic reasoning, deep math proofs, concurrency, and complex logic via native 4-tier BSM sparse MoE execution (optional `--looped` recurrent depth is reserved strictly for `tinymoe` and explicitly weight-tied checkpoints).
@@ -145,7 +145,7 @@ python C:\onep\chat.py
 
 ---
 
-### 2. Standalone Compiled Engine (`jev.exe`)
+### 2. Standalone Compiled Engine (`sri.exe`)
 
 #### Build, Lint & Run Workspace Verification:
 ```powershell
@@ -154,59 +154,59 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release
 ```
-*(Binary built at `target\release\jev.exe`)*
+*(Binary built at `target\release\sri.exe`)*
 
 #### Run Hardware Doctor & Live Phase-0 Micro-Profiler:
 Audits live RAM/VRAM (`AP-01`), Windows WDDM reserve (`768 MB`), `AP-04` pinned `STAGE` cap, P/E-core topology, PCIe Gen5 x8 H2D, registered Win11 IoRing cold reads, AVX2 `SpinBarrier` GEMV, and RTX 5060 `ld.global.v4.u32` PTX throughput:
 ```powershell
-.\target\release\jev.exe doctor
-.\target\release\jev.exe phase0
+.\target\release\sri.exe doctor
+.\target\release\sri.exe phase0
 ```
 
 #### Strategy Planner & Artificial Memory-Cap Stress Testing:
 Checks whether a model fits Direct GPU residency or requires 4-tier NVMe streaming, supporting `--vram-cap-mb` and `--ram-cap-mb` for bounded streaming stress tests:
 ```powershell
-.\target\release\jev.exe can-run C:\onep\models\olmoe-1b-7b\olmoe-1b-7b-0924-instruct-q4_k_m.gguf
-.\target\release\jev.exe plan C:\onep\models\olmoe-1b-7b\olmoe-1b-7b-0924-instruct-q4_k_m.gguf --vram-cap-mb 1536 --ram-cap-mb 1024
+.\target\release\sri.exe can-run C:\onep\models\olmoe-1b-7b\olmoe-1b-7b-0924-instruct-q4_k_m.gguf
+.\target\release\sri.exe plan C:\onep\models\olmoe-1b-7b\olmoe-1b-7b-0924-instruct-q4_k_m.gguf --vram-cap-mb 1536 --ram-cap-mb 1024
 ```
 
 #### Run Standalone Forward Inference:
 Runs full forward inference without Python or external runtimes:
 ```powershell
-.\target\release\jev.exe generate --model models/tinymoe --prompt "The future of artificial intelligence is" --max-tokens 32
+.\target\release\sri.exe generate --model models/tinymoe --prompt "The future of artificial intelligence is" --max-tokens 32
 ```
 
 #### Launch Mission Control 2.0 Web Dashboard & MCP Tool Server:
 ```powershell
-.\target\release\jev.exe serve
+.\target\release\sri.exe serve
 ```
 - **Live Web UI**: Open browser to **`http://127.0.0.1:8080`**
 - **Prometheus Telemetry**: **`http://127.0.0.1:8080/metrics`**
 - **Model Context Protocol (MCP)**: `POST http://127.0.0.1:8080/jsonrpc`
 
-#### Run 50-Prompt System-1 / System-2 Triage Benchmark:
+#### Run 50-Prompt System-1 / System-2 Triage Benchmark (Simulated TinyMoE Fixture):
 Compares "Always System-2" vs dynamic cognitive triage across 50 labeled prompts:
 ```powershell
-.\target\release\jev.exe bench-triage --model models/tinymoe --prompts data/triage_prompts.jsonl
+.\target\release\sri.exe bench-triage --model models/tinymoe --prompts data/triage_prompts.jsonl
 ```
 
-#### Run Combinatorial Pareto Sweep:
+#### Run Combinatorial Pareto Sweep (Simulated TinyMoE Byte-Accounting):
 Ablates the 9-axis BSM matrix and generates [docs/PARETO.md](file:///c:/onep/new/baseairouting/docs/PARETO.md) and [results.csv](file:///c:/onep/new/baseairouting/results.csv):
 ```powershell
-.\target\release\jev.exe sweep --model models/tinymoe --space sweep.json --budget-runs 15 --out results.csv
+.\target\release\sri.exe sweep --model models/tinymoe --space sweep.json --budget-runs 15 --out results.csv
 ```
 
 #### Convert Monolithic Checkpoint to Page-Aligned TEFQ Shards:
 Packages weights into 4096-byte aligned contiguous `.tefq` files with SHA-256 integrity digests:
 ```powershell
-.\target\release\jev.exe convert --model C:\onep\models\olmoe-1b-7b --out C:\onep\models\olmoe_tefq
+.\target\release\sri.exe convert --model C:\onep\models\olmoe-1b-7b --out C:\onep\models\olmoe_tefq
 ```
 
 ---
 
 ## Master 12-Step Execution Lifecycle
 
-When an input query enters `jev`, it traverses a deterministic 12-step execution lifecycle:
+When an input query enters `sri`, it traverses a deterministic 12-step execution lifecycle:
 
 ```text
  ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -219,7 +219,7 @@ When an input query enters `jev`, it traverses a deterministic 12-step execution
  ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
  │ STEP 2: PERSISTENT PREFIX KV MATCHING & PREFILL BYPASS (src/prefix_kv.rs)                                       │
  │         - Evaluates x against SSD-backed HNSW Index (Cosine similarity threshold θ ≥ 0.92)                      │
- │         - Faults cached KV activations via async OS DMA, bypassing up to 962.1 GFLOPs prefill in 94 μs          │
+ │         - Faults cached KV activations via async OS DMA (prefill bypass pending real sri bench verification)    │
  └───────────────────────────────────────────────┬─────────────────────────────────────────────────────────────────┘
                                                  │
                                                  ▼
@@ -248,7 +248,7 @@ When an input query enters `jev`, it traverses a deterministic 12-step execution
                                                  │
                                                  ▼
  ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │ STEP 6: 4-TIER HARDWARE MEMORY STREAMING & ASYNC STAGING (crates/jev-hal, src/budget.rs, src/os_prefetch.rs)    │
+ │ STEP 6: 4-TIER HARDWARE MEMORY STREAMING & ASYNC STAGING (crates/sri-hal, src/budget.rs, src/os_prefetch.rs)    │
  │         - Checks live HOT VRAM Pinned Cache (W-TinyLFU with 1.25x Hysteresis Eviction Barrier)                  │
  │         - Pages cold shards via Win11 Registered IoRing (FILE_FLAG_NO_BUFFERING) / POSIX O_DIRECT / prefetch     │
  │         - Concurrently streams weights over PCIe via AP-04 bounded STAGE ring & dual CUDA streams               │
@@ -257,7 +257,7 @@ When an input query enters `jev`, it traverses a deterministic 12-step execution
                                                  ▼
  ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
  │ STEP 7: FUSED IN-REGISTER SwiGLU & INDIRECT PTX EXECUTION (src/cuda_sparse.rs, src/kernels.ptx)                │
- │         - In-place swaps of 64-byte IndirectDeviceDescriptor (crates/jev-hal/src/lib.rs, 0 Graph invalidations) │
+ │         - In-place swaps of 64-byte IndirectDeviceDescriptor (crates/sri-hal/src/lib.rs, 0 Graph invalidations) │
  │         - PTX Kernel fused_swiglu_matvec_q4 evaluates SiLU(W1 x) ⊙ W3 x in registers, accumulates into W2       │
  │         - Bypasses ~56 KB of intermediate global memory DRAM writes per expert                                  │
  └───────────────────────────────────────────────┬─────────────────────────────────────────────────────────────────┘
@@ -345,7 +345,7 @@ When an input query enters `jev`, it traverses a deterministic 12-step execution
 | **C** | **Anticipatory Prefetch** | `None`, `RouterLookahead`, `MarginHesitation`, `EcoreMarkovMlp` | `MarginHesitation` + `EcoreMarkovMlp` | Overlaps PCIe DMA transfers via `<15 µs` Schur/margin ($\Delta g < 0.08$) + `<50 µs` `<1 MB` E-core `[16..=27]` Markov/MLP predictor. |
 | **D** | **Storage I/O Engine** | `MmapStandard`, `MmapPrefetch`, `DirectIoAligned` | `DirectIoAligned` | 4096-byte aligned unbuffered Direct I/O eliminates OS page cache stalls. |
 | **E** | **Compute Placement** | `AllGpu`, `CpuColdRescue`, `SplitHybrid` | `AllGpu` | Evaluates active experts entirely in VRAM staging ring. |
-| **F** | **Partial Compute** | `FullExpert`, `EfpeModeA`, `LayerSkip` | `EfpeModeA` ($\tau = 0.045$) | Early-exits on low-entropy tokens; achieves $1.34\times$ throughput speedup. |
+| **F** | **Partial Compute** | `FullExpert`, `EfpeModeA`, `LayerSkip` | `EfpeModeA` ($\tau = 0.045$) | Early-exits on low-entropy tokens (speedup claim removed pending real `sri bench` reproduction per `SRI_MASTER_ROADMAP` §1.8). |
 | **G** | **Attention Footprint** | `FullKv`, `StreamingSinks`, `SnapKv`, `KiviQ4Q2`, `MlaLatent` | `MlaLatent` / `StreamingSinks` | Compresses KV heads by $85\%-96.5\%$ into 512-dim latent space. |
 | **H** | **Decoding Strategy** | `Greedy`, `NGramSpeculative`, `EagleMtp`, `CacheBiasedUnion` | `CacheBiasedUnion` | Maximizes speculative acceptance rate while preventing expert bloat. |
 | **I** | **Stability Guards** | `None`, `KeyframeModeE32`, `LyapunovTau`, `EntropyAnchor` | `KeyframeModeE32` + `LyapunovTau` | Periodically resets $\tau = 0.0$ to guarantee zero long-sequence activation drift. |
@@ -354,15 +354,15 @@ When an input query enters `jev`, it traverses a deterministic 12-step execution
 
 ## The 10 Adversarial MoE Risks (R1–R10) & Technical Defenses
 
-| Risk Code | Adversarial MoE Risk Description | Unchecked Failure Mode | JEV Architectural Defense | Measured Empirical Validation |
+| Risk Code | Adversarial MoE Risk Description | Unchecked Failure Mode | SRI Architectural Defense | Measured Empirical Validation |
 | :--- | :--- | :--- | :--- | :--- |
 | **R1** | **Speculative Union Bloat** | Draft models generate divergent expert requests, causing speculative union size to explode toward $E$. | **Submodular Cache-Biased Draft Routing + TSV**: Adds affinity bonus $\Delta s_e$ to resident experts; evaluates singleton tail via Pass-0 surrogates. | Slashes draft union cardinality by **26.2%**; cuts verification bytes by **45.3%**. |
 | **R2** | **Compounding Early-Exit Decay** | Progressive early-exit errors compound across 32+ layers, causing activation collapse. | **Discrete Lyapunov Precision Controller + TEFQ Sharding**: Tightens $\tau$ proportionally to cumulative distortion $\mathcal{E}_{\text{cum}}$. | Limits long-sequence RMS drift to **+0.12%** across 2,048 tokens; avoids catastrophic decay. |
 | **R3** | **Non-Normal Operator Amplification** | Non-symmetric SwiGLU operators cause transient amplification along non-orthogonal eigenspaces. | **Nilpotent-Augmented Real Schur Compass ($\Psi_e(x)$)**: Evaluates row norm $\nu_{e,k} = \|N_{e,k,:}\|_F$ alongside rotation amplitude $r$. | Maintains Spearman correlation $\rho = 0.951$ with 0 NVMe disk transfers. |
 | **R4** | **Attention Temperature Flattening** | KV compression reduces key vector norm variance, flattening softmax attention distributions. | **Closed-Form Pythagorean Variance Restorer**: Multiplies pooled keys by $\gamma = \sqrt{2(\|k_1\|^2 + \|k_2\|^2)/\|k_1+k_2\|^2}$. | Preserves attention sharpness; entropy drift strictly bounded within $\pm 0.03$. |
 | **R5** | **GPU/CPU Associativity Divergence** | Floating-point non-associativity creates drift between CPU loops and GPU warp shuffles. | **Bit-Exact 5-Stage Butterfly Tree Reduction**: Implements identical binary folding (offsets 16, 8, 4, 2, 1) across CPU and PTX. | Numerical agreement verified within **$\le 1\text{ ULP}$** bit-for-bit. |
-| **R6** | **NVMe Page-Fault Jitter** | Demand page faults during token generation stall GPU execution by up to 15 ms. | **Page-Aligned Direct I/O (`DirectIoReader`) + SSD Prefix Cache**: Bypasses OS page cache using 4096-byte aligned DMA buffers. | Zero synchronous page fault stalls; prefix matching bypasses 962.1 GFLOPs prefill in 94 $\mu$s. |
-| **R7** | **CUDA Graph Invalidation Under MoE** | Changing pointer arguments invalidates captured CUDA Graphs, forcing costly recaptures. | **64-byte `IndirectDeviceDescriptor` (`crates/jev-hal/src/lib.rs`) + `ScratchPool`**: `#[repr(C, align(16))]` 64-byte descriptor structs read by PTX kernel via single indirection. | **0 CUDA Graph invalidations**; 0 heap allocations across continuous decode loops. |
+| **R6** | **NVMe Page-Fault Jitter** | Demand page faults during token generation stall GPU execution by up to 15 ms. | **Page-Aligned Direct I/O (`DirectIoReader`) + SSD Prefix Cache**: Bypasses OS page cache using 4096-byte aligned DMA buffers. | Zero synchronous page fault stalls on `DirectIoReader` / IoRing; prefix-KV bypass claim removed pending real `sri bench` reproduction per `SRI_MASTER_ROADMAP` §1.8. |
+| **R7** | **CUDA Graph Invalidation Under MoE** | Changing pointer arguments invalidates captured CUDA Graphs, forcing costly recaptures. | **64-byte `IndirectDeviceDescriptor` (`crates/sri-hal/src/lib.rs`) + `ScratchPool`**: `#[repr(C, align(16))]` 64-byte descriptor structs read by PTX kernel via single indirection. | **0 CUDA Graph invalidations**; 0 heap allocations across continuous decode loops. |
 | **R8** | **Cache Thrashing Under Topic Shifts** | Workload shifts cause rapid eviction of frequently re-used reasoning experts. | **W-TinyLFU Windowed Aging + 1.25× Hysteresis Barrier**: Ages counters right (`count >>= 1`) every 128 tokens; requires $1.25\times$ frequency barrier. | Prevents ping-pong eviction; maintains $> 80\%$ hit rate under shifting topic workloads. |
 | **R9** | **Router Disagreement on Borderline Tokens** | Coarse predictors mispredict borderline tokens, evicting vital experts. | **Margin Hesitation ($\Delta g < 0.08$) + `<50 µs` E-core Markov/MLP Predictor**: Prefetches $(K+1)$-th runner-up expert on low margin alongside a `<1 MB` Markov/MLP macro-prefetcher on E-cores `[16..=27]` (throttled above `15%` waste). | Prefetch precision raised to $> 85\%$; prefetch waste throttled below $15\%$ (target $< 12\%$). |
 | **R10** | **Knife-Edge Pipeline Stalls on Cold Misses** | Pipeline stalls when an un-cached cold expert is selected at decode time. | **Concurrent CPU-AVX2 Cold Rescue**: GPU evaluates resident hits while CPU evaluates cold miss in parallel, shipping 4 KB output. | Eliminates demand stalls; GPU avoids transferring multi-MB cold experts (3.40 MiB OLMoE, 10.0 MiB DeepSeek IQ2_XXS, or 19.9 MiB DeepSeek Q4_K) over saturated PCIe bus. |
@@ -373,12 +373,12 @@ When an input query enters `jev`, it traverses a deterministic 12-step execution
 
 ```text
 c:\onep\new\baseairouting\
-├── Cargo.toml                            # Workspace root manifest (members: [".", "crates/jev-hal"])
+├── Cargo.toml                            # Workspace root manifest (members: [".", "crates/sri-hal"])
 ├── IMPLEMENTATION_PLAN.md                # Verified Phase 0 summary & complete Phase 1A -> Phase 6 roadmap
 ├── sweep.json                            # Configuration candidate search space for combinatorial sweep
 ├── results.csv                           # Resumable empirical telemetry results from 9-axis sweep
 ├── crates/
-│   └── jev-hal/                          # Layer 1-5 HAL traits, SpinBarrier, PinnedBufferSlice<'a>, phase0 bench
+│   └── sri-hal/                          # Layer 1-5 HAL traits, SpinBarrier, PinnedBufferSlice<'a>, phase0 bench
 │       ├── src/lib.rs                    # Patched HAL traits, RAII AlignedPageBuffer, 64B IndirectDeviceDescriptor
 │       ├── src/windows_hal.rs            # WindowsHardwareProbe, QueryIoRingCapabilities, registered IoRing storage
 │       ├── src/phase0_bench.rs           # Registered IoRing cold bench, AVX2 SpinBarrier, v4.u32 PTX benchmarks
@@ -391,8 +391,8 @@ c:\onep\new\baseairouting\
 ├── docs/
 │   ├── GENERALIZED_ARCHITECTURE_SPEC.md  # 8-layer architecture diagram, HAL contracts, roofline & AP-04 equations
 │   ├── MASTER_PROJECT_KNOWLEDGE_BASE.md  # Consolidated project design & hardware truths
-│   ├── STATUS.md                         # Feature audit matrix with file:line citations
-│   ├── PARETO.md                         # Measured Pareto optimal frontier report and knee-point defaults
+│   ├── STATUS.md                         # Reality audit matrix with file:line citations (§1.2–§1.5)
+│   ├── PARETO.md                         # Simulated Pareto frontier report (TinyMoE, byte-accounting) and knee-point defaults
 │   └── DESIGN_LOG.md                     # Empirical telemetry logs, mathematical proofs, and ablation tables
 ├── tests/
 │   ├── budget_and_ap_enforcement.rs      # AP-01 floor matrix, AP-04 STAGE caps, --vram-cap-mb / --ram-cap-mb E2E

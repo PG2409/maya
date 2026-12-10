@@ -1,92 +1,80 @@
-# JEV Architectural & Feature Status Audit
+# SRI Architectural & Feature Reality Audit
 
-> **Date:** 2026-11-21  
-> **Audited By:** Principal Systems Architect (Phases 0–5 Complete Implementation)  
-> **Target Machine:** Windows 11 (WDDM), NVIDIA GeForce RTX 5060 Laptop GPU (8 GB VRAM), 16 GB System RAM, NVMe SSD  
-> **Test Suite State:** 118 tests passing (`118 passed; 0 failed; 0 ignored; 0 measured`)  
-> **PTX JIT Compilation:** Cleanly verified (`cuModuleLoadDataEx` returns 0; RTX 5060 Blackwell CUDA 13.4 compatibility verified)
+> **Audit Date:** 2026-12-10 (synchronized with `SRI_MASTER_ROADMAP.md` §1.2–§1.5)
+> **Target Machine:** Windows 11 (WDDM), NVIDIA GeForce RTX 5060 Laptop GPU (8 GB VRAM), 16 GB System RAM, NVMe SSD
+> **Verified Test Baseline (`cargo test --workspace`):** **160 passed, 0 failed, 0 ignored** (124 lib + 5 `budget_and_ap_enforcement` + 2 `direct_io_adversarial` + 6 `kernels_ptx_parity` + 8 `sri-hal` lib + 4 `concurrency_stress` + 9 `ioring_adversarial` + 2 `ptx_parity`)
+> **Full Execution Plan:** See `SRI_MASTER_ROADMAP.md` for the ten audit facts (§1.1), hardcoded memory assumptions (§1.6), untested integration boundaries (§1.7), dead-code/doc decisions (§1.8), and Phases 0–8.
 
 ---
 
-## 1. Feature Classification & Truth Audit Matrix
+## §1.2 Reality inventory: Production-Wired
 
-| Category / Feature | Classification | Evidence (File:Line) | Status Description & Human-Runnable Command |
+Definition: on the live CLI or daemon path **and** backed by tests that execute it.
+
+| Module | Key symbols | Evidence | Gaps |
 |---|---|---|---|
-| **Safetensors Zero-Weight Inspector** | `implemented` | `src/inspect.rs:25` | Parses 8-byte LE header size & JSON map in $< 1.2\text{ ms}$ without loading tensor weights. Command: `cargo run --release -- inspect <model_dir>` |
-| **GGUF Zero-Weight Inspector** | `implemented` | `src/inspect.rs:280` | Parses GGUF magic, version, KV metadata, and tensor info tables. Command: `cargo run --release -- inspect <gguf_file>` |
-| **Hardware & Environment Doctor** | `implemented` | `src/doctor.rs:12` | Audits OS driver model, effective VRAM ($M_{\text{WDDM\_reserve}} \ge 768\text{ MB}$), CPU SIMD, NVMe/PCIe bandwidth. Command: `cargo run --release -- doctor` |
-| **Constraint-Based Strategy Planner** | `implemented` | `src/budget.rs:242` | Solves constrained placement program across 5 candidate strategies. Commands: `cargo run --release -- plan <model>` and `cargo run --release -- can-run <model>` |
-| **Real Schur Emotional Probe (PTX)** | `implemented` | `src/kernels.ptx:376`<br>`src/cuda_sparse.rs:1215` | Evaluates nilpotent-augmented resonance $\Psi_e(x)$ in registers. Tested on physical RTX 5060 GPU: `cargo test -- test_schur_probe_cpu_gpu_parity` |
-| **Fused SwiGLU Q4 PTX Kernel** | `implemented` | `src/kernels.ptx:913`<br>`src/cuda_sparse.rs:574` | Fuses $\operatorname{SwiGLU}(W_1 x, W_3 x)$ with $W_2$ inner product and 5-stage warp shuffle. Verified via `cuda_sparse.rs:580` |
-| **Fused SwiGLU IQ2_XXS PTX Kernel** | `implemented` | `src/kernels.ptx:1047`<br>`src/cuda_sparse.rs:618` | Fuses 8D codebook $\mathcal{C}_{256}$ dequantization and butterfly reduction. Verified via `cuda_sparse.rs:624` |
-| **Bit-Exact 5-Stage Butterfly Reduction** | `implemented` | `src/sparse.rs:141` | CPU AVX2 binary folding tree matches GPU `shfl.sync.down.b32` within $\le 1\text{ ULP}$. Tested in `sparse.rs:test_q4_butterfly_reduction_ulp` |
-| **TEFQ Mixed-Bit Quantization** | `implemented` | `src/sparse.rs:833`<br>`src/import.rs:342` | `BlockIQ2_XXS` (2.06 bpw), `BlockIQ3_S` (3.44 bpw), and `BlockQ4_K` (4.50 bpw) format `"jev-iq-tefq-v8"`. Tested in `import.rs:test_tefq_error_absorption` |
-| **TimesFM Phasor Forecaster** | `implemented` | `src/edme/timesfm_forecaster.rs:28` | Multi-head self-attention forecaster operating on 7D trajectory in $< 15\ \mu\text{s}$. Tested in `timesfm_forecaster.rs:test_timesfm_forecaster_step_and_polar_continuity` |
-| **Symmetric Graph Laplacian Clustering** | `implemented` | `src/edme/spectral.rs:115` | Computes $L_{\text{sym}} = I - D^{-1/2} A D^{-1/2}$ and extracts topological expert families. Tested in `spectral.rs:test_graph_laplacian_and_family_extraction` |
-| **4-Tier Memory Residency (`HOT/STAGE/WARM/COLD`)** | `implemented` | `src/edme/residency.rs:45`<br>`src/bsm.rs:359` | Manages 4 memory tiers; includes 640 MB double-buffered Stage Ring. Tested in `residency.rs:test_four_level_residency_lifecycle_and_lossless_invariant` and `bsm.rs:test_bsm_cache_manager_lru_and_learned_pinning` |
-| **Anticipatory Hesitation Prefetching** | `implemented` | `src/edme/prefetch.rs:250`<br>`src/bsm.rs:442` | Triggers DMA transfer when router margin $\Delta g < 0.08$. Tested in `bsm.rs:test_margin_hesitation_prefetch_trigger` |
-| **Tool Bypass Discriminator** | `implemented` | `src/edme/cognitive.rs:382`<br>`src/triage.rs:40` | Evaluates arithmetic, RFC 8259 JSON validation, and radix conversion in $< 50\ \mu\text{s}$. Tested in `triage.rs:test_triage_classifier_routing` |
-| **Memory-Mapped N-Gram Priming** | `implemented` | `src/ngram_memory.rs:28` | xxHash64 open-addressed table on SSD; fuses into $y^{(0)}$ in $< 5\ \mu\text{s}$ (Invariant 1 preserved). Tested in `ngram_memory.rs:test_ngram_store_build_and_lookup_latency` |
-| **LayerSkip Self-Speculative Early Exit** | `implemented` | `src/edme/cognitive.rs:740` | Early exits at $\ell_{\text{exit}} = \lfloor 0.55 L \rfloor$, saving $> 40\%$ FLOPs. Tested in `cognitive.rs:test_layerskip_controller_triggers_early_exit_and_verifies` |
-| **StreamingLLM Attention Sinks** | `implemented` | `src/kv_cache.rs:480`<br>`src/bsm.rs:750` | Pins 4 attention sink tokens to anchor softmax denominator during eviction. Tested in `kv_cache.rs:test_sink_buffer_anchors_softmax_denominator_under_eviction` |
-| **SnapKV Heavy-Hitter Filter** | `implemented` | `src/kv_cache.rs:550` | Clusters historical tokens, retaining Top-8 heavy hitters. Tested in `kv_cache.rs:test_snapkv_retains_heavy_hitters_and_pools_summary` |
-| **Asymmetric KIVI Quantization** | `implemented` | `src/kv_cache.rs:640` | Per-channel Q4 Key / Per-token Q2 Value ($21.4\times$ compression). Tested in `kv_cache.rs:test_asymmetric_kivi_compression_and_reconstruction` |
-| **Multi-Latent Attention (MLA) Engine** | `implemented` | `src/kv_cache.rs:924` | Decoupled RoPE keys ($d_R=64$) and compressed latent KV ($d_c=512$). Tested in `kv_cache.rs:test_mla_compressed_latent_attention` |
-| **Paged RadixAttention Tree (CoW)** | `implemented` | `src/prefix_kv.rs:380` | Fixed 16-token physical pages with `Arc<AtomicUsize>` reference counting. Tested in `prefix_kv.rs:test_paged_radix_tree_prefix_match_and_cow_branching` |
-| **In-Engine EAGLE-3 / Native MTP Drafter** | `implemented` | `src/speculative.rs:436` | Generates 4–8 draft tokens in $< 200\ \mu\text{s}$ with 4-tier affinity prior. Tested in `speculative.rs:test_eagle_mtp_drafter_fast_burst` |
-| **Speculative Break-Even Governor** | `implemented` | `src/speculative.rs:250` | Dynamic depth scaling with 8-window hysteresis. Tested in `speculative.rs:test_speculative_break_even_governor_throttle_and_expand` |
-| **Page-Aligned Direct I/O (`DirectIoReader`)** | `implemented` | `src/os_prefetch.rs:120`<br>`src/convert.rs:46` | Windows `FILE_FLAG_NO_BUFFERING` with 4096-byte `AlignedBuffer`. Tested in `convert.rs:test_pad_to_4096_page_boundary` |
-| **PCIe Roofline Governor & Chunked Prefill** | `implemented` | `src/budget.rs:560`<br>`src/budget.rs:640` | Computes $I_{\text{knee}} = 625\ \text{FLOPs/Byte}$; splits long prefill prompts ($B_{\text{chunk}}=512$). Tested in `budget.rs:test_pcie_roofline_governor_detects_bus_bound` |
-| **Pushdown Automaton Grammar Masker** | `implemented` | `src/guardrail.rs:240` | Enforces JSON and AST state transitions by logit masking. Tested in `guardrail.rs:test_pda_grammar_masker_enforces_json_syntax` |
-| **Shannon Entropy Keyframes** | `implemented` | `src/guardrail.rs:340` | Clamps $\tau=0.0$ when $H(p_t) > 2.50\text{ nats}$. Tested in `guardrail.rs:test_entropy_keyframe_forces_mode_e_on_spike` |
-| **Mission Control 2.0 Web Dashboard & Metrics** | `implemented` | `src/server.rs:60` | Loopback `127.0.0.1:8080`, Prometheus `/metrics`, `/v1/doctor`, `/v1/plan`. Runnable via: `cargo run --release -- serve` |
-| **Standalone End-to-End Decoder Pipeline** | `implemented` | `src/model.rs:420` | Zero-dependency end-to-end forward pass (Embed $\to$ RMSNorm $\to$ GQA RoPE Attention $\to$ SwiGLU MoE FFN $\to$ Final Norm $\to$ LM Head). Bit-exact vs HF ($\max\|\Delta\| < 10^{-5}$, 100% greedy agreement). Tested in `model.rs:test_model_forward_parity_vs_huggingface_reference` |
-| **`jev generate` Standalone CLI** | `implemented` | `src/main.rs:1792` | Generates text directly from prompt without Ollama. Command: `cargo run --release -- generate --model models/tinymoe --prompt "Hello world" --max-tokens 32` |
-| **`jev eval-ppl` Perplexity Suite** | `implemented` | `src/main.rs:1831` | Evaluates causal LM perplexity over text corpus. Command: `cargo run --release -- eval-ppl --model models/tinymoe --file tests/wikitext_sample.txt` (Measured PPL: 162.0387) |
-| **Budgeted Streaming MoE Engine (BSM)** | `implemented` | `src/bsm.rs:21` | Unified 9-Axis runtime matrix (`RunConfig`), constraint auto-pruning, and multi-tier memory streaming engine. Tested in `bsm.rs:test_bsm_engine_generate_tinymoe` |
-| **`jev sweep` Heuristic Pareto Search** | `implemented` | `src/sweep.rs:21`<br>`src/main.rs:1866` | 3-stage combinatorial optimization (OFAT $\to$ Pairwise $\to$ Pareto), resumable CSV output (`results.csv`), and auto-generated `docs/PARETO.md`. Command: `target\release\jev.exe sweep --model models/tinymoe --space sweep.json --budget-runs 15 --out results.csv` |
-| **Frontier MoE Support (DeepSeek/GLM)** | `implemented` | `src/model.rs:158` | Sigmoid routing, `e_score_correction_bias` (`noaux_tc`), `routed_scaling_factor`, shared experts, and MLA latent attention. Tested in `model.rs:test_model_forward_parity_vs_huggingface_reference` |
-| **`jev convert` Offline Shard Converter** | `implemented` | `src/convert.rs:55`<br>`src/main.rs:1924` | Converts monolithic checkpoints into 4096-byte page-aligned contiguous `.tefq` shards + SHA-256 manifest + calibration learned pin set. Command: `target\release\jev.exe convert --model models/tinymoe --out models/tinymoe_tefq` |
-| **Request-Level System-1 / System-2 Triage** | `implemented` | `src/triage.rs:22`<br>`src/main.rs:1951` | Cognitive triage routing over 50 prompts: 74.0% System-1 share (15 bypass, 22 Mode A), 1.34x speedup, 100% accuracy retention. Command: `target\release\jev.exe bench-triage --model models/tinymoe --prompts data/triage_prompts.jsonl` |
-| **Colibrì Head-to-Head Comparative Benchmark** | `implemented` | `src/bench.rs:269`<br>`src/main.rs:1766` | Measures streaming throughput and bus transfer savings against Colibrì layout: 88.2% net byte savings, 8.47x speedup. Command: `target\release\jev.exe bench-colibri demo-moe-schur/manifest.json --tokens 64` |
-| **Looped Transformer (Recurrent-Depth MoE)** | `implemented` | `src/model.rs:970`<br>`src/bsm.rs:185`<br>`src/main.rs:1800` | Recurrent-depth execution with anchor re-injection ($h^{(k)} = \text{RMSNorm}(h^{(k-1)}) + \frac{\alpha}{\sqrt{k+1}} x$), Real-Schur phase-shift gating ($\Delta \theta_k = k \frac{\pi}{K}$), Pythagorean variance restoration, and ACT dynamic early halting. Tested in `model.rs:test_looped_moe_forward_and_act_halting`. Command: `target\release\jev.exe generate --model models/tinymoe --prompt "The future of AI" --looped --max-loops 4` |
-| **`jev bench-looped` Head-to-Head Benchmark** | `implemented` | `src/main.rs:1850` | Direct comparative benchmark comparing standard feed-forward execution vs. recurrent looped depth with full ACT loop-depth telemetry. Command: `target\release\jev.exe bench-looped --model models/tinymoe --prompt "Hello world"` |
-| **Autonomous Cognitive Chat (`jev chat` / `chat.py`)** | `implemented` | `src/main.rs:2091`<br>`C:\onep\chat.py` | Interactive autonomous chat REPL with zero upfront model selection; dynamically triages between Pass-0 Tool Bypass, System 1 Drafter, and System 2 Looped MoE. Command: `target\release\jev.exe chat` or `python C:\onep\chat.py` |
+| `crates/sri-hal/src/windows_hal.rs` | `WindowsIoRingStorage`, `WindowsHardwareProbe`, `query_ioring_capabilities`, `probe_cpu_efficiency_topology` | Cold path in `olmoe.rs:239`, plus `doctor`. 9 `ioring_adversarial` and 4 `concurrency_stress` tests | VRAM read via `nvidia-smi` subprocess. No VNNI, thermal, AC-power or NVMe-throughput probe. |
+| `crates/sri-hal/src/lib.rs` (core) | `AlignedPageBuffer`, `PinnedStagingBuffer`, `stage_sub_chunks`, `HardwareProfile`, `StorageBackend`, `HardwareProbe`, `IndirectDeviceDescriptor` (64 B) | `stage_sub_chunks` used in the `olmoe.rs` batch stage. 6 unit tests | `HardwareProfile` lacks throughput and thermal fields |
+| `src/convert.rs` + `src/os_prefetch.rs` | `convert_gguf_to_tefq_shards`, `DirectIoReader`, `StreamingManifest` | `sri convert` produced `C:\onep\models\olmoe_tefq`. 3+2+2 tests | No Qwen3 metadata (`attention_key_length`, `expert_weights_norm`, `token_type`). Import cycle `convert → model → olmoe → convert`. |
+| `src/inspect.rs` | `GgufInspector`, `ArchitectureRegistry`, `HfRemoteProbe` | `sri inspect`, `/v1/plan`. 3 tests | `head_dim = hidden/32` hardcoded (`inspect.rs:909`) |
+| `src/doctor.rs` | `DoctorEngine` | `sri doctor`, `/v1/doctor`. 3 tests | 768 MiB reserve constant. DeepSeek default shard path hardcoded (`doctor.rs:524`). |
+| `src/budget.rs` (planner only) | `ConstraintStrategyPlanner`, `PlanResult`, `CanRunResult` | `sri plan` and `can-run`. 7+5 tests | **The engine never consumes its plans.** More than 15 literal reserves (lines 255, 290, 329, 370, 442, 495, 536, 602, 781). |
+| `src/cuda_sparse.rs` (`OlmoeGpuRuntime` half) + `src/kernels.ptx` | `matvec_q4_k_ggml_warp`, `matvec_q6_k_ggml_warp`, `fused_swiglu_olmoe_p1_q4k_warp`, `axpy_f32_inplace` | Used by `olmoe.rs`. 6 `kernels_ptx_parity` and 2 `ptx_parity` tests. All 18 kernel names the code loads exist among the 19 PTX `.entry` points; only `matblock_q4` is never loaded (the `futur.md` missing-kernel gap is closed). | No Q5_K kernel. No RMSNorm, RoPE or attention kernels. No CUDA Graphs on the live path. |
+| ⚠ `src/olmoe.rs` | `TefqOlmoeEngine`, `FourTierExpertStore`, `ColdIoRingReader`, `build_tokenizer_from_gguf_metadata` | Live through `sri generate` (`main.rs:1902+`). **0 tests.** | Wired but untested. Tiering loses coverage on eviction (`olmoe.rs:406-410`), promotion drops from WARM (`olmoe.rs:453`) with 3 synchronous H2D copies (`olmoe.rs:380-394`), `head_dim = hidden_size / num_heads` (`olmoe.rs:761`), missing top-k renormalization (`olmoe.rs:1439`), and scalar CPU attention loops (`olmoe.rs:1371-1397`). |
+| ⚠ `crates/sri-hal/src/phase0_bench.rs` | `Phase0Calibration`, `PayloadBenchmark::evaluate_multi_miss_layer_latency` | `sri phase0`. **0 tests** of its own. | It is a measurement tool, and its rescue decision formula is never consumed by the engine. |
 
 ---
 
-## 2. PTX Kernel Verification & Hardware Compatibility Audit
+## §1.3 Reality inventory: Tested-Isolated
 
-- **Driver & Architecture**: Validated via NVIDIA CUDA Driver JIT compilation on GeForce RTX 5060 (Blackwell, Driver 616.56, CUDA 13.4).
-- **PTX JIT Fix**: Converted direct `%tid.x` register operand in `setp` to general-purpose `%r4` register at lines 501 and 527 of `src/kernels.ptx`.
-- **Verified Kernel Entry Points**:
-  - `matvec` (`kernels.ptx:5`)
-  - `matvec_q8_0` (`kernels.ptx:57`)
-  - `weighted_add` (`kernels.ptx:141`)
-  - `swiglu` (`kernels.ptx:173`)
-  - `matblock_f32` (`kernels.ptx:211`)
-  - `matblock_q8` (`kernels.ptx:281`)
-  - `schur_emotional_probe` (`kernels.ptx:376`)
-  - `matvec_q4_0` (`kernels.ptx:539`)
-  - `matblock_q4` (`kernels.ptx:668`)
-  - `matvec_q4_indirect` (`kernels.ptx:790`)
-  - `fused_swiglu_matvec_q4` (`kernels.ptx:914`)
-  - `fused_swiglu_matvec_iq2_tefq` (`kernels.ptx:1048`)
-- **Parity Test**: `cargo test -- test_schur_probe_cpu_gpu_parity` executes and passes directly on the physical GPU in $0.24\text{ s}$.
+Definition: implemented with unit or synthetic tests, but not on the primary inference or serving loop.
+
+| Module | Key symbols | Tests | Why isolated | Decision |
+|---|---|---|---|---|
+| `src/model.rs` | `CausalMoEModel`, `TransformerBlock::forward_with_loop`, `generate_looped`, `eval_perplexity` | 7 (HF parity on TinyMoE skips if fixtures are absent) | f32 safetensors, TinyMoE only. Used by `generate` (non-tefq), `chat`, `eval-ppl`, `sweep`, `bsm`. | Becomes the **test-only reference oracle** (Phase 1) |
+| `src/bsm.rs` | `RunConfig` (9 axes), `BsmCacheManager` (W-TinyLFU, learned pinning), `BsmEngine` | 4 | Simulated tiers over the f32 model | Keep the `RunConfig` enums. Port W-TinyLFU into `tefq_store`. Delete `BsmEngine` (Phase 4). |
+| `src/sweep.rs` | `run_sweep`, `compute_pareto_front` | 2 | Runs `CausalMoEModel` + BSM | Retarget to the real engine (Phase 4) |
+| `src/sparse.rs` (`SparseModel` half) | `SparseModel::forward_efpe`, mapped Q4/Q8/IQ2 matrices | 17 | EFPE layer demo used only by the daemon | Split: quant references move to `src/quant.rs`; EFPE moves under the `research` feature |
+| `src/cuda_sparse.rs` (`CudaSparseExecutor` half) | `forward_hybrid`, `forward_schur_hybrid`, `forward_ncm_level_hybrid` | 1 | Serves `SparseModel` only | Behind the `research` feature |
+| `src/import.rs` | Schur/SVD/NCM decomposition, `compute_spectral_importance` | 14 | Research CLI demos | Behind the `research` feature. Schur compass gets **no live role until it beats router lookahead** (Phase 4 kill test). |
+| `src/kv_cache.rs` | `MlaAttentionEngine`, `KiviBlock`, `SnapKvFilter`, sink buffer, Pythagorean pooling | 10 | No engine calls them | MLA in Phase 6. KIVI optional and quality-gated. |
+| `src/prefix_kv.rs` | `PrefixKvStore` (HNSW), `PagedRadixAttentionTree` | 4 | Store used by the demo daemon. Radix tree is test-only. | Radix becomes the **exact** KV index. HNSW is used for retrieval hints only (Phase 6). |
+| `src/speculative.rs` | `SubmodularRouter`, `TierSplitVerifier`, `SpeculativeBreakEvenGovernor`, `EagleMtpDrafter` | 8 | `spec-bench` synthetic. `EagleMtpDrafter` has **pseudo-random weights and no loader** (`speculative.rs:465+`). | Keep the governor and verifier logic. Delete the random drafter (Phase 5). |
+| `src/stability.rs` | `KeyframeAnchorPolicy`, `PythagoreanActivationRestorer`, `FullStackAblationEngine` | 4 | Daemon demo plus a synthetic ablation | Keyframe and restorer wired into real decode (Phase 5). Delete the ablation engine. |
+| `src/guardrail.rs` | `SymbolGuardrail`, `PdaGrammarMasker`, `EntropyKeyframePolicy` | 3 | Daemon demo and Ollama `hybrid_solve` | PDA masker for tool-call JSON. Guardrail becomes **report-only** (Phase 5). |
+| `src/budget.rs` (controllers) | `LyapunovPrecisionController`, `PcieRooflineGovernor`, `ChunkedPrefillScheduler` | in the 7 | Lyapunov used only by the daemon demo | Lyapunov in Phase 5 (approximate modes only). Chunked prefill in Phase 4. |
+| `src/edme/*` | `EdmeEngine`, `PrefetchController`, `ActivationTraceCollector`, `SpectralRouter`, `AdaptiveResidencyManager`, `ExecutionGuard`, `TimesFmForecaster` | 11 | `edme-simulate` with synthetic experts and router | Wire `PrefetchController` and `ActivationTraceCollector` in Phase 4. `TimesFmForecaster` is **not** Google's TimesFM; it is a small hand-written attention forecaster. Rename it `TrajectoryForecaster` in P1. It must beat a 1st-order Markov predictor on recorded traces, or it is deleted. Real TimesFM is used at session granularity instead (Appendix C.5). |
+| `src/edme/cognitive.rs` + `src/triage.rs` | `ToolBypassRouter`, `CognitiveDirectionEngine`, `LayerSkipController`, `TriageClassifier` | 6+1 | Wired only to `chat` and `bench-triage` on TinyMoE. Appraisal is keyword markers with fixed thresholds (`triage.rs:62`). | Becomes Tier 0/1A, calibrated (Phase 5) |
+| `src/ngram_memory.rs` | `NgramMemoryStore` | 3 | **Zero references outside its own file** | Repurpose as a zero-VRAM prompt-lookup drafter in Phase 5, or delete at the end of Phase 5 |
+| `src/semantic.rs`, `src/adaptive.rs`, `src/lib.rs` (`cascade`, `hybrid_solve`, `solve`, `App`) | `MemoryIndex`, `KompactRouter`, Ollama HTTP | 2+2+1 | The original Ollama-routing product (`route`, `solve`, `cascade`) | Move to `legacy` behind a feature. Reuse its HTTP helper pattern for the Tier 3 gateway. Drop `kompact`. |
+| `crates/sri-hal` `LockFreeTelemetryBus`, `SpinBarrier` | | `concurrency_stress` | Not used by the engine (SpinBarrier is used only by `phase0`) | SpinBarrier for the CPU rescue pool (Phase 4). Telemetry bus feeds SSE (Phase 3). |
 
 ---
 
-## 3. Human-Runnable Verification Reproducibility Table
+## §1.4 Reality inventory: Trait/Stub Only (`crates/sri-hal/src/lib.rs`)
 
-Every claim is backed by a command runnable directly in the repository on commodity hardware:
+| Trait / type | Line | Concrete impls | Callers | Gap | Phase that implements it |
+|---|---|---|---|---|---|
+| `ModelOrchestrator` | 721 | **0** | Only as `&dyn` inside the `AgentRuntime` signature | Stringly-typed `role: &str` and no lease or RAII. Nothing enforces mutually exclusive slots. | P2: `SlotOrchestrator` with a typed `SlotRole` and `SlotLease` |
+| `HardwareGovernor` | 333 | **0** | none | `GovernorState` and `MemoryBudgets` are plain data only | P2: `ThresholdGovernor` with hysteresis |
+| `ModelAdapter` | 659 | **0** | none | `ModelSpec` lacks `head_dim` and `norm_topk_prob` | P1: `GgufMoeAdapter`. P6: MLA and DeltaNet adapters. |
+| `MoEStreamer` | 671 | **0** | none | `forward_batch_union` has no backing engine | P5: implemented by `TefqMoeEngine` |
+| `SpeculativeDrafter` | 682 | **0** | none | The only drafter has random weights | P5: `SmallModelDrafter` and `NgramDrafter` |
+| `SensoryBridge` | 756 | **0** | none | No audio, UIA or screen capture | P7: `WinSensoryBridge` with a Whisper sidecar and UIA |
+| `AgentRuntime` | 747 | **0** | none | No tool loop | P7 |
+| `SkillSandbox` | 743 | **0** | none | No isolation primitive | P7: Job Object plus path jail |
+| `ComputeBackend` | 622 | **0** | none | Duplicates the concrete `OlmoeGpuRuntime` | **Delete** in P1. One CUDA runtime does not need a trait. Re-add only when a second backend exists. |
+| `PermissionGate` / `DeterministicPermissionGate` | 727/764 | 1 | **none** | **No tests.** Not consulted anywhere. | P7: wired into every tool call, plus a test matrix |
 
-| Phase | Milestone | Human-Runnable Command | Measured Verification Metric |
-|---|---|---|---|
-| **Phase 0** | Full Test Suite | `cargo test` | 116 passed; 0 failed |
-| **Phase 1** | Standalone Generation | `target\release\jev.exe generate --model models/tinymoe --prompt "The future of AI is" --max-tokens 32` | 60.85 tok/s, 0.000000 logit diff vs Hugging Face reference |
-| **Phase 1** | Corpus Perplexity | `target\release\jev.exe eval-ppl --model models/tinymoe --file tests/wikitext_sample.txt` | Perplexity: 162.0387 |
-| **Phase 2** | Budgeted Streaming MoE | `cargo test bsm::tests` | 4 tests passed; 4-tier cache & stage ring verified |
-| **Phase 3** | Combinatorial Pareto Sweep | `target\release\jev.exe sweep --model models/tinymoe --space sweep.json --budget-runs 15 --out results.csv` | 15 runs evaluated; `docs/PARETO.md` generated; Knee point: 35.9 tok/s, 83.1% VRAM hit, 1.60 MB/tok |
-| **Phase 4** | Shard Converter & Pinning | `target\release\jev.exe convert --model models/tinymoe --out models/tinymoe_tefq` | 240 shards generated with 4096-byte alignment; top-2 learned pin set generated |
-| **Phase 4** | Colibrì Benchmark | `target\release\jev.exe bench-colibri demo-moe-schur/manifest.json --tokens 64` | 88.2% byte savings, 8.47x bus speedup |
-| **Phase 5** | System-1 / System-2 Triage | `target\release\jev.exe bench-triage --model models/tinymoe --prompts data/triage_prompts.jsonl` | 50 prompts: 74% System-1 share, 1.34x speedup, 100% accuracy retention |
+---
+
+## §1.5 Reality inventory: Duplicate/Competing Paths, reconciled
+
+| Path | What it really is | Real weights? | Streams from NVMe? | Generates text? | Verdict |
+|---|---|---|---|---|---|
+| `src/olmoe.rs` `TefqOlmoeEngine` | GGUF→TEFQ Q4_K/Q6_K engine with 4-tier store and IoRing cold path | ✅ OLMoE-1B-7B | ✅ (synchronous) | ✅ | **The SRI engine.** Rename to `TefqMoeEngine` in `src/tefq_engine.rs`. Store goes to `src/tefq_store.rs`. GPU runtime goes to `src/gpu_runtime.rs`. |
+| `src/model.rs` `CausalMoEModel` | f32 safetensors decoder with HF parity on TinyMoE. Also hosts looped and recurrent code. | TinyMoE only | ❌ (in RAM) | ✅ (toy) | **Test oracle only.** Move `LayerKvCache` into `kv_cache.rs` to break the `model ↔ olmoe` cycle. Looping stays lab-only until Phase 6 L1. |
+| `src/bsm.rs` `BsmEngine` | `CausalMoEModel` plus a byte-accounting cache simulator | TinyMoE | ❌ (simulated) | ✅ (toy) | **Delete** after porting W-TinyLFU and learned pinning into `tefq_store` (P4). Keep the `RunConfig` enums in `src/run_config.rs`. |
+| `src/sparse.rs` `SparseModel` (+ `CudaSparseExecutor`) | Single-FFN-layer EFPE/Schur demo over synthetic manifests | ❌ (demo or imported single layer) | partial (mmap) | ❌ | **Research island.** Remove from the daemon in P3. Keep behind `--features research`. |
+
+Import cycles to break in Phase 1 (from the graph report): `model.rs ↔ olmoe.rs`, and `convert.rs → model.rs → olmoe.rs → convert.rs`.

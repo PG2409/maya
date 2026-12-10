@@ -643,10 +643,10 @@ enum MathTok {
 }
 
 // ---------------------------------------------------------------------------
-// TypeSafe-AI Jev Confidence Hook
+// TypeSafe-AI Sri Confidence Hook
 // ---------------------------------------------------------------------------
 
-/// Structured score result from TypeSafe-AI Jev discriminative classifier.
+/// Structured score result from TypeSafe-AI Sri discriminative classifier.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TypeSafeScore {
     pub choice: String,

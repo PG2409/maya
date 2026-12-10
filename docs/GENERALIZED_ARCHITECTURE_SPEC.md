@@ -67,7 +67,7 @@ flowchart TB
 
 ---
 
-## 2. Patched Rust Trait & Struct Contracts (`crates/jev-hal`)
+## 2. Patched Rust Trait & Struct Contracts (`crates/sri-hal`)
 
 1. **No `&mut self` vs `&self` Borrow Deadlocks**:
    - `StorageBackend::register_files_batch(&self, paths: &[&Path]) -> Result<Vec<RegisteredFileHandle>, String>`

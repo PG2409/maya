@@ -1,7 +1,7 @@
 # src Module Specification
 
 ## 1. Overview & Operational Purpose
-The `src/` directory contains the complete production Rust and NVIDIA CUDA PTX source code for `jev`: the High-Performance Mixture-of-Experts (MoE) Sparse Streaming Runtime and Cognitive Engine. It coordinates spectral Real Schur matrix routing, progressive Eigen-First Progressive Execution (EFPE), dual CUDA streams with PCIe DMA overlapping, W-TinyLFU pinned VRAM cache management, persistent HNSW prefix KV caching, submodular speculative decoding, and the persistent HTTP/SSE daemon with its embedded Mission Control web dashboard.
+The `src/` directory contains the complete production Rust and NVIDIA CUDA PTX source code for `sri`: the High-Performance Mixture-of-Experts (MoE) Sparse Streaming Runtime and Cognitive Engine. It coordinates spectral Real Schur matrix routing, progressive Eigen-First Progressive Execution (EFPE), dual CUDA streams with PCIe DMA overlapping, W-TinyLFU pinned VRAM cache management, persistent HNSW prefix KV caching, submodular speculative decoding, and the persistent HTTP/SSE daemon with its embedded Mission Control web dashboard.
 
 Its single responsibility is to deliver mathematically guaranteed, zero-allocation, low-latency MoE inference on resource-constrained consumer hardware (8 GB VRAM + 16 GB RAM + NVMe SSD).
 
@@ -22,10 +22,10 @@ Its single responsibility is to deliver mathematically guaranteed, zero-allocati
   - Flags: `--port`, `--manifest`, `--tokens`, `--experts`, `--topk`, `--effort`.
 - **Model Checkpoints**:
   - Safetensors checkpoints (`config.json`, `model.safetensors`) converted via `src/import.rs`.
-  - Native JEV formats: `jev-q4-moe-v7`, `jev-schur-moe-v5`, `jev-q8-moe-v3`, `jev-ncm-moe-v3`.
+  - Native SRI legacy formats: `jev-q4-moe-v7`, `jev-schur-moe-v5`, `jev-q8-moe-v3`, `jev-ncm-moe-v3`.
 - **API Payloads (`src/server.rs`)**:
   - HTTP `POST /v1/chat/completions` & `/v1/efpe/infer`: `{prompt, messages, vector, effort, stream}`.
-  - JSON-RPC 2.0 MCP tool calls over `stdin`: `jev_prefix_lookup`, `jev_efpe_infer`, `jev_guardrail_audit`.
+  - JSON-RPC 2.0 MCP tool calls over `stdin`: `sri_prefix_lookup`, `sri_efpe_infer`, `sri_guardrail_audit`.
 
 ## 4. Output Contracts & Artifacts
 - **Inference Outputs**:

@@ -1,4 +1,7 @@
-# JEV Implementation Plan: Phase 0 & Phase 1A Hardened Foundation & Revised Phase 1B–6 Execution Roadmap
+# SRI Implementation Plan: Phase 0 & Phase 1A Hardened Foundation & Revised Phase 1B–6 Execution Roadmap
+
+> [!NOTE]
+> **Active Master Roadmap:** [`SRI_MASTER_ROADMAP.md`](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md) is the active master Phase 0–8 execution & verification roadmap for SRI. This document preserves all historical Phase 0/1A measurements, the `DeepSeek-V4.1-Flash` Pre-Gate 1B audit record, and the Phase 1B `Qwen3-30B-A3B` specification.
 
 > **Current Milestone Status:** **Phase 0 & Phase 1A COMPLETE & VERIFIED | Pre-Gate 1B (`DeepSeek-V4.1-Flash`) FAILED -> Pivoted to Option A (`Qwen3-30B-A3B` / `Qwen3.6-35B-A3B` Unpruned MoE)**  
 > **Current Active Phase:** **Phase 1B: `Qwen3-30B-A3B` / `Qwen3.6-35B-A3B` Unpruned MoE Streaming Engine (`Q4_K_M`, `~18–22 GB`) — Start Gate & Revised Pre-Gate 1B**
@@ -7,25 +10,25 @@
 
 ## Completed Baseline: Phase 0 & Phase 1A Summary
 
-The foundational HAL, storage, PTX, AVX2, budget planner, native `OLMoE-1B-7B` engine, and safety hardening cycle across [`crates/jev-hal`](file:///c:/onep/new/baseairouting/crates/jev-hal/Cargo.toml) and [`jev`](file:///c:/onep/new/baseairouting/Cargo.toml) passed all End Gate checks with zero deleted assertions and zero warnings:
+The foundational HAL, storage, PTX, AVX2, budget planner, native `OLMoE-1B-7B` engine, and safety hardening cycle across [`crates/sri-hal`](file:///c:/onep/new/baseairouting/crates/sri-hal/Cargo.toml) and [`sri`](file:///c:/onep/new/baseairouting/Cargo.toml) passed all End Gate checks with zero deleted assertions and zero warnings:
 
 - **Static & Safety Audit Gates (Zero Violations)**:
   - `cargo clippy --workspace --all-targets -- -D warnings` → **EXIT 0** (`0` warnings, `0` errors, `0` `#[allow(...)]` added).
-  - `cargo clippy --workspace --lib -- -D clippy::unwrap_used -D clippy::expect_used` & `--bin jev` → **EXIT 0** (`0` non-test `.unwrap()`/`.expect()` calls).
-  - `cargo test --workspace` → **EXIT 0** (**159 passed, 0 failed, 0 ignored** across `jev` lib tests, `jev-hal` lib tests, and adversarial/parity integration test suites).
+  - `cargo clippy --workspace --lib -- -D clippy::unwrap_used -D clippy::expect_used` & `--bin sri` → **EXIT 0** (`0` non-test `.unwrap()`/`.expect()` calls).
+  - `cargo test --workspace` → **EXIT 0** (**159 passed, 0 failed, 0 ignored** across `sri` lib tests, `sri-hal` lib tests, and adversarial/parity integration test suites).
 - **Live Hardware & Gate 0 Measurements (RTX 5060 Laptop SM 12.0 + i7-14700HX + PCIe Gen5 x8 NVMe)**:
-  - [`jev doctor`](file:///c:/onep/new/baseairouting/src/doctor.rs): `7.93 GB` total / `6.88 GB` free VRAM (`768 MB` WDDM reserve → **`6.13 GB` effective VRAM**); `15.71 GB` total RAM; `AP-01` (`>= 6 GiB` VRAM / `>= 4 GiB` RAM) and `AP-04` (`min(512 MiB, 0.08 * free_ram)`, `<= 256 MiB` when `free_ram <= 6 GiB`) enforced with zero hardcoded capacities.
-  - [`jev phase0`](file:///c:/onep/new/baseairouting/crates/jev-hal/src/phase0_bench.rs):
+  - [`sri doctor`](file:///c:/onep/new/baseairouting/src/doctor.rs): `7.93 GB` total / `6.88 GB` free VRAM (`768 MB` WDDM reserve → **`6.13 GB` effective VRAM**); `15.71 GB` total RAM; `AP-01` (`>= 6 GiB` VRAM / `>= 4 GiB` RAM) and `AP-04` (`min(512 MiB, 0.08 * free_ram)`, `<= 256 MiB` when `free_ram <= 6 GiB`) enforced with zero hardcoded capacities.
+  - [`sri phase0`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/phase0_bench.rs):
     - **Gate 0 GPU Kernel (`q4k_gemv_gate_up_fused_v4` + `q4k_gemv_batched_v4`, `ld.global.v4.u32` + `ld.global.nc.v4.f32`)**: **`0.143 ms` / layer** (`GU = 0.077 ms`, `Down = 0.071 ms`), **`198.5 GB/s`** effective GDDR BW, **`438.1 tok/s`** 16-layer MoE FFN ceiling (strictly under the `< 0.20 ms`/layer target).
     - **Cold Win11 Registered IoRing (`FILE_FLAG_NO_BUFFERING`)**: up to **`55,780.3` 4K IOPS** (`QD = 48`) and **`2.59–3.83 GB/s`** cold random reads; chunked WDDM H2D reaches **`22.88–24.11 GB/s`** under concurrent NVMe load.
     - **DDR5 (`> 64 MB` Rotating Pool) vs. L3-Cached AVX2 `SpinBarrier` & GPU Single-Expert Measured Compute (`OLMoE Q4_K`, `3.40 MiB` — closest in payload size to `Qwen3-30B-A3B` `~2.53–2.92 MiB` experts)**:
       - `OLMoE Q4_K (3.40 MiB)`: **`0.080 ms`** DDR5 `16-SMT` (`0.108 ms` `8-Phys`; `0.040 ms` L3 `16-SMT`) vs `0.038 ms` GPU + `0.148 ms` H2D = `0.186 ms` (`Prefer CPU Cold Rescue (DDR5): true`).
-    - **Multi-Miss CPU Rescue Scheduling Formula (`jev_hal::PayloadBenchmark::evaluate_multi_miss_layer_latency`)**:
+    - **Multi-Miss CPU Rescue Scheduling Formula (`sri_hal::PayloadBenchmark::evaluate_multi_miss_layer_latency`)**:
       - Single-expert comparison evaluates isolated latency ($0.080\text{ ms}$ CPU vs $0.186\text{ ms}$ H2D+GPU). For multi-expert miss batches ($M \ge 3$), host CPU threads execute missed experts sequentially ($M \times T_{\text{CPU}}$), whereas PCIe Gen 5 x8 streams all $M$ experts concurrently at ~24 GB/s while overlapping DMA with GPU compute of resident experts: $T_{\text{layer}} = \max(T_{\text{GPU,hot}}, T_{\text{DMA,miss}}) + T_{\text{comp,miss}}$ vs $\max(T_{\text{GPU,hot}}, \sum_{m} T_{\text{CPU,miss}}(m))$.
 - **Phase 1A Verified Results (`olmoe-1b-7b-0924-instruct-q4_k_m.gguf`, `3.92 GiB`, `6.92 B` params)**:
   - **Direct-I/O GGUF → `.tefq` Converter ([`src/convert.rs`](file:///c:/onep/new/baseairouting/src/convert.rs))**: Sequential 4 MiB `DirectIoReader` (`FILE_FLAG_NO_BUFFERING`) produces exact 4096-byte page-aligned `.tefq` packs preserving `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` verbatim with zero Win32 Error 87.
   - **Exact GGML `Q4_K` & `Q6_K` Kernels ([`src/sparse.rs`](file:///c:/onep/new/baseairouting/src/sparse.rs), [`src/kernels.ptx`](file:///c:/onep/new/baseairouting/src/kernels.ptx), [`src/cuda_sparse.rs`](file:///c:/onep/new/baseairouting/src/cuda_sparse.rs))**: 32-lane warp-per-row kernels (`matvec_q4_k_ggml_warp`, `matvec_q6_k_ggml_warp`, `fused_swiglu_olmoe_p1_q4k_warp`, `axpy_f32_inplace`) verified bit-exact against GGML reference dequantization.
-  - **64B `IndirectDeviceDescriptor` Unification ([`crates/jev-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/jev-hal/src/lib.rs))**: Legacy 48-byte descriptor retired; unified onto `64`-byte `#[repr(C, align(16))]`.
+  - **64B `IndirectDeviceDescriptor` Unification ([`crates/sri-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/lib.rs))**: Legacy 48-byte descriptor retired; unified onto `64`-byte `#[repr(C, align(16))]`.
   - **Greedy & Logit Parity + Throughput ([`src/olmoe.rs`](file:///c:/onep/new/baseairouting/src/olmoe.rs))**:
     - 3/3 exact greedy match on 24-token prompts and 100% exact character match on 96-token Code against `llama-completion.exe`.
     - Direct GPU decode **`57.41–67.4 tok/s`** (matching `llama-bench.exe -ngl 4/5` at `57.69–60.86 tok/s`; full-CUDA-Graph `llama-bench.exe -ngl 99` at `276.76 tok/s`).
@@ -101,7 +104,7 @@ flowchart LR
 
 ### Global Constraints
 - **Hardware Floor (`AP-01`):** `>= 6 GiB` effective VRAM (`6.13 GB` on RTX 5060 Laptop) and `>= 4 GiB` free host RAM (`15.71 GB` total RAM).
-- **Pinned Stage Cap (`AP-04`):** `stage_ring_bytes <= min(512 MiB, 0.08 * free_ram)` (clamped `<= 256 MiB` when `free_ram <= 6 GiB`), sub-chunked via `jev_hal::stage_sub_chunks`.
+- **Pinned Stage Cap (`AP-04`):** `stage_ring_bytes <= min(512 MiB, 0.08 * free_ram)` (clamped `<= 256 MiB` when `free_ram <= 6 GiB`), sub-chunked via `sri_hal::stage_sub_chunks`.
 - **Page-Aligned Zero-Loss Storage:** `DirectIoReader` (`4 MiB` `FILE_FLAG_NO_BUFFERING`) → `4096`-byte page-aligned `.tefq` (`u64` byte offsets throughout for `> 4 GiB` files); zero lossy re-quantization; zero Win32 Error 87.
 - **No Unapproved Dependency / Safety Regressions:** Zero non-test `.unwrap()` / `.expect()`, zero `#[allow(...)]` lint suppressions, `cargo clippy --workspace --all-targets -- -D warnings` clean.
 - **No Recurrent Looped Execution on Pretrained Checkpoints:** `is_looped` strictly rejected on `qwen3moe` and `olmoe`.
@@ -127,7 +130,7 @@ flowchart TB
     subgraph GPU ["HOT Tier: RTX 5060 VRAM (6.13 GB Effective)"]
         BASE["Resident Base Weights (~0.85 GB)\n48L Attn QKV/O + Norms + Routers + LM Head"]
         KV["GQA KV Cache (256-384 MiB)\n4 KV heads x 128 head_dim x 48L"]
-        STAGE["AP-04 STAGE Ring (<= 256 MiB)\njev_hal::stage_sub_chunks Ping-Pong"]
+        STAGE["AP-04 STAGE Ring (<= 256 MiB)\nsri_hal::stage_sub_chunks Ping-Pong"]
         HOTEXP["HOT Experts (~4.5-4.8 GB)\n~1,550-1,700 Experts (~26%)\nQ4_K / Q6_K PTX Warp Kernels"]
     end
     subgraph RAM ["WARM Tier: Host DDR5 RAM (15.71 GB Total)"]
@@ -162,7 +165,7 @@ flowchart TB
 - **4-Tier Residency Budgeting:**
   - **`HOT` (VRAM, `6.13 GB` effective):** `base_weights.bin` attention/norms/routers/LM-head (`~0.85–1.05 GB`, keeping `token_embd.weight` in host RAM) + dynamically sized GQA KV cache (`256–384 MiB`) + `AP-04` `STAGE` ring (`<= 256 MiB`) → leaves **`~4.5–4.8 GB` VRAM** for **`~1,550–1,700` `HOT` experts (`~25–28%` of `6,144`)**.
   - **`WARM` (Host RAM, `15.71 GB` total → `~10–14 GB` WARM budget):** Holds **`~3,400–4,600` experts (`50–65%+` of all `6,144` experts)** with **inclusive write-back retention** (`promote_to_hot` leaves a copy in `warm_cache`, and `HOT` eviction never discards experts that fit in `WARM`) plus `PayloadBenchmark::evaluate_multi_miss_layer_latency`-driven P-core AVX2 `SpinBarrier` cold rescue.
-  - **`COLD` (NVMe SSD `.tefq`):** Registered `WindowsIoRingStorage` (`FILE_FLAG_NO_BUFFERING`, `QD <= 48`) batched via `jev_hal::stage_sub_chunks` into the `AP-04` double-buffered `STAGE` ring.
+  - **`COLD` (NVMe SSD `.tefq`):** Registered `WindowsIoRingStorage` (`FILE_FLAG_NO_BUFFERING`, `QD <= 48`) batched via `sri_hal::stage_sub_chunks` into the `AP-04` double-buffered `STAGE` ring.
 
 ---
 
@@ -180,13 +183,13 @@ flowchart TB
 
 ### Task 1B.1: Model Inspection, `ModelSpec`, & `> 4 GiB` Direct-I/O GGUF → `.tefq` Contracts
 **Files:**
-- `[MODIFY]` [`crates/jev-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/jev-hal/src/lib.rs)
+- `[MODIFY]` [`crates/sri-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/lib.rs)
 - `[MODIFY]` [`src/inspect.rs`](file:///c:/onep/new/baseairouting/src/inspect.rs)
 - `[MODIFY]` [`src/convert.rs`](file:///c:/onep/new/baseairouting/src/convert.rs)
 - `[MODIFY]` [`src/doctor.rs`](file:///c:/onep/new/baseairouting/src/doctor.rs)
 
 **Interfaces & Changes:**
-1. **`crates/jev-hal/src/lib.rs`:**
+1. **`crates/sri-hal/src/lib.rs`:**
    - Extend `ModelSpec` with `head_dim: usize` and `norm_topk_prob: bool`, plus factory constructors `ModelSpec::olmoe_1b_7b()` and `ModelSpec::qwen3_30b_a3b()` (`48` layers, `hidden_dim = 2048`, `expert_ffn_dim = 768`, `vocab_size = 151936`, `native_context_len = 262144`, `num_routed_experts = 128`, `top_k = 8`, `head_dim = 128`, `norm_topk_prob = true`, `pre_rope_qk_norm = true`, `kv_strategy = KvStrategy::StandardGqa`, `routing_func = RoutingFunc::SoftmaxTopK`):
      ```rust
      pub head_dim: usize,
@@ -304,7 +307,7 @@ flowchart TB
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib -- -D clippy::unwrap_used -D clippy::expect_used
-cargo clippy --bin jev -- -D clippy::unwrap_used -D clippy::expect_used
+cargo clippy --bin sri -- -D clippy::unwrap_used -D clippy::expect_used
 cargo test --workspace
 ```
 - **New/Updated Tests Required (`@tester`):**
@@ -316,17 +319,17 @@ cargo test --workspace
 ### 3. End-to-End Conversion, Parity, & Throughput Gates (Real `Qwen3-30B-A3B` `Q4_K_M`)
 ```powershell
 # Build release binary
-cargo build --release --bin jev
+cargo build --release --bin sri
 
 # 1. Inspect & Direct-IO Convert (~18.6 GB Q4_K_M GGUF -> 4096-aligned .tefq)
-.\target\release\jev.exe inspect "C:\onep\models\qwen3-30b-a3b\<qwen3-30b-a3b-q4_k_m>.gguf"
-.\target\release\jev.exe convert --model "C:\onep\models\qwen3-30b-a3b\<qwen3-30b-a3b-q4_k_m>.gguf" --out "C:\onep\models\qwen3_30b_tefq"
+.\target\release\sri.exe inspect "C:\onep\models\qwen3-30b-a3b\<qwen3-30b-a3b-q4_k_m>.gguf"
+.\target\release\sri.exe convert --model "C:\onep\models\qwen3-30b-a3b\<qwen3-30b-a3b-q4_k_m>.gguf" --out "C:\onep\models\qwen3_30b_tefq"
 
 # 2. Greedy Parity Gate against llama-cli.exe / llama-completion.exe (short prompts: Chat, Code, Math)
-.\target\release\jev.exe generate --model "C:\onep\models\qwen3_30b_tefq" --prompt "def binary_search(arr, target):" --max-tokens 32 --greedy
+.\target\release\sri.exe generate --model "C:\onep\models\qwen3_30b_tefq" --prompt "def binary_search(arr, target):" --max-tokens 32 --greedy
 
 # 3. 4-Tier Streaming Gate (6.13 GB VRAM + 15.71 GB RAM + WindowsIoRingStorage COLD)
-.\target\release\jev.exe generate --model "C:\onep\models\qwen3_30b_tefq" --vram-cap-mb 5600 --ram-cap-mb 12288 --prompt "Write a Rust function implementing Dijkstra's shortest path algorithm using BinaryHeap." --max-tokens 128 --greedy
+.\target\release\sri.exe generate --model "C:\onep\models\qwen3_30b_tefq" --vram-cap-mb 5600 --ram-cap-mb 12288 --prompt "Write a Rust function implementing Dijkstra's shortest path algorithm using BinaryHeap." --max-tokens 128 --greedy
 ```
 - **Exact Passing Criteria:**
   - **Conversion:** Zero Win32 Error 87; every shard `offset % 4096 == 0` and `size_bytes % 4096 == 0`; `manifest.json` includes `attention_key_length = 128`, `norm_topk_prob = true`, and `token_types`.

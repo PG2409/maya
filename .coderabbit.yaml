@@ -1,5 +1,6 @@
-﻿reviews:
+reviews:
   path_filters:
     - "src/**"
+    - "crates/**"
     - "tests/**"
     - "Cargo.toml"

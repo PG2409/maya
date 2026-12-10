@@ -7,10 +7,6 @@
 /jev-memory.json
 /jev-memory.hnsw
 /jev-gate.json
-/jev.json
-/jev-memory.json
-/jev-memory.hnsw
-/jev-gate.json
 
 # Toolchains and caches
 /.rustup/
