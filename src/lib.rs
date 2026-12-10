@@ -24,6 +24,7 @@ pub mod inspect;
 pub mod kv_cache;
 pub mod model;
 pub mod ngram_memory;
+pub mod olmoe;
 pub mod os_prefetch;
 pub mod prefix_kv;
 pub mod semantic;

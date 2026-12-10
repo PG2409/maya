@@ -311,7 +311,7 @@ pub fn fused_dequant_swiglu_w2_cpu(
         return Err("gate/up dimension mismatch with cols".into());
     }
 
-    let blocks_per_row = (cols + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(Q4_BLOCK_SIZE);
     let expected_bytes = rows * blocks_per_row * 18;
     if w2_q4_bytes.len() < expected_bytes {
         return Err("insufficient Q4 bytes for W2".into());
@@ -319,13 +319,13 @@ pub fn fused_dequant_swiglu_w2_cpu(
 
     let mut output = vec![0.0f32; rows];
 
-    for r in 0..rows {
+    for (r, out_slot) in output.iter_mut().enumerate() {
         let row_offset = r * blocks_per_row * 18;
         let mut total_dot = 0.0f32;
 
         for b in 0..blocks_per_row {
             let offset = row_offset + b * 18;
-            let d_u16 = u16::from_le_bytes(w2_q4_bytes[offset..offset + 2].try_into().unwrap());
+            let d_u16 = u16::from_le_bytes([w2_q4_bytes[offset], w2_q4_bytes[offset + 1]]);
             let d = f16_to_f32(d_u16);
             let qs = &w2_q4_bytes[offset + 2..offset + 18];
             let col_start = b * Q4_BLOCK_SIZE;
@@ -362,7 +362,7 @@ pub fn fused_dequant_swiglu_w2_cpu(
             total_dot += d * block_sum;
         }
 
-        output[r] = total_dot;
+        *out_slot = total_dot;
     }
 
     Ok(output)
@@ -372,21 +372,38 @@ pub fn fused_dequant_swiglu_w2_cpu(
 // 4-Tier Residency-Weighted Speculative Router
 // ---------------------------------------------------------------------------
 
+/// Residency tier sets and routing bonuses for [`SubmodularRouter::route_draft_token_4tier`].
+#[derive(Clone, Copy, Debug)]
+pub struct RouteDraft4TierArgs<'a> {
+    pub hot_set: &'a HashSet<usize>,
+    pub stage_set: &'a HashSet<usize>,
+    pub warm_set: &'a HashSet<usize>,
+    pub active_burst_union: &'a HashSet<usize>,
+    pub top_k: usize,
+    pub lambda_hot: f32,
+    pub lambda_stage: f32,
+    pub lambda_warm: f32,
+    pub lambda_burst: f32,
+}
+
 impl SubmodularRouter {
     /// 4-tier residency-weighted draft router:
     /// \Delta s_e = \lambda_{HOT} I[e in HOT] + \lambda_{STAGE} I[e in STAGE] + \lambda_{WARM} I[e in WARM] + \lambda_{BURST} I[e in burst]
     pub fn route_draft_token_4tier(
         logits: &[f32],
-        hot_set: &HashSet<usize>,
-        stage_set: &HashSet<usize>,
-        warm_set: &HashSet<usize>,
-        active_burst_union: &HashSet<usize>,
-        top_k: usize,
-        lambda_hot: f32,
-        lambda_stage: f32,
-        lambda_warm: f32,
-        lambda_burst: f32,
+        args: RouteDraft4TierArgs<'_>,
     ) -> Vec<(usize, f32)> {
+        let RouteDraft4TierArgs {
+            hot_set,
+            stage_set,
+            warm_set,
+            active_burst_union,
+            top_k,
+            lambda_hot,
+            lambda_stage,
+            lambda_warm,
+            lambda_burst,
+        } = args;
         let num_experts = logits.len();
         if num_experts == 0 || top_k == 0 {
             return Vec::new();
@@ -500,25 +517,26 @@ impl EagleMtpDrafter {
 
         for step in 0..k {
             // 1. Projection: h_proj = SiLU(W_proj * fused)
-            for r in 0..self.hidden_dim {
+            for (r, slot) in h_proj.iter_mut().enumerate() {
                 let row_start = r * self.fused_dim;
-                let mut sum = 0.0f32;
-                for c in 0..self.fused_dim {
-                    sum += self.proj_weights[row_start + c] * fused[c];
-                }
+                let sum: f32 = self.proj_weights[row_start..row_start + self.fused_dim]
+                    .iter()
+                    .zip(fused.iter())
+                    .map(|(w, f)| w * f)
+                    .sum();
                 // SiLU activation
-                let silu = sum / (1.0 + (-sum).exp());
-                h_proj[r] = silu;
+                *slot = sum / (1.0 + (-sum).exp());
             }
 
             // 2. Unembed: logits = W_unembed * h_proj
-            for v in 0..self.vocab_size {
+            for (v, slot) in logits.iter_mut().enumerate() {
                 let row_start = v * self.hidden_dim;
-                let mut sum = 0.0f32;
-                for d in 0..self.hidden_dim {
-                    sum += self.unembed_weights[row_start + d] * h_proj[d];
-                }
-                logits[v] = sum;
+                let sum: f32 = self.unembed_weights[row_start..row_start + self.hidden_dim]
+                    .iter()
+                    .zip(h_proj.iter())
+                    .map(|(w, h)| w * h)
+                    .sum();
+                *slot = sum;
             }
 
             // 3. Argmax and pseudo-probability
@@ -858,15 +876,17 @@ mod tests {
         let logits = vec![0.1, 0.75, 0.70, 0.65, 0.90];
         let selected = SubmodularRouter::route_draft_token_4tier(
             &logits,
-            &hot_set,
-            &stage_set,
-            &warm_set,
-            &active_union,
-            2,
-            0.25, // hot bonus
-            0.15, // stage bonus
-            0.05, // warm bonus
-            0.10, // burst bonus
+            RouteDraft4TierArgs {
+                hot_set: &hot_set,
+                stage_set: &stage_set,
+                warm_set: &warm_set,
+                active_burst_union: &active_union,
+                top_k: 2,
+                lambda_hot: 0.25,
+                lambda_stage: 0.15,
+                lambda_warm: 0.05,
+                lambda_burst: 0.10,
+            },
         );
 
         assert_eq!(selected.len(), 2);

@@ -4,8 +4,10 @@
 //! identifies the operating system driver model (Windows WDDM vs Linux TCC/DRM vs WSL2),
 //! enforces OverflowML runtime incompatibility blocks, and guarantees the WDDM safety margin.
 
+use jev_hal::{HardwareProbe, MemoryTopology};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Command;
 
 /// OS driver model operating on the host machine.
@@ -77,8 +79,93 @@ impl DoctorEngine {
     /// Default TCC reserve on Linux: 128 MB
     pub const LINUX_TCC_RESERVE_BYTES: usize = 128 * 1024 * 1024;
 
-    /// Execute complete diagnostic scan of the host environment.
+    /// Execute complete diagnostic scan of the host environment using live jev-hal probes.
     pub fn probe() -> DoctorReport {
+        #[cfg(target_os = "windows")]
+        if let Ok(hw) = jev_hal::windows_hal::WindowsHardwareProbe.probe_live() {
+            let os_name = std::env::consts::OS.to_string();
+            let driver_model = OsDriverModel::WindowsWddm;
+            let is_wddm = true;
+            let cpu = CpuDiagnostics {
+                logical_cores: hw.p_core_physical_ids.len() + hw.p_core_smt_ids.len() + hw.e_core_ids.len(),
+                has_avx2: is_x86_feature_detected!("avx2"),
+                has_fma: is_x86_feature_detected!("fma"),
+                has_avx512f: is_x86_feature_detected!("avx512f"),
+                has_neon: false,
+            };
+            let wddm_reserve_bytes = hw.os_vram_reserve_bytes as usize;
+            let free_vram_bytes = hw.free_vram_bytes as usize;
+            let memory = MemoryDiagnostics {
+                total_ram_bytes: hw.total_ram_bytes as usize,
+                free_ram_bytes: hw.free_ram_bytes as usize,
+                total_vram_bytes: hw.total_vram_bytes as usize,
+                free_vram_bytes,
+                wddm_reserve_bytes,
+                effective_vram_bytes: free_vram_bytes.saturating_sub(wddm_reserve_bytes),
+            };
+            let (pcie_gen, pcie_lanes) = match hw.topology {
+                MemoryTopology::DiscretePcie { gen, lanes } => (gen as u32, lanes as u32),
+                MemoryTopology::Unified { .. } => (0, 0),
+            };
+            // Theoretical per-lane unidirectional GB/s (Gen3~0.985, Gen4~1.969, Gen5~3.938), ~80% effective
+            let per_lane_gbps = match pcie_gen {
+                5 => 3.938 * 0.80,
+                4 => 1.969 * 0.80,
+                _ => 0.985 * 0.80,
+            };
+            let io = IoDiagnostics {
+                pcie_gen,
+                pcie_lanes,
+                estimated_pcie_bandwidth_gbps: per_lane_gbps * (pcie_lanes.max(1) as f32),
+                estimated_nvme_bandwidth_gbps: 5.0,
+            };
+
+            let compatibility_blocks = vec![
+                "BLOCKED: FP8 execution with CPU offload on Windows WDDM (driver paging thrashing)".into(),
+                "BLOCKED: Expandable CUDA allocator segments on Windows WDDM (triggers VA exhaustion)".into(),
+            ];
+            let mut warnings = Vec::new();
+            if memory.free_ram_bytes < 6 * 1024 * 1024 * 1024 {
+                warnings.push(format!(
+                    "Low free RAM ({:.2} GiB < 6.0 GiB): AP-04 clamps pinned STAGE to {} MiB; close browser/IDE for headless WARM pool",
+                    memory.free_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    hw.max_pinned_stage_bytes() / (1024 * 1024)
+                ));
+                if !hw.top_ram_consumers.is_empty() {
+                    let top_str: Vec<String> = hw
+                        .top_ram_consumers
+                        .iter()
+                        .map(|(n, b)| format!("{n}: {:.0} MB", *b as f64 / 1_048_576.0))
+                        .collect();
+                    warnings.push(format!("Top RAM consumers: {}", top_str.join(" | ")));
+                }
+            }
+            if hw.pcie_lspm_warning {
+                warnings.push("Windows PCIe Link State Power Management (LSPM) appears active — disable in Power Options before benchmarking".into());
+            }
+
+            let mut recommended_settings = HashMap::new();
+            recommended_settings.insert("p_cores_physical".into(), format!("{:?}", hw.p_core_physical_ids));
+            recommended_settings.insert("e_cores".into(), format!("{:?}", hw.e_core_ids));
+            recommended_settings.insert("ioring_max_sq_cq".into(), format!("{}/{}", hw.ioring_max_sq, hw.ioring_max_cq));
+            recommended_settings.insert("ap04_max_stage_mb".into(), (hw.max_pinned_stage_bytes() / (1024 * 1024)).to_string());
+            recommended_settings.insert("wddm_reserve_mb".into(), (wddm_reserve_bytes / (1024 * 1024)).to_string());
+
+            let is_ready_for_moe = hw.passes_minimum_floor().is_ok();
+            return DoctorReport {
+                os_name,
+                driver_model,
+                is_wddm,
+                cpu,
+                memory,
+                io,
+                compatibility_blocks,
+                warnings,
+                recommended_settings,
+                is_ready_for_moe,
+            };
+        }
+
         let os_name = std::env::consts::OS.to_string();
         let driver_model = Self::detect_driver_model();
         let is_wddm = driver_model == OsDriverModel::WindowsWddm;
@@ -148,8 +235,9 @@ impl DoctorEngine {
             recommended_settings.insert("primary_quant".to_string(), "Q4_K".to_string());
         }
 
-        let is_ready_for_moe = memory.total_ram_bytes >= 8 * 1024 * 1024 * 1024
-            && (memory.total_vram_bytes > 0 || cpu.has_avx2);
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let is_ready_for_moe = (memory.effective_vram_bytes as u64) >= 6 * GIB
+            && (memory.free_ram_bytes as u64) >= 4 * GIB;
 
         DoctorReport {
             os_name,
@@ -252,41 +340,40 @@ impl DoctorEngine {
     #[cfg(target_os = "windows")]
     fn probe_system_ram() -> (usize, usize) {
         #[repr(C)]
-        #[allow(non_snake_case)]
-        struct MEMORYSTATUSEX {
-            dwLength: u32,
-            dwMemoryLoad: u32,
-            ullTotalPhys: u64,
-            ullAvailPhys: u64,
-            ullTotalPageFile: u64,
-            ullAvailPageFile: u64,
-            ullTotalVirtual: u64,
-            ullAvailVirtual: u64,
-            ullAvailExtendedVirtual: u64,
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
         }
 
         #[link(name = "kernel32")]
         extern "system" {
-            fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> i32;
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
         }
 
-        let mut status = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            dwMemoryLoad: 0,
-            ullTotalPhys: 0,
-            ullAvailPhys: 0,
-            ullTotalPageFile: 0,
-            ullAvailPageFile: 0,
-            ullTotalVirtual: 0,
-            ullAvailVirtual: 0,
-            ullAvailExtendedVirtual: 0,
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
         };
 
         let ok = unsafe { GlobalMemoryStatusEx(&mut status as *mut _) };
         if ok != 0 {
-            (status.ullTotalPhys as usize, status.ullAvailPhys as usize)
+            (status.ull_total_phys as usize, status.ull_avail_phys as usize)
         } else {
-            (16 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024)
+            (0, 0)
         }
     }
 
@@ -310,7 +397,7 @@ impl DoctorEngine {
                 return (total_kb * 1024, avail_kb * 1024);
             }
         }
-        (16 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024)
+        (0, 0)
     }
 
     fn probe_gpu_vram() -> (usize, usize) {
@@ -334,8 +421,8 @@ impl DoctorEngine {
             }
         }
 
-        // If nvidia-smi is unavailable, use standard consumer laptop defaults: 8 GB VRAM, 7.1 GB free
-        (8 * 1024 * 1024 * 1024, (7.1 * 1024.0 * 1024.0 * 1024.0) as usize)
+        // AP-06: never fabricate VRAM when nvidia-smi is unavailable.
+        (0, 0)
     }
 
     fn probe_io() -> IoDiagnostics {
@@ -423,6 +510,71 @@ pub fn run_doctor_cli() -> Result<(), String> {
     println!("==============================================================================");
 
     Ok(())
+}
+
+/// CLI runner for `jev phase0` live microbenchmarks (Windows IoRing, WDDM H2D, AVX2, NVRTC Q4_K).
+pub fn run_phase0_cli(shard_override: Option<&str>) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = shard_override;
+        return Err("Phase 0 Windows IoRing benchmark currently requires Windows".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let default_shard = r"C:\onep\models\deepseek-v4.1-flash\IQ2_XXS\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf";
+        let shard_path = Path::new(shard_override.unwrap_or(default_shard));
+        let prof = jev_hal::windows_hal::WindowsHardwareProbe.probe_live()?;
+
+        println!("==============================================================================");
+        println!("JEV PHASE 0 // LIVE HARDWARE, IORING, WDDM, P-CORE AVX2 & NVRTC BENCHMARK");
+        println!("==============================================================================");
+        println!("Cold NVMe Target Shard: {}", shard_path.display());
+        println!("IoRing Capabilities:    Max SQ = {} | Max CQ = {}", prof.ioring_max_sq, prof.ioring_max_cq);
+        println!("CPU Topology:           P-Phys = {:?} | P-SMT = {:?} | E-Cores = {:?}",
+            prof.p_core_physical_ids, prof.p_core_smt_ids, prof.e_core_ids);
+        println!("Live Free Memory:       RAM = {:.2} GiB | VRAM = {:.2} GiB | AP-04 Max STAGE = {} MiB",
+            prof.free_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            prof.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            prof.max_pinned_stage_bytes() / (1024 * 1024));
+        if !prof.top_ram_consumers.is_empty() {
+            println!("Top 5 RAM Processes:    {:?}", prof.top_ram_consumers.iter().map(|(n, b)| format!("{n}: {:.0}MB", *b as f64 / 1048576.0)).collect::<Vec<_>>());
+        }
+        println!("PCIe LSPM Warning:      {}", prof.pcie_lspm_warning);
+
+        let cal = jev_hal::phase0_bench::run_phase0_suite(&prof, shard_path)?;
+
+        println!("\n--- 1. COLD NVMe 4K RANDOM IOPS (Registered IoRing, FILE_FLAG_NO_BUFFERING) ---");
+        for &(qd, iops, p50_us) in &cal.nvme_4k_rand_iops {
+            println!("  QD = {:>2}: {:>9.1} IOPS | batch p50 = {:>8.1} us", qd, iops, p50_us);
+        }
+
+        println!("\n--- 2. CHUNKED WDDM PCIe + COLD IORING + P-CORE PHYSICAL(8T) VS SMT(16T) AVX2 ---");
+        for b in &cal.payload_benchmarks {
+            println!("\n  [{}]", b.label);
+            println!("    NVMe Cold IoRing:     p50 = {:.3} ms ({:.2} GB/s)", b.nvme_cold_ioring_p50_ms, b.nvme_cold_ioring_gbps);
+            println!("    WDDM H2D (Idle):      p50 = {:.3} ms | p95 = {:.3} ms ({:.2} GB/s)", b.h2d_idle_p50_ms, b.h2d_idle_p95_ms, b.h2d_idle_gbps);
+            println!("    WDDM H2D (w/ NVMe):   p50 = {:.3} ms ({:.2} GB/s)", b.h2d_under_nvme_p50_ms, b.h2d_under_nvme_gbps);
+            println!("    AVX2 GEMV (L3-Cache): 8-Phys p50 = {:.3} ms (min {:.3}) | 16-SMT p50 = {:.3} ms (min {:.3}) (Phys wins: {})",
+                b.cpu_physical_8t_ms, b.cpu_physical_8t_min_ms, b.cpu_smt_16t_ms, b.cpu_smt_16t_min_ms, b.prefer_physical_cores_over_smt);
+            println!("    AVX2 GEMV (DDR5>64M): 8-Phys p50 = {:.3} ms (min {:.3}) | 16-SMT p50 = {:.3} ms (min {:.3}) (Phys wins: {})",
+                b.cpu_ddr5_8t_ms, b.cpu_ddr5_8t_min_ms, b.cpu_ddr5_16t_ms, b.cpu_ddr5_16t_min_ms, b.cpu_ddr5_8t_ms < b.cpu_ddr5_16t_ms);
+            println!("    GPU 1-Expert Meas:    {:.3} ms ({:.1} GB/s) | H2D + GPU: {:.3} ms | Prefer CPU Cold Rescue (DDR5): {}",
+                b.gpu_single_expert_ms, b.gpu_effective_gbps, b.pcie_plus_gpu_ms, b.prefer_cpu_cold_rescue);
+            let (t_dma_3, t_cpu_3, prefer_3) = b.evaluate_multi_miss_layer_latency(5, 3);
+            println!("    Multi-Miss Layer (3M): DMA+GPU = {:.3} ms vs CPU = {:.3} ms | Prefer CPU Rescue: {}",
+                t_dma_3, t_cpu_3, prefer_3);
+        }
+
+        if let Some(ref g) = cal.nvrtc_olmoe_layer {
+            println!("\n--- 3. SINGLE-LAYER CUDA PTX VECTORIZED v4.u32 Q4_K WARP GEMV (RTX 5060) ---");
+            println!("  Kernel:                 {}", g.expert_shape);
+            println!("  1-Layer Active Top-8:   {:.3} ms ({:.1} GB/s effective GDDR BW)", g.avg_single_layer_ms, g.effective_bandwidth_gbps);
+            println!("  16-Layer Extrapolated:  {:.1} tok/s (MoE FFN upper bound before attn/sync)", g.extrapolated_16layer_tg_tps);
+        }
+        println!("\nGlobal Verdict: 8 Physical P-Cores Beat 16 SMT = {}", cal.p_core_physical_beats_smt);
+        println!("==============================================================================");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

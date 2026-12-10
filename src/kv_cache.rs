@@ -55,17 +55,29 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / denom
 }
 
+/// Policy thresholds and guardrail context for [`should_pool_pair`].
+#[derive(Clone, Copy, Debug)]
+pub struct KvPoolPolicy<'a> {
+    pub symbol_table: Option<&'a SymbolTable>,
+    pub similarity_threshold: f32,
+    pub attention_entropy: Option<f32>,
+    pub entropy_threshold: Option<f32>,
+}
+
 /// Determines whether a pair of tokens qualifies for two-token KV pooling (Solves R4).
 pub fn should_pool_pair(
     k1: &[f32],
     k2: &[f32],
     token1: Option<&str>,
     token2: Option<&str>,
-    symbol_table: Option<&SymbolTable>,
-    similarity_threshold: f32,
-    attention_entropy: Option<f32>,
-    entropy_threshold: Option<f32>,
+    policy: KvPoolPolicy<'_>,
 ) -> bool {
+    let KvPoolPolicy {
+        symbol_table,
+        similarity_threshold,
+        attention_entropy,
+        entropy_threshold,
+    } = policy;
     // 1. Guardrail protection: never pool across syntax boundaries, literals, or protected symbols
     if let (Some(t1), Some(st)) = (token1, symbol_table) {
         if SymbolGuardrail::is_token_protected(t1, st) {
@@ -93,7 +105,7 @@ pub fn should_pool_pair(
 /// Quantizes a float vector into packed Q4_0 representation (18 bytes per 32 floats).
 pub fn quantize_vector_q4(values: &[f32]) -> Vec<u8> {
     let dim = values.len();
-    let num_blocks = (dim + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+    let num_blocks = dim.div_ceil(KV_BLOCK_SIZE);
     let mut bytes = Vec::with_capacity(num_blocks * KV_BLOCK_BYTES);
 
     for b in 0..num_blocks {
@@ -137,7 +149,7 @@ pub fn quantize_vector_q4(values: &[f32]) -> Vec<u8> {
 
 /// Dequantizes a packed Q4_0 byte buffer back into floats.
 pub fn dequantize_vector_q4(bytes: &[u8], dim: usize) -> Vec<f32> {
-    let num_blocks = (dim + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+    let num_blocks = dim.div_ceil(KV_BLOCK_SIZE);
     let mut values = Vec::with_capacity(dim);
 
     for b in 0..num_blocks {
@@ -145,22 +157,22 @@ pub fn dequantize_vector_q4(bytes: &[u8], dim: usize) -> Vec<f32> {
         if offset + KV_BLOCK_BYTES > bytes.len() {
             break;
         }
-        let d_u16 = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+        let d_u16 = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
         let d = f16_to_f32(d_u16);
         let qs = &bytes[offset + 2..offset + KV_BLOCK_BYTES];
         let col_start = b * KV_BLOCK_SIZE;
 
-        for i in 0..16 {
+        for (i, &byte) in qs.iter().enumerate() {
             let c0 = col_start + i;
             if c0 < dim {
-                let q0 = (qs[i] & 0x0F) as i8 - 8;
+                let q0 = (byte & 0x0F) as i8 - 8;
                 values.push((q0 as f32) * d);
             }
         }
-        for i in 0..16 {
+        for (i, &byte) in qs.iter().enumerate() {
             let c1 = col_start + i + 16;
             if c1 < dim {
-                let q1 = ((qs[i] >> 4) & 0x0F) as i8 - 8;
+                let q1 = ((byte >> 4) & 0x0F) as i8 - 8;
                 values.push((q1 as f32) * d);
             }
         }
@@ -171,7 +183,7 @@ pub fn dequantize_vector_q4(bytes: &[u8], dim: usize) -> Vec<f32> {
 /// Fast dot product between float query vector q and packed Q4_0 key vector k.
 /// Uses 32-lane butterfly tree reduction for bit-exact parity with GPU warp reduction.
 pub fn dot_product_q_k_q4(q: &[f32], k_bytes: &[u8], dim: usize) -> f32 {
-    let num_blocks = (dim + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+    let num_blocks = dim.div_ceil(KV_BLOCK_SIZE);
     let mut total_dot = 0.0f32;
 
     for b in 0..num_blocks {
@@ -179,7 +191,7 @@ pub fn dot_product_q_k_q4(q: &[f32], k_bytes: &[u8], dim: usize) -> f32 {
         if offset + KV_BLOCK_BYTES > k_bytes.len() {
             break;
         }
-        let d_u16 = u16::from_le_bytes(k_bytes[offset..offset + 2].try_into().unwrap());
+        let d_u16 = u16::from_le_bytes([k_bytes[offset], k_bytes[offset + 1]]);
         let d = f16_to_f32(d_u16);
         let qs = &k_bytes[offset + 2..offset + KV_BLOCK_BYTES];
         let col_start = b * KV_BLOCK_SIZE;
@@ -329,10 +341,10 @@ impl KvCacheLayer {
             let is_protected_prev = label_prev
                 .as_deref()
                 .zip(symbol_table)
-                .map_or(false, |(lbl, st)| SymbolGuardrail::is_token_protected(lbl, st));
+                .is_some_and(|(lbl, st)| SymbolGuardrail::is_token_protected(lbl, st));
             let is_protected_curr = token_label
                 .zip(symbol_table)
-                .map_or(false, |(lbl, st)| SymbolGuardrail::is_token_protected(lbl, st));
+                .is_some_and(|(lbl, st)| SymbolGuardrail::is_token_protected(lbl, st));
 
             if is_protected_prev || is_protected_curr {
                 self.stats.guardrail_protected_count += 1;
@@ -344,10 +356,12 @@ impl KvCacheLayer {
                     &k,
                     label_prev.as_deref(),
                     token_label,
-                    symbol_table,
-                    self.config.similarity_threshold,
-                    attention_entropy,
-                    self.config.entropy_threshold,
+                    KvPoolPolicy {
+                        symbol_table,
+                        similarity_threshold: self.config.similarity_threshold,
+                        attention_entropy,
+                        entropy_threshold: self.config.entropy_threshold,
+                    },
                 );
 
                 if pool_allowed {
@@ -709,9 +723,8 @@ impl SnapKvFilter {
 
         // 1. Calculate cumulative attention mass for each token in chunk
         let mut scores: Vec<(usize, f32)> = Vec::with_capacity(n);
-        for i in 0..n {
+        for (i, k) in chunk_keys.iter().enumerate() {
             let mut mass = 0.0f32;
-            let k = &chunk_keys[i];
             for q in query_history {
                 let dot: f32 = q.iter().zip(k).map(|(&x, &y)| x * y).sum();
                 mass += dot.abs();
@@ -806,7 +819,7 @@ impl KiviBlock {
 /// Quantizes float values to 2-bit per-token representation (4 values per byte, 8 bytes per 32 elements).
 pub fn quantize_kivi_v2(values: &[f32]) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
     let dim = values.len();
-    let num_blocks = (dim + 31) / 32;
+    let num_blocks = dim.div_ceil(32);
     let mut packed_bytes = Vec::with_capacity(num_blocks * 8);
     let mut scales = Vec::with_capacity(num_blocks);
     let mut mins = Vec::with_capacity(num_blocks);
@@ -860,7 +873,7 @@ pub fn quantize_kivi_v2(values: &[f32]) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
 
 /// Dequantizes 2-bit packed values back to floats.
 pub fn dequantize_kivi_v2(bytes: &[u8], scales: &[u16], mins: &[u16], dim: usize) -> Vec<f32> {
-    let num_blocks = (dim + 31) / 32;
+    let num_blocks = dim.div_ceil(32);
     let mut values = Vec::with_capacity(dim);
 
     for b in 0..num_blocks {
@@ -1018,10 +1031,9 @@ mod tests {
     #[test]
     fn test_kv_q4_quantization_round_trip() {
         let dim = 128;
-        let mut vec = vec![0.0f32; dim];
-        for i in 0..dim {
-            vec[i] = ((i * 17) % 31) as f32 * 0.1 - 1.5;
-        }
+        let vec: Vec<f32> = (0..dim)
+            .map(|i| ((i * 17) % 31) as f32 * 0.1 - 1.5)
+            .collect();
 
         let q4_bytes = quantize_vector_q4(&vec);
         assert_eq!(q4_bytes.len(), (dim / 32) * 18);

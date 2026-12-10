@@ -7,6 +7,23 @@ use std::path::{Path, PathBuf};
 pub const Q8_BLOCK_SIZE: usize = 32;
 pub const Q4_BLOCK_SIZE: usize = 32;
 
+#[inline]
+fn read_f32_le(bytes: &[u8], offset: usize) -> Option<f32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(f32::from_le_bytes(slice))
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+/// Output of margin-aware top-k expert routing: `(selected_pairs, margin, runner_up_id)`.
+pub type ExpertMarginSelection = (Vec<(usize, f32)>, f32, Option<usize>);
+/// Output of Schur compass evaluation: `(psi_scores, y0_hat, top_experts)`.
+pub type SchurCompassEval = (Vec<f32>, Vec<f32>, Vec<(usize, f32)>);
+
 /// Half-precision float conversion (IEEE 754-2008 fp16 <-> fp32) without external crates.
 #[inline]
 pub fn f32_to_f16(val: f32) -> u16 {
@@ -318,7 +335,7 @@ pub struct MappedQ8Matrix {
 
 impl MappedQ8Matrix {
     pub fn open(path: &Path, rows: usize, cols: usize) -> Result<Self, String> {
-        let blocks_per_row = (cols + Q8_BLOCK_SIZE - 1) / Q8_BLOCK_SIZE;
+        let blocks_per_row = cols.div_ceil(Q8_BLOCK_SIZE);
         let expected = rows
             .checked_mul(blocks_per_row)
             .and_then(|n| n.checked_mul(36))
@@ -345,18 +362,25 @@ impl MappedQ8Matrix {
     }
 
     pub fn row_dot(&self, row: usize, x: &[f32]) -> f32 {
+        if row >= self.rows || x.len() < self.cols {
+            return 0.0;
+        }
         let row_start = row * self.blocks_per_row * 36;
         let mut sum = 0.0f32;
         for b in 0..self.blocks_per_row {
             let offset = row_start + b * 36;
-            let d = f32::from_le_bytes(self.mmap[offset..offset + 4].try_into().unwrap());
-            let qs = &self.mmap[offset + 4..offset + 36];
+            let Some(d) = read_f32_le(&self.mmap, offset) else {
+                break;
+            };
+            let Some(qs) = self.mmap.get(offset + 4..offset + 36) else {
+                break;
+            };
             let x_start = b * Q8_BLOCK_SIZE;
             let mut block_acc = 0.0f32;
-            for i in 0..Q8_BLOCK_SIZE {
+            for (i, &q_byte) in qs.iter().enumerate() {
                 let col = x_start + i;
                 if col < self.cols {
-                    block_acc += (qs[i] as i8 as f32) * x[col];
+                    block_acc += (q_byte as i8 as f32) * x[col];
                 }
             }
             sum += d * block_acc;
@@ -408,12 +432,16 @@ impl MappedQ8Matrix {
             let row_start = row * self.blocks_per_row * 36;
             for b in 0..self.blocks_per_row {
                 let offset = row_start + b * 36;
-                let d = f32::from_le_bytes(self.mmap[offset..offset + 4].try_into().unwrap());
-                let qs = &self.mmap[offset + 4..offset + 36];
+                let Some(d) = read_f32_le(&self.mmap, offset) else {
+                    break;
+                };
+                let Some(qs) = self.mmap.get(offset + 4..offset + 36) else {
+                    break;
+                };
                 let col_start = b * Q8_BLOCK_SIZE;
-                for i in 0..Q8_BLOCK_SIZE {
+                for (i, &q_byte) in qs.iter().enumerate() {
                     if col_start + i < self.cols {
-                        values.push((qs[i] as i8 as f32) * d);
+                        values.push((q_byte as i8 as f32) * d);
                     }
                 }
             }
@@ -423,7 +451,7 @@ impl MappedQ8Matrix {
 }
 
 pub fn quantize_q8_0(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
-    let blocks_per_row = (cols + Q8_BLOCK_SIZE - 1) / Q8_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(Q8_BLOCK_SIZE);
     let mut bytes = Vec::with_capacity(rows * blocks_per_row * 36);
     for row in 0..rows {
         let row_offset = row * cols;
@@ -474,7 +502,7 @@ pub struct MappedQ4Matrix {
 
 impl MappedQ4Matrix {
     pub fn open(path: &Path, rows: usize, cols: usize) -> Result<Self, String> {
-        let blocks_per_row = (cols + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+        let blocks_per_row = cols.div_ceil(Q4_BLOCK_SIZE);
         let expected = rows
             .checked_mul(blocks_per_row)
             .and_then(|n| n.checked_mul(18))
@@ -501,13 +529,20 @@ impl MappedQ4Matrix {
     }
 
     pub fn row_dot(&self, row: usize, x: &[f32]) -> f32 {
+        if row >= self.rows || x.len() < self.cols {
+            return 0.0;
+        }
         let row_start = row * self.blocks_per_row * 18;
         let mut sum = 0.0f32;
         for b in 0..self.blocks_per_row {
             let offset = row_start + b * 18;
-            let d_u16 = u16::from_le_bytes(self.mmap[offset..offset + 2].try_into().unwrap());
+            let Some(d_u16) = read_u16_le(&self.mmap, offset) else {
+                break;
+            };
             let d = f16_to_f32(d_u16);
-            let qs = &self.mmap[offset + 2..offset + 18];
+            let Some(qs) = self.mmap.get(offset + 2..offset + 18) else {
+                break;
+            };
             let col_start = b * Q4_BLOCK_SIZE;
 
             let mut lanes = [0.0f32; 32];
@@ -574,22 +609,26 @@ impl MappedQ4Matrix {
             let row_start = row * self.blocks_per_row * 18;
             for b in 0..self.blocks_per_row {
                 let offset = row_start + b * 18;
-                let d_u16 = u16::from_le_bytes(self.mmap[offset..offset + 2].try_into().unwrap());
+                let Some(d_u16) = read_u16_le(&self.mmap, offset) else {
+                    break;
+                };
                 let d = f16_to_f32(d_u16);
-                let qs = &self.mmap[offset + 2..offset + 18];
+                let Some(qs) = self.mmap.get(offset + 2..offset + 18) else {
+                    break;
+                };
                 let col_start = b * Q4_BLOCK_SIZE;
 
-                for i in 0..16 {
+                for (i, &byte) in qs.iter().enumerate() {
                     let c0 = col_start + i;
                     if c0 < self.cols {
-                        let q0 = (qs[i] & 0x0F) as i8 - 8;
+                        let q0 = (byte & 0x0F) as i8 - 8;
                         values.push((q0 as f32) * d);
                     }
                 }
-                for i in 0..16 {
+                for (i, &byte) in qs.iter().enumerate() {
                     let c1 = col_start + i + 16;
                     if c1 < self.cols {
-                        let q1 = ((qs[i] >> 4) & 0x0F) as i8 - 8;
+                        let q1 = ((byte >> 4) & 0x0F) as i8 - 8;
                         values.push((q1 as f32) * d);
                     }
                 }
@@ -600,7 +639,7 @@ impl MappedQ4Matrix {
 }
 
 pub fn dequantize_q4_0_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
-    let blocks_per_row = (cols + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(Q4_BLOCK_SIZE);
     let mut values = Vec::with_capacity(rows * cols);
     for row in 0..rows {
         let row_start = row * blocks_per_row * 18;
@@ -614,17 +653,17 @@ pub fn dequantize_q4_0_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
             let qs = &bytes[offset + 2..offset + 18];
             let col_start = b * Q4_BLOCK_SIZE;
 
-            for i in 0..16 {
+            for (i, &byte) in qs.iter().enumerate() {
                 let c0 = col_start + i;
                 if c0 < cols {
-                    let q0 = (qs[i] & 0x0F) as i8 - 8;
+                    let q0 = (byte & 0x0F) as i8 - 8;
                     values.push((q0 as f32) * d);
                 }
             }
-            for i in 0..16 {
+            for (i, &byte) in qs.iter().enumerate() {
                 let c1 = col_start + i + 16;
                 if c1 < cols {
-                    let q1 = ((qs[i] >> 4) & 0x0F) as i8 - 8;
+                    let q1 = ((byte >> 4) & 0x0F) as i8 - 8;
                     values.push((q1 as f32) * d);
                 }
             }
@@ -634,7 +673,7 @@ pub fn dequantize_q4_0_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
 }
 
 pub fn quantize_q4_0(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
-    let blocks_per_row = (cols + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(Q4_BLOCK_SIZE);
     let mut bytes = Vec::with_capacity(rows * blocks_per_row * 18);
     for row in 0..rows {
         let row_offset = row * cols;
@@ -681,37 +720,26 @@ pub fn quantize_q4_0(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
 pub const QK_K: usize = 256;
 pub const K_SCALE_SIZE: usize = 12;
 
-/// Packs 8 sub-block scales (0..63) and 8 sub-block mins (0..63) into 12 bytes.
+/// Packs 8 sub-block scales (0..63) and 8 sub-block mins (0..63) into 12 bytes (exact GGML Q4_K).
 pub fn pack_q4k_scales(scales: &[u8; 8], mins: &[u8; 8]) -> [u8; 12] {
     let mut out = [0u8; 12];
     for i in 0..4 {
-        out[i] = (scales[i] & 0x3F) | ((scales[i + 4] & 0x03) << 6);
-        out[i + 4] = (mins[i] & 0x3F) | (((scales[i + 4] >> 2) & 0x03) << 6);
-        let s_hi = (scales[i + 4] >> 4) & 0x03;
-        let m_hi = (mins[i + 4] >> 4) & 0x03;
-        out[i + 8] = (mins[i + 4] & 0x0F) | (s_hi << 4) | (m_hi << 6);
+        out[i] = (scales[i] & 0x3F) | (((scales[i + 4] >> 4) & 0x03) << 6);
+        out[i + 4] = (mins[i] & 0x3F) | (((mins[i + 4] >> 4) & 0x03) << 6);
+        out[i + 8] = (scales[i + 4] & 0x0F) | ((mins[i + 4] & 0x0F) << 4);
     }
     out
 }
 
-/// Unpacks 12 bytes into 8 sub-block scales (0..63) and 8 sub-block mins (0..63).
+/// Unpacks 12 bytes into 8 sub-block scales (0..63) and 8 sub-block mins (0..63) (exact GGML `get_scale_min_k4`).
 pub fn unpack_q4k_scales(packed: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
     let mut scales = [0u8; 8];
     let mut mins = [0u8; 8];
     for i in 0..4 {
-        let sc_lo = packed[i] & 0x3F;
-        let mn_lo = packed[i + 4] & 0x3F;
-        let s_hi0 = (packed[i] >> 6) & 0x03;
-        let s_hi1 = (packed[i + 4] >> 6) & 0x03;
-        let p8 = packed[i + 8];
-        let mn_hi0 = p8 & 0x0F;
-        let s_hi2 = (p8 >> 4) & 0x03;
-        let mn_hi1 = (p8 >> 6) & 0x03;
-
-        scales[i] = sc_lo;
-        mins[i] = mn_lo;
-        scales[i + 4] = s_hi0 | (s_hi1 << 2) | (s_hi2 << 4);
-        mins[i + 4] = mn_hi0 | (mn_hi1 << 4);
+        scales[i] = packed[i] & 0x3F;
+        mins[i] = packed[i + 4] & 0x3F;
+        scales[i + 4] = (packed[i + 8] & 0x0F) | ((packed[i] >> 6) << 4);
+        mins[i + 4] = (packed[i + 8] >> 4) | ((packed[i + 4] >> 6) << 4);
     }
     (scales, mins)
 }
@@ -736,7 +764,7 @@ pub struct MappedQ4KMatrix {
 
 impl MappedQ4KMatrix {
     pub fn open(path: &Path, rows: usize, cols: usize) -> Result<Self, String> {
-        let blocks_per_row = (cols + QK_K - 1) / QK_K;
+        let blocks_per_row = cols.div_ceil(QK_K);
         let expected = rows
             .checked_mul(blocks_per_row)
             .and_then(|n| n.checked_mul(144))
@@ -781,30 +809,30 @@ impl MappedQ4KMatrix {
             let qs = &self.mmap[offset + 16..offset + 144];
             let col_start = b * QK_K;
 
-            for j in 0..8 {
-                let d_sub = d * (scales[j] as f32);
-                let m_sub = dmin * (mins[j] as f32);
-                let mut lanes = [0.0f32; 32];
-                let sub_col = col_start + j * 32;
+            for chunk in 0..4 {
+                let is = chunk * 2;
+                let d1 = d * (scales[is] as f32);
+                let m1 = dmin * (mins[is] as f32);
+                let d2 = d * (scales[is + 1] as f32);
+                let m2 = dmin * (mins[is + 1] as f32);
+                let base_col = col_start + chunk * 64;
+                let mut lanes0 = [0.0f32; 32];
+                let mut lanes1 = [0.0f32; 32];
 
-                for k in 0..16 {
-                    let byte = qs[j * 16 + k];
+                for l in 0..32 {
+                    let byte = qs[chunk * 32 + l];
                     let q0 = byte & 0x0F;
                     let q1 = (byte >> 4) & 0x0F;
-
-                    let c0 = sub_col + k;
-                    let c1 = sub_col + k + 16;
-
+                    let c0 = base_col + l;
+                    let c1 = base_col + 32 + l;
                     if c0 < self.cols {
-                        let w0 = d_sub * (q0 as f32) - m_sub;
-                        lanes[k] = w0 * x[c0];
+                        lanes0[l] = (d1 * (q0 as f32) - m1) * x[c0];
                     }
                     if c1 < self.cols {
-                        let w1 = d_sub * (q1 as f32) - m_sub;
-                        lanes[k + 16] = w1 * x[c1];
+                        lanes1[l] = (d2 * (q1 as f32) - m2) * x[c1];
                     }
                 }
-                sum += butterfly_reduce_32(lanes);
+                sum += butterfly_reduce_32(lanes0) + butterfly_reduce_32(lanes1);
             }
         }
         sum
@@ -831,7 +859,7 @@ impl MappedQ4KMatrix {
 }
 
 pub fn quantize_q4_k_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
-    let blocks_per_row = (cols + QK_K - 1) / QK_K;
+    let blocks_per_row = cols.div_ceil(QK_K);
     let mut bytes = Vec::with_capacity(rows * blocks_per_row * 144);
 
     for row in 0..rows {
@@ -889,20 +917,24 @@ pub fn quantize_q4_k_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> 
             bytes.extend_from_slice(&dmin_u16.to_le_bytes());
             bytes.extend_from_slice(&packed_scales);
 
-            for j in 0..8 {
-                let sub_col = col_start + j * 32;
-                let d_sub = d * (quant_scales[j] as f32);
-                let m_sub = dmin * (quant_mins[j] as f32);
-                let id = if d_sub > 0.0 { 1.0 / d_sub } else { 0.0 };
+            for chunk in 0..4 {
+                let is = chunk * 2;
+                let d1 = d * (quant_scales[is] as f32);
+                let m1 = dmin * (quant_mins[is] as f32);
+                let id1 = if d1 > 0.0 { 1.0 / d1 } else { 0.0 };
+                let d2 = d * (quant_scales[is + 1] as f32);
+                let m2 = dmin * (quant_mins[is + 1] as f32);
+                let id2 = if d2 > 0.0 { 1.0 / d2 } else { 0.0 };
+                let base_col = col_start + chunk * 64;
 
-                for k in 0..16 {
-                    let c0 = sub_col + k;
-                    let c1 = sub_col + k + 16;
+                for l in 0..32 {
+                    let c0 = base_col + l;
+                    let c1 = base_col + 32 + l;
                     let v0 = if c0 < cols { values[row_offset + c0] } else { 0.0 };
                     let v1 = if c1 < cols { values[row_offset + c1] } else { 0.0 };
 
-                    let q0 = (((v0 + m_sub) * id).round() as i32).clamp(0, 15) as u8;
-                    let q1 = (((v1 + m_sub) * id).round() as i32).clamp(0, 15) as u8;
+                    let q0 = (((v0 + m1) * id1).round() as i32).clamp(0, 15) as u8;
+                    let q1 = (((v1 + m2) * id2).round() as i32).clamp(0, 15) as u8;
                     bytes.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
                 }
             }
@@ -911,8 +943,9 @@ pub fn quantize_q4_k_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> 
     bytes
 }
 
+/// Exact GGML `block_q4_K` dequantization (`144B/256`, 4x64 chunks of 32 low + 32 high nibbles).
 pub fn dequantize_q4_k_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
-    let blocks_per_row = (cols + QK_K - 1) / QK_K;
+    let blocks_per_row = cols.div_ceil(QK_K);
     let mut values = Vec::with_capacity(rows * cols);
     for row in 0..rows {
         let row_start = row * blocks_per_row * 144;
@@ -932,26 +965,75 @@ pub fn dequantize_q4_k_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
             let qs = &bytes[offset + 16..offset + 144];
             let col_start = b * QK_K;
 
-            for j in 0..8 {
-                let d_sub = d * (scales[j] as f32);
-                let m_sub = dmin * (mins[j] as f32);
-                let sub_col = col_start + j * 32;
+            for chunk in 0..4 {
+                let is = chunk * 2;
+                let d1 = d * (scales[is] as f32);
+                let m1 = dmin * (mins[is] as f32);
+                let d2 = d * (scales[is + 1] as f32);
+                let m2 = dmin * (mins[is + 1] as f32);
+                let base_col = col_start + chunk * 64;
 
-                let mut sub_vals = [0.0f32; 32];
-                for k in 0..16 {
-                    let byte = qs[j * 16 + k];
-                    sub_vals[k] = d_sub * ((byte & 0x0F) as f32) - m_sub;
-                    sub_vals[k + 16] = d_sub * (((byte >> 4) & 0x0F) as f32) - m_sub;
+                for l in 0..32 {
+                    if base_col + l < cols && values.len() < (row + 1) * cols {
+                        let q0 = (qs[chunk * 32 + l] & 0x0F) as f32;
+                        values.push(d1 * q0 - m1);
+                    }
                 }
-                for (k, &val) in sub_vals.iter().enumerate() {
-                    if sub_col + k < cols && values.len() < (row + 1) * cols {
-                        values.push(val);
+                for l in 0..32 {
+                    if base_col + 32 + l < cols && values.len() < (row + 1) * cols {
+                        let q1 = ((qs[chunk * 32 + l] >> 4) & 0x0F) as f32;
+                        values.push(d2 * q1 - m2);
                     }
                 }
             }
         }
     }
     values
+}
+
+/// Fast CPU `Q4_K` matrix-vector multiply matching exact GGML `block_q4_K`.
+pub fn matvec_q4_k_cpu(bytes: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let blocks_per_row = cols.div_ceil(QK_K);
+    let mut out = vec![0.0f32; rows];
+    for (row, out_slot) in out.iter_mut().enumerate() {
+        let row_start = row * blocks_per_row * 144;
+        let mut sum = 0.0f32;
+        for b in 0..blocks_per_row {
+            let offset = row_start + b * 144;
+            if offset + 144 > bytes.len() {
+                break;
+            }
+            let d = f16_to_f32(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]));
+            let dmin = f16_to_f32(u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]));
+            let mut packed_scales = [0u8; 12];
+            packed_scales.copy_from_slice(&bytes[offset + 4..offset + 16]);
+            let (scales, mins) = unpack_q4k_scales(&packed_scales);
+            let qs = &bytes[offset + 16..offset + 144];
+            let col_start = b * QK_K;
+
+            for chunk in 0..4 {
+                let is = chunk * 2;
+                let d1 = d * (scales[is] as f32);
+                let m1 = dmin * (mins[is] as f32);
+                let d2 = d * (scales[is + 1] as f32);
+                let m2 = dmin * (mins[is + 1] as f32);
+                let base_col = col_start + chunk * 64;
+                for l in 0..32 {
+                    let byte = qs[chunk * 32 + l];
+                    let c0 = base_col + l;
+                    let c1 = base_col + 32 + l;
+                    if c0 < cols {
+                        sum += (d1 * ((byte & 0x0F) as f32) - m1) * x[c0];
+                    }
+                    if c1 < cols {
+                        sum += (d2 * (((byte >> 4) & 0x0F) as f32) - m2) * x[c1];
+                    }
+                }
+            }
+        }
+        *out_slot = sum;
+    }
+    out
 }
 
 pub const IQ2_XXS_BLOCK_SIZE: usize = 256;
@@ -962,19 +1044,20 @@ pub fn get_iq2_codebook() -> &'static [[f32; 8]; 256] {
     static CODEBOOK: OnceLock<[[f32; 8]; 256]> = OnceLock::new();
     CODEBOOK.get_or_init(|| {
         let mut cb = [[0.0f32; 8]; 256];
+        let golden = ((1.0_f64 + 5.0_f64.sqrt()) * 0.5) as f32;
         for (idx, vec) in cb.iter_mut().enumerate() {
             let mut norm_sq = 0.0f32;
-            for j in 0..8 {
-                let phi = (idx as f32 + 0.5) * ((j as f32 + 1.0) * 1.6180339887).fract();
+            for (j, slot) in vec.iter_mut().enumerate() {
+                let phi = (idx as f32 + 0.5) * ((j as f32 + 1.0) * golden).fract();
                 let v = ((phi * std::f32::consts::TAU).sin()
                     + (idx as f32 * 0.137 + j as f32 * 0.31).cos())
                 .abs();
-                vec[j] = v;
+                *slot = v;
                 norm_sq += v * v;
             }
             let norm = norm_sq.sqrt().max(1e-6);
-            for j in 0..8 {
-                vec[j] /= norm;
+            for slot in vec.iter_mut() {
+                *slot /= norm;
             }
         }
         cb
@@ -999,7 +1082,7 @@ pub struct MappedIQ2Matrix {
 
 impl MappedIQ2Matrix {
     pub fn open(path: &Path, rows: usize, cols: usize) -> Result<Self, String> {
-        let blocks_per_row = (cols + IQ2_XXS_BLOCK_SIZE - 1) / IQ2_XXS_BLOCK_SIZE;
+        let blocks_per_row = cols.div_ceil(IQ2_XXS_BLOCK_SIZE);
         let expected = rows
             .checked_mul(blocks_per_row)
             .and_then(|n| n.checked_mul(66))
@@ -1090,7 +1173,7 @@ impl MappedIQ2Matrix {
 }
 
 pub fn quantize_iq2_xxs_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
-    let blocks_per_row = (cols + IQ2_XXS_BLOCK_SIZE - 1) / IQ2_XXS_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(IQ2_XXS_BLOCK_SIZE);
     let mut bytes = Vec::with_capacity(rows * blocks_per_row * 66);
     let codebook = get_iq2_codebook();
 
@@ -1108,22 +1191,19 @@ pub fn quantize_iq2_xxs_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u
                 let mut abs_x = [0.0f32; 8];
                 let mut sign_mask = 0u8;
 
-                for i in 0..8 {
+                for (i, slot) in abs_x.iter_mut().enumerate() {
                     let c = grp_col + i;
                     let val = if c < cols { values[row_offset + c] } else { 0.0 };
                     if val < 0.0 {
                         sign_mask |= 1 << i;
                     }
-                    abs_x[i] = val.abs();
+                    *slot = val.abs();
                 }
 
                 let mut best_idx = 0usize;
                 let mut best_dot = -1.0f32;
                 for (c_idx, c_vec) in codebook.iter().enumerate() {
-                    let mut dot = 0.0f32;
-                    for i in 0..8 {
-                        dot += abs_x[i] * c_vec[i];
-                    }
+                    let dot: f32 = abs_x.iter().zip(c_vec.iter()).map(|(&a, &c)| a * c).sum();
                     if dot > best_dot {
                         best_dot = dot;
                         best_idx = c_idx;
@@ -1149,7 +1229,7 @@ pub fn quantize_iq2_xxs_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u
 }
 
 pub fn dequantize_iq2_xxs_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
-    let blocks_per_row = (cols + IQ2_XXS_BLOCK_SIZE - 1) / IQ2_XXS_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(IQ2_XXS_BLOCK_SIZE);
     let mut values = Vec::with_capacity(rows * cols);
     let codebook = get_iq2_codebook();
 
@@ -1171,7 +1251,7 @@ pub fn dequantize_iq2_xxs_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f
                 let shape = &codebook[code];
                 let grp_col = col_start + g * 8;
 
-                for i in 0..8 {
+                for (i, &shape_i) in shape.iter().enumerate() {
                     let c = grp_col + i;
                     if c < cols && values.len() < (row + 1) * cols {
                         let sign = if (sign_mask & (1 << i)) != 0 {
@@ -1179,7 +1259,7 @@ pub fn dequantize_iq2_xxs_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f
                         } else {
                             1.0f32
                         };
-                        values.push(d * sign * shape[i]);
+                        values.push(d * sign * shape_i);
                     }
                 }
             }
@@ -1208,7 +1288,7 @@ pub struct MappedIQ3Matrix {
 
 impl MappedIQ3Matrix {
     pub fn open(path: &Path, rows: usize, cols: usize) -> Result<Self, String> {
-        let blocks_per_row = (cols + IQ3_S_BLOCK_SIZE - 1) / IQ3_S_BLOCK_SIZE;
+        let blocks_per_row = cols.div_ceil(IQ3_S_BLOCK_SIZE);
         let expected = rows
             .checked_mul(blocks_per_row)
             .and_then(|n| n.checked_mul(110))
@@ -1303,7 +1383,7 @@ impl MappedIQ3Matrix {
 }
 
 pub fn quantize_iq3_s_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
-    let blocks_per_row = (cols + IQ3_S_BLOCK_SIZE - 1) / IQ3_S_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(IQ3_S_BLOCK_SIZE);
     let mut bytes = Vec::with_capacity(rows * blocks_per_row * 110);
 
     for row in 0..rows {
@@ -1329,11 +1409,10 @@ pub fn quantize_iq3_s_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8>
 
             for chunk in 0..32 {
                 let mut q_vals = [0u8; 8];
-                for i in 0..8 {
+                for (i, slot) in q_vals.iter_mut().enumerate() {
                     let c = col_start + chunk * 8 + i;
                     let v = if c < cols { values[row_offset + c] } else { 0.0 };
-                    let q = ((v * id).round() as i32 + 4).clamp(0, 7) as u8;
-                    q_vals[i] = q;
+                    *slot = ((v * id).round() as i32 + 4).clamp(0, 7) as u8;
                 }
                 let b0 = q_vals[0] | (q_vals[1] << 3) | ((q_vals[2] & 3) << 6);
                 let b1 = (q_vals[2] >> 2)
@@ -1352,7 +1431,7 @@ pub fn quantize_iq3_s_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8>
 }
 
 pub fn dequantize_iq3_s_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
-    let blocks_per_row = (cols + IQ3_S_BLOCK_SIZE - 1) / IQ3_S_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(IQ3_S_BLOCK_SIZE);
     let mut values = Vec::with_capacity(rows * cols);
 
     for row in 0..rows {
@@ -1382,10 +1461,10 @@ pub fn dequantize_iq3_s_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32
                 q_vals[6] = (b2 >> 2) & 7;
                 q_vals[7] = (b2 >> 5) & 7;
 
-                for i in 0..8 {
+                for (i, &qv) in q_vals.iter().enumerate() {
                     let c = col_start + chunk * 8 + i;
                     if c < cols && values.len() < (row + 1) * cols {
-                        let q = (q_vals[i] as i8) - 4;
+                        let q = (qv as i8) - 4;
                         values.push((q as f32) * d);
                     }
                 }
@@ -1408,7 +1487,7 @@ pub struct BlockQ6_K {
 }
 
 pub fn quantize_q6_k_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
-    let blocks_per_row = (cols + Q6_K_BLOCK_SIZE - 1) / Q6_K_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(Q6_K_BLOCK_SIZE);
     let mut bytes = Vec::with_capacity(rows * blocks_per_row * 210);
 
     for row in 0..rows {
@@ -1433,7 +1512,7 @@ pub fn quantize_q6_k_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> 
             let mut qh = [0u8; 64];
             let mut scales = [1i8; 16];
 
-            for sub in 0..16 {
+            for (sub, scale_slot) in scales.iter_mut().enumerate() {
                 let mut sub_max = 0.0f32;
                 for i in 0..16 {
                     let c = col_start + sub * 16 + i;
@@ -1445,25 +1524,34 @@ pub fn quantize_q6_k_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> 
                     }
                 }
                 let sc = ((sub_max / (31.0 * d)).round() as i32).clamp(1, 127) as i8;
-                scales[sub] = sc;
-                let id = 1.0 / (d * (sc as f32));
+                *scale_slot = sc;
+            }
 
-                for i in 0..16 {
-                    let idx = sub * 16 + i;
-                    let c = col_start + idx;
-                    let v = if c < cols { values[row_offset + c] } else { 0.0 };
-                    let q = ((v * id).round() as i32 + 32).clamp(0, 63) as u8;
+            for half in 0..2 {
+                let ql_base = half * 64;
+                let qh_base = half * 32;
+                let sc_base = half * 8;
+                let half_col = col_start + half * 128;
 
-                    let byte_ql = idx / 2;
-                    if idx % 2 == 0 {
-                        ql[byte_ql] |= q & 0x0F;
-                    } else {
-                        ql[byte_ql] |= (q & 0x0F) << 4;
-                    }
+                for l in 0..32 {
+                    let is = l / 16;
+                    let quant_one = |c_off: usize, sc_idx: usize| -> u8 {
+                        let c = half_col + c_off;
+                        let v = if c < cols { values[row_offset + c] } else { 0.0 };
+                        let id = 1.0 / (d * (scales[sc_base + sc_idx] as f32));
+                        ((v * id).round() as i32 + 32).clamp(0, 63) as u8
+                    };
+                    let q1 = quant_one(l, is);
+                    let q2 = quant_one(l + 32, is + 2);
+                    let q3 = quant_one(l + 64, is + 4);
+                    let q4 = quant_one(l + 96, is + 6);
 
-                    let byte_qh = idx / 4;
-                    let shift = (idx % 4) * 2;
-                    qh[byte_qh] |= ((q >> 4) & 3) << shift;
+                    ql[ql_base + l] = (q1 & 0x0F) | ((q3 & 0x0F) << 4);
+                    ql[ql_base + l + 32] = (q2 & 0x0F) | ((q4 & 0x0F) << 4);
+                    qh[qh_base + l] = ((q1 >> 4) & 3)
+                        | (((q2 >> 4) & 3) << 2)
+                        | (((q3 >> 4) & 3) << 4)
+                        | (((q4 >> 4) & 3) << 6);
                 }
             }
 
@@ -1478,8 +1566,9 @@ pub fn quantize_q6_k_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> 
     bytes
 }
 
+/// Exact GGML `block_q6_K` dequantization (`210B/256`: `ql[128]`, `qh[64]`, `scales[16]` `i8`, `d` `f16`).
 pub fn dequantize_q6_k_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
-    let blocks_per_row = (cols + Q6_K_BLOCK_SIZE - 1) / Q6_K_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(Q6_K_BLOCK_SIZE);
     let mut values = Vec::with_capacity(rows * cols);
 
     for row in 0..rows {
@@ -1496,29 +1585,106 @@ pub fn dequantize_q6_k_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
             let d = f16_to_f32(d_u16);
             let col_start = b * Q6_K_BLOCK_SIZE;
 
-            for sub in 0..16 {
-                let sc = scales[sub] as i8 as f32;
-                let d_sub = d * sc;
-                for i in 0..16 {
-                    let idx = sub * 16 + i;
-                    let c = col_start + idx;
-                    if c < cols && values.len() < (row + 1) * cols {
-                        let low = if idx % 2 == 0 {
-                            ql[idx / 2] & 0x0F
-                        } else {
-                            (ql[idx / 2] >> 4) & 0x0F
-                        };
-                        let high = (qh[idx / 4] >> ((idx % 4) * 2)) & 3;
-                        let q = ((high << 4) | low) as i8 - 32;
-                        values.push((q as f32) * d_sub);
-                    }
+            let mut block_vals = [0.0f32; 256];
+            for half in 0..2 {
+                let ql_base = half * 64;
+                let qh_base = half * 32;
+                let sc_base = half * 8;
+                let y_base = half * 128;
+
+                for l in 0..32 {
+                    let is = l / 16;
+                    let ql0 = ql[ql_base + l];
+                    let ql1 = ql[ql_base + l + 32];
+                    let qh0 = qh[qh_base + l];
+
+                    let q1 = ((ql0 & 0x0F) | ((qh0 & 3) << 4)) as i8 - 32;
+                    let q2 = ((ql1 & 0x0F) | (((qh0 >> 2) & 3) << 4)) as i8 - 32;
+                    let q3 = ((ql0 >> 4) | (((qh0 >> 4) & 3) << 4)) as i8 - 32;
+                    let q4 = ((ql1 >> 4) | (((qh0 >> 6) & 3) << 4)) as i8 - 32;
+
+                    block_vals[y_base + l] = d * (scales[sc_base + is] as i8 as f32) * (q1 as f32);
+                    block_vals[y_base + l + 32] =
+                        d * (scales[sc_base + is + 2] as i8 as f32) * (q2 as f32);
+                    block_vals[y_base + l + 64] =
+                        d * (scales[sc_base + is + 4] as i8 as f32) * (q3 as f32);
+                    block_vals[y_base + l + 96] =
+                        d * (scales[sc_base + is + 6] as i8 as f32) * (q4 as f32);
                 }
             }
+
+            let valid = (cols.saturating_sub(col_start)).min(256);
+            values.extend_from_slice(&block_vals[..valid]);
         }
     }
     values
 }
 
+/// Fast CPU `Q6_K` matrix-vector multiply matching exact GGML `block_q6_K`.
+pub fn matvec_q6_k_cpu(bytes: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let blocks_per_row = cols.div_ceil(Q6_K_BLOCK_SIZE);
+    let mut out = vec![0.0f32; rows];
+    for (row, out_slot) in out.iter_mut().enumerate() {
+        let row_start = row * blocks_per_row * 210;
+        let mut sum = 0.0f32;
+        for b in 0..blocks_per_row {
+            let offset = row_start + b * 210;
+            if offset + 210 > bytes.len() {
+                break;
+            }
+            let ql = &bytes[offset..offset + 128];
+            let qh = &bytes[offset + 128..offset + 192];
+            let scales = &bytes[offset + 192..offset + 208];
+            let d = f16_to_f32(u16::from_le_bytes([bytes[offset + 208], bytes[offset + 209]]));
+            let col_start = b * Q6_K_BLOCK_SIZE;
+
+            for half in 0..2 {
+                let ql_base = half * 64;
+                let qh_base = half * 32;
+                let sc_base = half * 8;
+                let c_base = col_start + half * 128;
+
+                for l in 0..32 {
+                    let is = l / 16;
+                    let ql0 = ql[ql_base + l];
+                    let ql1 = ql[ql_base + l + 32];
+                    let qh0 = qh[qh_base + l];
+
+                    let q1 = ((ql0 & 0x0F) | ((qh0 & 3) << 4)) as i8 - 32;
+                    let q2 = ((ql1 & 0x0F) | (((qh0 >> 2) & 3) << 4)) as i8 - 32;
+                    let q3 = ((ql0 >> 4) | (((qh0 >> 4) & 3) << 4)) as i8 - 32;
+                    let q4 = ((ql1 >> 4) | (((qh0 >> 6) & 3) << 4)) as i8 - 32;
+
+                    if c_base + l < cols {
+                        sum += d * (scales[sc_base + is] as i8 as f32) * (q1 as f32) * x[c_base + l];
+                    }
+                    if c_base + l + 32 < cols {
+                        sum += d
+                            * (scales[sc_base + is + 2] as i8 as f32)
+                            * (q2 as f32)
+                            * x[c_base + l + 32];
+                    }
+                    if c_base + l + 64 < cols {
+                        sum += d
+                            * (scales[sc_base + is + 4] as i8 as f32)
+                            * (q3 as f32)
+                            * x[c_base + l + 64];
+                    }
+                    if c_base + l + 96 < cols {
+                        sum += d
+                            * (scales[sc_base + is + 6] as i8 as f32)
+                            * (q4 as f32)
+                            * x[c_base + l + 96];
+                    }
+                }
+            }
+        }
+        *out_slot = sum;
+    }
+    out
+}
+
+#[derive(Default)]
 pub struct SparseExpert {
     pub id: usize,
     pub w1: Option<MappedMatrix>,
@@ -1542,35 +1708,6 @@ pub struct SparseExpert {
     pub v2: Option<MappedMatrix>,
     pub u3: Option<MappedMatrix>,
     pub v3: Option<MappedMatrix>,
-}
-
-impl Default for SparseExpert {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            w1: None,
-            w2: None,
-            w3: None,
-            q8_w1: None,
-            q8_w2: None,
-            q8_w3: None,
-            q4_w1: None,
-            q4_w2: None,
-            q4_w3: None,
-            q4k_w1: None,
-            q4k_w2: None,
-            q4k_w3: None,
-            iq2_w1: None,
-            iq2_w2: None,
-            iq2_w3: None,
-            u1: None,
-            v1: None,
-            u2: None,
-            v2: None,
-            u3: None,
-            v3: None,
-        }
-    }
 }
 
 impl SparseExpert {
@@ -1661,23 +1798,23 @@ impl SparseExpert {
 
             let (dim, _) = q8_w2.shape();
             let mut output = vec![0.0f32; dim];
-            for r in 0..dim {
+            for (r, out_slot) in output.iter_mut().enumerate() {
                 let mut sum = 0.0f32;
                 for &j in &active_idx {
                     let g = gated[j];
                     if g != 0.0 {
                         let block_idx = j / Q8_BLOCK_SIZE;
                         let block_offset = (r * q8_w2.blocks_per_row + block_idx) * 36;
-                        let d = f32::from_le_bytes(
-                            q8_w2.mmap[block_offset..block_offset + 4]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        let q = q8_w2.mmap[block_offset + 4 + (j % Q8_BLOCK_SIZE)] as i8;
-                        sum += (q as f32 * d) * g;
+                        if let (Some(d), Some(&q_byte)) = (
+                            read_f32_le(&q8_w2.mmap, block_offset),
+                            q8_w2.mmap.get(block_offset + 4 + (j % Q8_BLOCK_SIZE)),
+                        ) {
+                            let q = q_byte as i8;
+                            sum += (q as f32 * d) * g;
+                        }
                     }
                 }
-                output[r] = sum;
+                *out_slot = sum;
             }
             return Ok(output);
         }
@@ -1715,27 +1852,26 @@ impl SparseExpert {
 
             let (dim, _) = q4_w2.shape();
             let mut output = vec![0.0f32; dim];
-            for r in 0..dim {
+            for (r, out_slot) in output.iter_mut().enumerate() {
                 let mut sum = 0.0f32;
                 for &j in &active_idx {
                     let g = gated[j];
                     if g != 0.0 {
                         let block_idx = j / Q4_BLOCK_SIZE;
                         let block_offset = (r * q4_w2.blocks_per_row + block_idx) * 18;
-                        let d_u16 = u16::from_le_bytes(
-                            q4_w2.mmap[block_offset..block_offset + 2]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        let d = f16_to_f32(d_u16);
                         let in_block = j % Q4_BLOCK_SIZE;
-                        let byte = q4_w2.mmap[block_offset + 2 + (in_block % 16)];
-                        let nibble = if in_block < 16 { byte & 0x0F } else { (byte >> 4) & 0x0F };
-                        let q = (nibble as i8) - 8;
-                        sum += (q as f32 * d) * g;
+                        if let (Some(d_u16), Some(&byte)) = (
+                            read_u16_le(&q4_w2.mmap, block_offset),
+                            q4_w2.mmap.get(block_offset + 2 + (in_block % 16)),
+                        ) {
+                            let d = f16_to_f32(d_u16);
+                            let nibble = if in_block < 16 { byte & 0x0F } else { (byte >> 4) & 0x0F };
+                            let q = (nibble as i8) - 8;
+                            sum += (q as f32 * d) * g;
+                        }
                     }
                 }
-                output[r] = sum;
+                *out_slot = sum;
             }
             return Ok(output);
         }
@@ -1773,8 +1909,8 @@ impl SparseExpert {
 
             let (dim, _) = q4k_w2.shape();
             let mut output = vec![0.0f32; dim];
-            for r in 0..dim {
-                output[r] = q4k_w2.row_dot(r, &gated);
+            for (r, out_slot) in output.iter_mut().enumerate() {
+                *out_slot = q4k_w2.row_dot(r, &gated);
             }
             return Ok(output);
         }
@@ -1812,8 +1948,8 @@ impl SparseExpert {
 
             let (dim, _) = iq2_w2.shape();
             let mut output = vec![0.0f32; dim];
-            for r in 0..dim {
-                output[r] = iq2_w2.row_dot(r, &gated);
+            for (r, out_slot) in output.iter_mut().enumerate() {
+                *out_slot = iq2_w2.row_dot(r, &gated);
             }
             return Ok(output);
         }
@@ -1853,15 +1989,16 @@ impl SparseExpert {
 
         let (dim, _) = w2.shape();
         let mut output = vec![0.0f32; dim];
-        for r in 0..dim {
+        for (r, out_slot) in output.iter_mut().enumerate() {
             let row_start = r * w2.cols * 4;
             let mut sum = 0.0f32;
             for &j in &active_idx {
                 let idx = row_start + j * 4;
-                let w = f32::from_le_bytes(w2.mmap[idx..idx + 4].try_into().unwrap());
-                sum += w * gated[j];
+                if let Some(w) = read_f32_le(&w2.mmap, idx) {
+                    sum += w * gated[j];
+                }
             }
-            output[r] = sum;
+            *out_slot = sum;
         }
 
         Ok(output)
@@ -2517,7 +2654,7 @@ impl SparseModel {
         &self,
         hidden: &[f32],
         k: usize,
-    ) -> Result<(Vec<(usize, f32)>, f32, Option<usize>), String> {
+    ) -> Result<ExpertMarginSelection, String> {
         let gate = match &self.gate {
             Some(g) => g,
             None => {
@@ -2701,8 +2838,8 @@ impl SparseModel {
                 }
             }
             let hybrid_res = exec.forward_hybrid(self, input, &selected)?;
-            for d in 0..dim {
-                y_f64[d] = hybrid_res.output[d] as f64;
+            for (y_slot, &h_out) in y_f64.iter_mut().zip(&hybrid_res.output) {
+                *y_slot = h_out as f64;
             }
             tier_stats = exec.tier_stats.clone();
         } else {
@@ -2719,9 +2856,9 @@ impl SparseModel {
                 )?;
 
                 let mut delta_y = vec![0.0f64; dim];
-                for d in 0..dim {
-                    delta_y[d] = (weight as f64) * (out_exp[d] as f64);
-                    y_f64[d] += delta_y[d];
+                for ((dy, y_slot), &oe) in delta_y.iter_mut().zip(y_f64.iter_mut()).zip(&out_exp) {
+                    *dy = (weight as f64) * (oe as f64);
+                    *y_slot += *dy;
                 }
 
                 prefetch_hits += 1;
@@ -2746,8 +2883,8 @@ impl SparseModel {
             if evaluated_shards < total_shards && evaluated_shards > 0 {
                 let rho_s = (evaluated_shards as f32) / (total_shards as f32);
                 let alpha_restore = 1.0 / rho_s.max(1e-6).sqrt();
-                for d in 0..dim {
-                    y_f64[d] *= alpha_restore as f64;
+                for y_slot in &mut y_f64 {
+                    *y_slot *= alpha_restore as f64;
                 }
             }
         }
@@ -2892,7 +3029,7 @@ impl SparseModel {
         &self,
         activation: &[f32],
         p_pairs: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<(usize, f32)>), String> {
+    ) -> Result<SchurCompassEval, String> {
         let compass = self
             .schur_compass
             .as_ref()
@@ -2908,7 +3045,7 @@ impl SparseModel {
         }
 
         let mut psi_scores = vec![0.0f32; e_count];
-        for e in 0..e_count {
+        for (e, psi_slot) in psi_scores.iter_mut().enumerate() {
             let exp_offset = e * expert_floats;
             let mut psi = 0.0f32;
             for k in 0..p_pairs {
@@ -2931,7 +3068,7 @@ impl SparseModel {
                 let phase_richness = 1.0 + beta.abs() / (mag + 1e-6);
                 psi += mag * resonance * phase_richness;
             }
-            psi_scores[e] = psi;
+            *psi_slot = psi;
         }
 
         // Rank experts and select top_k
@@ -3066,10 +3203,12 @@ impl SparseModel {
                 .ok_or("expert not found")?;
             if let Some(descriptors) = &spec.look_around {
                 for desc in descriptors {
-                    let mut cos_sim = 0.0f32;
-                    for d in 0..dim {
-                        cos_sim += y0_hat[d] * desc.mu.get(d).copied().unwrap_or(0.0);
-                    }
+                    let cos_sim: f32 = y0_hat
+                        .iter()
+                        .enumerate()
+                        .take(dim)
+                        .map(|(d, &y0)| y0 * desc.mu.get(d).copied().unwrap_or(0.0))
+                        .sum();
                     let match_score = psi_scores[e_id] * desc.gamma * (1.0 + cos_sim);
                     candidates.push(CandBlock {
                         expert_id: e_id,
@@ -3253,8 +3392,8 @@ impl SparseModel {
             if s_eval > 0 && s_eval < total_m {
                 let rho_s = (s_eval as f32) / (total_m as f32);
                 let alpha_restore = 1.0 / rho_s.max(1e-6).sqrt();
-                for d in 0..dim {
-                    y_f64[d] *= alpha_restore as f64;
+                for y_slot in &mut y_f64 {
+                    *y_slot *= alpha_restore as f64;
                 }
             }
         }
@@ -3854,8 +3993,8 @@ mod tests {
     #[test]
     fn test_q4_butterfly_reduction_ulp() {
         let mut lanes = [0.0f32; 32];
-        for i in 0..32 {
-            lanes[i] = (i as f32 * 0.17 + 0.5) * if i % 2 == 0 { 1.0 } else { -0.7 };
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            *lane = (i as f32 * 0.17 + 0.5) * if i % 2 == 0 { 1.0 } else { -0.7 };
         }
 
         let butterfly_sum = butterfly_reduce_32(lanes);

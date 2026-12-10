@@ -1,5 +1,5 @@
-refine this prompt do not loose any context 
-how to make this more powerful for big model load into small compute read project and give me pormpt how to improve also baseline https://github.com/JustVugg/colibri 
+refine this prompt do not loose any context
+how to make this more powerful for big model load into small compute read project and give me pormpt how to improve also baseline https://github.com/JustVugg/colibri
 atleast thimusch also useall permutation and combanation given belowjev End-to-End Workflow & Underlined Concept Taxonomy
 
 The global repository documentation in README.md has been updated with a complete 12-Step Master Execution Workflow and an Underlined Concept Taxonomy.
@@ -7,7 +7,6 @@ The global repository documentation in README.md has been updated with a complet
 Below is the complete architectural workflow, with every single underlying concept systematically underlined, defined, and grounded in its mathematical formula, physical hardware rationale, and Rust/CUDA implementation.
 
 1. Master End-to-End Execution Flowchart
-text
  ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
  │ STEP 1: REQUEST INGESTION & COGNITIVE APPRAISAL (src/lib.rs, src/semantic.rs, src/adaptive.rs)                   │
  │         - Tokenizes UTF-8 input prompt into continuous token activation vector x ∈ ℝ^D                          │
@@ -104,10 +103,7 @@ text
 Phase I: Request Ingestion, Prompt Tokenization & Prefix Bypass
 Step 1: Input Ingestion & Multi-Model Cognitive Appraisal
 
-  
-
-  
-Workflow: The user prompt is ingested via REST or CLI. The text is tokenized into embedding vectors 
+Workflow: The user prompt is ingested via REST or CLI. The text is tokenized into embedding vectors
 𝑥
 ∈
 𝑅
@@ -116,12 +112,8 @@ x∈R
 D
  and appraised by the cognitive engine.
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Token Embedding (
 𝑥
 ∈
@@ -135,11 +127,9 @@ D
 4096
 D=4096 in Mixtral-8x7B) that passes into the transformer stack.
 
-  
 EDME Cognitive Appraiser: 4-level intent appraisal classifier in src/edme/cognitive.rs projecting prompt vectors onto orthogonal axes (Code, Reasoning, Chat, Creative).
 
-  
-Cognitive Intent Space & Projection: Directional unit vector 
+Cognitive Intent Space & Projection: Directional unit vector
 𝑢
 intent
 =
@@ -151,47 +141,31 @@ intent
 2
 u
 intent
-	
 
 =v/∥v∥
 2
-	
 
  determining cosine distance to complexity centroids.
 
-  
 Cognitive Entropy & Rigor Score: Heuristic measuring token diversity, symbol density ({, }, fn), and mathematical syntax to automatically select safe operational bounds.
 
-  
 Multi-Model Dynamic Cascade: Routing controller in src/adaptive.rs directing simple conversational tokens to lightweight 1B–3B draft models while escalating rigorous queries to frontier MoEs.
 
-  
-
-  
 Step 2: SSD Persistent Prefix KV Cache Matching & Prefill Bypass
 
-  
-
-  
 Workflow: Queries an on-disk vector index for the prompt's prefix embedding. If matched, pre-computed key/value tensors are faulted into memory, bypassing dense prefill FLOPs.
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Persistent Prefix KV Cache: Disk-backed store in src/prefix_kv.rs retaining pre-computed attention keys/values across conversational sessions.
 
-  
-HNSW (Hierarchical Navigable Small World) Indexing: Graph-based vector index on SSD searching 
+HNSW (Hierarchical Navigable Small World) Indexing: Graph-based vector index on SSD searching
 𝐿
 2
 L
 2
-	
 
--normalized embeddings with 
+-normalized embeddings with
 𝑂
 (
 log
@@ -200,42 +174,32 @@ log
 )
 O(logN) retrieval complexity.
 
-  
-Cosine Similarity Distance Threshold: Semantic cutoff 
+Cosine Similarity Distance Threshold: Semantic cutoff
 𝜃
 match
 ≥
 0.92
 θ
 match
-	
 
 ≥0.92 establishing equivalence between the prompt prefix and stored activations.
 
-  
 Prefill FLOP Bypass: Skipping compute-heavy quadratic self-attention matrix multiplications (
 962.1
  GFLOPs
-962.1 GFLOPs bypassed in 
+962.1 GFLOPs bypassed in
 94
- 
+
 𝜇
 s
 94 μs for 2,048-token prefixes).
 
-  
 Zero-Copy OS Asynchronous DMA: Kernel scatter-gather paging mapping cached activations into memory without userspace buffer copying.
 
-  
-
-  
 Phase II: Attention & Context Window Dynamics
 Step 3: Self-Attention Projection, Pythagorean Pooling & Sliding Window Attention (SWA)
 
-  
-
-  
-Workflow: For un-cached tokens, computes 
+Workflow: For un-cached tokens, computes
 𝑄
 ,
 𝐾
@@ -243,19 +207,15 @@ Workflow: For un-cached tokens, computes
 𝑉
 Q,K,V. Historical keys/values are compressed using Pythagorean pooling and Q4 quantization, while Sliding Window Attention caps context memory.
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Query-Key-Value (
 𝑄
 ,
 𝐾
 ,
 𝑉
-Q,K,V) Projections: Linear transformations 
+Q,K,V) Projections: Linear transformations
 𝑄
 =
 𝑥
@@ -275,20 +235,16 @@ Q,K,V) Projections: Linear transformations
 𝑣
 Q=xW
 q
-	
 
 ,K=xW
 k
-	
 
 ,V=xW
 v
-	
 
  generating attention context weightings.
 
-  
-Linear Key Pooling Variance Collapse: The mathematical failure where naive key averaging 
+Linear Key Pooling Variance Collapse: The mathematical failure where naive key averaging
 𝑘
 ˉ
 =
@@ -304,20 +260,15 @@ k
 2
 k
 1
-	
 
 +k
 2
-	
 
-	
-
- destroys up to 
+ destroys up to
 50
 %
 50% of key norm and variance, flattening attention distributions.
 
-  
 Pythagorean Variance Restoration Factor (
 𝛾
 γ): The closed-form scalar derived in src/kv_cache.rs:
@@ -366,39 +317,28 @@ Pythagorean Variance Restoration Factor (
 2⋅
 ∥k
 1
-	
 
 +k
 2
-	
 
 ∥
 2
 2
-	
 
 +ϵ
 ∥k
 1
-	
 
 ∥
 2
 2
-	
 
 +∥k
 2
-	
 
 ∥
 2
 2
-	
-
-	
-
-	
 
 ,
 k
@@ -407,16 +347,11 @@ k
 2
 k
 1
-	
 
 +k
 2
-	
 
-	
-
-
-Guarantees 
+Guarantees
 ∥
 𝑘
 ~
@@ -444,34 +379,26 @@ k
 ∥
 2
 2
-	
 
 =
 2
 ∥k
 1
-	
 
 ∥
 2
 2
-	
 
 +∥k
 2
-	
 
 ∥
 2
 2
-	
-
-	
 
 , exactly preserving the original activation energy.
 
-  
-Temperature-Invariant Softmax: Preserving attention sharpness and normalized entropy 
+Temperature-Invariant Softmax: Preserving attention sharpness and normalized entropy
 𝐻
 (
 𝐴
@@ -480,13 +407,12 @@ Temperature-Invariant Softmax: Preserving attention sharpness and normalized ent
 ln
 
 𝑁
-H(A)/lnN within 
+H(A)/lnN within
 ±
 0.03
 ±0.03.
 
-  
-Triple-Gated Pooling Policy: Safety policy permitting pooling only when neither token is an AST symbol, 
+Triple-Gated Pooling Policy: Safety policy permitting pooling only when neither token is an AST symbol,
 cos
 
 (
@@ -500,19 +426,16 @@ cos
 0.85
 cos(k
 1
-	
 
 ,k
 2
-	
 
 )≥0.85, and entropy is below threshold.
 
-  
 Q4_0 Key-Value Quantization: Compression of keys/values to 4-bit blocks with 16-bit half scales (
 13.68
 ×
-13.68× memory reduction: 
+13.68× memory reduction:
 102.4
  KB
 →
@@ -520,20 +443,19 @@ Q4_0 Key-Value Quantization: Compression of keys/values to 4-bit blocks with 16-
  KB
 102.4 KB→7.4 KB per 100 tokens).
 
-  
-Sliding Window Attention (SWA) with Bounded Replay Ring Buffer: Active window 
+Sliding Window Attention (SWA) with Bounded Replay Ring Buffer: Active window
 𝑊
 =
 256
-W=256, chunk eviction 
+W=256, chunk eviction
 𝐶
 =
 64
-C=64 to SSD, and bounded replay buffer 
+C=64 to SSD, and bounded replay buffer
 𝐵
 =
 128
-B=128, capping resident context at 
+B=128, capping resident context at
 𝑂
 (
 𝑊
@@ -542,16 +464,10 @@ B=128, capping resident context at
 )
 O(W+B) (maximum 448 resident tokens).
 
-  
-
-  
 Phase III: Spectral Compass & Router Look-Around
 Step 4: Resident Skim & Real-Schur Complex Direction Probe (Pass 0)
 
-  
-
-  
-Workflow: In GPU VRAM with zero NVMe I/O, evaluates the resident Real Schur Compass to measure spectral resonance and generate coarse direction preview 
+Workflow: In GPU VRAM with zero NVMe I/O, evaluates the resident Real Schur Compass to measure spectral resonance and generate coarse direction preview
 𝑦
 (
 0
@@ -560,20 +476,15 @@ y
 (0)
 .
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Non-Normal SwiGLU Transition Operator (
 𝑀
 𝑒
 M
 e
-	
 
-): The effective operator 
+): The effective operator
 𝑀
 𝑒
 =
@@ -588,19 +499,15 @@ e
 )
 M
 e
-	
 
 =W
 2
-	
 
 (W
 1
-	
 
 +W
 3
-	
 
 ) exhibiting non-orthogonality (
 𝑀
@@ -616,32 +523,27 @@ e
 𝑒
 M
 e
-	
 
 M
 e
 T
-	
 
 
 =M
 e
 T
-	
 
 M
 e
-	
 
 ).
 
-  
 Henrici Departure from Normality (
 𝛿
 (
 𝑀
 )
-δ(M)): The metric 
+δ(M)): The metric
 𝛿
 (
 𝑀
@@ -663,19 +565,15 @@ Henrici Departure from Normality (
 ∥M∥
 F
 2
-	
 
 −∑∣λ
 i
-	
 
 ∣
 2
-	
 
  measuring the severity of non-normality and transient amplification.
 
-  
 Canonical Real Schur Decomposition (
 𝑀
 𝑒
@@ -686,11 +584,10 @@ Canonical Real Schur Decomposition (
 𝑇
 M
 e
-	
 
 =QTQ
 T
-): Factorization in src/import.rs where 
+): Factorization in src/import.rs where
 𝑄
 Q is strictly orthonormal (
 𝑄
@@ -700,13 +597,13 @@ Q is strictly orthonormal (
 𝐼
 Q
 T
-Q=I) and 
+Q=I) and
 𝑇
-T is upper quasi-triangular with 
+T is upper quasi-triangular with
 1
 ×
 1
-1×1 real eigenvalues and 
+1×1 real eigenvalues and
 2
 ×
 2
@@ -727,13 +624,12 @@ T is upper quasi-triangular with
 =
 [
 𝛼
-	
+
 −
 𝛽
 
-
 𝛽
-	
+
 𝛼
 ]
 ,
@@ -742,39 +638,34 @@ T is upper quasi-triangular with
 0
 T
 k:k+1,k:k+1
-	
 
 =[
 α
 β
-	
 
 −β
 α
-	
 
 ],β>0
 
-  
-Givens Rotation Equalization & Standard Canonical Form: Applying planar rotations 
+Givens Rotation Equalization & Standard Canonical Form: Applying planar rotations
 𝐺
 𝑇
 𝐺
 𝑇
 GTG
 T
- and reflections to equalize diagonal entries and force subdiagonal 
+ and reflections to equalize diagonal entries and force subdiagonal
 𝛽
 >
 0
-β>0, maintaining matching transformations on basis 
+β>0, maintaining matching transformations on basis
 𝑄
 Q.
 
-  
 Nilpotent Coupling Metric (
 𝜈
-ν): The Frobenius norm of off-diagonal coupling rows 
+ν): The Frobenius norm of off-diagonal coupling rows
 𝜈
 𝑒
 ,
@@ -791,27 +682,22 @@ Nilpotent Coupling Metric (
 𝐹
 ν
 e,k
-	
 
 =∥N
 e,k,:
-	
 
 ∥
 F
-	
 
 , stored strictly independently as [alpha, beta, nu, q1, q2].
 
-  
 Co-Activation Jacobian Surrogate (
 𝑆
 4
 S
 4
-	
 
-): Gated surrogate 
+): Gated surrogate
 𝑆
 4
 =
@@ -831,34 +717,29 @@ diag
 )
 S
 4
-	
 
 =W
 2
-	
 
 diag(d)(W
 1
-	
 
 +W
 3
-	
 
-) reducing Henrici departure by 
+) reducing Henrici departure by
 32.1
 %
 32.1% (
 1.745
 →
 1.184
-1.745→1.184) with Spearman correlation 
+1.745→1.184) with Spearman correlation
 𝜌
 =
 0.951
 ρ=0.951 to true SwiGLU energy.
 
-  
 Nilpotent-Augmented Schur Compass Energy (
 Ψ
 𝑒
@@ -867,7 +748,6 @@ Nilpotent-Augmented Schur Compass Energy (
 )
 Ψ
 e
-	
 
 (x)): Closed-form register evaluation:
 
@@ -908,39 +788,30 @@ e
 )
 Ψ
 e
-	
 
 (x)=
 k=1
 ∑
 p
-	
 
 r
 e,k
 2
-	
 
 +ν
 e,k
 2
-	
-
-	
 
 (u
 e,k
 2
-	
 
 +v
 e,k
 2
-	
 
 )
 
-  
 Intuitive Direction Preview (
 𝑦
 (
@@ -948,7 +819,7 @@ Intuitive Direction Preview (
 )
 y
 (0)
-): Vector 
+): Vector
 𝑦
 (
 0
@@ -965,12 +836,10 @@ y
 (0)
 =∑g
 e
-	
 
 ⋅(Compass Direction) predicting trajectory before full weights arrive.
 
-  
-Mode E Isolation Invariant: Strict rule that 
+Mode E Isolation Invariant: Strict rule that
 𝑦
 (
 0
@@ -979,19 +848,13 @@ y
 (0)
  must never be added into the progressive accumulator, preventing mathematical bias in Mode E exact mode.
 
-  
-
-  
 Step 5: Router Gating, Top-
 𝑘
 k Selection & Look-Around Shard Ranking (Pass 1)
 
-  
-
-  
 Workflow: Computes router probabilities, picks Top-
 𝑘
-k experts, monitors confidence margin, and ranks hidden neuron shards by cosine alignment with preview 
+k experts, monitors confidence margin, and ranks hidden neuron shards by cosine alignment with preview
 𝑦
 (
 0
@@ -1000,20 +863,15 @@ y
 (0)
 .
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Softmax Gate Routing (
 𝑔
 𝑒
 g
 e
-	
 
-): Probability distribution 
+): Probability distribution
 𝑔
 =
 softmax
@@ -1025,16 +883,14 @@ softmax
 )
 g=softmax(x⋅W
 g
-	
 
-) over all 
+) over all
 𝐸
 E available experts.
 
-  
 Top-
 𝑘
-k Sparse Activation: Activating the 
+k Sparse Activation: Activating the
 𝑘
 k highest-scoring experts (
 𝑘
@@ -1046,11 +902,10 @@ k highest-scoring experts (
 32
 k=2≪E=32).
 
-  
 Router Gate Margin (
 Δ
 𝑔
-Δg): Confidence margin 
+Δg): Confidence margin
 Δ
 𝑔
 =
@@ -1067,47 +922,41 @@ Router Gate Margin (
 )
 Δg=g
 (K)
-	
 
 −g
 (K+1)
-	
 
  between the last selected expert and the next candidate.
 
-  
-Boundary 
+Boundary
 (
 𝐾
 +
 1
 )
-(K+1)-th Expert Prefetching: Asynchronously prefetching expert 
+(K+1)-th Expert Prefetching: Asynchronously prefetching expert
 (
 𝐾
 +
 1
 )
-(K+1) when 
+(K+1) when
 Δ
 𝑔
 <
 0.08
 Δg<0.08 to eliminate pipeline stalls on borderline branches.
 
-  
 Hidden Neuron Sharding (
 𝑑
 ff
 d
 ff
-	
 
- Partitioning): Partitioning the hidden feed-forward dimension into 
+ Partitioning): Partitioning the hidden feed-forward dimension into
 𝑚
 m discrete blocks of neurons. Shards are ordered by the Schur basis so resonant blocks execute first.
 
-  
 Look-Around Cosine Alignment Scoring (
 Score
 (
@@ -1146,42 +995,26 @@ cos
 𝑏
 Score(e,b)=∣cos(μ
 e,b
-	
 
 ,y
 (0)
 )∣⋅γ
 e,b
-	
 
-
-  
 Dynamic Multi-Expert Cascade Schedule: Interleaving shards from different active experts into a single global execution stream sorted by descending alignment score.
 
-  
-
-  
 Phase IV: Hardware Streaming & In-Register Execution
 Step 6: 3-Tier Hardware Memory Streaming & Asynchronous DMA Staging
 
-  
-
-  
 Workflow: Shards are paged from NVMe SSD into host RAM, then streamed over PCIe to GPU VRAM using dual non-blocking CUDA streams.
 
-  
 Underlined Concepts:
-  
-  
 
-  
 3-Tier Physical Memory Topology: Physical partitioning across Tier 1 (8 GB VRAM), Tier 2 (16 GB Host RAM), and Tier 3 (NVMe SSD).
 
-  
 W-TinyLFU Pinned Expert Cache: 7.10 GB VRAM cache with windowed frequency counters and periodic bit-shift aging (count >>= 1 every 128 tokens).
 
-  
-1.25× Hysteresis Eviction Barrier: Requiring incoming candidates to beat resident frequency by 
+1.25× Hysteresis Eviction Barrier: Requiring incoming candidates to beat resident frequency by
 25
 %
 25% (
@@ -1196,44 +1029,29 @@ victim
 tie_break
 freq
 new
-	
 
 >1.25⋅freq
 victim
-	
 
 +tie_break) before eviction, eliminating cache thrashing.
 
-  
 Dual Non-Blocking CUDA Streams (compute & transfer): Hardware queues overlapping PCIe DMA transfers with active tensor math.
 
-  
 Zero-Dependency OS Prefetch FFI: Win32 PrefetchVirtualMemory and POSIX posix_madvise(MADV_WILLNEED) bindings in src/os_prefetch.rs eliminating page fault stalls.
 
-  
-
-  
 Step 7: Fused In-Register SwiGLU Kernel & Indirect Device Descriptors
 
-  
-
-  
-Workflow: Shard parameters are loaded into GPU registers. Hand-written PTX kernels evaluate SwiGLU non-linearities and accumulate directly into the 
+Workflow: Shard parameters are loaded into GPU registers. Hand-written PTX kernels evaluate SwiGLU non-linearities and accumulate directly into the
 𝑊
 2
 W
 2
-	
 
  inner product.
 
-  
 Underlined Concepts:
-  
-  
 
-  
-SwiGLU Activation Function: Bilinear gated activation 
+SwiGLU Activation Function: Bilinear gated activation
 SwiGLU
 (
 𝑥
@@ -1253,28 +1071,23 @@ SiLU
 )
 SwiGLU(x)=(xW
 1
-	
 
 )⊙SiLU(xW
 3
-	
 
 ).
 
-  
 Fused In-Register SwiGLU-
 𝑊
 2
 W
 2
-	
 
- Matvec: PTX kernel (fused_swiglu_matvec_q4) in src/kernels.ptx keeping intermediate activations in registers and accumulating directly into 
+ Matvec: PTX kernel (fused_swiglu_matvec_q4) in src/kernels.ptx keeping intermediate activations in registers and accumulating directly into
 𝑊
 2
 W
 2
-	
 
 , bypassing global memory staging (
 ≈
@@ -1282,47 +1095,33 @@ W
  KB
 ≈56 KB saved per expert).
 
-  
 48-Byte Indirect Device Descriptors: Fixed C-compatible descriptor structs holding device pointers, scales, and offsets.
 
-  
 Static CUDA Graph Persistence: In-place descriptor pointer updates enabling dynamic MoE routing with 0 CUDA Graph invalidations.
 
-  
 Zero-Heap ScratchPool: Pre-allocated device memory pool in src/cuda_sparse.rs eliminating dynamic cudaMalloc allocations.
 
-  
-
-  
 Phase V: Progressive Accumulation & Stability Control
 Step 8: Progressive Butterfly Shard Accumulation & Early Exit (Pass 2)
 
-  
-
-  
-Workflow: Evaluates shards sequentially in high precision. Output delta is measured after each shard; computation exits early if directional stability reaches threshold 
+Workflow: Evaluates shards sequentially in high precision. Output delta is measured after each shard; computation exits early if directional stability reaches threshold
 𝜏
 τ.
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Double-Precision (
 𝑓
 64
-f64) Accumulator: Accumulating intermediate shard sums in IEEE 754 
+f64) Accumulator: Accumulating intermediate shard sums in IEEE 754
 𝑓
 64
-f64 to prevent floating-point catastrophic cancellation before casting to 
+f64 to prevent floating-point catastrophic cancellation before casting to
 𝑓
 32
 f32.
 
-  
-Telescoping Error-Feedback Quantization (TEFQ): Sequentially absorbing quantization residuals 
+Telescoping Error-Feedback Quantization (TEFQ): Sequentially absorbing quantization residuals
 𝑅
 (
 𝑏
@@ -1350,14 +1149,12 @@ R
 (b)
 ) so intermediate errors cancel telescopically upon summation.
 
-  
-Bit-Exact 5-Stage Warp Shuffle Butterfly Reduction: Register tree reduction (shfl.sync.down.b32 with strides 16, 8, 4, 2, 1) matching CPU binary folding within 
+Bit-Exact 5-Stage Warp Shuffle Butterfly Reduction: Register tree reduction (shfl.sync.down.b32 with strides 16, 8, 4, 2, 1) matching CPU binary folding within
 ≤
 1
  ULP
 ≤1 ULP.
 
-  
 Progressive Stopping Criterion (
 ∥
 Δ
@@ -1381,72 +1178,56 @@ Progressive Stopping Criterion (
 (s)
 ∥
 2
-	
 
 /∥y
 (s)
 ∥
 2
-	
 
 <τ): Early-exit convergence test monitoring the rate of directional change.
 
-  
 Mode A (Approximate Early-Stop): Dynamic early exit (
 𝜏
 >
 0
-τ>0, e.g. 
+τ>0, e.g.
 𝜏
 =
 0.05
-τ=0.05) delivering 
+τ=0.05) delivering
 94.3
 %
-94.3% byte reduction with 
+94.3% byte reduction with
 <
 0.78
 %
 <0.78% relative distortion.
 
-  
 Mode E (Exact Dense Equivalence): Unconditional evaluation of all shards (
 𝜏
 =
 0.0
 τ=0.0) guaranteeing bit-exact mathematical parity with standard dense MoE execution.
 
-  
-
-  
 Step 9: Post-Exit Spectral Energy Restoration
 
-  
-
-  
 Workflow: If early termination occurs in Mode A, output activations are rescaled by the inverse square root of the evaluated spectral energy fraction.
 
-  
 Underlined Concepts:
-  
-  
 
-  
-Activation Norm Decay: Compounding energy loss across 32 transformer layers (up to 
+Activation Norm Decay: Compounding energy loss across 32 transformer layers (up to
 −
 24.80
 %
 −24.80% decay) caused by premature shard truncation.
 
-  
 Cumulative Spectral Radius Fraction (
 𝜌
 𝑆
 ρ
 S
-	
 
-): The evaluated spectral energy fraction 
+): The evaluated spectral energy fraction
 𝜌
 𝑆
 =
@@ -1469,27 +1250,21 @@ S
 𝑏
 ρ
 S
-	
 
 =∑
 b∈S
-	
 
 γ
 e,b
-	
 
 /∑
 b∈B
-	
 
 γ
 e,b
-	
 
 .
 
-  
 Pythagorean Activation Variance Rescaling (
 𝛼
 restore
@@ -1500,16 +1275,12 @@ restore
 𝑆
 α
 restore
-	
 
 =1/
 ρ
 S
-	
 
-	
-
-): Multiplicative correction in src/stability.rs restoring output norm to 
+): Multiplicative correction in src/stability.rs restoring output norm to
 100
 %
 100% of dense baseline (
@@ -1518,27 +1289,16 @@ S
 %
 +0.12% drift over 2,048 tokens).
 
-  
-
-  
 Step 10: Multi-Layer Lyapunov Precision Control & Keyframe Anchors
 
-  
-
-  
-Workflow: Tracks cumulative network distortion and dynamically collapses downstream 
+Workflow: Tracks cumulative network distortion and dynamically collapses downstream
 𝜏
 τ towards Mode E. Periodic keyframes force exact evaluation every 32 tokens.
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Inter-Layer Error Compounding (Snowball Effect): Non-linear error growth across transformer layers causing hallucination or divergence.
 
-  
 Layer-Wise Relative Error (
 ∥
 Δ
@@ -1554,25 +1314,20 @@ Layer-Wise Relative Error (
 2
 ∥Δy
 ℓ
-	
 
 ∥
 2
-	
 
 /∥y
 ℓ
-	
 
 ∥
 2
-	
 
-): Local Euclidean distortion incurred by early stopping at layer 
+): Local Euclidean distortion incurred by early stopping at layer
 ℓ
 ℓ.
 
-  
 Lyapunov Cumulative Error Accumulator (
 𝐸
 cum
@@ -1581,7 +1336,6 @@ cum
 )
 E
 cum
-	
 
 (ℓ)): Running discrete Lyapunov energy function tracking total network perturbation:
 
@@ -1612,33 +1366,23 @@ cum
 2
 E
 cum
-	
 
 (ℓ)=E
 cum
-	
 
 (ℓ−1)+
 ∥y
 ℓ
-	
 
 ∥
 2
-	
 
 ∥Δy
 ℓ
-	
 
 ∥
 2
-	
 
-	
-
-
-  
 Downstream Dynamic Threshold Collapse (
 𝜏
 ℓ
@@ -1646,9 +1390,8 @@ Downstream Dynamic Threshold Collapse (
 1
 τ
 ℓ+1
-	
 
-): Control formula 
+): Control formula
 𝜏
 ℓ
 +
@@ -1673,107 +1416,74 @@ max
 )
 τ
 ℓ+1
-	
 
 =τ
 base
-	
 
 ⋅max(0,1−E
 cum
-	
 
 /E
 max
-	
 
 ) collapsing downstream layers to Mode E as error budget depletes.
 
-  
-Periodic 32-Token Mode-E Keyframe Anchors: Resetting 
+Periodic 32-Token Mode-E Keyframe Anchors: Resetting
 𝜏
 =
 0.0
 τ=0.0 every 32 tokens to snap the latent trajectory firmly back onto the dense ground-truth manifold.
 
-  
-Syntax & Literal Clamping: Automatically setting 
+Syntax & Literal Clamping: Automatically setting
 𝜏
 =
 0.0
 τ=0.0 on code brackets, identifiers, and numeric literals.
 
-  
-
-  
 Phase VI: Structural Guardrails, Output Emission & Telemetry
 Step 11: AST & Delimiter Structural Guardrails
 
-  
-
-  
 Workflow: Verifies syntactic integrity before emitting logits, ensuring delimiter balance and patching corrupted variable names.
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Latent Identifier Drift: Subtle corruption of variables, numbers, or keywords caused by aggressive approximation.
 
-  
 AST Balanced Delimiter Enforcement: Stack-based state machine in src/guardrail.rs ensuring opening brackets ({, [, () have matching closures.
 
-  
 Literal Symbol Table Alignment: String matching against protected symbols extracted from prompt context.
 
-  
 Semantic Integrity Verification: Validating that output tokens adhere to target programming language grammar rules.
 
-  
-
-  
 Step 12: Token Emission, Multi-Protocol Serving & Mission Control UI
 
-  
-
-  
 Workflow: Emits the verified token over HTTP/SSE. Real-time telemetry is streamed at 60 Hz to the pitch-black Mission Control web dashboard.
 
-  
 Underlined Concepts:
-  
-  
 
-  
 Next-Token Sampling & Detokenization: Converting output activation logits into vocabulary probabilities and decoding into UTF-8 text strings.
 
-  
 OpenAI-Compatible REST Streaming (/v1/chat/completions): Standard SSE text streaming protocol for drop-in LLM client compatibility.
 
-  
 60 Hz Server-Sent Events (SSE) Spectral Telemetry (/v1/telemetry/live): Real-time event stream broadcasting hardware cache hits, complex eigenvalues (
 𝛼
 ,
 𝛽
-α,β), modulus 
+α,β), modulus
 𝑟
-r, phase angle 
+r, phase angle
 𝜃
 ∘
 θ
 ∘
 , and Lyapunov cumulative error.
 
-  
 Embedded Pitch-Black Mission Control UI (GET /): Zero-dependency web dashboard featuring high-contrast cyan (#00f0ff) and amber (#ffb700) accents, SVG polar phasor radar, memory tier distribution bars, and an interactive effort slider (
 1..
 =
 100
 1..=100).
 
-  
 JSON-RPC 2.0 Model Context Protocol (MCP) Tools: Stdio RPC interface exposing jev_prefix_lookup, jev_efpe_infer, and jev_guardrail_audit to external autonomous AI agents.
 
 Here are the ideas and methods from your prompts, specifications, and architecture that directly model or implement human intuition, cognitive awareness, and intuitive reasoning within the system:
@@ -1783,33 +1493,33 @@ Here are the ideas and methods from your prompts, specifications, and architectu
 (
 0
 )
-y 
+y
 (0)
  )
 The Intuitive Concept: When a human encounters a problem, the mind forms an immediate "first impression" or instinctive direction before doing heavy, deliberative calculation.
 
-How It Is Used: Before transferring heavy weights across PCIe/NVMe buses, Pass 0 uses only the resident base weights and the VRAM-pinned Real Schur compass to generate an instant direction vector 
+How It Is Used: Before transferring heavy weights across PCIe/NVMe buses, Pass 0 uses only the resident base weights and the VRAM-pinned Real Schur compass to generate an instant direction vector
 𝑦
 (
 0
 )
-y 
+y
 (0)
   with zero NVMe I/O.
 
-The Safety Guardrail: In human cognition, an initial intuition can sometimes bias final logic. To prevent this, 
+The Safety Guardrail: In human cognition, an initial intuition can sometimes bias final logic. To prevent this,
 𝑦
 (
 0
 )
-y 
+y
 (0)
   is used purely as a navigation vector in Pass 1 to prioritize which neuron shards to inspect; it is never added directly into the final output accumulator, preserving bit-exact numerical purity in Mode E.
 
 2. The Real Schur "Emotional Compass" & Direction of Thinking
 The Intuitive Concept: Human reasoning does not move in flat linear algebra; thoughts possess momentum, tension, expansion, and angular rotation depending on context and intent.
 
-How It Is Used: By decomposing the non-normal SwiGLU transition matrix 
+How It Is Used: By decomposing the non-normal SwiGLU transition matrix
 𝑀
 𝑒
 =
@@ -1822,19 +1532,19 @@ How It Is Used: By decomposing the non-normal SwiGLU transition matrix
 𝑊
 3
 )
-M 
+M
 e
 
- =W 
+ =W
 2
 
- (W 
+ (W
 1
 
- +W 
+ +W
 3
 
- ) into canonical 
+ ) into canonical
 2
 ×
 2
@@ -1853,13 +1563,11 @@ e
 +
 𝛽
 2
-r= 
-α 
+r=
+α
 2
- +β 
+ +β
 2
- 
-
 
   (Modulus/Amplitude): The energetic conviction of the thought.
 
@@ -1912,19 +1620,18 @@ How It Is Used: In Pass 1, the router evaluates the gate margin between the top 
 +
 1
 )
-Δg=g 
+Δg=g
 (K)
 
- −g 
+ −g
 (K+1)
 
- 
-If 
+If
 Δ
 𝑔
 <
 0.08
-Δg<0.08, the router detects decision uncertainty and immediately issues an asynchronous OS DMA prefetch (PrefetchVirtualMemory / madvise) for the 
+Δg<0.08, the router detects decision uncertainty and immediately issues an asynchronous OS DMA prefetch (PrefetchVirtualMemory / madvise) for the
 (
 𝐾
 +
@@ -1950,10 +1657,10 @@ cache
 ∈
 active
 ]
-Δs 
+Δs
 e
 
- =λ 
+ =λ
 cache
 
  ⋅I[e∈active]
@@ -1970,7 +1677,7 @@ Effort Slider (
 1..
 =
 100
-1..=100): Directly scales the base convergence threshold 
+1..=100): Directly scales the base convergence threshold
 𝜏
 τ. An effort of 50 allows fast early exits (
 𝜏
@@ -1982,10 +1689,10 @@ Effort Slider (
 0.0
 τ→0.0).
 
-Lyapunov Controller: Monitors cumulative mathematical drift 
+Lyapunov Controller: Monitors cumulative mathematical drift
 𝐸
 cum
-E 
+E
 cum
 
   across network layers. If upstream approximations introduce small errors, the controller automatically tightens downstream thresholds:
@@ -2011,21 +1718,18 @@ cum
 max
 
 )
-τ 
+τ
 ℓ+1
 
- =τ 
+ =τ
 base
 
- ⋅max(0,1− 
-E 
+ ⋅max(0,1−
+E
 max
 
- 
-E 
+E
 cum
-
- 
 
  )
 This forces subsequent layers into full deliberative precision before hallucinations or drift can snowball.
@@ -2041,14 +1745,14 @@ Periodic Keyframes: Every 32 tokens, the engine completely shuts off approximati
 0.0
 τ=0.0), snapping the hidden state trajectory back onto the dense ground-truth manifold.
 
-SymbolGuardrail: When processing code delimiters, brackets ({, }, [), variable names, or numbers, the system detects high-entropy structural symbols and locks 
+SymbolGuardrail: When processing code delimiters, brackets ({, }, [), variable names, or numbers, the system detects high-entropy structural symbols and locks
 𝜏
 =
 0.0
 τ=0.0, ensuring intuitive skimming never corrupts exact logic.
 1. Low-Level Spectral & Linear Algebra CoreCanonical Real Schur Decomposition ($M_e = Q T Q^T$)In-Depth Concept: For an active expert $e$ in a SwiGLU feed-forward network, the hidden-state operator $M_e = W_{2,e}(W_{1,e} + W_{3,e}) \in \mathbb{R}^{d \times d}$ is asymmetric and non-normal ($M_e M_e^T \ne M_e^T M_e$). Classical Singular Value Decomposition (SVD) fails to capture directional rotation dynamics, and complex eigendecomposition yields complex numbers unsuitable for real-valued neural execution. Real Schur decomposition factorizes $M_e$ into an orthogonal matrix $Q$ ($Q^T Q = I$) and an upper quasi-triangular matrix $T$.How It Is Used: Solved offline in src/import.rs via canonical Francis double-shift QR sweeps. It orders the transformation blocks along the diagonal of $T$ by descending spectral magnitude to expose which hidden directions dominate activation throughput.Canonical $2 \times 2$ Invariant Rotation BlocksIn-Depth Concept: Any pair of complex conjugate eigenvalues $\lambda = \alpha \pm i\beta$ ($\beta > 0$) within a real matrix manifests on the diagonal of $T$ as a standardized $2 \times 2$ block:$$T_{k:k+1, k:k+1} = \begin{bmatrix} \alpha & -\beta \\ \beta & \alpha \end{bmatrix}$$How It Is Used: jev standardizes these blocks using orthogonal Givens rotations ($G H G^T$) and reflections ($P H P^T$) while maintaining identical column updates on $Q$. This isolates the 2D invariant subspace where the token activation is steered, parameterizing rotation purely with real scalars.Henrici Departure from Normality ($\delta(M)$) & Nilpotent Couplings ($\nu$)In-Depth Concept: For non-normal matrices, the Schur form decomposes into diagonal blocks $\Lambda$ and strictly upper-triangular nilpotent couplings $N$: $T = \Lambda + N$. Henrici's measure of non-normality is defined as $\delta(M) = \Vert{}N\Vert{}_F = \sqrt{\Vert{}M\Vert{}_F^2 - \sum \vert{}\lambda_i\vert{}^2}$. High non-normality causes pure eigenvalue models to diverge from true layer energy.How It Is Used: jev computes the nilpotent row norm $\nu_{e,k} = \Vert{}N_{e,k,:}\Vert{}_F$ alongside each block and incorporates it directly into the compass score as [alpha, beta, nu, q1, q2], preventing non-normal energy loss.Co-Activation Jacobian ($S_4$)In-Depth Concept: In SwiGLU layers, activation depends on non-linear gating: $\text{SwiGLU}(x) = (\text{SiLU}(W_1 x) \odot W_3 x) W_2$. Testing empirical surrogates ($S_1 \dots S_4$) revealed that the co-activation Jacobian:$$S_4 = W_2 \operatorname{diag}(\mathbf{d}) (W_1 + W_3)$$(where $\mathbf{d}$ is the mean activation pattern) suppresses Henrici departure $\delta(M)$ by 32.1% ($1.745 \to 1.184$).How It Is Used: Used in src/import.rs to construct the transition matrix before Schur factorization, achieving a Spearman rank correlation of $\rho = 0.951$ with actual runtime SwiGLU activation energy.Complex Direction of Thinking & Schur Emotional CompassIn-Depth Concept: The representation of the latent state's trajectory through four polar coordinates:$$\alpha \text{ (growth drive)}, \quad \beta \text{ (rotational phase)}, \quad r = \sqrt{\alpha^2 + \beta^2} \text{ (modulus/amplitude)}, \quad \theta = \operatorname{atan2}(\beta, \alpha) \text{ (phase angle)}$$How It Is Used: Emitted in Pass 0 by the PTX kernel schur_emotional_probe without loading full weights, generating a preview vector $y^{(0)}$. It is also streamed live via Server-Sent Events (SSE) to drive the mission control phasor radar.2. Eigen-First Progressive Execution (EFPE) Pipeline3-Pass Progressive ExecutionPass 0 (Resident Skim): Evaluates shared base weights, attention projections, and the VRAM-pinned Schur compass with 0 NVMe I/O, computing resonance score:$$\Psi_e(a) = \sum_{k=1}^p \sqrt{r_k^2 + \nu_k^2} (u_k^2 + v_k^2)$$It emits the preview $y^{(0)}$ but never accumulates it into the final output, preserving strict numerical purity.Pass 1 (Look-Around & Prefetch): Evaluates match scores between candidate neuron shards and $y^{(0)}$:$$\text{Score}(e, b) = \vert{}\cos(\mu_{e,b}, y^{(0)})\vert{} \cdot \gamma_{e,b}$$It checks router margin $\Delta g = g_{(K)} - g_{(K+1)}$; if $\Delta g < 0.08$, it schedules an asynchronous DMA prefetch for cold expert $(K+1)$.Pass 2 (Progressive Build & Stream): Streams ranked Q4_0 shards over dual CUDA streams into an f64 accumulator.Dynamic Early-Stop Threshold ($\tau$, Tau) & Dual-Mode ExecutionIn-Depth Concept: The relative convergence check evaluating token stability across progressive shards:$$\frac{\Vert{}y^{(s)} - y^{(s-1)}\Vert{}_2}{\Vert{}y^{(s)}\Vert{}_2} < \tau$$How It Is Used:Mode A (Approximate, $\tau = 0.05$): Early-exits on standard text and prose, skipping up to $94.3\%$ of shard transfers (cutting traffic to 80.7 MB/token).Mode E (Exact, $\tau = 0.0$): Forces accumulation of 100% of shards on keyframes, code delimiters, numbers, and syntax literals (cutting traffic to 109.0 MB/token via TEFQ).Concurrent CPU-AVX2 Split RescueIn-Depth Concept: On a cold cache miss, traditional architectures stall the GPU while fetching weights over PCIe.How It Is Used: The GPU immediately computes the $(K-1)$ resident experts while the host CPU concurrently evaluates the missing cold expert via AVX2 vectorized MappedQ4Matrix routines in host RAM. The host then transfers only the small $4\text{ KB}$ output vector over PCIe rather than the multi-megabyte weight matrix.3. Stability Anchors & Error FeedbackTelescoping Error-Feedback Quantization (TEFQ)In-Depth Concept: Independent quantization of progressive shards causes quantization noise to compound linearly. TEFQ quantizes shards sequentially while tracking the exact residual:$$R^{(1)} = W_e - W_{\text{base}}, \quad Q^{(b)} = \text{Quant}_{\text{Q4}}\!\left(\text{Proj}_b(R^{(b)})\right), \quad R^{(b+1)} = R^{(b)} - \text{Dequant}\!\left(Q^{(b)}\right)$$How It Is Used: When shards are summed during progressive inference, the quantization errors cancel telescopically:$$\sum_{b=1}^S \text{Dequant}(Q^{(b)}) = (W_e - W_{\text{base}}) - R^{(S+1)}$$This leaves only the final step's residual error instead of an accumulated sum of errors.Lyapunov Precision ControllerIn-Depth Concept: Tracks cumulative relative error across layers:$$\mathcal{E}_{\text{cum}}(\ell) = \mathcal{E}_{\text{cum}}(\ell-1) + \frac{\Vert{}\Delta y_\ell\Vert{}_2}{\Vert{}y_\ell\Vert{}_2}$$How It Is Used: Located in src/budget.rs. It dynamically tightens downstream thresholds:$$\tau_{\ell+1} = \tau_{\text{base}} \cdot \max\!\left(0, 1 - \frac{\mathcal{E}_{\text{cum}}}{\mathcal{E}_{\max}}\right)$$If upstream layers accumulate drift, downstream layers are forced into Mode E ($\tau \to 0$) to arrest error propagation.Pythagorean Activation Variance RestorationIn-Depth Concept: Exiting early in Mode A evaluates partial gate mass $G_s = \sum_{b \in S} \gamma_b < 1.0$, which causes activation norms to decay by $-24.8\%$ over 32 layers.How It Is Used: jev computes the cumulative spectral radius fraction $\rho_S$ and scales the partial output:$$\alpha_{\text{restore}} = \frac{1}{\sqrt{\rho_S}}, \qquad y_{\text{final}} = \alpha_{\text{restore}} \cdot y^{(S)}$$This stabilizes activation RMS drift within $+0.12\%$ across 2,048 tokens.Periodic 32-Token Mode-E KeyframesIn-Depth Concept: Continuous approximate execution drifts off the true manifold over long generation contexts ($+18.5\%$ drift).How It Is Used: Every 32 tokens unconditionally resets $\tau = 0.0$ (Mode E exact), anchoring the hidden state back to the dense manifold.Bit-Exact 5-Stage Butterfly Tree ReductionIn-Depth Concept: Floating-point addition is non-associative: $(a + b) + c \ne a + (b + c)$. CPU linear loops produce different bitwise results than GPU warp shuffle trees.How It Is Used: Implemented identically on CPU and GPU as a 5-step binary folding tree (offsets 16, 8, 4, 2, 1 matching PTX shfl.sync.down.b32). This maintains $\le 1\text{ ULP}$ (Unit in the Last Place) agreement across CPU AVX2 and GPU PTX execution paths.AST & SymbolGuardrail ProtectionIn-Depth Concept: Code and mathematical generation fail completely if structural tokens (brackets, variable names, literals) are perturbed by lossy approximation.How It Is Used: src/guardrail.rs tracks an in-flight SymbolTable. When a token is classified as a delimiter, identifier, or numeric literal, $\tau$ is clamped to 0.0, and generated output is checked for bracket balance and identifier consistency.4. Physical Memory Layout & System I/O3-Tier Memory TopologyTier 0 (GPU VRAM - 8 GB on RTX 5060):Static Base (Attention $W_{\text{attn}}$, Router Gate, Shared Base, Schur Compass): $\approx 256\text{ MB}$.Static Intermediate ScratchPool: $\approx 640\text{ MB}$ ping-pong buffers (zero runtime cudaMalloc).Hot Pinned Experts (W-TinyLFU cache): $\approx 7.10\text{ GB}$ resident capacity.Tier 1 (Host RAM - 16 GB):Sliding Window KV Cache Reservoir (Q4 quantized + pooled): $4.00\text{ GB}$.Warm Expert Staging Cache (Paged, pinned host memory): $12.00\text{ GB}$.Tier 2 (NVMe SSD):Cold Expert Shards in TEFQ BlockQ4_0 format.Persistent Prefix KV HNSW Index and chunk store.W-TinyLFU Pinned Expert Cache with $1.25\times$ Hysteresis BarrierIn-Depth Concept: Standard LRU suffers from cache thrashing when generation shifts between reasoning domains.How It Is Used: Tracks frequency counters with right-shift aging (count >>= 1) every 128 tokens. An incoming expert only evicts a resident expert if:$$\text{freq}(e_{\text{new}}) > 1.25 \cdot \text{freq}(e_{\text{old}}) + \text{tie\_break}$$This $1.25\times$ hysteresis threshold prevents ping-pong cache eviction loops.Zero-Dependency OS Virtual Memory PrefetchingIn-Depth Concept: Synchronous demand paging from NVMe causes 10–15 ms kernel page-fault stalls that starve the GPU.How It Is Used: src/os_prefetch.rs provides direct FFI bindings without external crate overhead:Windows: Dynamically invokes PrefetchVirtualMemory from kernel32.dll on WIN32_MEMORY_RANGE_ENTRY.Linux/POSIX: Invokes libc::posix_madvise(addr, len, POSIX_MADV_WILLNEED).It faults cold expert pages into host RAM in the background during Pass 1.48-Byte Indirect Device Descriptors (Static CUDA Graphs)In-Depth Concept: Passing changing host pointers to CUDA kernels breaks static CUDA Graphs, requiring expensive graph re-captures ($> 10\text{ ms}$).How It Is Used: Memory buffers are managed via fixed 48-byte indirect descriptor structs resident on the GPU. The PTX kernel matvec_q4_indirect reads pointers through this indirection table. Routing changes simply update pointer addresses inside the descriptor table, keeping the CUDA Graph topology completely static.5. Attention & KV Cache OptimizationsPersistent SSD-Backed HNSW Prefix KV StoreIn-Depth Concept: System prompts and static prefixes re-compute identical attention states on every request, wasting compute FLOPs.How It Is Used: src/prefix_kv.rs indexes pre-computed, quantized KV activations on disk using Hierarchical Navigable Small World (fast-hnsw) vector graphs with cosine distance. Queries match prefix embeddings in 94 $\mu$s, faulting pre-computed KV tensors directly via OS DMA and bypassing up to 962.1 GFLOPs of prefill compute.Sliding Window Attention (SWA) with Bounded ReplayIn-Depth Concept: Storing complete KV sequences causes linear memory growth $\mathcal{O}(N)$ that exhausts RAM.How It Is Used: Maintains an active local attention window $W = 256$ in memory. Older tokens are evicted to SSD in chunks ($C = 64$). When historical context is needed, distant keys/values stream into a bounded replay ring buffer ($B = 128$). Memory consumption remains bounded at $\mathcal{O}(W + B)$ (capped at 448 tokens max).Pythagorean Softmax Invariance for Key PoolingIn-Depth Concept: Compressing adjacent keys via standard linear pooling $\frac{k_1 + k_2}{2}$ causes a $50\%$ loss in key variance, which flattens the softmax distribution and degrades attention sharpness.How It Is Used: Derives a scale factor $\gamma$ based on the Pythagorean identity:$$\gamma = \sqrt{2 \cdot \frac{\Vert{}k_1\Vert{}_2^2 + \Vert{}k_2\Vert{}_2^2}{\Vert{}k_1 + k_2\Vert{}_2^2 + \epsilon}}, \qquad \tilde{k} = \gamma \cdot \frac{k_1 + k_2}{2}$$This ensures $\Vert{}\tilde{k}\Vert{}_2^2 = \frac{\Vert{}k_1\Vert{}_2^2 + \Vert{}k_2\Vert{}_2^2}{2}$, preserving attention entropy ($H(A)/\ln N$) within $\pm 0.03$.Quantized Weight Formats: BlockQ4_0 vs. Q8_0BlockQ4_0: Packs 32 values into 18 bytes (one 16-bit float scale + 16 packed 4-bit nibbles = 4.5 bits/weight). Halves memory footprint and PCIe bus bandwidth compared to 8-bit formats.Q8_0: Packs 32 values into 34 bytes (one 16-bit float scale + 32 int8 bytes = 8.5 bits/weight). Serves as the intermediate reference representation.6. Speculative Decoding & VerificationSubmodular Cache-Biased Draft RoutingIn-Depth Concept: When speculative drafting generates $k$ tokens, if each token independently selects Top-2 experts, the total expert union size explodes toward $2k$, requiring excessive cold weight transfers over PCIe.How It Is Used: Adds an active-set cache affinity bonus $\Delta s_e$ to the draft router logits:$$\Delta s_e = \lambda_{\text{cache}} \cdot \mathbb{I}\!\left[e \in \mathcal{C}_{\text{vram}} \cup \bigcup_{j < t} \mathcal{A}_j\right]$$This biases borderline expert selections toward experts already loaded for earlier tokens in the burst, reducing expert union cardinality by 26.2%.Tier-Split Verification (TSV)In-Depth Concept: Verifying every speculative token against all selected experts transfers redundant cold parameters.How It Is Used: Partitions the verification union into:Core Union ($\text{count}(e) \ge 2 \lor \max g_e \ge 0.35$): Loaded once and executed in batch.Singleton Tail ($\text{count}(e) == 1 \land \max g_e < 0.35$): Evaluated using resident Pass-0 Compass and Base weights.Full cold shard fetching occurs only if the draft acceptance ratio falls within the boundary uncertainty zone $[1-\delta, 1+\delta]$ ($\delta = 0.05$). This reduces verification PCIe traffic by 45.3%.Fused SwiGLU-$W_2$ In-Register PTX KernelIn-Depth Concept: Standard execution computes $\text{SiLU}(W_1 x) \odot W_3 x$, writes intermediate tensors to global device memory, and reads them back to compute the $W_2$ projection.How It Is Used: fused_swiglu_matvec_q4 computes SwiGLU activations directly inside 32-bit registers and immediately evaluates the $W_2$ dot product, eliminating intermediate memory read/write cycles ($\approx 56\text{ KB}$ saved per expert pass).7. Macro Routing & Model Architecture (Tier 1)Kompact Actor Core & Online SGD Learned GateIn-Depth Concept: Fast request routing requires low-latency dispatch and adaptive routing weights.How It Is Used: src/adaptive.rs uses core-pinned Kompact asynchronous actors to dispatch routing decisions with sub-50 $\mu$s latency. An Online SGD optimizer updates routing scores in real time based on observed hardware execution latencies and VRAM memory loads.Multi-Model Agent Cascade (Speculative Drafter + Frontier Architect)In-Depth Concept: Simple queries do not need an 8B parameter model, and complex mathematical reasoning exceeds the capability of a 1B model.How It Is Used: Connects to local Ollama instances ([http://127.0.0.1:11434](http://127.0.0.1:11434)):Embedding Model: all-minilm embeds prompts into 384-dimensional vectors for Fast-HNSW semantic routing.Draft Model (1B–3B): e.g., llama3.2:1b, generates speculative tokens.Frontier Architect (7B–8B): e.g., llama3.1:8b, resolves escalated tokens and complex reasoning fallbacks.TypeSafe AI Jev vs. Local jev MoE EngineThe Distinction:TypeSafe AI Jev: A closed-source, cloud-hosted discriminative/classification model that outputs structured probabilities and confidence scores (choice, score). It does not run locally and does not generate autoregressive text tokens.Your jev Engine: A local, open-source MoE tensor execution engine written in Rust and CUDA PTX that streams autoregressive tokens over local hardware.How They Interface: TypeSafe AI Jev can act as a System-1 classification gateway in Tier 1. It scores prompt complexity and maps confidence directly to the execution parameter $\tau$: high confidence routes to local Mode A fast execution; low confidence clamps $\tau = 0.0$ (Mode E) or escalates to llama3.1:8b.8. Runtime Daemon, Protocols & Toolchain InfrastructureMulti-Protocol Persistent Daemon (jev serve / JevDaemonState)In-Depth Concept: Re-initializing model weights, allocating device memory, and rebuilding indices on every command-line run adds massive invocation latency.How It Is Used: src/server.rs holds the warm runtime state (JevDaemonState) continuously in memory across incoming calls, exposing:POST /v1/chat/completions: OpenAI-compatible endpoint supporting both JSON and streaming SSE.POST /v1/efpe/infer: Native EFPE routing interface with per-token spectral telemetry metadata.GET /v1/telemetry/live: 60 Hz real-time SSE telemetry stream.stdio JSON-RPC 2.0 MCP server (jev mcp) for external tools (jev_prefix_lookup, jev_efpe_infer, jev_guardrail_audit).
 aim = run best ai fronteir localy
-i need maximun push of my hardware gpu+cpu+ram 
+i need maximun push of my hardware gpu+cpu+ram
 also use Next-Concept Modeling NCM
 also include this The sleep framework: A new way for LLMs to retain knowledge in continual learning
 use concepta which can increse aim give me final list of concepts for in this chat explin each task in depth only answer proper concepts and obseravtion
@@ -2244,11 +1948,11 @@ Observation: Useful for deploying an existing model when full-scale retraining i
 3.3 GPTQ
 Explanation: GPTQ uses approximate second-order information to reduce the numerical error introduced by weight quantization.
 It considers the effect of quantizing individual weights on the output of neural-network layers.
-Observation: Especially relevant when trying to push model weights into 3-bit or 4-bit formats while maintaining quality. 
+Observation: Especially relevant when trying to push model weights into 3-bit or 4-bit formats while maintaining quality.
 arXiv3.4 AWQ
 Explanation: Activation-aware Weight Quantization identifies sensitive weights using activation statistics.
 It protects important channels from excessive quantization error.
-Observation: It demonstrates that not all weights have equal importance during inference. This is conceptually related to EDME's idea of treating model components according to their computational relevance, although AWQ changes numerical representation rather than memory placement. 
+Observation: It demonstrates that not all weights have equal importance during inference. This is conceptually related to EDME's idea of treating model components according to their computational relevance, although AWQ changes numerical representation rather than memory placement.
 proceedings.mlsys.org3.5 GGUF
 Explanation: GGUF is a model-file format used by llama.cpp.
 It contains model metadata, tensor information and tensor data, including quantized representations.
@@ -2430,7 +2134,7 @@ It can use:
 Observation: System 2 should be invoked when the cost and risk of a simpler path are not acceptable.
 8.3 Model cascade
 Explanation: A cascade uses a smaller model first, then escalates difficult tasks to a larger model.
-Observation: The routing decision must use calibrated signals. A model's self-reported confidence alone is not reliable. Research on language-model cascades specifically studies token-level uncertainty and deferral. 
+Observation: The routing decision must use calibrated signals. A model's self-reported confidence alone is not reliable. Research on language-model cascades specifically studies token-level uncertainty and deferral.
 Google Research8.4 Task appraisal
 Explanation: This is the computational translation of your human analogy.
 Before expensive execution, estimate:
@@ -2474,10 +2178,10 @@ Types include:
 Observation: A cache hit avoids some or all of the original inference. Similarity alone should never be treated as proof that two requests have identical requirements.
 8.9 System 2-to-System 1 distillation
 Explanation: Use the larger model as a teacher and train a smaller model to reproduce verified successful behaviour.
-Observation: This can gradually increase the proportion of tasks handled by System 1. Distillation transfers behaviour; it does not preserve every capability of the teacher. 
+Observation: This can gradually increase the proportion of tasks handled by System 1. Distillation transfers behaviour; it does not preserve every capability of the teacher.
 Google Research8.10 Early exit
 Explanation: A suitably trained Transformer can produce usable predictions before all its layers have executed.
-Observation: It offers a way to reduce computation, but requires an appropriate training procedure. LayerSkip demonstrates early-exit inference and self-speculative decoding using layer dropout and intermediate exit supervision. 
+Observation: It offers a way to reduce computation, but requires an appropriate training procedure. LayerSkip demonstrates early-exit inference and self-speculative decoding using layer dropout and intermediate exit supervision.
 ACL Anthology9. Linear Algebra and Spectral Mathematics
 9.1 Vector
 Explanation: A vector is an ordered collection of numerical values.
@@ -2760,7 +2464,7 @@ Observation: The vector can be retrieved without executing a full neural network
 13.3 Deep Sparse Embedding (DSE)
 Explanation: A model architecture that uses large lookup-based embedding memory.
 Its conditional lookup design introduces a different type of sparsity alongside MoE conditional computation.
-Observation: It offers a potentially useful way to increase model capacity without putting every lookup-table parameter through dense computation. It requires a compatible model, training and inference implementation. 
+Observation: It offers a potentially useful way to increase model capacity without putting every lookup-table parameter through dense computation. It requires a compatible model, training and inference implementation.
 ACL Anthology13.4 Conditional memory
 Explanation: Stores information in a form that is retrieved conditionally rather than reconstructed through the entire neural network.
 Observation: This can separate relatively static retrieval operations from expensive neural reasoning.
@@ -2788,17 +2492,16 @@ B
 Observation: KV cache can become a substantial additional memory requirement as context length increases.
 14.2 KV-cache quantization
 Explanation: Stores keys and values using fewer bits.
-Observation: Reduces memory requirements, but can introduce numerical error. KIVI explores asymmetric 2-bit quantization of keys and values. 
+Observation: Reduces memory requirements, but can introduce numerical error. KIVI explores asymmetric 2-bit quantization of keys and values.
 Proceedings of Machine Learning Research14.3 KV-cache offloading
 Explanation: Moves selected cached states from GPU memory into system RAM.
 Observation: Expands available context capacity but may introduce transfer latency.
 14.4 PagedAttention
 Explanation: Uses block-based memory management for KV-cache allocation.
-Observation: Helps reduce fragmentation and memory waste in inference serving. 
+Observation: Helps reduce fragmentation and memory waste in inference serving.
 DOI14.5 FlashAttention
 Explanation: Uses an IO-aware attention algorithm to reduce unnecessary movement between GPU memory levels.
-Observation: It optimizes attention memory movement, not MoE expert placement. 
-NeurIPS Papers+1
+Observation: It optimizes attention memory movement, not MoE expert placement.
 14.6 Grouped-Query Attention
 Explanation: Allows several query heads to share fewer key/value heads.
 Observation: Reduces the size of KV cache compared with traditional multi-head attention configurations.
@@ -2817,7 +2520,7 @@ Explanation: A speculative decoding technique that uses model hidden representat
 Observation: It is a generation-speed technique, not a way to remove expert weight-storage requirements.
 15.4 Early exit
 Explanation: The model can terminate computation at an intermediate layer when the resulting prediction is sufficiently reliable.
-Observation: Requires compatible training. LayerSkip demonstrates the combination of early-exit training and self-speculative verification. 
+Observation: Requires compatible training. LayerSkip demonstrates the combination of early-exit training and self-speculative verification.
 ACL Anthology15.5 Adaptive computation
 Explanation: Allocates varying amounts of computation according to input difficulty and predicted reliability.
 Observation: This concept connects System 1/System 2 routing with early exit and resource allocation.
@@ -2979,75 +2682,36 @@ I identified Colibrì as the open-source inference-engine project designed to ru
 
 Its central idea is important: instead of requiring the entire model to fit in GPU memory, distribute model components across storage, system RAM, and GPU memory, then load the experts needed for each token.
 
-For the original GLM-5.2 use case, the project describes a 744-billion-parameter model with approximately 40 billion parameters active per token. The dense components remain resident in RAM while routed experts are streamed from storage. 
-GitHub+1
-
+For the original GLM-5.2 use case, the project describes a 744-billion-parameter model with approximately 40 billion parameters active per token. The dense components remain resident in RAM while routed experts are streamed from storage.
 
 This is a study roadmap covering the mathematical foundations, neural-network architecture, systems programming, memory hierarchy, inference algorithms, optimization techniques, and performance engineering behind Colibrì.
 1. First understand what Colibrì actually is
-
-
-
-
-
-
-
-
-
 
 An inference runtime, not an AI model
 
 Colibrì is software that executes trained language models. It is responsible for loading model weights, executing mathematical operations, managing memory, selecting experts, and generating tokens.
 
-
-
-
-
-
-
-
-
-
-
-
 A heterogeneous computing system
 
 It coordinates CPU, system RAM, NVMe storage and optional GPU memory. These resources work together as different levels of a model-weight hierarchy.
 
-
-
-
-
-
-
-
-
-
-
-
 A sparse model execution system
 
 It takes advantage of MoE routing: only selected experts execute for a particular token, rather than executing every expert in the model.
-
-
 
 The central design principle can be represented as:
 Colibrì's memory hierarchy
 GPU VRAM
 Hot experts · fastest execution
 
-
 System RAM
 Dense weights · cached experts · working state
-
 
 NVMe / SSD
 Cold experts · model weight storage
 
 The execution engine moves weights between tiers as the model needs them.
-This is essentially a form of AI memory multitiering and just-in-time weight staging. 
-GitHub+2
-
+This is essentially a form of AI memory multitiering and just-in-time weight staging.
 
 2. Complete concept inventory
 I have divided the concepts into 23 technical domains. This covers the neural-network foundations, mathematical concepts, runtime implementation, hardware optimization, and research ideas needed to understand and potentially reproduce Colibrì.
@@ -3081,16 +2745,6 @@ You should understand how a transformer transforms token embeddings into logits 
 Domain B — Mixture-of-Experts (MoE) architecture
 Most important domain
 This is the fundamental concept that makes Colibrì's approach possible.
-
-
-
-
-
-
-
-
-blog.bytebytego.com
-
 
 No.	Concept	Detailed topics
 14	Dense Neural Networks	Every parameterized layer participates in the forward pass
@@ -3133,22 +2787,11 @@ You should understand:
 4. How their outputs are combined.
 5. Why the same expert may be useful across different prompts.
 6. Why total parameter count is different from parameters active per token.
-Colibrì-specific topic: DeepSeek-style sigmoid routing, noaux_tc, routed scaling factors, shared experts and dense early layers are relevant to the GLM-5.2 execution path. 
-GitHub+1
+Colibrì-specific topic: DeepSeek-style sigmoid routing, noaux_tc, routed scaling factors, shared experts and dense early layers are relevant to the GLM-5.2 execution path.
 
 Domain C — GLM-5.2 transformer architecture
 Essential for reproducing the original implementation
 This domain covers the actual model architecture that the original Colibrì implementation executes.
-
-
-
-
-
-
-
-
-ml-dl-research.vizuara.ai
-
 
 No.	Concept	Detailed topics
 34	GLM Architecture	GLM transformer design and model configuration
@@ -3191,22 +2834,11 @@ Study:
 - Attention indexer projections.
 - Sparse versus dense attention.
 - Accuracy and computational complexity.
-In the documented GLM-5.2 implementation, MLA reduces the stored KV representation from 32,768 to 576 floats per token, approximately 57 times smaller. 
-GitHub+1
+In the documented GLM-5.2 implementation, MLA reduces the stored KV representation from 32,768 to 576 floats per token, approximately 57 times smaller.
 
 Domain D — Quantization and numerical compression
 Essential
 Quantization is one of the most important concepts for understanding how massive models can become manageable.
-
-
-
-
-
-
-
-
-strongly.ai
-
 
 No.	Concept	Detailed topics
 49	Floating-Point Representation	FP32, FP16, BF16
@@ -3262,21 +2894,10 @@ Colibrì-specific implementation concepts:
 - FP8-to-INT4 conversion.
 - Weight reconstruction buffers.
 - Quantized matrix multiplication.
-One important distinction: quantization changes the numerical representation of weights; it is not the same as reducing the number of experts. Colibrì aims to preserve routing and model semantics rather than silently changing the model when memory becomes limited. 
-GitHub+2
+One important distinction: quantization changes the numerical representation of weights; it is not the same as reducing the number of experts. Colibrì aims to preserve routing and model semantics rather than silently changing the model when memory becomes limited.
 
 Domain E — Computer architecture and memory hierarchy
 Most important systems domain
-
-
-
-
-
-
-
-
-c-sharpcorner.com
-
 
 No.	Concept	Detailed topics
 69	Computer Architecture	CPU, GPU and memory organization
@@ -3310,9 +2931,7 @@ You must understand the difference between:
 - KV-cache memory.
 - Temporary computation memory.
 - Free memory available for caching.
-For the GLM-5.2 reference configuration, Colibrì documents approximately 17B dense parameters kept resident, while the routed expert pool is stored separately and brought into memory when needed. 
-GitHub+1
-
+For the GLM-5.2 reference configuration, Colibrì documents approximately 17B dense parameters kept resident, while the routed expert pool is stored separately and brought into memory when needed.
 
 This distinction is essential: running a 744B model with limited RAM does not mean storing all 744B parameters in that RAM.
 Domain F — Operating systems and storage I/O
@@ -3346,7 +2965,6 @@ Especially important Colibrì techniques:
 - Model shard verification.
 - Fault-tolerant mirror storage.
 
-GitHub+2
 Domain G — C programming and low-level systems engineering
 Essential for source-code understanding
 Colibrì's inference engine is implemented in C, with a small runtime and separate model-family engines.
@@ -3382,16 +3000,6 @@ Study these C libraries and interfaces:
 Important: learn how to read C code involving large tensors, packed integer buffers and concurrent I/O. These are more relevant than ordinary application-level C programming.
 Domain H — CPU inference and SIMD optimization
 
-
-
-
-
-
-
-
-medium.com
-
-
 No.	Concept	Detailed topics
 129	CPU Inference	Executing neural networks without dedicated GPU
 130	SIMD	Single Instruction Multiple Data
@@ -3422,16 +3030,6 @@ Also learn:
 These topics help explain why CPU inference speed can vary significantly across processors, RAM configurations and memory bandwidth.
 Domain I — GPU computing and heterogeneous execution
 
-
-
-
-
-
-
-
-weng-blog.com
-
-
 No.	Concept	Detailed topics
 145	GPU Architecture	Streaming multiprocessors and GPU execution
 146	CUDA	NVIDIA GPU programming
@@ -3455,22 +3053,11 @@ Three backends worth studying in depth:
 1. CUDA – NVIDIA.
 2. Vulkan – cross-vendor GPU compute.
 3. Metal – Apple hardware.
-Also study GPU utilization, kernel launch overhead, PCIe bottlenecks, memory-copy overlap and synchronization costs. 
-GitHub+2
+Also study GPU utilization, kernel launch overhead, PCIe bottlenecks, memory-copy overlap and synchronization costs.
 
 Domain J — Cache systems and intelligent expert placement
 Core Colibrì innovation
 This is one of the most interesting parts of the system.
-
-
-
-
-
-
-
-
-alphaxiv.org
-
 
 No.	Concept	Detailed topics
 162	Cache Architecture	Fast storage for frequently accessed data
@@ -3502,8 +3089,7 @@ Which experts are likely to be useful for the future workload?
 
 These are different optimization objectives.
 
-Colibrì documents usage tracking, learned expert pinning, LRU caching and workload-dependent placement. 
-GitHub+1
+Colibrì documents usage tracking, learned expert pinning, LRU caching and workload-dependent placement.
 
 Domain K — Expert prefetching and intelligent scheduling
 Core optimization
@@ -3528,8 +3114,7 @@ Particularly important: router-lookahead prefetching.
 
 The idea is to execute the routing decision for the next layer early enough to begin retrieving its experts while the current layer is still computing.
 
-The project reports a measured 71.6% one-layer-ahead routing predictability in its documented experiment. This is a workload-specific observation, not a guarantee for every input. 
-GitHub+1
+The project reports a measured 71.6% one-layer-ahead routing predictability in its documented experiment. This is a workload-specific observation, not a guarantee for every input.
 
 Domain L — Batching, parallelism and execution optimization
 No.	Concept	Detailed topics
@@ -3578,16 +3163,6 @@ This becomes particularly valuable during prompt processing and batched verifica
 Domain M — KV cache, attention state and persistent memory
 Essential
 
-
-
-
-
-
-
-
-feynmanwiki.com
-
-
 No.	Concept	Detailed topics
 212	KV Cache	Storing previously computed keys and values
 213	Attention State	Information required for future attention
@@ -3611,21 +3186,10 @@ Important distinctions:
 - KV cache contains information generated during inference.
 - Checkpoints contain enough execution state to resume a computation.
 - Recurrent state is used by architectures that maintain sequential hidden state.
-Colibrì supports persistent compressed MLA KV state and also documents checkpoint-related approaches for other model architectures. 
-GitHub+1
+Colibrì supports persistent compressed MLA KV state and also documents checkpoint-related approaches for other model architectures.
 
 Domain N — Speculative decoding and Multi-Token Prediction
 Advanced inference optimization
-
-
-
-
-
-
-
-
-labgrimoire.com
-
 
 No.	Concept	Detailed topics
 228	Speculative Decoding	Generating candidate tokens before normal decoding
@@ -3662,8 +3226,7 @@ Important implementation details include:
 - Matching draft and verification kernels.
 - Speculation break-even analysis.
 - Cache-dependent performance.
-A crucial lesson is that speculative decoding is not automatically faster. Verification and memory-access costs can outweigh the savings. 
-GitHub+1
+A crucial lesson is that speculative decoding is not automatically faster. Verification and memory-access costs can outweigh the savings.
 
 Domain O — Model loading, conversion and checkpoint formats
 No.	Concept	Detailed topics
@@ -3695,8 +3258,7 @@ Study:
 - SHA-256 verification.
 - Partial download recovery.
 - Disk-space budgeting.
-For the documented GLM-5.2 configuration, conversion is designed to process shards independently instead of requiring the entire original checkpoint to be present in memory or on disk simultaneously. 
-GitHub+1
+For the documented GLM-5.2 configuration, conversion is designed to process shards independently instead of requiring the entire original checkpoint to be present in memory or on disk simultaneously.
 
 Domain P — Tokenizer, prompt processing and inference pipeline
 This domain connects the model's mathematical operations with the user-facing application.
@@ -3728,16 +3290,6 @@ This distinction matters enormously when measuring performance.
 Domain Q — Distributed systems and local cluster execution
 Advanced / optional
 
-
-
-
-
-
-
-
-pangeo-data.github.io
-
-
 No.	Concept	Detailed topics
 275	Distributed Computing	Executing work across multiple machines
 276	Coordinator-Worker Architecture	Central coordination and remote execution
@@ -3760,8 +3312,7 @@ Colibrì documents a local cluster mode in which:
 - The coordinator manages token generation, routing and KV state.
 - Workers execute routed expert computations.
 - Multiple expert operations can be grouped into one persistent TCP request.
-This is an optional direction, not a requirement for single-machine inference. 
-GitHub
+This is an optional direction, not a requirement for single-machine inference.
 
 Domain R — API architecture and application serving
 No.	Concept	Detailed topics
@@ -3782,8 +3333,7 @@ No.	Concept	Detailed topics
 305	Health Checks	Checking system readiness
 306	Resource Diagnostics	Inspecting available memory and hardware
 
-Colibrì provides CLI, chat, serving and dashboard workflows. Its engine is C-based, while Python is used for certain surrounding tools and gateway functions. 
-GitHub+1
+Colibrì provides CLI, chat, serving and dashboard workflows. Its engine is C-based, while Python is used for certain surrounding tools and gateway functions.
 
 Domain S — Correctness, testing and numerical validation
 Essential for serious engineering
@@ -3814,8 +3364,7 @@ Understand these subtle issues:
 - CPU/GPU numerical equivalence.
 - Quantization error propagation.
 - Correctness of speculative verification.
-Colibrì explicitly documents comparison against a Transformers reference implementation and emphasizes validating optimizations rather than trusting microbenchmarks alone. 
-GitHub+1
+Colibrì explicitly documents comparison against a Transformers reference implementation and emphasizes validating optimizations rather than trusting microbenchmarks alone.
 
 Domain T — Performance engineering and benchmarking
 Essential
@@ -3884,8 +3433,7 @@ The key lesson is that hardware must be evaluated as a complete system. A GPU al
 Domain V — Alternative model architectures supported by Colibrì
 This is particularly useful when moving beyond GLM-5.2.
 Advanced architecture knowledge
-Colibrì's documented model families include GLM, DeepSeek, Qwen, Kimi, OLMoE and Inkling. Not every architecture-specific technique applies to every model. 
-GitHub+1
+Colibrì's documented model families include GLM, DeepSeek, Qwen, Kimi, OLMoE and Inkling. Not every architecture-specific technique applies to every model.
 
 No.	Concept	What to study
 360	DeepSeek Architecture	MLA, sparse attention, MoE
@@ -3941,35 +3489,21 @@ This combines neural network routing, probability, online learning, memory manag
 3. How all these concepts connect inside Colibrì
 This is the most important part to understand. The concepts above are not independent. They form one inference pipeline.
 
-
-
-
-
-
-
-
-ktransformers.net
-
-
 The simplified execution flow is:
 1. User input
 
 Prompt and conversation history
 
-
 2. Tokenizer and prompt processing
 
 Byte-level BPE · Token IDs · Chat templates
-
 
 3. Transformer computation
 
 Attention · MLA · KV cache · Residual stream
 
-
 4. MoE Router
 Computes routing scores and selects experts
-
 
 5. Expert placement and lookup
 VRAM
@@ -3981,28 +3515,23 @@ Warm
 SSD
 Cold
 
-
 Lookup, cache hit/miss, prefetch and loading
 
 6. Expert execution
 
 INT4/INT8 · SIMD · CPU/GPU kernels · Parallelism
 
-
 7. Expert output aggregation
 
 Routing weights · Shared experts · Residual stream
-
 
 8. Attention and next-token calculation
 
 Logits · MTP/speculative verification · Sampling
 
-
 9. Generated token
 
 Return to the user and continue decoding
-
 
 The actual execution pipeline has more detailed operations and model-specific variations, but this diagram provides the conceptual architecture.
 4. Mathematical concepts you should study separately
@@ -4078,14 +3607,12 @@ Understand routing, expert selection and sparse computation.
 
 Core
 
-
 02
 Memory hierarchy
 
 Understand RAM, VRAM, NVMe and memory placement.
 
 Core
-
 
 03
 Transformer and MLA architecture
@@ -4094,14 +3621,12 @@ Understand attention, KV compression and sparse attention.
 
 Core
 
-
 04
 Quantization
 
 Understand FP8, INT8, INT4, packing and dequantization.
 
 Core
-
 
 05
 C and low-level programming
@@ -4110,14 +3635,12 @@ Understand tensor memory, pointers, buffers and kernels.
 
 Core
 
-
 06
 Caching algorithms
 
 Understand LRU, cache residency and expert placement.
 
 Core
-
 
 07
 Storage I/O
@@ -4126,14 +3649,12 @@ Understand SSD streaming, asynchronous reads and prefetching.
 
 Core
 
-
 08
 CPU optimization
 
 Understand SIMD, AVX2, OpenMP and matrix kernels.
 
 Advanced
-
 
 09
 GPU programming
@@ -4142,14 +3663,12 @@ Understand CUDA, Vulkan, Metal and CPU/GPU overlap.
 
 Advanced
 
-
 10
 Speculative decoding
 
 Understand MTP, draft generation and verification.
 
 Advanced
-
 
 11
 Numerical correctness
@@ -4158,14 +3677,12 @@ Understand reference validation and floating-point differences.
 
 Advanced
 
-
 12
 Benchmark engineering
 
 Understand TTFT, throughput and bottleneck analysis.
 
 Advanced
-
 
 13
 Distributed execution
@@ -4174,15 +3691,12 @@ Understand coordinator-worker and remote expert execution.
 
 Research
 
-
 14
 Advanced scheduling research
 
 Understand learned placement and predictive optimization.
 
 Research
-
-
 
 7. Practical implementation exercises
 Reading about these concepts is not enough. These exercises will help you understand how the components work together.
@@ -4207,21 +3721,17 @@ The best way to study Colibrì is to connect the concepts to actual implementati
 JustVugg / Colibrì
 Start with the README, architecture, model support and build instructions.
 
-
 2. C inference engine
 
 Explore the c/ directory.
 
 Study tensor execution, routing, attention, expert loading, memory allocation and inference loops.
 
-
 3. Tuning and cache management
 Tuning documentationLearn cache policies, memory budgets, expert placement and prefetch options.
 
-
 4. Performance benchmarking
 Benchmark documentationUnderstand performance measurements, correctness and optimization experiments.
-
 
 5. GPU implementations
 
@@ -4231,21 +3741,16 @@ CUDA backendVulkan backendMetal backend
 6. API and application architecture
 API documentationUnderstand the server, sessions, KV slots and web interface.
 
-
 9. Important architectural observations
 There are three things worth remembering when evaluating this project.
 
 1. A 744B model does not fit entirely in 25 GB RAM.
 
-The documented GLM-5.2 configuration requires approximately 372 GB of disk storage, with 16 GB RAM listed as a minimum and 24 GB as a more comfortable configuration. The model is feasible because most routed expert weights remain on storage until needed. 
-GitHub+1
-
+The documented GLM-5.2 configuration requires approximately 372 GB of disk storage, with 16 GB RAM listed as a minimum and 24 GB as a more comfortable configuration. The model is feasible because most routed expert weights remain on storage until needed.
 
 2. Running a model is different from running it efficiently.
 
-A 25 GB machine can execute the reference workload, but the project reports approximately 0.05–0.1 tokens per second in its cold-cache example. Its documented 128 GB CPU-only example reaches approximately 1.8 tokens per second warm. Hardware, workload and cache conditions make a substantial difference. 
-GitHub
-
+A 25 GB machine can execute the reference workload, but the project reports approximately 0.05–0.1 tokens per second in its cold-cache example. Its documented 128 GB CPU-only example reaches approximately 1.8 tokens per second warm. Hardware, workload and cache conditions make a substantial difference.
 
 3. The biggest innovation is the interaction between different disciplines.
 
@@ -4268,62 +3773,49 @@ Machine Learning
 
 Transformers, MoE, routing, MLA, DSA
 
-
 Mathematics
 
 Linear algebra, probability, numerical analysis
-
 
 Model Compression
 
 FP8, INT8, INT4, quantization, packing
 
-
 Systems Programming
 
 C, pointers, multithreading, SIMD
-
 
 Computer Architecture
 
 CPU, RAM, VRAM, NVMe, NUMA
 
-
 Storage Engineering
 
 I/O, SSD streaming, paging, prefetch
-
 
 Inference Optimization
 
 Caching, batching, MTP, speculative decoding
 
-
 GPU Computing
 
 CUDA, Vulkan, Metal, heterogeneous scheduling
-
 
 Distributed Computing
 
 TCP, workers, coordinator, remote execution
 
-
 Reliability Engineering
 
 Testing, numerical validation, recovery
-
 
 Performance Engineering
 
 Profiling, benchmarking, bottleneck analysis
 
-
 Research
 
 Learned placement, prediction, adaptive scheduling
-
-
 
 My recommendation: Study this as a combination of three major subjects rather than treating it as just an LLM project:
 1. LLM architecture research — MoE, MLA, sparse attention, quantization and MTP.
@@ -4921,9 +4413,7 @@ Reusing the same parameter values across multiple locations in a network. This r
 
 The relationship between the amount of compression and the resulting model-quality loss. The optimal approach depends on the required accuracy, available memory and target execution hardware.
 
-The compression techniques are broader research subjects collected by Awesome ML Model Compression; they should not all be interpreted as implemented features of the inference runtimes. 
-GitHub+2
-
+The compression techniques are broader research subjects collected by Awesome ML Model Compression; they should not all be interpreted as implemented features of the inference runtimes.
 
 5. Model formats, checkpointing and conversion
 These concepts describe how model weights are represented, stored, converted and made available to an inference engine.
@@ -5512,9 +5002,7 @@ An inference engine designed around the specific tensor layouts, attention rules
 
 Comparing an optimized inference implementation against a trusted reference model, such as Transformers, to verify that architectural operations have been reproduced correctly.
 
-Colibrì combines these methods with a storage-backed expert architecture. Its current repository documents GLM-5.2, MLA, DSA, asynchronous expert reads, INT4/INT8/INT2 kernels, persistent KV state and native MTP. 
-GitHub+1
-
+Colibrì combines these methods with a storage-backed expert architecture. Its current repository documents GLM-5.2, MLA, DSA, asynchronous expert reads, INT4/INT8/INT2 kernels, persistent KV state and native MTP.
 
 10. Token generation and decoding optimization
 These concepts control how a model selects and generates output tokens.
@@ -5643,9 +5131,7 @@ The theoretical requirement that speculative sampling must preserve the target m
 
 Determining whether drafting and verification cost less than ordinary autoregressive decoding. Speculation is beneficial only when the saved target-model work outweighs its additional overhead.
 
-llama.cpp documents draft-model speculation, EAGLE-3 and n-gram methods; Colibrì documents native model MTP; ExLlamaV2 provides speculative generation support. 
-GitHub+2
-
+llama.cpp documents draft-model speculation, EAGLE-3 and n-gram methods; Colibrì documents native model MTP; ExLlamaV2 provides speculative generation support.
 
 11. CPU architecture and high-performance computing
 11.1 CPU architecture
@@ -6342,9 +5828,7 @@ A component that transforms audio signals into learned representations used by a
 
 Ensuring that representations from different input modalities are mapped into compatible spaces for joint model processing.
 
-llamafile's core design packages llama.cpp with Cosmopolitan Libc, while Whisperfile applies the same general packaging idea to whisper.cpp. 
-GitHub+1
-
+llamafile's core design packages llama.cpp with Cosmopolitan Libc, while Whisperfile applies the same general packaging idea to whisper.cpp.
 
 18. Benchmarking, testing and numerical correctness
 18.1 Performance measurements
@@ -6532,9 +6016,7 @@ Estimating the hardware and memory required to serve a particular model and work
 
 Identifying which component contributes to the total inference latency. It distinguishes compute time, storage waiting, network communication and orchestration overhead.
 
-The current inference-engineering atlas explicitly groups the subjects into serving, compression, decoding, KV cache, scheduling, kernels, hardware, benchmarking and observability. 
-0xmsu.github.io+2
-
+The current inference-engineering atlas explicitly groups the subjects into serving, compression, decoding, KV cache, scheduling, kernels, hardware, benchmarking and observability.
 
 19. Compiler, operating system and low-level programming concepts
 These concepts are important for understanding implementations written in C/C++ and how they execute efficiently on physical hardware.
@@ -6667,7 +6149,6 @@ The process of loading shared libraries after the main application has started.
 
 Compiling code while the program is running, often to generate specialized code for detected hardware.
 
-
 20. Advanced model architecture and emerging inference concepts
 These concepts extend beyond conventional transformer inference and are important for understanding newer architectures represented in the Colibrì and inference-engine ecosystems.
 
@@ -6729,8 +6210,7 @@ Quantization method	How numerical weights are compressed
 Model format	How weights and metadata are stored
 Inference backend	How mathematical operations execute on hardware
 
-For example, GPTQ is a quantization algorithm, GGUF is a model-storage format, and CUDA is a GPU-computing platform. They are not interchangeable concepts. GPTQModel's documentation explicitly separates these layers. 
-GitHub+1
+For example, GPTQ is a quantization algorithm, GGUF is a model-storage format, and CUDA is a GPU-computing platform. They are not interchangeable concepts. GPTQModel's documentation explicitly separates these layers.
 
 Observation 2 — Quantization does not automatically make inference faster
 Reducing model weight precision decreases storage requirements and potentially memory traffic. However, actual speed depends on whether the inference backend has optimized kernels for that numerical representation.
@@ -6768,8 +6248,7 @@ Dense models generally access a fixed set of layer weights during each forward p
 
 MoE models dynamically select experts, which creates a more complex memory-access pattern. Expert caching, prefetching, routing prediction and load balancing become important.
 
-Colibrì specifically addresses this problem through storage-backed expert streaming and expert caching. 
-GitHub
+Colibrì specifically addresses this problem through storage-backed expert streaming and expert caching.
 
 Observation 8 — KV-cache optimization is different from weight quantization
 Weight quantization reduces the memory used by learned model parameters.
@@ -6782,8 +6261,7 @@ Speculative decoding attempts to generate multiple tokens more efficiently throu
 Observation 10 — Portable packaging is different from inference optimization
 llamafile combines llama.cpp and Cosmopolitan Libc to distribute a local inference application as a single file.
 
-This primarily simplifies execution and distribution. It does not make the underlying model inherently smaller or mathematically faster. 
-GitHub+1
+This primarily simplifies execution and distribution. It does not make the underlying model inherently smaller or mathematically faster.
 
 Observation 11 — The same quantized model may behave differently across runtimes
 Different inference engines can use different:
@@ -6809,8 +6287,7 @@ This is especially important when evaluating aggressive quantization and specula
 Observation 15 — Curated repositories are knowledge catalogs, not implementations
 Awesome GGUF collects runtimes, model formats, tools and guides. Awesome ML Model Compression collects research on compression algorithms. Awesome Inference Engineering organizes the broader inference stack.
 
-Their listed techniques should not automatically be attributed to the software implementations in the same list. 
-GitHub+2
+Their listed techniques should not automatically be attributed to the software implementations in the same list.
 
 Observation 16 — Project-specific distinctions matter
 - llama.cpp: Broad local inference through GGUF, optimized CPU execution and multiple hardware backends.
@@ -6821,9 +6298,7 @@ Observation 16 — Project-specific distinctions matter
 - Awesome GGUF: Catalog of GGUF-related formats, runtimes and tools.
 - Awesome ML Model Compression: Research collection covering quantization, pruning, distillation and low-rank compression.
 - Awesome Inference Engineering: Broad map of model serving, scheduling, kernels, hardware, benchmarking and operations.
-One lifecycle clarification: the ExLlamaV2 repository is marked archived, with continued development directed toward ExLlamaV3. EXL2 and EXL3 therefore need to be treated as distinct format families. 
-GitHub+2
-
+One lifecycle clarification: the ExLlamaV2 repository is marked archived, with continued development directed toward ExLlamaV3. EXL2 and EXL3 therefore need to be treated as distinct format families.
 
 22. Complete conceptual structure
 The entire subject can be understood as one connected engineering system:
@@ -6832,46 +6307,37 @@ AI model and inference engineering
 
 Transformers · Attention · MoE · Embeddings · Tokenization
 
-
 2. Model Compression
 
 Quantization · Pruning · Sparsity · Distillation · Low-rank approximation
-
 
 3. Model Representation
 
 GGUF · Safetensors · EXL2 · Tensor metadata · Checkpoint conversion
 
-
 4. Inference Runtime
 
 Computational graph · Backend abstraction · Tensor allocation · Kernels
-
 
 5. Memory and Storage
 
 RAM · VRAM · SSD · KV cache · Paging · Offloading · Caching
 
-
 6. Hardware Execution
 
 CPU · GPU · SIMD · CUDA · ROCm · Metal · Vulkan · Triton
-
 
 7. Inference Optimization
 
 FlashAttention · Speculation · MTP · Prefetching · Batching · Scheduling
 
-
 8. Distributed Execution and Serving
 
 Parallelism · RPC · API · Model routing · Multi-tenant serving · Orchestration
 
-
 9. Reliability and Performance Engineering
 
 Correctness · Testing · Profiling · Benchmarking · Monitoring · Cost optimization
-
 
 The central engineering principle is that an efficient LLM inference system requires coordination between model mathematics, numerical representation, memory management, hardware execution and request scheduling. Optimizing any one of these components in isolation does not guarantee an efficient end-to-end system.OverflowML — Final Complete List of Concepts and Technical Observations
 Repository: Khaeldur/overflowml
@@ -6880,9 +6346,7 @@ Project category: Hardware-aware AI inference, model-memory optimization, and au
 
 OverflowML solves one central problem: how to load and execute AI models when their memory requirements exceed the available GPU VRAM.
 
-Its major technical areas are hardware detection, model inspection, memory estimation, quantization, CPU/GPU offloading, MoE expert management, inference optimization, and strategy planning. 
-GitHub+1
-
+Its major technical areas are hardware detection, model inspection, memory estimation, quantization, CPU/GPU offloading, MoE expert management, inference optimization, and strategy planning.
 
 The following is the consolidated concept reference, organized by technical subject. It distinguishes core repository concepts from the underlying knowledge needed to understand them.
 
@@ -6956,8 +6420,7 @@ Study:
 - Transfer overhead.
 Observation: CPU/GPU offloading creates data movement. A model may fit comfortably across RAM and VRAM but perform poorly because moving its weights repeatedly is expensive.
 
-The repository explicitly includes PCIe-generation and link-width awareness in runtime estimates. 
-GitHub+1
+The repository explicitly includes PCIe-generation and link-width awareness in runtime estimates.
 
 1.5 GPU Computing Platforms
 Understand the following accelerator ecosystems:
@@ -6991,16 +6454,6 @@ Understand:
 - Tensor dimensions and shapes.
 Observation: Neural network parameters are stored as tensors. Their dimensions, numerical formats, and storage requirements form the foundation of model-memory estimation.
 2.2 Transformer Architecture
-
-
-
-
-
-
-
-
-ai.stackexchange.com
-
 
 Learn each component:
 Concept	Explanation
@@ -7102,20 +6555,9 @@ Study:
 - Model download mechanisms.
 - Local caching.
 - Offline model inspection.
-Observation: OverflowML uses Hugging Face metadata to inspect remote models without requiring the complete model weights to be downloaded. 
-GitHub+1
+Observation: OverflowML uses Hugging Face metadata to inspect remote models without requiring the complete model weights to be downloaded.
 
 3.3 Safetensors
-
-
-
-
-
-
-
-
-blog.ngxson.com
-
 
 Learn:
 - Safetensors file format.
@@ -7156,8 +6598,7 @@ Study these specific architecture details:
 - Nested text configurations.
 - Shared embeddings.
 - Model-specific tensor layouts.
-Observation: Architecture-based estimation is useful when weights are unavailable, but its accuracy depends on understanding model-specific configurations. OverflowML's changelog documents corrections to its estimator involving GQA, tied embeddings and MoE configurations. 
-GitHub
+Observation: Architecture-based estimation is useful when weights are unavailable, but its accuracy depends on understanding model-specific configurations. OverflowML's changelog documents corrections to its estimator involving GQA, tied embeddings and MoE configurations.
 
 3.5 Pre-Quantized Model Detection
 Learn:
@@ -7170,9 +6611,7 @@ Learn:
 - MXFP4.
 - Packed tensors.
 - Quantization scales.
-Observation: A pre-quantized model should not be estimated as if every parameter were stored in FP16. Doing so can substantially overestimate its size and result in incorrect execution plans. OverflowML explicitly accounts for pre-quantized checkpoints. 
-GitHub
-
+Observation: A pre-quantized model should not be estimated as if every parameter were stored in FP16. Doing so can substantially overestimate its size and result in incorrect execution plans. OverflowML explicitly accounts for pre-quantized checkpoints.
 
 4. Model Memory Mathematics
 Core technical foundation
@@ -7358,16 +6797,6 @@ Observation: Different layer types can have different numerical sensitivity. Con
 6. CPU/GPU Offloading and Model Placement
 Central OverflowML concept
 
-
-
-
-
-
-
-
-gptoss.ai
-
-
 Offloading means placing model components in different memory locations instead of requiring the entire model to reside in VRAM.
 6.1 Direct GPU Loading
 The entire model is loaded into GPU memory.
@@ -7393,16 +6822,6 @@ Study:
 Observation: This strategy reduces the amount of memory required on the GPU, but introduces transfer overhead.
 6.3 Layer Hybrid Offloading
 
-
-
-
-
-
-
-
-kvcache-ai.github.io
-
-
 The model is divided between GPU VRAM and CPU RAM.
 
 Example:
@@ -7421,8 +6840,7 @@ Study:
 - Transfer overhead.
 Observation: This is particularly important in OverflowML. It can use both available GPU and system memory rather than falling immediately to very low-VRAM sequential execution.
 
-The repository introduced layer-hybrid offloading as a major feature in version 0.9.0. 
-GitHub+1
+The repository introduced layer-hybrid offloading as a major feature in version 0.9.0.
 
 6.4 Sequential CPU Offloading
 Only a small portion of the model is loaded into GPU at a time.
@@ -7465,16 +6883,6 @@ Understand the concepts behind:
 
 7. Mixture of Experts (MoE) and Expert Offloading
 Advanced core topic
-
-
-
-
-
-
-
-
-hustletoai.com
-
 
 MoE architectures contain multiple expert networks. A router activates a subset of experts for each token rather than executing every expert.
 7.1 MoE Architecture
@@ -7534,23 +6942,11 @@ Learn:
 - State-space model (SSM) memory requirements.
 Observation: Total parameter count alone can be misleading for hybrid architectures. Some model state tensors cannot be quantized or offloaded in the same manner as ordinary transformer weights.
 
-The project's changelog and benchmark discussion specifically identify a Mamba2 SSM state as a limitation in one model's minimum GGUF size. 
-GitHub+1
-
+The project's changelog and benchmark discussion specifically identify a Mamba2 SSM state as a limitation in one model's minimum GGUF size.
 
 8. GGUF and llama.cpp Inference
 Important repository capability
 8.1 GGUF File Format
-
-
-
-
-
-
-
-
-x.com
-
 
 GGUF is a model file format used by llama.cpp.
 
@@ -7616,9 +7012,7 @@ Learn:
 - KV-cache precision.
 - Context length.
 - GPU-memory reservation.
-Observation: The repository's llama.cpp planner chooses execution parameters based on currently available VRAM, not merely the GPU's advertised total capacity. 
-GitHub
-
+Observation: The repository's llama.cpp planner chooses execution parameters based on currently available VRAM, not merely the GPU's advertised total capacity.
 
 9. Runtime Inference Optimization
 These concepts improve memory usage and execution efficiency after model loading.
@@ -7645,8 +7039,7 @@ Here, \(\alpha\) is the safety factor.
 
 Observation: The best batch size depends on available memory after model loading, not only on the GPU's total VRAM.
 
-OverflowML's auto-batching mechanism measures memory headroom and estimates memory consumption per item. 
-GitHub
+OverflowML's auto-batching mechanism measures memory headroom and estimates memory consumption per item.
 
 9.2 MemoryGuard
 Study:
@@ -7666,16 +7059,6 @@ Important PyTorch functions:
 - gc.collect()
 Observation: Memory cleanup can release unused cached allocations, but cannot free memory still referenced by live tensors.
 9.3 Efficient Attention
-
-
-
-
-
-
-
-
-semt0.github.io
-
 
 Learn:
 - Scaled dot-product attention.
@@ -7840,8 +7223,7 @@ Learn:
 - Recommendation reasoning.
 - Error classification.
 - Diagnostic reporting.
-Observation: A useful inference planner should explain why an execution strategy was selected and why alternatives were rejected. OverflowML exposes viable strategies, rejected strategies and reasoning in its planning output. 
-GitHub+1
+Observation: A useful inference planner should explain why an execution strategy was selected and why alternatives were rejected. OverflowML exposes viable strategies, rejected strategies and reasoning in its planning output.
 
 11.6 Feasibility Checking
 Learn:
@@ -7894,9 +7276,7 @@ Model CPU offload + model too large for component loading	VRAM insufficiency
 Expandable allocator segments + Windows WDDM	Unsupported allocator behavior
 Incompatible CUDA libraries under WSL2	Runtime initialization failure
 
-Observation: Hardware-aware optimization must be environment-aware as well. A strategy that is mathematically valid may still be incompatible with a specific operating system, driver or runtime. 
-GitHub+1
-
+Observation: Hardware-aware optimization must be environment-aware as well. A strategy that is mathematically valid may still be incompatible with a specific operating system, driver or runtime.
 
 13. Monitoring, Benchmarking and Diagnostics
 13.1 Resource Monitoring
@@ -7943,9 +7323,7 @@ Study:
 - Threshold alerts.
 - Structured logs.
 - JSON diagnostic reports.
-The repository includes resource monitoring, Prometheus metrics, benchmark support and a diagnostic subsystem. 
-GitHub+1
-
+The repository includes resource monitoring, Prometheus metrics, benchmark support and a diagnostic subsystem.
 
 14. Python Software Engineering and System Design
 These concepts explain how OverflowML is implemented as a reusable Python library.
@@ -8004,8 +7382,7 @@ Textual	Terminal user interface
 Prometheus Client	Application metrics
 Pytest	Automated testing
 
-The package's dependencies and optional integrations are declared in pyproject.toml. 
-GitHub
+The package's dependencies and optional integrations are declared in pyproject.toml.
 
 14.5 CLI Engineering
 Learn:
@@ -8018,8 +7395,7 @@ Learn:
 - Exit codes.
 - Interactive terminal interfaces.
 - Configuration handling.
-The main commands include hardware detection, model inspection, planning, benchmarking, feasibility checking, diagnostics, monitoring and llama.cpp planning. 
-GitHub+1
+The main commands include hardware detection, model inspection, planning, benchmarking, feasibility checking, diagnostics, monitoring and llama.cpp planning.
 
 14.6 Testing and Reliability
 Learn:
@@ -8064,9 +7440,7 @@ optimize.py	Applying selected optimizations
 batch.py	Automatic batching
 cli.py	Command-line interface
 
-The core structure above follows the repository's documented architecture. Specific features have evolved over the project's release history. 
-GitHub+1
-
+The core structure above follows the repository's documented architecture. Specific features have evolved over the project's release history.
 
 16. Technical Observations About OverflowML
 These are the most important architectural and engineering observations from the repository.
@@ -8081,8 +7455,7 @@ Increasing the number of model layers on GPU can sometimes reduce performance.
 
 This can happen when the GPU becomes memory-constrained and the system starts experiencing inefficient data movement or VRAM thrashing.
 
-The repository's own optimization sweep demonstrates this behavior on its tested RTX 5090 configuration. 
-GitHub
+The repository's own optimization sweep demonstrates this behavior on its tested RTX 5090 configuration.
 
 Observation 3 — Data movement is a major bottleneck
 Offloading is fundamentally a memory-placement problem and a data-transfer problem.
@@ -8117,9 +7490,7 @@ Its central role is to inspect a model, understand hardware constraints, select 
 
 Its llama.cpp functionality is a planner that generates execution configurations for llama.cpp, rather than a replacement for llama.cpp itself.
 
-These observations are consistent with the repository's README, architecture description and changelog. 
-GitHub+1
-
+These observations are consistent with the repository's README, architecture description and changelog.
 
 17. Important Scope Distinctions
 To avoid confusing implemented functionality with general AI research, classify the concepts as follows.
@@ -8132,8 +7503,9 @@ Supporting technologies	CUDA, PyTorch, Transformers, Accelerate, Diffusers, Safe
 Supporting research	FlashAttention, GPTQ, AWQ, speculative decoding, prefix caching
 General computer-science foundations	Operating systems, memory hierarchy, CPU/GPU architecture, binary parsing, optimization algorithms
 
-One important version detail: the inspected package metadata identifies OverflowML as version 0.13.0, classified as Beta. The repository changelog also contains unreleased fixes and additions, so its master branch should not be assumed to be identical to every published package release. 
-GitHub+1
-
+One important version detail: the inspected package metadata identifies OverflowML as version 0.13.0, classified as Beta. The repository changelog also contains unreleased fixes and additions, so its master branch should not be assumed to be identical to every published package release.
 
 Central technical understanding: OverflowML combines computer architecture, model-memory mathematics, quantization, model placement, expert routing, inference runtime optimization and constraint-based planning to determine how an AI model can execute efficiently on the hardware actually available.
+Okay, so picture this. It's 2 a.m. I'm sitting at my desk with the laptop fan screaming like it is about to take off. And I am watching a Twitter post blow up to 450,000 views overnight, claiming that you can run a 405 billion parameter AI model on just 8 gigs of GPU memory. My first reaction was to laugh. And I think I actually said something out loud that I probably shouldn't repeat on YouTube because I have been in this space long enough to know the drill where someone posts a flashy claim, it goes viral, 10 YouTube channels make thumbnails with shocked faces, and 3 days later someone in the comments quietly points out that it doesn't actually work the way they said it does. But I didn't just scroll past this one. So I went and read the readme. I looked at the code and I found real timing numbers from real users running real hardware. And what I found was way more interesting than it works or it doesn't. I promise the real story here is going to save you from wasting an entire weekend, possibly an entire terabyte of storage, and quite possibly your sanity. The tool is called Air LLM, which has over 42,000 stars on GitHub, is completely free under Apache 2.0, and installs with a single pip command. And the memory numbers it claims are actually true. So, you really can load a model that is hundreds of times bigger than your GPU's memory. But there is a question. The viral posts, the excited shorts, and the I don't have a GPU anymore tweets are all conveniently skipping. It isn't whether you can load it. It's how long are you willing to sit there waiting for one single word. So, stick with me because we are going to do the math together. And it's the math that tells us what your machine can and cannot do before you download a terabyte of model weights. Now, I want to start with the case for Air LLM because it is a really compelling one. And I say that as someone who was fully prepared to spend this whole video dunking on it. The pitch is simple where you pass one line of Python, a hugging face model name, and it runs. There is no GPU cluster, no cloud API key, and nothing leaving your machine. Just the full weights of the full model running locally on hardware you already own. And then there is this table in the readme which is the thing that breaks people's brains when we look at it. It lists a 70 billion parameter model on about 4 gigs of graphics memory. Llama 3.145B on about 8 gigs and Deepseek V3 with all 671 billion parameters on about 12 gigs. And then there is the crown jewel Kim K3 from Moonshot AI at 2.8 trillion parameters clocking in at just 3.72 gigs. That is 2.8 8 trillion parameters on less than 4 gigs without quantization, distillation, or pruning running the full weights of the full model. When I first read that, I did the thing where you scroll back up and read it twice because you think you misread it, but I hadn't misread it because the number is real. Now, the trick behind it is really clever, and I'll explain how it works in a minute. But first, I want to show you why the viral posts are comparing the wrong number to the wrong number. Every video or tweet about LLM compares that memory number to your graphics card. So, the logic goes that if you've got a 4 gig card, LLM fits a 70B model on 4 gigs and you're set. But on a 4 gig laptop, the graphics card is actually the one part that doesn't decide how fast the answer comes. And three other things decide it, which are how much RAM you have, how fast your storage drive reads, and how many bytes the engine has to move every time it generates one single word. And once we go through those three, the whole picture changes. So first let's understand what airlm is actually doing because the core idea is pretty smart. A language model is essentially a giant stack of layers. It's a bit like a very long assembly line where each station does one job and passes the result to the next station until a word comes out the end. Now, normally when we run a model, we load the whole assembly line into the GPU's memory at once, which is why big models need huge amounts of VRAM. A 70B model needs something like 140 gigs of VRAM in full precision, and almost nobody has that. What LLM does is flip that assumption completely. Instead of loading everything at once, it loads one layer at a time, runs it, and throws it away. then loads the next layer, runs it and throws that away too, all the way through the stack. And only one layer ever lives in GPU memory at a time, which is the entire basis of the memory savings. It is real, it works, and it is pretty elegant. For Lama 3.145B, Meta's model file is 811 GB spread across 126 layers. So each layer is roughly 6.4 GB. Once we add a little overhead for working data, that is where the about 8 gigs in the readme comes from. That is the clever part and I really do mean that it is clever. But there is a part that clever doesn't fix. A language model writes one token at a time which is one word or more precisely one piece of a word. And every single token needs a full pass through every single layer. So for the next word, all 126 layers come off the drive again. And for the word after that, all 126 come off again. That makes your GPU a turn style that the entire model walks through for every single word you generate. ARLM's own release notes actually have a word for this, and the word is diskbound. In other words, the speed was never about your GPU and was always about your drive. Now, I'm going to do some math here, so bear with me. This is the part that will actually save you from wasting days of your life. The formula for how fast ARLM generates one token is basically one division, which is the bytes in the model divided by your drive's red speed. And that gives us seconds per word. So let's run the numbers. Starting with Samsung's fastest consumer SSD right now, the 9100 Pro, which is rated at 14.7 GB per second. If we take 811 gigs for Llama 405B and divide by 14.7, that is about 55 seconds per token. A solid mid-range drive like the Samsung 990 Pro sits at 7.45 GB per second, which works out to 109 seconds per token. And an older PCIe3 drive like the 990 EVO Plus at about 3.5 GB per second lands at 232 seconds per token. And these are floors. They assume your drive hits its peak rated speed continuously for hours. Nothing gets cached and your GPU processes everything in zero time. So real runs only add to these numbers. Now what happens when we turn tokens into an actual answer? Say we want a decent 500 token response, which is not a long reply, but a few paragraphs, and the 990 Pro takes about 15 hours, while the older PCIe3 drive takes about 32 hours. And that is one answer to one question if nothing crashes. I want you to really sit with that for a second because it is 32 hours for a few paragraphs while your laptop fan screams and nothing else runs. Now, I know what some of you are thinking, which is that the readme says it's fast enough for research. And yeah, there are use cases where this is fine, and I'll get to those. But for most people watching viral shorts that say run Kimmy K3 on your laptop, this is the reality check that never shows up in the thumbnail. Now, there is one thing I completely missed when I first looked at ARLM. And once we see it, it becomes clear why the tool's own release notes are way more honest than the viral clips about it. ARLM loads each layer using a standard file read. And when your operating system reads a file, it keeps recently accessed files in what is called the page cache, which basically stores them in your spare RAM. And that is completely normal operating system behavior. So if your entire split model fits in your free RAM, the first token reads every layer of the drive, but every token after that reads straight from memory and the drive drops out of the equation entirely. But if it doesn't fit in RAM, nothing gets cached and every single token goes all the way back to the drive. There is a user on the ARLM GitHub who actually measured this gap with an RTX 3050GPU, 32 gigs of RAM, and a Quen 2.5 coder 32B model compressed to about 17.6 gigs. With the same card and the same model, a spinning hard drive gave just over 2 minutes per token, while a RAM disc gave 13 seconds. That is the same graphics card and the same model running nine times faster just because the model fit in RAM. And the project actually says this in its own release notes, just not in the headline. The Kim K3 release notes mention that a 64 GB RAM machine is enough. And that is the real spec sheet. The hidden requirement the viral posts never show you. For anything in the 400 billion parameter class, that 811 gig model is never fitting in 16 gigs of RAM or 32 or even 64. So, the fast path simply doesn't exist for most laptops, no matter what your GPU is. The top comment under one of this week's breakdown sums it up really well. Most people have 8 to 16 gigs of RAM and the titles never mention it. And I think that comment is the most important line in this entire topic. Okay, so say you're not most people and you've got 128 gigs of RAM, which is rich and cool. Does ARLM suddenly become fast? Not quite. And this is the part that really surprised me. Once the model sits entirely in RAM, every layer still has to cross from your RAM into your GPU memory for every single token. And on something like an RTX 3050 laptop, that crossing happens over PCIe 4x8 at about 15.75 GB per second at best. Meanwhile, two sticks of DDR5600 RAM feed your CPU at something like 89.6 GB per second. So, the road from RAM to the GPU is about 5.7 times narrower than the road from RAM to the CPU. This means that if the model already fits in RAM, it is actually faster to just let the CPU read it directly without routing it through the GPU at all. And that is exactly what tools like Llama, CPP, and Olama do when a model fits in memory, where they skip the GPU entirely, run on the CPU, and are faster for it. There is even a pull request on the Air LLM repo that skips the streaming when the whole model fits in memory. And when we look at the numbers from that PR, they are wild with a 1.5 billion parameter model going from 0.1 tokens per second to 32, which is 320 times faster just by not using the GPU unnecessarily. That pull request still hasn't been merged. Okay, there is one more thing the benchmarks don't show you, and this one really annoyed me when I found it. After every single layer, Air LLM runs a cleanup routine that tells Python to sweep memory, trims the heap, and empties the GPU's cache. So, it happens after every layer for every word. A developer filed a pull request in November to make that optional, and they had timing data. One cleanup sweep takes about a tenth of a second on a model with 435,000 objects in memory. And on an RTX 2070 Max Q laptop running a compressed 0.8B 8B model. The numbers were shocking. With the cleanup on, it took 123 seconds for 32 tokens. And with the cleanup off, it took 7.8 seconds for the same output. That is 16 times faster from skipping one default setting. And Gemma 42B went from 6.8 seconds per token down to 1.1 just by turning off that default. The default is still on, and it shows up in real bug reports, too, where someone running a 3B model on an RTX 5060Ti got 114.5 seconds for four tokens. That model is tiny and fits on the GPU with room to spare, and it still ran at about 28 seconds per token, which is the kind of timing where you think the thing is hung. So, sometimes it isn't even the drive, and the engine itself is burning time on housekeeping. Now, we have to talk about compression because the readme has a section about it that I have some thoughts on. Air LLM offers 4bit and 8bit compression. If we pass one option, it promises up to three times faster speed with almost no accuracy loss. A user named Tyrrol CB benchmarked this in August on an Nvidia GB10 chip, which is the chip inside the DGX Spark. So, pretty serious hardware. And they ran Quinn 2.532B with the same prompt for 10 tokens with no compression. it ran at 13.3 seconds per token. With 8 bit compression, it ran at 50.5 seconds per token. And with 4bit compression, it ran at 106.7 seconds per token. So, the settings sold as three times faster, ran 3.8 times slower at 8 bit, and 8 times slower at 4bit. And all three gave the same correct output. Why would compression make it slower? When we turn compression on, Air LLM has to decompress every layer back to full size before it can run it. And compression also turns off prefetching, which is the feature that loads the next layer while the current one is running. The 3X claim is from 2023 when drives were slow enough that reading less data was worth the decompression cost. But modern NVME drives change that math, and the readme hasn't caught up. There is an open GitHub issue calling this out, and the claim is false or outdated. And the irony here is that 4-bit blockwise compression is quantization. So the one speed fixer LLM offers is the exact thing the headline says you're getting to avoid. That brings me to the no quantization claim, which is the other big selling point and also worth unpacking carefully. ALM says it runs models without quantization, and that is technically true since it doesn't add any quantization of its own. But when we look at what the Frontier models actually ship as these days, the picture changes. Llama 3.145B ships in BF-16, which is two bytes per weight and full precision. So that one is fine. And Deepseek V3 ships in FP8 from DeepSeek itself, which is one bite per weight. That is quantization baked into the official release. And Kim K3 ships with its experts in MXFP4, a 4-bit format where the official Moonshot file is 1,560 gigs for 2.8 trillion parameters. That works out to about 4.46 bits per parameter. And that is quantization, too. Just the model makaker's quantization and not ALMs. So no quantization means ARLM doesn't add any on top of whatever the model ships with. And since every other inference engine running the official model files runs those same numbers, it isn't a differentiator, just a description of what happens when you run the official file. And keep in mind that ARLM's own 405b example in the readme links to a Jupyter notebook that loads Unsllo's 4bit build of the model, which is 215 gigs and not 811. And every cell in that notebook has no output. So the project has never actually published a 405b timing. Okay, now the Kim K3 number because it is the most interesting thing in the whole readme and also the most misunderstood. How do 2.8 trillion parameters fit in under 4 gigs? Kim K3 uses a design called mixture of experts where the model has 93 layers but each layer contains 896 tiny subn networks called experts. And when a token passes through a layer, a router picks just 16 of those experts to actually run while the rest sit there doing nothing. So the full layers experts add up to about 55 GB. But for any given token, we only need about 1 GBTE of them, which is the 16 experts the router selected. Now, Air LLM takes advantage of this, but only for Kim K3. There is exactly one model class in the codebase that enables this per expert loading, and it is the Kim K3 class. Deepseek v3 is also a mixture of experts model and so is quen 3 235b butlm loads those an entire layer at a time with all the experts for every token and every layer. Deep seat v3 is 688 gigs over 61 layers which is about 11.3 gigs per layer and it reads all 688 gigs for every word. So on a good NVME drive that is about 92 seconds per token and reading only the experts a token actually routes to would be closer to 5 seconds. But that optimization isn't implemented for DeepS only for Kimmy. And even the Kimmy numbers are worth looking at carefully because the measured run on Kimmy K3 was 292 seconds per token reading 93 gigs at a third of a gig per second. Now, that reading should take about 12 seconds at the rated drive speed, but the actual run took 292, which is 23 times longer than the reading time alone. So, something else is burning time and the notes don't say what drive held the file. Now, this is where I want to zoom out and look at the same model on other engines because the contrast is pretty jaw-dropping. There is a tool called Deltafin, a single Rust program built specifically to run full Kim K3 with all 16 experts and nothing pruned. And its readme shows 0.29 tokens per second on an M1 Max laptop, which is 3.4 seconds per word on a laptop against AirLM's 292. And that is not 10% faster or twice as fast, but 85 times faster. The M1 Max has 64 or 96 GB of unified memory and that is the key because the memory is shared between the CPU and GPU with massive bandwidth. So there is no PCIe bottleneck and no drive thrashing and the model just lives in fast memory and gets read from there. And there is another engine called Calibri, a C engine with over 52,000 GitHub stars, which is more than our LLM, that publishes a performance ladder for a 744 billion parameter model. On a machine with 128 gigs of RAM and a good CPU, it hits 1.83 tokens per second with no GPU at all. So, what moves the number is not GPU memory. It is RAM to hold the active parts, fast storage to feed the rest, and an engine smart enough to only read the bytes a token actually needs. Air LLM wins on VRAM, and that is a real win. It just isn't the win that makes anything fast. Now, I want to put a time cost on one actual answer because I think this is the clearest way to see what we are really trading. 500 tokens from Kim K3 on Air LLM at the measured 292 seconds per token is 40 and a half hours plus about 15 minutes of setup every time the process starts. But 500 tokens from Kim K3 on Deltafin on an M1 Max laptop take about 29 minutes. And 500 tokens from Moonshot's own API, which is the company that made Kim K3 at about $15 per million output tokens, cost less than 3/4 of a cent. So the free local version cost you almost two full days per answer. If the reason you want it local is privacy, that is a really valid reason and it is the only reason this math leaves standing. Some data can't leave your machine and I get that. So for that use casem might be worth it. But if the reason is that you don't want to pay, the math doesn't work out the way you would hope because your time is worth something too. One thing people always ask is whether this will wet out that SSD, and mostly it won't. SSD endurance ratings count rights and not reads. So reading a model a thousand times over doesn't spend the drive's rated endurance. The rights only happen once when you download and split the model. And for 405b, that is about 1.62 TB of rights, which is roughly 0.14% of the endurance rating on a 2 TB Samsung 990 pro. So the drive will be fine. And the part with the right limit is really your patience. Okay, now the setups that don't even get to run this thing because if you've got one of these, the conversation ends here. If you're on a Mac, ARLM only supports Llama style and Mistral style models and refuses everything else before even downloading. So Llama 3.145B technically works, but Deepseek, Kim K3, and the Quinn mixture models don't. That means the viral shorts telling you to run Kim K3 on your M1, M2, M3, or M4 Mac are wrong on that one fact alone because the code rejects it. If you're on AMD under Windows, users with the RX 970 XT report that the GPU sits at zero load and all the work falls back to the CPU, so the GPU isn't being used at all. And Kim K3 also requires flash attention, a CUDA 12 build of PyTorch and Transformers version 4.56 specifically because the model's code won't load on version 5. That is a very specific environment and anything off about it means you're debugging instead of running and there is no server mode since ARLM is a Python library and not an OpenAI compatible API endpoint. So tools like Olama, Open Web UI, Claude Code, or any coding assistant that talks to a local LLM can't connect to it without someone else's wrapper. And even with a wrapper, what does an agent workflow look like? If it writes 50 tokens per step at 292 seconds per token for Kim K3, that is about 4 hours for one agent step. And a 200st step agent run would take over a month. So for autonomous coding assistance, agentic workflows or anything that needs fast back and forth, ARLM is not the tool. Now after all of that, I want to talk about who should actually install ARLM because there is a really good answer here. The first is batch jobs, which is where ARLM shines and it is where the original paper on this idea, a system called FlexGen, focused its energy. A developer named Evan Novadia added batching to an Air LLM fork and ran a 34 billion parameter model which is 68 gigs on a 16 gig MacBook Pro. One prompt at a time ran at 35 seconds per token and 50 prompts in a batch run at 5.3 seconds per token. That is 6 and 1/2 times faster because the layer comes off the disk once and serves every prompt in the batch at the same time. So the read cost gets amortized across all 50 answers. If you're processing hundreds of documents overnight, running a batch evaluation pipeline, or doing a rag over a large corpus, and you have the time and the privacy requirements, this is the right use case. And the author said so in the first write up back in November 2023, calling it not suitable for chat bots and better for offline batch work. The second is fine-tuning since version 4 added streamed training support and the claim is a Laura on a 125 billion parameter model which is a massive model in under 6 gigs of VRAM. The release notes give the memory number and not the time. So if you're going to try this run a small data set first and measure how long it'll take before committing. But training a Laura on a model that size on consumer hardware is a really unusual capability. And if that is what you need, it's worth exploring. The third is one of curiosity because sometimes you just want to ask a Frontier sized model one question overnight to see if it's worth paying for. That is a legitimate use case where you ask it one question, go to sleep, see what it says in the morning, and decide if the API subscription is worth it. For those use cases, LLM is a reasonable tool and the author has always been clear about what it is for. It's just that the viral clips never read that far. So, here is the actual decision flow in order to run through before you download anything. The first question is whether the model fits in your RAM. So, take the model's file size and check it against your free RAM. If it fits, don't use LLM. use Lama CPP or O Lama instead because they'll read it from RAM directly without the PCIe bottleneck and they'll be dramatically faster. The second question, if it doesn't fit, is your drive speed. Divide the model file size by your drives rated red speed to get your best case seconds per token. And if that number multiplied by the tokens you need runs past a few hours, stop because the job isn't going to complete in useful time. The third question is whether it's a mixture of experts model and if it is whether the engine loads only the active experts or the whole layer. Air LLM only does the smart per expert loading for Kimik K3 and loads entire layers for deepseek and quen 235B. So if you care about speed on those look at deltafin or similar tools optimized for sparse loading. The fourth question is whether this is batch work or chat. If it's batch work, like many documents, offline processing, or overnight runs, Air LLM's batching fork is worth looking at. But if it's chat, you want fast time to first token, and the API will serve you better. And one final number is storage because Air LLM splits the model into one file per layer before running and by default keeps the original download, too. For 405b, that is about 811 gigs twice, roughly 1.62 62 TB, which means you need a 2 TBTE drive just for this one model. So, budget accordingly. Now, what I want to leave you with is that ARLM is not a scam and it is not a bad project. It does what it says. The memory claim is real, the code is real, the developers are actively working on it, and there are real use cases where it makes sense. But the way it's being marketed in viral clips with lines like run Frontier AI on your laptop, no GPU needed, and I don't have a GPU anymore, skips the number that actually matters. Speed was never about VRAM. It comes down to how many bytes we have to move per word, whether our RAM is big enough to cache the model, and whether we are willing to wait 40 hours for one answer. The drives, the RAM, the engine design, and the batch size are the real levers. And the comparison the headlines never make is Delta Fin running Kim K3 at 3.4 seconds award on a laptop against AirLM at 292 seconds award, where both are local, both are free, and both run full weights. The hardware that moves the number is not the GPU, but unified memory on Apple silicon or big RAM on a good CPU machine or fast NVME drives feeding a smart engine that reads only what it needs. So, if you've got that hardware, Air LLM is one option, but it probably isn't the fastest one. The headline counts the memory you need because that is the number that fits on a graphics card, but the bill comes in hours. If this saved you from downloading a terabyte of model weights at 2 a.m., subscribe because I do this so you don't have to make my mistakes. And if you're already running a LLM and you've got actual timing numbers from your hardware, drop them in the comments. Real benchmarks from real machines are the most useful thing in this space right now. And if you want to know which local inference engine actually makes sense for your specific hardware setup, I'm working on a follow-up that goes through Llama, CPP, Olama, Deltafin, Kolibbr, and the new generation of Apple silicon tools. It's going to be very specific and very number heavy, and hopefully the last video you'll need on this topic for a while. So, hit the notification bell if you want that one.
+
+understand this whole thing and expalin me how intellegent system one thingking can help me on to improve this i want to use this on my jev project i dont need questions and anwer i only need what can i improve and methods to improve jev

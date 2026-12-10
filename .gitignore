@@ -27,3 +27,9 @@
 /demo-moe-v2/
 /demo-moe-v2-ncm-l0-m4/
 /demo-moe-v2-svd-r4/
+
+models/
+data/
+demo-moe-schur/
+jev-prefix-storage/
+graphify-out/

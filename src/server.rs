@@ -329,9 +329,9 @@ impl JevDaemonState {
             let hash = prompt_text
                 .bytes()
                 .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
-            for i in 0..dim {
+            for (i, slot) in v.iter_mut().enumerate() {
                 let phase = (i as f32 * 0.1) + ((hash % 1000) as f32 * 0.001);
-                v[i] = phase.sin();
+                *slot = phase.sin();
             }
             let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
             for x in &mut v {
@@ -1290,7 +1290,7 @@ pub fn handle_http_connection<R: Read, W: Write>(
         return Ok(());
     }
 
-    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
         return Err("Malformed HTTP request line".into());
     }

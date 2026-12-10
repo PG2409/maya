@@ -107,6 +107,21 @@ pub struct NgramMemoryStore {
     total_lookup_ns: AtomicU64,
 }
 
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let slice: [u8; 8] = bytes.get(offset..offset + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(slice))
+}
+
+fn read_f32_le(bytes: &[u8], offset: usize) -> Option<f32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(f32::from_le_bytes(slice))
+}
+
 impl NgramMemoryStore {
     /// Slot header: 12 (tokens) + 1 (order) + 3 (pad) + 4 (count) + 4 (conf) = 24 bytes.
     pub const SLOT_HEADER_SIZE: usize = 24;
@@ -146,7 +161,9 @@ impl NgramMemoryStore {
             ));
         }
 
-        let version = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let version = read_u32_le(bytes, 16).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Truncated N-gram version")
+        })?;
         if version != NGRAM_FILE_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -154,9 +171,15 @@ impl NgramMemoryStore {
             ));
         }
 
-        let embedding_dim = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
-        let capacity = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        let entry_count = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let embedding_dim = read_u32_le(bytes, 20).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Truncated N-gram embedding_dim")
+        })? as usize;
+        let capacity = read_u64_le(bytes, 24).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Truncated N-gram capacity")
+        })?;
+        let entry_count = read_u64_le(bytes, 32).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Truncated N-gram entry_count")
+        })?;
 
         if !capacity.is_power_of_two() {
             return Err(io::Error::new(
@@ -248,20 +271,29 @@ impl NgramMemoryStore {
             }
 
             if order == key.order {
-                let t0 = u32::from_le_bytes(slot[0..4].try_into().unwrap());
-                let t1 = u32::from_le_bytes(slot[4..8].try_into().unwrap());
-                let t2 = u32::from_le_bytes(slot[8..12].try_into().unwrap());
+                let (Some(t0), Some(t1), Some(t2)) = (
+                    read_u32_le(slot, 0),
+                    read_u32_le(slot, 4),
+                    read_u32_le(slot, 8),
+                ) else {
+                    continue;
+                };
 
                 if t0 == key.tokens[0] && t1 == key.tokens[1] && t2 == key.tokens[2] {
                     // Match found!
-                    let count = u32::from_le_bytes(slot[16..20].try_into().unwrap());
-                    let conf = f32::from_le_bytes(slot[20..24].try_into().unwrap());
+                    let (Some(count), Some(conf)) =
+                        (read_u32_le(slot, 16), read_f32_le(slot, 20))
+                    else {
+                        return None;
+                    };
 
                     // Copy embedding floats directly
                     let emb_bytes = &slot[24..24 + self.embedding_dim * 4];
-                    for i in 0..self.embedding_dim {
-                        let chunk = &emb_bytes[i * 4..(i + 1) * 4];
-                        out_embedding[i] = f32::from_le_bytes(chunk.try_into().unwrap());
+                    for (dst, &chunk) in out_embedding[..self.embedding_dim]
+                        .iter_mut()
+                        .zip(emb_bytes.as_chunks::<4>().0)
+                    {
+                        *dst = f32::from_le_bytes(chunk);
                     }
 
                     let elapsed = start.elapsed().as_nanos() as u64;
@@ -470,9 +502,7 @@ impl NgramMemoryBuilder {
 
     /// Write binary file to disk.
     pub fn write_file<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
-        let bytes = self
-            .build_bytes()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let bytes = self.build_bytes().map_err(io::Error::other)?;
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)

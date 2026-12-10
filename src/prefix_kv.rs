@@ -2,6 +2,7 @@ use crate::kv_cache::{cosine_similarity, dequantize_vector_q4, KvEntry, KvPayloa
 use crate::os_prefetch;
 use hnsw::distance::Cosine;
 use hnsw::{persist, Builder, Hnsw};
+use jev_hal::IndirectDeviceDescriptor;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -184,7 +185,7 @@ impl PrefixKvStore {
         let bytes = fs::read(&kv_path).map_err(|e| format!("failed reading {}: {e}", kv_path.display()))?;
 
         // Issue zero-dependency OS prefetch hint for virtual memory pages
-        let _ = os_prefetch::prefetch_slice(&bytes);
+        os_prefetch::prefetch_slice(&bytes);
 
         let entries: Vec<KvEntry> = serde_json::from_slice(&bytes)
             .map_err(|e| format!("failed deserializing {}: {e}", kv_path.display()))?;
@@ -377,54 +378,6 @@ impl SwaBoundedReplayManager {
     }
 }
 
-/// Indirect Device Descriptor for zero-invalidation CUDA Graph execution (Solves R7).
-/// Allows dynamic expert routing and buffer swapping without re-instantiating captured graphs.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct IndirectDeviceDescriptor {
-    pub weights_ptr: u64,
-    pub input_ptr: u64,
-    pub output_ptr: u64,
-    pub canary_ptr: u64,
-    pub rows: u32,
-    pub cols: u32,
-    pub batch_size: u32,
-    pub relu: u32,
-}
-
-impl IndirectDeviceDescriptor {
-    pub const BYTE_SIZE: usize = 48;
-
-    pub fn to_bytes(&self) -> [u8; Self::BYTE_SIZE] {
-        let mut bytes = [0u8; Self::BYTE_SIZE];
-        bytes[0..8].copy_from_slice(&self.weights_ptr.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.input_ptr.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.output_ptr.to_le_bytes());
-        bytes[24..32].copy_from_slice(&self.canary_ptr.to_le_bytes());
-        bytes[32..36].copy_from_slice(&self.rows.to_le_bytes());
-        bytes[36..40].copy_from_slice(&self.cols.to_le_bytes());
-        bytes[40..44].copy_from_slice(&self.batch_size.to_le_bytes());
-        bytes[44..48].copy_from_slice(&self.relu.to_le_bytes());
-        bytes
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < Self::BYTE_SIZE {
-            return Err("descriptor buffer too small".into());
-        }
-        Ok(Self {
-            weights_ptr: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-            input_ptr: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            output_ptr: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            canary_ptr: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
-            rows: u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
-            cols: u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
-            batch_size: u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
-            relu: u32::from_le_bytes(bytes[44..48].try_into().unwrap()),
-        })
-    }
-}
-
 /// Table of indirect descriptors managing slots for graph-replayed kernels.
 pub struct IndirectDescriptorTable {
     pub slots: Vec<IndirectDeviceDescriptor>,
@@ -600,7 +553,7 @@ impl PagedRadixAttentionTree {
     /// Inserts a sequence of tokens and their corresponding KV entries into the Radix tree,
     /// batching them into 16-token physical pages.
     pub fn insert_sequence(&mut self, tokens: &[u32], kv_entries: &[KvEntry]) -> Vec<usize> {
-        let num_pages = (tokens.len() + RADIX_PAGE_SIZE - 1) / RADIX_PAGE_SIZE;
+        let num_pages = tokens.len().div_ceil(RADIX_PAGE_SIZE);
         let mut page_ids = Vec::with_capacity(num_pages);
 
         // Pre-allocate pages to avoid multiple borrows
@@ -685,11 +638,14 @@ impl RadixBlockTable {
             return;
         }
 
-        let last_pid = *self.page_ids.last().unwrap();
-        let needs_cow = tree.pages.get(&last_pid).map_or(false, |p| {
-            p.ref_count.load(std::sync::atomic::Ordering::SeqCst) > 1
-        });
-        let is_full = tree.pages.get(&last_pid).map_or(true, |p| p.is_full());
+        let Some(&last_pid) = self.page_ids.last() else {
+            return;
+        };
+        let needs_cow = tree
+            .pages
+            .get(&last_pid)
+            .is_some_and(|p| p.ref_count.load(std::sync::atomic::Ordering::SeqCst) > 1);
+        let is_full = tree.pages.get(&last_pid).is_none_or(|p| p.is_full());
 
         if is_full {
             // Allocate new page
@@ -702,9 +658,8 @@ impl RadixBlockTable {
         } else if needs_cow {
             // Copy-on-Write: Clone existing page and detach from shared ref
             let new_pid = tree.allocate_page();
-            let cloned = {
-                let old_page = tree.pages.get(&last_pid).unwrap();
-                old_page.clone_for_cow(new_pid)
+            let Some(cloned) = tree.pages.get(&last_pid).map(|p| p.clone_for_cow(new_pid)) else {
+                return;
             };
             tree.decrement_ref(last_pid);
             tree.cow_clones_performed += 1;
@@ -714,7 +669,9 @@ impl RadixBlockTable {
                 page.tokens.push(token);
                 page.kv_entries.push(entry);
             }
-            *self.page_ids.last_mut().unwrap() = new_pid;
+            if let Some(last) = self.page_ids.last_mut() {
+                *last = new_pid;
+            }
         } else {
             // Modify in place (sole owner)
             if let Some(page) = tree.pages.get_mut(&last_pid) {
@@ -736,6 +693,7 @@ impl RadixBlockTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jev_hal::DeviceBufHandle;
 
     #[test]
     fn test_prefix_kv_hnsw_persistence() {
@@ -858,23 +816,29 @@ mod tests {
     #[test]
     fn test_indirect_device_descriptor_serialization() {
         let desc = IndirectDeviceDescriptor {
-            weights_ptr: 0xDEADBEEF0000,
-            input_ptr: 0xCAFE00001111,
-            output_ptr: 0x123456789ABC,
-            canary_ptr: 0x000000000000,
+            w1_handle: DeviceBufHandle(0xDEADBEEF0000),
+            w1_offset: 64,
+            w2_handle: DeviceBufHandle(0xCAFE00001111),
+            w2_offset: 128,
+            w3_handle: DeviceBufHandle(0x123456789ABC),
+            w3_offset: 256,
             rows: 512,
             cols: 256,
-            batch_size: 1,
-            relu: 0,
+            quant_id: 0,
+            batch_m: 1,
         };
 
         let bytes = desc.to_bytes();
         assert_eq!(bytes.len(), IndirectDeviceDescriptor::BYTE_SIZE);
+        assert_eq!(bytes.len(), 64);
 
         let roundtrip = IndirectDeviceDescriptor::from_bytes(&bytes).unwrap();
-        assert_eq!(roundtrip.weights_ptr, desc.weights_ptr);
-        assert_eq!(roundtrip.input_ptr, desc.input_ptr);
-        assert_eq!(roundtrip.output_ptr, desc.output_ptr);
+        assert_eq!(roundtrip.w1_handle, desc.w1_handle);
+        assert_eq!(roundtrip.w1_offset, desc.w1_offset);
+        assert_eq!(roundtrip.w2_handle, desc.w2_handle);
+        assert_eq!(roundtrip.w2_offset, desc.w2_offset);
+        assert_eq!(roundtrip.w3_handle, desc.w3_handle);
+        assert_eq!(roundtrip.w3_offset, desc.w3_offset);
         assert_eq!(roundtrip.rows, 512);
         assert_eq!(roundtrip.cols, 256);
 
@@ -883,7 +847,8 @@ mod tests {
         table.update_slot(2, desc).unwrap();
         let slot_bytes = table.slot_bytes(2);
         let restored = IndirectDeviceDescriptor::from_bytes(slot_bytes).unwrap();
-        assert_eq!(restored.weights_ptr, 0xDEADBEEF0000);
+        assert_eq!(restored.w1_handle, DeviceBufHandle(0xDEADBEEF0000));
+        assert_eq!(restored.w1_offset, 64);
     }
 
     #[test]

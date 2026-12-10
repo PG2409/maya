@@ -40,7 +40,7 @@ impl KeyframeAnchorPolicy {
 
     /// Determines whether the current token step is a scheduled anchor keyframe.
     pub fn is_keyframe_step(&self, token_step: usize) -> bool {
-        self.keyframe_interval > 0 && (token_step % self.keyframe_interval == 0)
+        self.keyframe_interval > 0 && token_step.is_multiple_of(self.keyframe_interval)
     }
 
     /// Computes the effective \tau threshold for the token.

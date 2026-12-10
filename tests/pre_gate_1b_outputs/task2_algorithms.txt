@@ -1,0 +1,38 @@
+
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b12806-a07831a00
+model      : C:\onep\models\deepseek-v4.1-flash\IQ2_XXS\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf
+ftype      : IQ2_XXS - 2.0625 bpw
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Write a Rust function implementing Dijkstra's shortest path algorithm using BinaryHeap with full error handling and unit tests.
+
+[Start thinking]
+
+We need answer. Need parse request. They want Rust function implementing Dijkstra's shortest path algorithm using BinaryHeap with full error handling and unit tests. Need likely provide code. Need be careful: "Dijkstra's" typo Dijkstra = Dijkstra? Dijkstra's shortest path algorithm = Dijkstra? Actually Dijkstra maybe Dijkstra? It's Dijkstra? They mean Dijkstra's shortest path algorithm? Probably Dijkstra = Dijkstra? Wait "Dijkstra's shortest path algorithm" maybe "Dijkstra" is misspelling of "Dijkstra"? There is "Dijkstra's shortest path algorithm" maybe "Dijkstra" = "Dijkstra"? Let's identify: "Dijkstra's shortest path algorithm" likely "Dijkstra" = "Dijkstra"? Hmm.
+
+Could be "Dijkstra's shortest path algorithm" = "Dijkstra's" maybe "Dijkstra" is "Dijkstra"? Actually famous algorithm is "Dijkstra's shortest path algorithm" maybe "Dijkstra" is "Dijkstra"? Wait "Dijkstra" maybe "Dijkstra" from "Dijkstra's algorithm"? The correct is "Dijkstra's shortest path algorithm" maybe
+
+[ Prompt: 0.9 t/s | Generation: 0.9 t/s ]
+
+
+Exiting...

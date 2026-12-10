@@ -73,9 +73,18 @@ fn default_decodings() -> Vec<String> {
 fn default_guards() -> Vec<String> {
     vec!["None".into(), "KeyframeModeE32".into(), "LyapunovTau".into(), "EntropyAnchor".into()]
 }
-fn default_vram_budget() -> usize { 3584 }
-fn default_ram_budget() -> usize { 8192 }
-fn default_stage_ring() -> usize { 640 }
+fn default_vram_budget() -> usize {
+    let doc = crate::doctor::DoctorEngine::probe();
+    (doc.memory.effective_vram_bytes / (1024 * 1024)).max(512)
+}
+fn default_ram_budget() -> usize {
+    let doc = crate::doctor::DoctorEngine::probe();
+    (doc.memory.free_ram_bytes.saturating_sub(2048 * 1024 * 1024) / (1024 * 1024)).max(512)
+}
+fn default_stage_ring() -> usize {
+    let doc = crate::doctor::DoctorEngine::probe();
+    crate::budget::ap04_stage_cap_bytes(doc.memory.free_ram_bytes) / (1024 * 1024)
+}
 
 impl Default for SweepSpace {
     fn default() -> Self {
@@ -219,6 +228,7 @@ pub fn generate_sweep_candidates(space: &SweepSpace, budget: usize) -> Vec<RunCo
         pinned_experts_per_layer: 0,
         sink_tokens: 4,
         window_size: 256,
+        looped: None,
     };
 
     let push_candidate = |cfg: RunConfig, list: &mut Vec<RunConfig>, seen: &mut HashSet<String>| {
@@ -367,7 +377,7 @@ pub fn compute_pareto_front(runs: &[BsmTelemetry]) -> Vec<BsmTelemetry> {
         }
     }
     // Sort frontier by throughput descending
-    frontier.sort_by(|a, b| b.tokens_per_sec.partial_cmp(&a.tokens_per_sec).unwrap());
+    frontier.sort_by(|a, b| b.tokens_per_sec.total_cmp(&a.tokens_per_sec));
     frontier
 }
 
@@ -387,7 +397,7 @@ pub fn run_sweep(
     if out_csv.exists() {
         let file = File::open(out_csv).map_err(|e| e.to_string())?;
         let reader = BufReader::new(file);
-        for line in reader.lines().flatten().skip(1) {
+        for line in reader.lines().map_while(Result::ok).skip(1) {
             let parts: Vec<&str> = line.split(',').collect();
             if !parts.is_empty() {
                 completed_hashes.insert(parts[0].to_string());
@@ -412,7 +422,6 @@ pub fn run_sweep(
     println!("Generated {} valid candidate configurations for sweep (budget: {})", candidates.len(), budget_runs);
 
     let mut csv_file = OpenOptions::new()
-        .write(true)
         .append(true)
         .open(out_csv)
         .map_err(|e| e.to_string())?;
@@ -567,7 +576,11 @@ mod tests {
 
     #[test]
     fn test_sweep_space_candidate_generation() {
-        let space = SweepSpace::default();
+        let mut space = SweepSpace::default();
+        assert_ne!(space.default_stage_ring_mb, 640);
+        assert!(space.default_stage_ring_mb <= 512);
+        space.default_vram_budget_mb = space.default_vram_budget_mb.min(3584);
+        space.default_ram_budget_mb = space.default_ram_budget_mb.min(8192);
         let candidates = generate_sweep_candidates(&space, 50);
         assert!(!candidates.is_empty());
         assert!(candidates.len() <= 50);
@@ -580,19 +593,23 @@ mod tests {
 
     #[test]
     fn test_pareto_dominance_and_front_computation() {
-        let mut t1 = BsmTelemetry::default();
-        t1.config_hash = "fast_good".into();
-        t1.tokens_per_sec = 60.0;
-        t1.delta_ppl_percent = 0.2;
-        t1.nvme_bytes_per_tok = 100.0;
-        t1.vram_hit_rate = 0.9;
+        let t1 = BsmTelemetry {
+            config_hash: "fast_good".into(),
+            tokens_per_sec: 60.0,
+            delta_ppl_percent: 0.2,
+            nvme_bytes_per_tok: 100.0,
+            vram_hit_rate: 0.9,
+            ..Default::default()
+        };
 
-        let mut t2 = BsmTelemetry::default();
-        t2.config_hash = "slow_bad".into();
-        t2.tokens_per_sec = 30.0;
-        t2.delta_ppl_percent = 0.8;
-        t2.nvme_bytes_per_tok = 500.0;
-        t2.vram_hit_rate = 0.5;
+        let t2 = BsmTelemetry {
+            config_hash: "slow_bad".into(),
+            tokens_per_sec: 30.0,
+            delta_ppl_percent: 0.8,
+            nvme_bytes_per_tok: 500.0,
+            vram_hit_rate: 0.5,
+            ..Default::default()
+        };
 
         assert!(dominates(&t1, &t2));
         assert!(!dominates(&t2, &t1));

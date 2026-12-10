@@ -921,12 +921,23 @@ dependencies = [
  "core_affinity",
  "cudarc",
  "fast-hnsw",
+ "jev-hal",
  "kompact",
  "memmap2",
  "safetensors",
  "serde",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "jev-hal"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "core_affinity",
+ "cudarc",
+ "serde",
 ]
 
 [[package]]

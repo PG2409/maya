@@ -73,6 +73,13 @@ impl Default for ExecutionGuard {
     }
 }
 
+/// Mutable references to the EDME subsystems updated by [`ExecutionGuard::audit_and_execute`].
+pub struct GuardSubsystems<'a> {
+    pub residency: &'a mut AdaptiveResidencyManager,
+    pub spectral_router: &'a mut SpectralRouter,
+    pub cognitive_engine: &'a mut CognitiveDirectionEngine,
+}
+
 impl ExecutionGuard {
     pub fn new(learning_rate: f32, max_delta_history: usize) -> Self {
         Self {
@@ -94,10 +101,13 @@ impl ExecutionGuard {
         layer_id: usize,
         authoritative_selection: &[(usize, f32)],
         prefetched_experts: &[usize],
-        residency: &mut AdaptiveResidencyManager,
-        spectral_router: &mut SpectralRouter,
-        cognitive_engine: &mut CognitiveDirectionEngine,
+        subsystems: GuardSubsystems<'_>,
     ) -> Result<PredictionDeltaRecord, String> {
+        let GuardSubsystems {
+            residency,
+            spectral_router,
+            cognitive_engine,
+        } = subsystems;
         if authoritative_selection.is_empty() {
             return Err("Authoritative selection must not be empty".into());
         }
@@ -261,9 +271,11 @@ mod tests {
                 0,
                 &authoritative,
                 &prefetched,
-                &mut residency,
-                &mut spectral,
-                &mut cognitive,
+                GuardSubsystems {
+                    residency: &mut residency,
+                    spectral_router: &mut spectral,
+                    cognitive_engine: &mut cognitive,
+                },
             )
             .expect("audit execution");
 
@@ -301,9 +313,11 @@ mod tests {
                 0,
                 &authoritative,
                 &prefetched,
-                &mut residency,
-                &mut spectral,
-                &mut cognitive,
+                GuardSubsystems {
+                    residency: &mut residency,
+                    spectral_router: &mut spectral,
+                    cognitive_engine: &mut cognitive,
+                },
             )
             .expect("audit execution");
 

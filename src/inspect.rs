@@ -236,7 +236,7 @@ impl SafetensorsInspector {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
-                    if p.extension().map_or(false, |ext| ext == "safetensors") {
+                    if p.extension().is_some_and(|ext| ext == "safetensors") {
                         if let Ok((_, tensors)) = Self::inspect_file(&p) {
                             all_tensors.extend(tensors);
                         }
@@ -1194,9 +1194,9 @@ pub fn run_inspect_cli(target: &str) -> Result<(), String> {
     let meta = if path.exists() {
         if path.is_dir() {
             SafetensorsInspector::inspect_directory(&path)?
-        } else if path.extension().map_or(false, |ext| ext == "gguf") {
+        } else if path.extension().is_some_and(|ext| ext == "gguf") {
             GgufInspector::inspect_model(&path)?
-        } else if path.extension().map_or(false, |ext| ext == "safetensors") {
+        } else if path.extension().is_some_and(|ext| ext == "safetensors") {
             let (_metadata, tensors) = SafetensorsInspector::inspect_file(&path)?;
             ArchitectureRegistry::infer_from_tensors(target.to_string(), "safetensors", tensors)?
         } else {

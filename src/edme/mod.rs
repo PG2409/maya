@@ -31,7 +31,7 @@ pub mod spectral;
 pub mod timesfm_forecaster;
 
 pub use cognitive::{CognitiveDirectionEngine, CognitiveIntent, CognitiveMode};
-pub use guard::{ExecutionGuard, GuardTelemetry, PredictionDeltaRecord, RoutingOutcome};
+pub use guard::{ExecutionGuard, GuardSubsystems, GuardTelemetry, PredictionDeltaRecord, RoutingOutcome};
 pub use prefetch::{
     LookaheadPredictor, PrefetchController, PrefetchDecision, PrefetchHardwareProfile, PrefetchPlan,
 };
@@ -222,9 +222,11 @@ impl EdmeEngine {
             layer_id,
             authoritative_selection,
             prefetched_experts,
-            &mut self.residency_manager,
-            &mut self.spectral_router,
-            &mut self.cognitive_engine,
+            GuardSubsystems {
+                residency: &mut self.residency_manager,
+                spectral_router: &mut self.spectral_router,
+                cognitive_engine: &mut self.cognitive_engine,
+            },
         )?;
 
         self.residency_manager.advance_step();

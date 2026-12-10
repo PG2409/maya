@@ -18,7 +18,7 @@ use std::path::PathBuf;
 pub enum ResidencyTier {
     /// GPU VRAM: sub-microsecond kernel execution ready.
     Hot,
-    /// GPU VRAM Double-Buffered STAGE Ring (640 MB) for zero-latency overlapped PCIe transfers.
+    /// GPU VRAM Double-Buffered STAGE Ring (AP-04 bounded) for zero-latency overlapped PCIe transfers.
     Stage,
     /// System RAM: pinned host memory, high-bandwidth PCIe DMA ready.
     Warm,
@@ -28,7 +28,7 @@ pub enum ResidencyTier {
     Predicted,
 }
 
-/// Double-buffered ping-pong STAGE ring in GPU VRAM (e.g. 640 MB).
+/// Double-buffered ping-pong STAGE ring in GPU VRAM (AP-04 bounded).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DoubleBufferedStageRing {
     pub buffer_a_capacity_bytes: usize,
@@ -157,7 +157,8 @@ impl AdaptiveResidencyManager {
             return Err("Memory capacities must be strictly positive".into());
         }
 
-        let stage_capacity = (vram_capacity / 10).min(640 * 1024 * 1024).max(64 * 1024 * 1024);
+        let ap04_cap = crate::budget::ap04_stage_cap_bytes(ram_capacity);
+        let stage_capacity = (vram_capacity / 10).min(ap04_cap);
 
         Ok(Self {
             vram_capacity,
@@ -246,7 +247,10 @@ impl AdaptiveResidencyManager {
         }
 
         // Update record
-        let record = self.catalog.get_mut(&key).unwrap();
+        let record = self
+            .catalog
+            .get_mut(&key)
+            .ok_or_else(|| format!("Expert {:?} missing from catalog", key))?;
         let prev_tier = record.tier;
         record.tier = ResidencyTier::Hot;
         record.last_access_step = self.current_step;
@@ -298,7 +302,10 @@ impl AdaptiveResidencyManager {
             }
         }
 
-        let record = self.catalog.get_mut(&key).unwrap();
+        let record = self
+            .catalog
+            .get_mut(&key)
+            .ok_or_else(|| format!("Expert {:?} missing from catalog", key))?;
         let prev_tier = record.tier;
         record.tier = ResidencyTier::Warm;
         record.last_access_step = self.current_step;

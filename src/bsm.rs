@@ -167,7 +167,7 @@ pub struct RunConfig {
     pub vram_budget_mb: usize,
     /// System RAM allocated for Warm expert caching in Megabytes.
     pub ram_budget_mb: usize,
-    /// GPU VRAM Double-Buffered STAGE ring size in Megabytes (default 640 MB).
+    /// GPU VRAM Double-Buffered STAGE ring size in Megabytes (derived from AP-04).
     pub stage_ring_mb: usize,
     /// Adaptive EFPE truncation threshold τ (0.0 = Mode E exact, 0.05 = Mode A fast).
     pub tau: f32,
@@ -177,6 +177,38 @@ pub struct RunConfig {
     pub sink_tokens: usize,
     /// Sliding window size for StreamingSinks.
     pub window_size: usize,
+    /// Looped Transformer (Recurrent-Depth MoE) configuration if enabled.
+    pub looped: Option<LoopedMoEConfig>,
+}
+
+/// Looped Transformer (Recurrent-Depth MoE) configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoopedMoEConfig {
+    /// Maximum recurrent loops per token (default: 4).
+    pub max_loops: usize,
+    /// Minimum recurrent loops before ACT early exit is allowed (default: 1).
+    pub min_loops: usize,
+    /// ACT convergence threshold \tau_loop: halts when ||h(k) - h(k-1)||_2 / ||h(k)||_2 < \tau_loop (default: 0.045).
+    pub loop_tau: f32,
+    /// Input embedding anchor re-injection scale \alpha (default: 0.30).
+    pub injection_scale: f32,
+    /// Enables Real-Schur directional phase-shift gating across loops to prevent MoE router collapse (default: true).
+    pub enable_schur_phase_shift: bool,
+    /// Enables Pythagorean activation variance restoration to eliminate multi-loop representation drift (default: true).
+    pub enable_pythagorean_restoration: bool,
+}
+
+impl Default for LoopedMoEConfig {
+    fn default() -> Self {
+        Self {
+            max_loops: 4,
+            min_loops: 1,
+            loop_tau: 0.045,
+            injection_scale: 0.30,
+            enable_schur_phase_shift: true,
+            enable_pythagorean_restoration: true,
+        }
+    }
 }
 
 impl Default for RunConfig {
@@ -185,9 +217,18 @@ impl Default for RunConfig {
     }
 }
 
+fn probe_runtime_budgets_mb() -> (usize, usize, usize) {
+    let doc = crate::doctor::DoctorEngine::probe();
+    let vram_mb = (doc.memory.effective_vram_bytes / (1024 * 1024)).max(512);
+    let ram_mb = (doc.memory.free_ram_bytes.saturating_sub(2048 * 1024 * 1024) / (1024 * 1024)).max(512);
+    let stage_mb = crate::budget::ap04_stage_cap_bytes(doc.memory.free_ram_bytes) / (1024 * 1024);
+    (vram_mb, ram_mb, stage_mb)
+}
+
 impl RunConfig {
     /// Exact reference baseline: FP32 / Q8_0, LRU, no prefetch, mmap, AllGpu, full expert, full KV, greedy, no guards.
     pub fn default_exact() -> Self {
+        let (vram_budget_mb, ram_budget_mb, stage_ring_mb) = probe_runtime_budgets_mb();
         Self {
             weight_precision: WeightPrecision::FP32,
             residency_policy: ResidencyPolicy::Lru,
@@ -198,18 +239,20 @@ impl RunConfig {
             attention_kv: AttentionKv::FullKv,
             decoding_strategy: DecodingStrategy::Greedy,
             stability_guards: StabilityGuards::None,
-            vram_budget_mb: 4096,
-            ram_budget_mb: 8192,
-            stage_ring_mb: 640,
+            vram_budget_mb,
+            ram_budget_mb,
+            stage_ring_mb,
             tau: 0.0,
             pinned_experts_per_layer: 0,
             sink_tokens: 4,
             window_size: 512,
+            looped: None,
         }
     }
 
     /// Fast commodity laptop production configuration: Q4_K, WTinyLFU, MarginHesitation, DirectIo, SplitHybrid, Keyframe32.
     pub fn default_fast() -> Self {
+        let (vram_budget_mb, ram_budget_mb, stage_ring_mb) = probe_runtime_budgets_mb();
         Self {
             weight_precision: WeightPrecision::Q4_K,
             residency_policy: ResidencyPolicy::WTinyLfuHysteresis,
@@ -220,13 +263,14 @@ impl RunConfig {
             attention_kv: AttentionKv::StreamingSinks,
             decoding_strategy: DecodingStrategy::NGramSpeculative,
             stability_guards: StabilityGuards::KeyframeModeE32,
-            vram_budget_mb: 3584,
-            ram_budget_mb: 8192,
-            stage_ring_mb: 640,
+            vram_budget_mb,
+            ram_budget_mb,
+            stage_ring_mb,
             tau: 0.05,
             pinned_experts_per_layer: 2,
             sink_tokens: 4,
             window_size: 256,
+            looped: None,
         }
     }
 
@@ -280,6 +324,19 @@ impl RunConfig {
             ));
         }
 
+        // 6. AP-04 Pinned STAGE Ring Cap: <= 512 MB (and <= 256 MB when free RAM <= 6 GiB).
+        let ap04_max_stage_mb = if ram_free_mb > 0 {
+            crate::budget::ap04_stage_cap_bytes(ram_free_mb * 1024 * 1024) / (1024 * 1024)
+        } else {
+            512
+        };
+        if self.stage_ring_mb > ap04_max_stage_mb {
+            return Err(format!(
+                "AP-04 violation: stage_ring_mb ({} MB) exceeds pinned STAGE cap ({} MB)",
+                self.stage_ring_mb, ap04_max_stage_mb
+            ));
+        }
+
         Ok(())
     }
 
@@ -298,6 +355,17 @@ impl RunConfig {
             self.stability_guards
         )
     }
+}
+
+/// Run-level timing and quality summary passed to [`BsmCacheManager::compute_telemetry`].
+#[derive(Clone, Copy, Debug)]
+pub struct BsmRunStats {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub total_time_ms: f64,
+    pub ttft_ms: f64,
+    pub delta_ppl: f64,
+    pub top1_agree: f64,
 }
 
 /// Telemetry metrics collected during budgeted streaming execution.
@@ -601,7 +669,7 @@ impl BsmCacheManager {
                     .min_by(|(_, a), (_, b)| {
                         let score_a = (a.access_count as f64) * 1.25 + (a.last_access_step as f64) * 0.1;
                         let score_b = (b.access_count as f64) * 1.25 + (b.last_access_step as f64) * 0.1;
-                        score_a.partial_cmp(&score_b).unwrap()
+                        score_a.total_cmp(&score_b)
                     })
                     .map(|(k, _)| *k)
             }
@@ -618,13 +686,16 @@ impl BsmCacheManager {
     pub fn compute_telemetry(
         &self,
         config: &RunConfig,
-        prompt_tokens: usize,
-        generated_tokens: usize,
-        total_time_ms: f64,
-        ttft_ms: f64,
-        delta_ppl: f64,
-        top1_agree: f64,
+        stats: BsmRunStats,
     ) -> BsmTelemetry {
+        let BsmRunStats {
+            prompt_tokens,
+            generated_tokens,
+            total_time_ms,
+            ttft_ms,
+            delta_ppl,
+            top1_agree,
+        } = stats;
         let toks = generated_tokens.max(1) as f64;
         let vram_hit_rate = if self.total_accesses > 0 {
             self.vram_hits as f64 / self.total_accesses as f64
@@ -724,7 +795,7 @@ impl<'a> BsmEngine<'a> {
             let next_token = logits
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(idx, _)| idx as u32)
                 .unwrap_or(0);
 
@@ -741,9 +812,9 @@ impl<'a> BsmEngine<'a> {
             };
 
             // Evaluate layer MoE router and manage expert residency
-            for l in 0..num_layers {
+            for (l, layer_scratch) in scratch.iter().enumerate().take(num_layers) {
                 let layer = &self.model.layers[l];
-                let hidden_in = &scratch[l].norm_buf;
+                let hidden_in = &layer_scratch.norm_buf;
 
                 // Compute router logits
                 let mut router_logits = vec![0.0f32; num_experts];
@@ -752,7 +823,7 @@ impl<'a> BsmEngine<'a> {
                 // Margin hesitation prefetching
                 if self.config.expert_prefetch == ExpertPrefetch::MarginHesitation {
                     let mut sorted = router_logits.clone();
-                    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                    sorted.sort_by(|a, b| b.total_cmp(a));
                     if sorted.len() > layer.moe.top_k {
                         let margin = sorted[layer.moe.top_k - 1] - sorted[layer.moe.top_k];
                         if margin < 0.08 {
@@ -774,7 +845,7 @@ impl<'a> BsmEngine<'a> {
 
                 // Simulate access for top-k chosen experts
                 let mut indexed: Vec<(usize, f32)> = router_logits.iter().cloned().enumerate().collect();
-                indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
                 for &(exp_idx, _) in indexed.iter().take(layer.moe.top_k) {
                     cache_mgr.access_expert(l, exp_idx);
                 }
@@ -816,12 +887,14 @@ impl<'a> BsmEngine<'a> {
 
         let telemetry = cache_mgr.compute_telemetry(
             &self.config,
-            prompt_tokens.len(),
-            generated_ids.len(),
-            total_time_ms,
-            ttft_ms,
-            0.0,
-            100.0,
+            BsmRunStats {
+                prompt_tokens: prompt_tokens.len(),
+                generated_tokens: generated_ids.len(),
+                total_time_ms,
+                ttft_ms,
+                delta_ppl: 0.0,
+                top1_agree: 100.0,
+            },
         );
 
         Ok((decoded_text, generated_ids, telemetry))
@@ -839,6 +912,9 @@ mod tests {
     #[test]
     fn test_runconfig_validation_and_autopruning() {
         let mut cfg = RunConfig::default_fast();
+        cfg.vram_budget_mb = 3584;
+        cfg.ram_budget_mb = 8192;
+        cfg.stage_ring_mb = cfg.stage_ring_mb.min(512);
         // 1. Partial compute requires stability guard
         cfg.stability_guards = StabilityGuards::None;
         assert!(cfg.validate(false, false, 8192, 16384).is_err());
@@ -860,6 +936,14 @@ mod tests {
         // 4. Memory budget checks
         cfg.vram_budget_mb = 8000;
         assert!(cfg.validate(true, true, 8192, 16384).is_err()); // 8000 + 768 > 8192
+
+        // 5. AP-04 stage ring cap check (<= 256 MB when free RAM <= 6 GiB)
+        cfg.vram_budget_mb = 3584;
+        cfg.ram_budget_mb = 2048;
+        cfg.stage_ring_mb = 512;
+        assert!(cfg.validate(true, true, 8192, 6144).is_err());
+        cfg.stage_ring_mb = 256;
+        assert!(cfg.validate(true, true, 8192, 6144).is_ok());
     }
 
     #[test]
@@ -881,7 +965,17 @@ mod tests {
         mgr.access_expert(0, 3);
         assert_eq!(mgr.nvme_misses, 1);
 
-        let telem = mgr.compute_telemetry(&cfg, 4, 16, 100.0, 10.0, 0.0, 100.0);
+        let telem = mgr.compute_telemetry(
+            &cfg,
+            BsmRunStats {
+                prompt_tokens: 4,
+                generated_tokens: 16,
+                total_time_ms: 100.0,
+                ttft_ms: 10.0,
+                delta_ppl: 0.0,
+                top1_agree: 100.0,
+            },
+        );
         assert!(telem.vram_hit_rate > 0.0);
         assert!(telem.tokens_per_sec > 0.0);
     }

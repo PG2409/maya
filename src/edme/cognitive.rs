@@ -141,14 +141,14 @@ impl CognitiveIntent {
 
         // Fast deterministic pseudo-random projection without external libraries
         let mut state = seed.wrapping_add(0x9E3779B97F4A7C15);
-        for i in 0..target_dim {
+        for slot in &mut out {
             let mut sum = 0.0f32;
-            for j in 0..Self::DIM {
+            for dj in d {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let rand_val = ((state >> 33) as f32) / (u32::MAX as f32) - 0.5;
-                sum += rand_val * d[j];
+                sum += rand_val * dj;
             }
-            out[i] = sum;
+            *slot = sum;
         }
 
         // L2 normalization of projected direction
@@ -347,9 +347,8 @@ impl CognitiveDirectionEngine {
 
     /// Update online bias based on feedback error delta: delta = target - predicted
     pub fn update_bias(&mut self, delta: &[f32; CognitiveIntent::DIM], learning_rate: f32) {
-        for i in 0..CognitiveIntent::DIM {
-            self.bias[i] += delta[i] * learning_rate;
-            self.bias[i] = self.bias[i].clamp(-0.3, 0.3);
+        for (bias_val, &delta_val) in self.bias.iter_mut().zip(delta.iter()) {
+            *bias_val = (*bias_val + delta_val * learning_rate).clamp(-0.3, 0.3);
         }
     }
 }

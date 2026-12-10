@@ -541,21 +541,24 @@ fn bench_local(iterations: usize) -> Result<String, String> {
 
 fn parse_byte_size(s: &str) -> Result<usize, String> {
     let s = s.trim();
-    if s.ends_with('G') || s.ends_with("GB") || s.ends_with("gb") || s.ends_with('g') {
-        let num: usize = s
-            .trim_end_matches(|c: char| c.is_alphabetic())
-            .parse()
-            .map_err(|e| format!("invalid byte size: {e}"))?;
-        Ok(num * 1024 * 1024 * 1024)
-    } else if s.ends_with('M') || s.ends_with("MB") || s.ends_with("mb") || s.ends_with('m') {
-        let num: usize = s
-            .trim_end_matches(|c: char| c.is_alphabetic())
-            .parse()
-            .map_err(|e| format!("invalid byte size: {e}"))?;
-        Ok(num * 1024 * 1024)
+    let lower = s.to_ascii_lowercase();
+    let (num_str, mult): (&str, f64) = if lower.ends_with("gb") || lower.ends_with('g') {
+        (s.trim_end_matches(|c: char| c.is_alphabetic()), (1024u64 * 1024 * 1024) as f64)
+    } else if lower.ends_with("mb") || lower.ends_with('m') {
+        (s.trim_end_matches(|c: char| c.is_alphabetic()), (1024u64 * 1024) as f64)
+    } else if lower.ends_with("kb") || lower.ends_with('k') {
+        (s.trim_end_matches(|c: char| c.is_alphabetic()), 1024.0)
     } else {
-        s.parse::<usize>().map_err(|e| format!("invalid byte size: {e}"))
+        (s, 1.0)
+    };
+    let val: f64 = num_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid byte size '{s}': {e}"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("invalid negative/non-finite byte size '{s}'"));
     }
+    Ok((val * mult).round() as usize)
 }
 
 fn run() -> Result<(), String> {
@@ -568,7 +571,7 @@ fn run() -> Result<(), String> {
 
     if command == "edme-simulate" || command == "edme" {
         let prompt = raw_args
-            .get(0)
+            .first()
             .filter(|s| !s.starts_with("--"))
             .cloned()
             .unwrap_or_else(|| {
@@ -587,8 +590,16 @@ fn run() -> Result<(), String> {
             if raw_args[i] == "--vram" && i + 1 < raw_args.len() {
                 vram = parse_byte_size(&raw_args[i + 1])?;
                 i += 2;
+            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
+                let mb = raw_args[i + 1].parse::<usize>().map_err(|e| format!("invalid --vram-cap-mb: {e}"))?;
+                vram = vram.min(mb * 1024 * 1024);
+                i += 2;
             } else if raw_args[i] == "--ram" && i + 1 < raw_args.len() {
                 ram = parse_byte_size(&raw_args[i + 1])?;
+                i += 2;
+            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
+                let mb = raw_args[i + 1].parse::<usize>().map_err(|e| format!("invalid --ram-cap-mb: {e}"))?;
+                ram = ram.min(mb * 1024 * 1024);
                 i += 2;
             } else if raw_args[i] == "--layers" && i + 1 < raw_args.len() {
                 if let Ok(l) = raw_args[i + 1].parse::<usize>() {
@@ -719,12 +730,21 @@ fn run() -> Result<(), String> {
     }
 
     if command == "doctor" {
+        if raw_args.iter().any(|a| a == "--phase0") {
+            let shard = raw_args.iter().find(|a| !a.starts_with("--")).map(|s| s.as_str());
+            return jev::doctor::run_phase0_cli(shard);
+        }
         return jev::doctor::run_doctor_cli();
+    }
+
+    if command == "phase0" {
+        let shard = raw_args.iter().find(|a| !a.starts_with("--")).map(|s| s.as_str());
+        return jev::doctor::run_phase0_cli(shard);
     }
 
     if command == "inspect" {
         let target = raw_args
-            .get(0)
+            .first()
             .filter(|s| !s.starts_with("--"))
             .cloned()
             .unwrap_or_else(|| "mistralai/Mixtral-8x7B-v0.1".to_string());
@@ -733,13 +753,15 @@ fn run() -> Result<(), String> {
 
     if command == "can-run" || command == "plan" {
         let target = raw_args
-            .get(0)
+            .first()
             .filter(|s| !s.starts_with("--"))
             .cloned()
             .unwrap_or_else(|| "mistralai/Mixtral-8x7B-v0.1".to_string());
 
         let mut vram_opt = None;
         let mut ram_opt = None;
+        let mut vram_cap_mb = None;
+        let mut ram_cap_mb = None;
         let mut i = 0;
         while i < raw_args.len() {
             if raw_args[i] == "--vram" && i + 1 < raw_args.len() {
@@ -748,38 +770,62 @@ fn run() -> Result<(), String> {
             } else if raw_args[i] == "--ram" && i + 1 < raw_args.len() {
                 ram_opt = Some(parse_byte_size(&raw_args[i + 1])?);
                 i += 2;
+            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
+                let mb = raw_args[i + 1].parse::<usize>().map_err(|e| format!("invalid --vram-cap-mb: {e}"))?;
+                vram_cap_mb = Some(mb);
+                i += 2;
+            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
+                let mb = raw_args[i + 1].parse::<usize>().map_err(|e| format!("invalid --ram-cap-mb: {e}"))?;
+                ram_cap_mb = Some(mb);
+                i += 2;
             } else {
                 i += 1;
             }
         }
 
         if command == "can-run" {
-            return jev::budget::run_can_run_cli(&target, vram_opt, ram_opt);
+            return jev::budget::run_can_run_cli(&target, vram_opt, ram_opt, vram_cap_mb, ram_cap_mb);
         } else {
-            return jev::budget::run_plan_cli(&target, vram_opt, ram_opt);
+            return jev::budget::run_plan_cli(&target, vram_opt, ram_opt, vram_cap_mb, ram_cap_mb);
         }
     }
 
     if command == "bench" {
-        let manifest = if let Some(path_str) = raw_args.get(0).filter(|s| !s.starts_with("--")) {
-            workspace_path(path_str)?
-        } else {
-            let demo_dir = workspace_path("demo-moe-schur")?;
-            create_demo_schur(&demo_dir)?
-        };
+        let mut model_dir_opt: Option<String> = None;
+        let mut vram_cap_mb: Option<usize> = None;
+        let mut ram_cap_mb: Option<usize> = None;
         let mut draft_ks = vec![1, 2, 4, 8];
         let mut num_tokens = 32;
         let mut seed = 42u64;
 
         let mut i = 0;
         while i < raw_args.len() {
-            if raw_args[i] == "--k" && i + 1 < raw_args.len() {
+            if (raw_args[i] == "--model" || raw_args[i] == "-m") && i + 1 < raw_args.len() {
+                model_dir_opt = Some(raw_args[i + 1].clone());
+                i += 2;
+            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
+                vram_cap_mb = Some(
+                    raw_args[i + 1]
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid --vram-cap-mb: {e}"))?,
+                );
+                i += 2;
+            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
+                ram_cap_mb = Some(
+                    raw_args[i + 1]
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid --ram-cap-mb: {e}"))?,
+                );
+                i += 2;
+            } else if raw_args[i] == "--k" && i + 1 < raw_args.len() {
                 draft_ks = raw_args[i + 1]
                     .split(',')
                     .filter_map(|s| s.trim().parse::<usize>().ok())
                     .collect();
                 i += 2;
-            } else if raw_args[i] == "--tokens" && i + 1 < raw_args.len() {
+            } else if (raw_args[i] == "--tokens" || raw_args[i] == "--max-tokens")
+                && i + 1 < raw_args.len()
+            {
                 if let Ok(toks) = raw_args[i + 1].parse::<usize>() {
                     num_tokens = toks;
                 }
@@ -794,6 +840,44 @@ fn run() -> Result<(), String> {
             }
         }
 
+        let candidate_dir = model_dir_opt
+            .as_deref()
+            .or_else(|| raw_args.first().filter(|s| !s.starts_with("--")).map(String::as_str));
+        if let Some(dir) = candidate_dir {
+            if jev::model::TefqOlmoeEngine::is_tefq_pack_dir(dir) {
+                let mut engine = jev::model::TefqOlmoeEngine::load(
+                    dir,
+                    jev::model::OlmoeLoadOptions {
+                        vram_cap_mb,
+                        ram_cap_mb,
+                        is_looped: false,
+                        force_cpu: false,
+                    },
+                )?;
+                let res = engine.generate(
+                    "def fibonacci(n):",
+                    &jev::model::OlmoeGenerateConfig {
+                        max_tokens: num_tokens,
+                        greedy: true,
+                        temperature: 0.0,
+                        seed,
+                    },
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res.telemetry).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+        }
+
+        let manifest = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
+            workspace_path(path_str)?
+        } else {
+            let demo_dir = workspace_path("demo-moe-schur")?;
+            create_demo_schur(&demo_dir)?
+        };
+
         let bench_result = jev::bench::run_bench(&manifest, &draft_ks, num_tokens, seed)?;
         println!(
             "{}",
@@ -803,7 +887,7 @@ fn run() -> Result<(), String> {
     }
 
     if command == "budget" {
-        let manifest_path = if let Some(path_str) = raw_args.get(0).filter(|s| !s.starts_with("--")) {
+        let manifest_path = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
             workspace_path(path_str)?
         } else {
             let demo_dir = workspace_path("demo-moe-schur")?;
@@ -818,8 +902,16 @@ fn run() -> Result<(), String> {
             if raw_args[i] == "--vram" && i + 1 < raw_args.len() {
                 vram = parse_byte_size(&raw_args[i + 1])?;
                 i += 2;
+            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
+                let mb = raw_args[i + 1].parse::<usize>().map_err(|e| format!("invalid --vram-cap-mb: {e}"))?;
+                vram = vram.min(mb * 1024 * 1024);
+                i += 2;
             } else if raw_args[i] == "--ram" && i + 1 < raw_args.len() {
                 ram = parse_byte_size(&raw_args[i + 1])?;
+                i += 2;
+            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
+                let mb = raw_args[i + 1].parse::<usize>().map_err(|e| format!("invalid --ram-cap-mb: {e}"))?;
+                ram = ram.min(mb * 1024 * 1024);
                 i += 2;
             } else {
                 i += 1;
@@ -839,7 +931,7 @@ fn run() -> Result<(), String> {
     }
 
     if command == "validate-compass" {
-        let manifest_path = if let Some(path_str) = raw_args.get(0).filter(|s| !s.starts_with("--")) {
+        let manifest_path = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
             workspace_path(path_str)?
         } else {
             let demo_dir = workspace_path("demo-moe-schur")?;
@@ -909,8 +1001,10 @@ fn run() -> Result<(), String> {
                 let bytes = std::fs::read(&path_candidate).map_err(|e| e.to_string())?;
                 if bytes.len() == dim * 4 {
                     bytes
-                        .chunks_exact(4)
-                        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&chunk| f32::from_le_bytes(chunk))
                         .collect()
                 } else {
                     serde_json::from_slice::<Vec<f32>>(&bytes).map_err(|e| e.to_string())?
@@ -1149,30 +1243,34 @@ fn run() -> Result<(), String> {
         for slot in 0..8 {
             table.update_slot(
                 slot,
-                jev::prefix_kv::IndirectDeviceDescriptor {
-                    weights_ptr: 0x1000_0000 + (slot as u64) * 0x10_0000,
-                    input_ptr: 0x2000_0000,
-                    output_ptr: 0x3000_0000,
-                    canary_ptr: 0x4000_0000,
+                jev_hal::IndirectDeviceDescriptor {
+                    w1_handle: jev_hal::DeviceBufHandle(0x1000_0000 + (slot as u64) * 0x10_0000),
+                    w1_offset: 0,
+                    w2_handle: jev_hal::DeviceBufHandle(0x2000_0000),
+                    w2_offset: 0,
+                    w3_handle: jev_hal::DeviceBufHandle(0x3000_0000),
+                    w3_offset: 0,
                     rows: 4096,
                     cols: 14336,
-                    batch_size: 1,
-                    relu: 0,
+                    quant_id: 0,
+                    batch_m: 1,
                 },
             )?;
         }
         // In-place pointer swap without invalidating graph topology
         table.update_slot(
             0,
-            jev::prefix_kv::IndirectDeviceDescriptor {
-                weights_ptr: 0x5000_0000,
-                input_ptr: 0x2000_0000,
-                output_ptr: 0x3000_0000,
-                canary_ptr: 0x4000_0000,
+            jev_hal::IndirectDeviceDescriptor {
+                w1_handle: jev_hal::DeviceBufHandle(0x5000_0000),
+                w1_offset: 0,
+                w2_handle: jev_hal::DeviceBufHandle(0x2000_0000),
+                w2_offset: 0,
+                w3_handle: jev_hal::DeviceBufHandle(0x3000_0000),
+                w3_offset: 0,
                 rows: 4096,
                 cols: 14336,
-                batch_size: 1,
-                relu: 0,
+                quant_id: 0,
+                batch_m: 1,
             },
         )?;
 
@@ -1269,8 +1367,8 @@ fn run() -> Result<(), String> {
             // Topic continuity: burst has a persistent base logit distribution
             let mut base_logits = vec![0.0f32; num_experts];
             let burst_seed = burst_idx as f32 * 1.618;
-            for e in 0..num_experts {
-                base_logits[e] = (burst_seed * 0.7 + e as f32 * 0.5).sin() * 0.6;
+            for (e, slot) in base_logits.iter_mut().enumerate() {
+                *slot = (burst_seed * 0.7 + e as f32 * 0.5).sin() * 0.6;
             }
 
             for t in 0..draft_k {
@@ -1454,7 +1552,7 @@ fn run() -> Result<(), String> {
 
     if command == "bench-local" {
         let iterations = raw_args
-            .get(0)
+            .first()
             .map(|s| s.as_str())
             .unwrap_or("100")
             .parse()
@@ -1464,7 +1562,7 @@ fn run() -> Result<(), String> {
     }
 
     if command == "bench-sparse" {
-        let manifest = if let Some(path_str) = raw_args.get(0).filter(|s| !s.starts_with("--")) {
+        let manifest = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
             workspace_path(path_str)?
         } else {
             let demo_dir = workspace_path("demo-moe-schur")?;
@@ -1488,11 +1586,15 @@ fn run() -> Result<(), String> {
             .get(1)
             .and_then(|s| s.parse().ok())
             .unwrap_or(16);
+        let dir_name = layer_dir
+            .file_name()
+            .ok_or_else(|| format!("Invalid layer directory path: {}", layer_dir.display()))?
+            .to_string_lossy();
         let destination = workspace_path(
             &layer_dir
                 .parent()
                 .unwrap_or(&layer_dir)
-                .join(format!("{}-svd-r{rank}", layer_dir.file_name().unwrap().to_string_lossy()))
+                .join(format!("{dir_name}-svd-r{rank}"))
                 .to_string_lossy(),
         )?;
         let manifest_path = compress_svd_layer(&layer_dir, &destination, rank)?;
@@ -1507,11 +1609,15 @@ fn run() -> Result<(), String> {
         let model_dir = workspace_path(&raw_args[0])?;
         let layer_idx: usize = raw_args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         let num_sub_experts: usize = raw_args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+        let dir_name = model_dir
+            .file_name()
+            .ok_or_else(|| format!("Invalid model directory path: {}", model_dir.display()))?
+            .to_string_lossy();
         let destination = workspace_path(
             &model_dir
                 .parent()
                 .unwrap_or(&model_dir)
-                .join(format!("{}-ncm-l{layer_idx}-m{num_sub_experts}", model_dir.file_name().unwrap().to_string_lossy()))
+                .join(format!("{dir_name}-ncm-l{layer_idx}-m{num_sub_experts}"))
                 .to_string_lossy(),
         )?;
         let manifest_path = decompose_layer(&model_dir, &destination, layer_idx, num_sub_experts)?;
@@ -1547,7 +1653,7 @@ fn run() -> Result<(), String> {
     }
 
     if command == "sparse-demo" {
-        let dir = workspace_path(&raw_args.get(0).cloned().unwrap_or_else(|| "demo-moe".into()))?;
+        let dir = workspace_path(&raw_args.first().cloned().unwrap_or_else(|| "demo-moe".into()))?;
         let manifest = create_demo(&dir)?;
         println!(
             "{}",
@@ -1559,7 +1665,7 @@ fn run() -> Result<(), String> {
     if command == "sparse-demo-q8" {
         let dir = workspace_path(
             &raw_args
-                .get(0)
+                .first()
                 .cloned()
                 .unwrap_or_else(|| "demo-moe-q8".into()),
         )?;
@@ -1570,7 +1676,7 @@ fn run() -> Result<(), String> {
     }
 
     if command == "sparse-demo-ncm" {
-        let dir = workspace_path(&raw_args.get(0).cloned().unwrap_or_else(|| "demo-moe-ncm".into()))?;
+        let dir = workspace_path(&raw_args.first().cloned().unwrap_or_else(|| "demo-moe-ncm".into()))?;
         let manifest = create_demo_ncm(&dir)?;
         println!("{}", run_sparse_ncm(manifest)?);
         return Ok(());
@@ -1616,14 +1722,15 @@ fn run() -> Result<(), String> {
         let layer_dir = workspace_path(&raw_args[0])?;
         let num_compass_pairs: usize = raw_args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
         let num_subspace_blocks: usize = raw_args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2);
+        let dir_name = layer_dir
+            .file_name()
+            .ok_or_else(|| format!("Invalid layer directory path: {}", layer_dir.display()))?
+            .to_string_lossy();
         let destination = workspace_path(
             &layer_dir
                 .parent()
                 .unwrap_or(&layer_dir)
-                .join(format!(
-                    "{}-schur-p{num_compass_pairs}-m{num_subspace_blocks}",
-                    layer_dir.file_name().unwrap().to_string_lossy()
-                ))
+                .join(format!("{dir_name}-schur-p{num_compass_pairs}-m{num_subspace_blocks}"))
                 .to_string_lossy(),
         )?;
         let manifest_path = build_schur_layer(
@@ -1639,7 +1746,7 @@ fn run() -> Result<(), String> {
     if command == "schur-demo" {
         let destination = workspace_path(
             &raw_args
-                .get(0)
+                .first()
                 .cloned()
                 .unwrap_or_else(|| "demo-moe-schur".into()),
         )?;
@@ -1747,11 +1854,9 @@ fn run() -> Result<(), String> {
 
         let manifest = if let Some(p) = manifest_path_str {
             let path = workspace_path(&p)?;
-            if !path.exists() {
-                if p.contains("demo-moe-schur") || p.contains("demo-moe") {
-                    let dest = workspace_path("demo-moe-schur")?;
-                    create_demo_schur(&dest)?;
-                }
+            if !path.exists() && (p.contains("demo-moe-schur") || p.contains("demo-moe")) {
+                let dest = workspace_path("demo-moe-schur")?;
+                create_demo_schur(&dest)?;
             }
             path
         } else {
@@ -1798,6 +1903,12 @@ fn run() -> Result<(), String> {
         let mut model_path = "models/tinymoe".to_string();
         let mut prompt = String::new();
         let mut max_tokens = 64usize;
+        let mut is_looped = false;
+        let mut loop_cfg = jev::bsm::LoopedMoEConfig::default();
+        let mut vram_cap_mb: Option<usize> = None;
+        let mut ram_cap_mb: Option<usize> = None;
+        let mut greedy = true;
+        let mut temperature = 0.0f32;
 
         let mut i = 0;
         while i < raw_args.len() {
@@ -1812,6 +1923,56 @@ fn run() -> Result<(), String> {
                     max_tokens = n;
                 }
                 i += 2;
+            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
+                let mb = raw_args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --vram-cap-mb: {e}"))?;
+                vram_cap_mb = Some(mb);
+                i += 2;
+            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
+                let mb = raw_args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --ram-cap-mb: {e}"))?;
+                ram_cap_mb = Some(mb);
+                i += 2;
+            } else if raw_args[i] == "--greedy" {
+                greedy = true;
+                temperature = 0.0;
+                i += 1;
+            } else if raw_args[i] == "--temp" && i + 1 < raw_args.len() {
+                let t = raw_args[i + 1]
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --temp: {e}"))?;
+                temperature = t;
+                greedy = t <= 0.0;
+                i += 2;
+            } else if raw_args[i] == "--looped" {
+                is_looped = true;
+                i += 1;
+            } else if raw_args[i] == "--max-loops" && i + 1 < raw_args.len() {
+                if let Ok(m) = raw_args[i + 1].parse::<usize>() {
+                    loop_cfg.max_loops = m;
+                    is_looped = true;
+                }
+                i += 2;
+            } else if raw_args[i] == "--min-loops" && i + 1 < raw_args.len() {
+                if let Ok(m) = raw_args[i + 1].parse::<usize>() {
+                    loop_cfg.min_loops = m;
+                    is_looped = true;
+                }
+                i += 2;
+            } else if raw_args[i] == "--loop-tau" && i + 1 < raw_args.len() {
+                if let Ok(t) = raw_args[i + 1].parse::<f32>() {
+                    loop_cfg.loop_tau = t;
+                    is_looped = true;
+                }
+                i += 2;
+            } else if raw_args[i] == "--injection-scale" && i + 1 < raw_args.len() {
+                if let Ok(s) = raw_args[i + 1].parse::<f32>() {
+                    loop_cfg.injection_scale = s;
+                    is_looped = true;
+                }
+                i += 2;
             } else if prompt.is_empty() && !raw_args[i].starts_with('-') {
                 prompt = raw_args[i].clone();
                 i += 1;
@@ -1821,15 +1982,139 @@ fn run() -> Result<(), String> {
         }
 
         if prompt.is_empty() {
-            return Err("Usage: jev generate --model <dir> --prompt \"<text>\" [--max-tokens N]".into());
+            return Err("Usage: jev generate --model <dir> --prompt \"<text>\" [--max-tokens N] [--vram-cap-mb MB] [--ram-cap-mb MB] [--greedy | --temp F] [--looped]".into());
+        }
+
+        if jev::model::TefqOlmoeEngine::is_tefq_pack_dir(&model_path) {
+            println!("Loading native .tefq OLMoE engine from {}...", model_path);
+            let mut engine = jev::model::TefqOlmoeEngine::load(
+                &model_path,
+                jev::model::OlmoeLoadOptions {
+                    vram_cap_mb,
+                    ram_cap_mb,
+                    is_looped,
+                    force_cpu: false,
+                },
+            )?;
+            let gen_cfg = jev::model::OlmoeGenerateConfig {
+                max_tokens,
+                greedy,
+                temperature,
+                seed: 42,
+            };
+            let res = engine.generate(&prompt, &gen_cfg)?;
+            println!(
+                "\n--- Generated Output ({} tokens, mode={}) ---",
+                res.generated_count, res.telemetry.mode
+            );
+            println!("{}", res.text);
+            println!(
+                "\n[OLMoE Telemetry: hot_hits={} | warm_hits={} | cold_ioring_reads={} | cold_nvme_bytes_read={} | prefill_tok_per_sec={:.2} | decode_tok_per_sec={:.2} | hot_cap={} | warm_cap={}]",
+                res.telemetry.hot_hits,
+                res.telemetry.warm_hits,
+                res.telemetry.cold_ioring_reads,
+                res.telemetry.cold_nvme_bytes_read,
+                res.telemetry.prefill_tok_per_sec,
+                res.telemetry.decode_tok_per_sec,
+                res.telemetry.hot_capacity_experts,
+                res.telemetry.warm_capacity_experts
+            );
+            return Ok(());
         }
 
         println!("Loading model from {}...", model_path);
         let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
+
+        if is_looped {
+            println!("Generating up to {} tokens in Looped Recurrent-Depth Mode (max_loops={}, min_loops={}, tau={:.3}) for prompt: \"{}\"...", max_tokens, loop_cfg.max_loops, loop_cfg.min_loops, loop_cfg.loop_tau, prompt);
+            let (text, _tokens, tps, count, depths) = model.generate_looped(&prompt, max_tokens, &loop_cfg)?;
+            println!("\n--- Generated Output ({} tokens, {:.2} tok/s) ---", count, tps);
+            println!("{}", text);
+            let avg_depth: f32 = if !depths.is_empty() {
+                depths.iter().sum::<usize>() as f32 / depths.len() as f32
+            } else {
+                1.0
+            };
+            println!("\n[ACT Telemetry: Mean Computational Depth = {:.2} loops/tok | Range = [{}, {}]]", avg_depth, depths.iter().min().unwrap_or(&1), depths.iter().max().unwrap_or(&1));
+            return Ok(());
+        }
+
         println!("Generating up to {} tokens for prompt: \"{}\"...", max_tokens, prompt);
         let (text, _tokens, tps, count) = model.generate(&prompt, max_tokens)?;
         println!("\n--- Generated Output ({} tokens, {:.2} tok/s) ---", count, tps);
         println!("{}", text);
+        return Ok(());
+    }
+
+    if command == "bench-looped" {
+        let mut model_path = "models/tinymoe".to_string();
+        let mut prompt = "The future of artificial intelligence is".to_string();
+        let mut max_tokens = 32usize;
+        let mut max_loops = 4usize;
+        let mut loop_tau = 0.045f32;
+
+        let mut i = 0;
+        while i < raw_args.len() {
+            if (raw_args[i] == "--model" || raw_args[i] == "-m") && i + 1 < raw_args.len() {
+                model_path = raw_args[i + 1].clone();
+                i += 2;
+            } else if (raw_args[i] == "--prompt" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
+                prompt = raw_args[i + 1].clone();
+                i += 2;
+            } else if (raw_args[i] == "--max-tokens" || raw_args[i] == "-n") && i + 1 < raw_args.len() {
+                if let Ok(n) = raw_args[i + 1].parse::<usize>() {
+                    max_tokens = n;
+                }
+                i += 2;
+            } else if raw_args[i] == "--max-loops" && i + 1 < raw_args.len() {
+                if let Ok(l) = raw_args[i + 1].parse::<usize>() {
+                    max_loops = l;
+                }
+                i += 2;
+            } else if raw_args[i] == "--loop-tau" && i + 1 < raw_args.len() {
+                if let Ok(t) = raw_args[i + 1].parse::<f32>() {
+                    loop_tau = t;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+
+        println!("=== Looped Transformer vs Standard Linear Depth Benchmark ===");
+        println!("Model: {}", model_path);
+        println!("Prompt: \"{}\" ({} tokens)", prompt, max_tokens);
+
+        let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
+
+        // 1. Standard Linear Depth Run
+        println!("\n--- 1. Standard Linear Feed-Forward Pass ---");
+        let (std_text, _std_toks, std_tps, std_count) = model.generate(&prompt, max_tokens)?;
+        println!("Standard Generated: {} tokens at {:.2} tok/s", std_count, std_tps);
+
+        // 2. Looped Transformer Recurrent Run
+        println!("\n--- 2. Looped Recurrent-Depth Pass (K_max={}, ACT tau={:.3}) ---", max_loops, loop_tau);
+        let loop_cfg = jev::bsm::LoopedMoEConfig {
+            max_loops,
+            loop_tau,
+            ..Default::default()
+        };
+        let (loop_text, _loop_toks, loop_tps, loop_count, depths) = model.generate_looped(&prompt, max_tokens, &loop_cfg)?;
+        println!("Looped Generated: {} tokens at {:.2} tok/s", loop_count, loop_tps);
+
+        let avg_depth = if !depths.is_empty() {
+            depths.iter().sum::<usize>() as f32 / depths.len() as f32
+        } else {
+            1.0
+        };
+        let speedup = if std_tps > 0.0 { loop_tps / std_tps } else { 1.0 };
+
+        println!("\n=== Benchmark Summary ===");
+        println!("Standard Speed:           {:.2} tok/s", std_tps);
+        println!("Looped Speed:             {:.2} tok/s ({:.2}x)", loop_tps, speedup);
+        println!("Mean Computational Depth: {:.2} loops/tok (Max: {})", avg_depth, max_loops);
+        println!("Standard Text:            \"{}\"", std_text.replace('\n', " "));
+        println!("Looped Text:              \"{}\"", loop_text.replace('\n', " "));
         return Ok(());
     }
 
@@ -1974,6 +2259,125 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "chat" {
+        let mut model_path = "models/tinymoe".to_string();
+        let mut max_tokens = 48usize;
+        let mut max_loops = 4usize;
+        let mut loop_tau = 0.045f32;
+
+        let mut i = 0;
+        while i < raw_args.len() {
+            if (raw_args[i] == "--model" || raw_args[i] == "-m") && i + 1 < raw_args.len() {
+                model_path = raw_args[i + 1].clone();
+                i += 2;
+            } else if (raw_args[i] == "--max-tokens" || raw_args[i] == "-n") && i + 1 < raw_args.len() {
+                if let Ok(n) = raw_args[i + 1].parse::<usize>() {
+                    max_tokens = n;
+                }
+                i += 2;
+            } else if raw_args[i] == "--max-loops" && i + 1 < raw_args.len() {
+                if let Ok(m) = raw_args[i + 1].parse::<usize>() {
+                    max_loops = m;
+                }
+                i += 2;
+            } else if raw_args[i] == "--loop-tau" && i + 1 < raw_args.len() {
+                if let Ok(t) = raw_args[i + 1].parse::<f32>() {
+                    loop_tau = t;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+
+        println!("=======================================================================");
+        println!("       JEV NATIVE COGNITIVE DUAL-SYSTEM ENGINE // AUTONOMOUS CHAT       ");
+        println!("=======================================================================");
+        println!("  Gateway:  Pass-0 Tool Bypass (<50µs) -> System-1 -> System-2 MoE");
+        println!("  Looped:   Recurrent-Depth MoE Core (Max Loops: {}, ACT tau: {:.3})", max_loops, loop_tau);
+        println!("  Model:    {}", model_path);
+        println!("  Commands: /auto (default), /s1, /s2, /clear, /exit");
+        println!("=======================================================================");
+        println!("Loading neural engine...");
+        let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
+        let triage = jev::triage::TriageClassifier::new();
+        let loop_cfg = jev::bsm::LoopedMoEConfig {
+            max_loops,
+            loop_tau,
+            ..Default::default()
+        };
+
+        println!("\nReady! Enter your prompt below:\n");
+
+        let mut mode = "AUTO";
+        loop {
+            print!("You > ");
+            io::stdout().flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                break;
+            }
+            let prompt = line.trim();
+            if prompt.is_empty() {
+                continue;
+            }
+            if prompt == "/exit" || prompt == "/quit" || prompt == "exit" || prompt == "quit" {
+                println!("\nGoodbye!");
+                break;
+            }
+            if prompt == "/auto" {
+                mode = "AUTO";
+                println!("\n[Mode switched to: AUTO COGNITIVE TRIAGE]\n");
+                continue;
+            }
+            if prompt == "/s1" {
+                mode = "S1";
+                println!("\n[Mode switched to: FORCED SYSTEM-1 FAST DRAFTER]\n");
+                continue;
+            }
+            if prompt == "/s2" {
+                mode = "S2";
+                println!("\n[Mode switched to: FORCED SYSTEM-2 RECURRENT MoE]\n");
+                continue;
+            }
+            if prompt == "/clear" {
+                print!("{esc}[2J{esc}[1;1H", esc = 27 as char);
+                continue;
+            }
+
+            // 1. Pass-0 Tool Bypass (<50µs)
+            let (decision, intent) = triage.classify(prompt);
+            if let jev::triage::TriageDecision::Bypass(res) = &decision {
+                println!("\n\x1b[33m⚡ [PASS-0 TOOL BYPASS (<50µs | 0 VRAM)]\x1b[0m");
+                println!("AI > {}\n", res.result);
+                continue;
+            }
+
+            // 2. Cognitive Routing
+            let target_s2 = if mode == "S2" {
+                true
+            } else if mode == "S1" {
+                false
+            } else {
+                matches!(decision, jev::triage::TriageDecision::System2ModeE)
+            };
+
+            if target_s2 {
+                println!("\n\x1b[36m🧠 [SYSTEM 2: RECURRENT-DEPTH MoE (Complexity={:.2}, Reasoning={:.2})]\x1b[0m", intent.complexity, intent.reasoning);
+                let (text, _tokens, tps, count, depths) = model.generate_looped(prompt, max_tokens, &loop_cfg)?;
+                println!("AI > {}", text);
+                let avg_depth = if !depths.is_empty() { depths.iter().sum::<usize>() as f32 / depths.len() as f32 } else { 1.0 };
+                println!("\x1b[90m[ACT Telemetry: {} tokens at {:.1} tok/s | Avg Depth: {:.2} loops/tok]\x1b[0m\n", count, tps, avg_depth);
+            } else {
+                println!("\n\x1b[32m🚀 [SYSTEM 1: FAST DRAFTER (Complexity={:.2})]\x1b[0m", intent.complexity);
+                let (text, _tokens, tps, count) = model.generate(prompt, max_tokens)?;
+                println!("AI > {}", text);
+                println!("\x1b[90m[System-1 Telemetry: {} tokens at {:.1} tok/s]\x1b[0m\n", count, tps);
+            }
+        }
+        return Ok(());
+    }
+
     let mut app = App::new()?;
     match command.as_str() {
         "models" => println!(
@@ -2031,7 +2435,7 @@ fn run() -> Result<(), String> {
         }
         "bench" => {
             let count = raw_args
-                .get(0)
+                .first()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(100);
             println!("{}", app.bench(count)?);
@@ -2063,7 +2467,7 @@ fn run() -> Result<(), String> {
             }
         }
         _ => return Err(
-            "Usage: jev [generate|eval-ppl|sweep|convert|bench-triage|doctor|inspect|can-run|plan|serve|mcp|bench-colibri|interactive|models|route|solve|cascade|hybrid-solve|activity|remember|teach|bench|bench-local|bench-sparse|kv-bench|prefix-bench|spec-bench|audit|efpe-demo|efpe-run|sparse-demo|sparse-demo-q8|sparse-demo-ncm|sparse-run|compress-svd|decompose-layer|import-mixtral|build-schur|schur-demo|schur-run]"
+            "Usage: jev [chat|generate|bench-looped|eval-ppl|sweep|convert|bench-triage|doctor|inspect|can-run|plan|serve|mcp|bench-colibri|interactive|models|route|solve|cascade|hybrid-solve|activity|remember|teach|bench|bench-local|bench-sparse|kv-bench|prefix-bench|spec-bench|audit|efpe-demo|efpe-run|sparse-demo|sparse-demo-q8|sparse-demo-ncm|sparse-run|compress-svd|decompose-layer|import-mixtral|build-schur|schur-demo|schur-run]"
                 .into(),
         ),
     }

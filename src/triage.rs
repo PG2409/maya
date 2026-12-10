@@ -167,11 +167,16 @@ pub fn run_triage_benchmark<P: AsRef<Path>>(
                 bypass_count += 1;
                 triage_total_tokens += 8; // Virtual token credit for instant answer
                 // Semantic verification: check if ground truth matches
-                if p.category == "arithmetic" && res.result == p.ground_truth {
-                    accurate_count += 1;
+                let matched = if p.category == "arithmetic" {
+                    res.result == p.ground_truth
                 } else if p.category == "json" {
-                    accurate_count += 1;
+                    (p.ground_truth == "valid" && res.result == "VALID_JSON")
+                        || (p.ground_truth == "invalid" && res.result == "INVALID_JSON")
+                        || res.result == p.ground_truth
                 } else {
+                    res.result == p.ground_truth
+                };
+                if matched {
                     accurate_count += 1;
                 }
             }

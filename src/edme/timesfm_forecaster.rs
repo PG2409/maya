@@ -218,13 +218,14 @@ impl TimesFmForecaster {
 
         // 1. Linear Patch Projection: R^56 -> R^64
         let mut h = [0.0f32; TIMESFM_MODEL_DIM];
-        for i in 0..TIMESFM_MODEL_DIM {
-            let mut dot = self.b_in[i];
+        for (i, h_slot) in h.iter_mut().enumerate() {
             let row_offset = i * TIMESFM_PATCH_DIM;
-            for j in 0..TIMESFM_PATCH_DIM {
-                dot += self.w_in[row_offset + j] * patch[j];
-            }
-            h[i] = dot;
+            let dot: f32 = self.w_in[row_offset..row_offset + TIMESFM_PATCH_DIM]
+                .iter()
+                .zip(patch.iter())
+                .map(|(w, p)| w * p)
+                .sum();
+            *h_slot = self.b_in[i] + dot;
         }
 
         // 2. Rotary Phase Embedding (RoPE) simulation on Q & K
@@ -233,14 +234,14 @@ impl TimesFmForecaster {
         let mut v = [0.0f32; TIMESFM_MODEL_DIM];
 
         for i in 0..TIMESFM_MODEL_DIM {
+            let row_offset = i * TIMESFM_MODEL_DIM;
             let mut dot_q = 0.0f32;
             let mut dot_k = 0.0f32;
             let mut dot_v = 0.0f32;
-            let row_offset = i * TIMESFM_MODEL_DIM;
-            for j in 0..TIMESFM_MODEL_DIM {
-                dot_q += self.w_q[row_offset + j] * h[j];
-                dot_k += self.w_k[row_offset + j] * h[j];
-                dot_v += self.w_v[row_offset + j] * h[j];
+            for (j, &hj) in h.iter().enumerate() {
+                dot_q += self.w_q[row_offset + j] * hj;
+                dot_k += self.w_k[row_offset + j] * hj;
+                dot_v += self.w_v[row_offset + j] * hj;
             }
             // RoPE 2D rotation on head coordinates
             let theta_rot = (i as f32) * 0.1;
@@ -257,58 +258,66 @@ impl TimesFmForecaster {
         let mut attn_out = [0.0f32; TIMESFM_MODEL_DIM];
         for head in 0..TIMESFM_HEADS {
             let offset = head * TIMESFM_HEAD_DIM;
-            let mut dot = 0.0f32;
-            for i in 0..TIMESFM_HEAD_DIM {
-                dot += q[offset + i] * k[offset + i];
-            }
+            let dot: f32 = q[offset..offset + TIMESFM_HEAD_DIM]
+                .iter()
+                .zip(&k[offset..offset + TIMESFM_HEAD_DIM])
+                .map(|(qi, ki)| qi * ki)
+                .sum();
             let score = (dot * scale).tanh(); // Bounded attention score
-            for i in 0..TIMESFM_HEAD_DIM {
-                attn_out[offset + i] = v[offset + i] * (1.0 + score);
+            for (out_slot, &vi) in attn_out[offset..offset + TIMESFM_HEAD_DIM]
+                .iter_mut()
+                .zip(&v[offset..offset + TIMESFM_HEAD_DIM])
+            {
+                *out_slot = vi * (1.0 + score);
             }
         }
 
         // Projection out & residual connection
         let mut h2 = [0.0f32; TIMESFM_MODEL_DIM];
-        for i in 0..TIMESFM_MODEL_DIM {
-            let mut dot = h[i];
+        for (i, h2_slot) in h2.iter_mut().enumerate() {
             let row_offset = i * TIMESFM_MODEL_DIM;
-            for j in 0..TIMESFM_MODEL_DIM {
-                dot += self.w_out[row_offset + j] * attn_out[j];
-            }
-            h2[i] = dot;
+            let dot: f32 = self.w_out[row_offset..row_offset + TIMESFM_MODEL_DIM]
+                .iter()
+                .zip(attn_out.iter())
+                .map(|(w, a)| w * a)
+                .sum();
+            *h2_slot = h[i] + dot;
         }
 
         // 4. Feed Forward Network (GELU/SiLU approximation): 64 -> 128 -> 64
         let mut ffn_mid = [0.0f32; 128];
-        for i in 0..128 {
-            let mut dot = 0.0f32;
+        for (i, mid_slot) in ffn_mid.iter_mut().enumerate() {
             let row_offset = i * TIMESFM_MODEL_DIM;
-            for j in 0..TIMESFM_MODEL_DIM {
-                dot += self.w_ff1[row_offset + j] * h2[j];
-            }
+            let dot: f32 = self.w_ff1[row_offset..row_offset + TIMESFM_MODEL_DIM]
+                .iter()
+                .zip(h2.iter())
+                .map(|(w, x)| w * x)
+                .sum();
             // SiLU activation: x / (1 + exp(-x))
-            ffn_mid[i] = dot / (1.0 + (-dot).exp());
+            *mid_slot = dot / (1.0 + (-dot).exp());
         }
 
         let mut h3 = h2;
-        for i in 0..TIMESFM_MODEL_DIM {
-            let mut dot = 0.0f32;
+        for (i, h3_slot) in h3.iter_mut().enumerate() {
             let row_offset = i * 128;
-            for j in 0..128 {
-                dot += self.w_ff2[row_offset + j] * ffn_mid[j];
-            }
-            h3[i] += dot; // Residual
+            let dot: f32 = self.w_ff2[row_offset..row_offset + 128]
+                .iter()
+                .zip(ffn_mid.iter())
+                .map(|(w, m)| w * m)
+                .sum();
+            *h3_slot += dot; // Residual
         }
 
         // 5. Forecast Head: R^64 -> R^112 (16 steps x 7 features)
         let mut out_features = [0.0f32; TIMESFM_OUT_DIM];
-        for i in 0..TIMESFM_OUT_DIM {
-            let mut dot = self.b_head[i];
+        for (i, out_slot) in out_features.iter_mut().enumerate() {
             let row_offset = i * TIMESFM_MODEL_DIM;
-            for j in 0..TIMESFM_MODEL_DIM {
-                dot += self.w_head[row_offset + j] * h3[j];
-            }
-            out_features[i] = dot;
+            let dot: f32 = self.w_head[row_offset..row_offset + TIMESFM_MODEL_DIM]
+                .iter()
+                .zip(h3.iter())
+                .map(|(w, x)| w * x)
+                .sum();
+            *out_slot = self.b_head[i] + dot;
         }
 
         // 6. Decode into 16 Future TimesFmState trajectory

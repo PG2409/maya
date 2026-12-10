@@ -51,11 +51,12 @@ impl LayerSpectralBasis {
     pub fn project(&self, direction: &[f32]) -> Vec<f32> {
         let mut z = Vec::with_capacity(self.eigen_directions.len());
         for ed in &self.eigen_directions {
-            let mut dot = 0.0f32;
-            let len = ed.vector.len().min(direction.len());
-            for i in 0..len {
-                dot += ed.vector[i] * direction[i];
-            }
+            let dot: f32 = ed
+                .vector
+                .iter()
+                .zip(direction.iter())
+                .map(|(a, b)| a * b)
+                .sum();
             z.push(dot);
         }
         z
@@ -211,13 +212,14 @@ impl ActivationTraceCollector {
             for _ in 0..24 {
                 // v_next = deflated_a * v
                 let mut v_next = vec![0.0f32; num_experts];
-                for i in 0..num_experts {
-                    let mut sum = 0.0f32;
+                for (i, slot) in v_next.iter_mut().enumerate() {
                     let row_offset = i * num_experts;
-                    for j in 0..num_experts {
-                        sum += deflated_a[row_offset + j] * v[j];
-                    }
-                    v_next[i] = sum;
+                    let sum: f32 = deflated_a[row_offset..row_offset + num_experts]
+                        .iter()
+                        .zip(&v)
+                        .map(|(a_ij, vj)| a_ij * vj)
+                        .sum();
+                    *slot = sum;
                 }
 
                 // Rayleigh quotient approximation: lambda = v^T * v_next
@@ -283,17 +285,10 @@ impl ActivationTraceCollector {
         let a = self.compute_coactivation_matrix(layer_id, num_experts)?;
 
         let mut d_inv_sqrt = vec![0.0f32; num_experts];
-        for i in 0..num_experts {
+        for (i, slot) in d_inv_sqrt.iter_mut().enumerate() {
             let row_offset = i * num_experts;
-            let mut deg = 0.0f32;
-            for j in 0..num_experts {
-                deg += a[row_offset + j];
-            }
-            d_inv_sqrt[i] = if deg > 1e-8 {
-                1.0 / deg.sqrt()
-            } else {
-                0.0
-            };
+            let deg: f32 = a[row_offset..row_offset + num_experts].iter().sum();
+            *slot = if deg > 1e-8 { 1.0 / deg.sqrt() } else { 0.0 };
         }
 
         let mut l_sym = vec![0.0f32; num_experts * num_experts];
@@ -409,8 +404,8 @@ mod tests {
         assert_eq!(a.len(), num_experts * num_experts);
 
         // Experts 0 and 1 should have high co-activation
-        let a_0_1 = a[0 * num_experts + 1];
-        let a_0_2 = a[0 * num_experts + 2];
+        let a_0_1 = a[1];
+        let a_0_2 = a[2];
         assert!(a_0_1 > a_0_2);
 
         // Extract spectral basis

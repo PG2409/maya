@@ -61,13 +61,14 @@ impl SymbolGuardrail {
 
         for word in words {
             // Hex address: 0x...
-            if word.starts_with("0x") || word.starts_with("0X") {
-                if word.len() > 2 && word[2..].chars().all(|c| c.is_ascii_hexdigit()) {
-                    if !hex_addresses.contains(&word.to_string()) {
-                        hex_addresses.push(word.to_string());
-                    }
-                    continue;
+            if (word.starts_with("0x") || word.starts_with("0X"))
+                && word.len() > 2
+                && word[2..].chars().all(|c| c.is_ascii_hexdigit())
+            {
+                if !hex_addresses.contains(&word.to_string()) {
+                    hex_addresses.push(word.to_string());
                 }
+                continue;
             }
 
             // Numeric literal: integer, float, scientific notation (e.g. 1e-4, 11434, 0.01)
@@ -76,13 +77,13 @@ impl SymbolGuardrail {
                 if s.is_empty() {
                     false
                 } else {
-                    let mut parts = s.split(|c| c == 'e' || c == 'E');
+                    let mut parts = s.split(['e', 'E']);
                     let mantissa = parts.next().unwrap_or("");
                     let exp = parts.next();
                     let mantissa_ok = mantissa.split('.').all(|part| part.chars().all(|c| c.is_ascii_digit()))
                         && mantissa.chars().filter(|&c| c == '.').count() <= 1
                         && mantissa.chars().any(|c| c.is_ascii_digit());
-                    let exp_ok = exp.map_or(true, |e| {
+                    let exp_ok = exp.is_none_or(|e| {
                         let e_clean = e.trim_start_matches('-').trim_start_matches('+');
                         !e_clean.is_empty() && e_clean.chars().all(|c| c.is_ascii_digit())
                     });
@@ -100,13 +101,11 @@ impl SymbolGuardrail {
             // Identifier: snake_case, camelCase, PascalCase (e.g. sparse_run, SymbolGuardrail)
             let is_ident = word.len() >= 3
                 && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && word.chars().next().map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+                && word.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && (word.contains('_') || word.chars().any(|c| c.is_ascii_uppercase()));
 
-            if is_ident {
-                if !identifiers.contains(&word.to_string()) {
-                    identifiers.push(word.to_string());
-                }
+            if is_ident && !identifiers.contains(&word.to_string()) {
+                identifiers.push(word.to_string());
             }
         }
 
@@ -161,14 +160,14 @@ impl SymbolGuardrail {
 
             if !tokens.contains(expected) {
                 for word in &tokens {
-                    if word.len() >= 3 && word != expected {
-                        if word.to_ascii_lowercase() == expected.to_ascii_lowercase()
-                            || levenshtein_dist(word, expected) <= 2
-                        {
-                            patched = patched.replace(word, expected);
-                            patched_spans.push(format!("Ident drift: '{word}' -> '{expected}'"));
-                            break;
-                        }
+                    if word.len() >= 3
+                        && word != expected
+                        && (word.eq_ignore_ascii_case(expected)
+                            || levenshtein_dist(word, expected) <= 2)
+                    {
+                        patched = patched.replace(word, expected);
+                        patched_spans.push(format!("Ident drift: '{word}' -> '{expected}'"));
+                        break;
                     }
                 }
             }
@@ -389,7 +388,7 @@ impl PdaGrammarMasker {
                 trimmed.starts_with('{')
                     || trimmed.starts_with('[')
                     || trimmed.starts_with('"')
-                    || trimmed.chars().next().map_or(false, |c| c.is_ascii_digit() || c == '-')
+                    || trimmed.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-')
                     || trimmed == "true"
                     || trimmed == "false"
                     || trimmed == "null"

@@ -86,22 +86,32 @@ unsafe impl Send for AlignedBuffer {}
 unsafe impl Sync for AlignedBuffer {}
 
 impl AlignedBuffer {
-    /// Allocates an aligned buffer of the requested size, rounding up to a multiple of 4096 bytes.
-    pub fn new(size: usize) -> Self {
-        let aligned_size = ((size + PAGE_SECTOR_ALIGNMENT - 1) / PAGE_SECTOR_ALIGNMENT) * PAGE_SECTOR_ALIGNMENT;
-        let layout = std::alloc::Layout::from_size_align(aligned_size.max(PAGE_SECTOR_ALIGNMENT), PAGE_SECTOR_ALIGNMENT)
-            .expect("Failed to create 4096-aligned layout");
+    /// Allocates a 4096-byte aligned buffer, returning `Err` on integer overflow or allocation failure.
+    pub fn try_new(size: usize) -> Result<Self, String> {
+        let aligned_size = size
+            .max(1)
+            .checked_next_multiple_of(PAGE_SECTOR_ALIGNMENT)
+            .ok_or_else(|| format!("AlignedBuffer size overflow for {size} bytes"))?;
+        let layout = std::alloc::Layout::from_size_align(aligned_size, PAGE_SECTOR_ALIGNMENT)
+            .map_err(|e| format!("Failed to create 4096-aligned layout: {e}"))?;
 
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
+            return Err(format!(
+                "AlignedBuffer allocation failed for {aligned_size} bytes"
+            ));
         }
 
-        Self {
+        Ok(Self {
             ptr,
             layout,
             size: aligned_size,
-        }
+        })
+    }
+
+    /// Allocates an aligned buffer of the requested size, rounding up to a multiple of 4096 bytes.
+    pub fn new(size: usize) -> Self {
+        Self::try_new(size).unwrap_or_else(|e| panic!("{e}"))
     }
 
     pub fn size(&self) -> usize {
@@ -146,6 +156,16 @@ pub struct DirectIoReader {
 
 impl DirectIoReader {
     pub fn open<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
+        #[cfg(target_os = "windows")]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_NO_BUFFERING)
+                .open(path)?
+        };
+        #[cfg(not(target_os = "windows"))]
         let file = std::fs::File::open(path)?;
         let meta = file.metadata()?;
         Ok(Self {
@@ -160,18 +180,49 @@ impl DirectIoReader {
 
     /// Read sector-aligned bytes from persistent storage directly into `AlignedBuffer`.
     pub fn read_aligned(&mut self, offset: u64, buf: &mut AlignedBuffer) -> std::io::Result<usize> {
-        if offset % (PAGE_SECTOR_ALIGNMENT as u64) != 0 {
+        if !offset.is_multiple_of(PAGE_SECTOR_ALIGNMENT as u64) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("Offset {offset} is not aligned to {PAGE_SECTOR_ALIGNMENT} bytes"),
             ));
         }
+        if buf.size() < PAGE_SECTOR_ALIGNMENT || !buf.size().is_multiple_of(PAGE_SECTOR_ALIGNMENT) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Buffer size {} must be a positive multiple of {PAGE_SECTOR_ALIGNMENT}",
+                    buf.size()
+                ),
+            ));
+        }
+        if offset >= self.file_size {
+            return Ok(0);
+        }
+
+        let bytes_to_read = ((self.file_size - offset) as usize).min(buf.size());
+        if bytes_to_read == 0 {
+            return Ok(0);
+        }
 
         use std::io::{Read, Seek, SeekFrom};
         self.file.seek(SeekFrom::Start(offset))?;
-        let bytes_to_read = ((self.file_size.saturating_sub(offset)) as usize).min(buf.size());
-        self.file.read_exact(&mut buf[..bytes_to_read])?;
-        Ok(bytes_to_read)
+        let mut total = 0usize;
+        while total < bytes_to_read {
+            let sector_rem =
+                (bytes_to_read - total).div_ceil(PAGE_SECTOR_ALIGNMENT) * PAGE_SECTOR_ALIGNMENT;
+            match self.file.read(&mut buf[total..total + sector_rem]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if !n.is_multiple_of(PAGE_SECTOR_ALIGNMENT) {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total.min(bytes_to_read))
     }
 }
 

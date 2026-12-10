@@ -86,7 +86,7 @@ fn export_tensor_q4(
 }
 
 pub fn dequantize_q4_0_buffer(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32> {
-    let blocks_per_row = (cols + Q4_BLOCK_SIZE - 1) / Q4_BLOCK_SIZE;
+    let blocks_per_row = cols.div_ceil(Q4_BLOCK_SIZE);
     let mut values = Vec::with_capacity(rows * cols);
     for row in 0..rows {
         let row_start = row * blocks_per_row * 18;
@@ -95,22 +95,22 @@ pub fn dequantize_q4_0_buffer(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32
             if offset + 18 > bytes.len() {
                 break;
             }
-            let d_u16 = u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+            let d_u16 = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
             let d = f16_to_f32(d_u16);
             let qs = &bytes[offset + 2..offset + 18];
             let col_start = b * Q4_BLOCK_SIZE;
 
-            for i in 0..16 {
+            for (i, &byte) in qs.iter().enumerate() {
                 let c0 = col_start + i;
                 if c0 < cols {
-                    let q0 = (qs[i] & 0x0F) as i8 - 8;
+                    let q0 = (byte & 0x0F) as i8 - 8;
                     values.push((q0 as f32) * d);
                 }
             }
-            for i in 0..16 {
+            for (i, &byte) in qs.iter().enumerate() {
                 let c1 = col_start + i + 16;
                 if c1 < cols {
-                    let q1 = ((qs[i] >> 4) & 0x0F) as i8 - 8;
+                    let q1 = ((byte >> 4) & 0x0F) as i8 - 8;
                     values.push((q1 as f32) * d);
                 }
             }
@@ -160,7 +160,7 @@ pub fn compute_spectral_importance(
     activation_pattern: &[f32],
     block_size: usize,
 ) -> Vec<f32> {
-    let num_blocks = (activation_pattern.len() + block_size - 1) / block_size;
+    let num_blocks = activation_pattern.len().div_ceil(block_size);
     let mut scores = Vec::with_capacity(num_blocks);
 
     let total_compass_energy = compass_pairs
@@ -172,11 +172,10 @@ pub fn compute_spectral_importance(
     for b in 0..num_blocks {
         let start = b * block_size;
         let end = (start + block_size).min(activation_pattern.len());
-        let mut d_norm_sq = 0.0f32;
-        for i in start..end {
-            let v = activation_pattern[i];
-            d_norm_sq += v * v;
-        }
+        let d_norm_sq: f32 = activation_pattern[start..end]
+            .iter()
+            .map(|&v| v * v)
+            .sum();
         let d_norm = d_norm_sq.sqrt();
 
         let pair_idx = if !compass_pairs.is_empty() {
@@ -275,15 +274,11 @@ pub fn sha256_digest(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
+        let (word_chunks, _) = chunk.as_chunks::<4>();
+        for (slot, &bytes4) in w.iter_mut().take(16).zip(word_chunks) {
+            *slot = u32::from_be_bytes(bytes4);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -339,6 +334,14 @@ pub fn sha256_digest(data: &[u8]) -> String {
     hex
 }
 
+/// Matrix dimensions and shard count for [`export_tefq_mixed_expert`].
+#[derive(Clone, Copy, Debug)]
+pub struct TefqExportShape {
+    pub dim: usize,
+    pub hidden: usize,
+    pub num_shards: usize,
+}
+
 /// Exports a single expert in mixed-precision TEFQ format with atomic write and SHA-256 manifest records.
 pub fn export_tefq_mixed_expert(
     destination: &Path,
@@ -346,10 +349,13 @@ pub fn export_tefq_mixed_expert(
     w1: &[f32],
     w2: &[f32],
     _w3: Option<&[f32]>,
-    dim: usize,
-    hidden: usize,
-    num_shards: usize,
+    shape: TefqExportShape,
 ) -> Result<ExpertSpec, String> {
+    let TefqExportShape {
+        dim,
+        hidden,
+        num_shards,
+    } = shape;
     fs::create_dir_all(destination).map_err(|e| e.to_string())?;
 
     let (w1_shards, w1_fmts, _) = quantize_tefq_mixed_shards(w1, hidden, dim, num_shards);
@@ -608,13 +614,13 @@ pub fn truncated_svd(
         // 12 power iterations
         for _ in 0..12 {
             // u = R * v
-            for i in 0..rows {
-                let mut sum = 0.0f32;
+            for (i, u_slot) in u.iter_mut().enumerate() {
                 let row_offset = i * cols;
-                for j in 0..cols {
-                    sum += r[row_offset + j] * v[j];
-                }
-                u[i] = sum;
+                *u_slot = r[row_offset..row_offset + cols]
+                    .iter()
+                    .zip(&v)
+                    .map(|(rij, vj)| rij * vj)
+                    .sum();
             }
             let u_norm = u.iter().map(|x| x * x).sum::<f32>().sqrt();
             if u_norm > 1e-12 {
@@ -624,12 +630,12 @@ pub fn truncated_svd(
             }
 
             // v = R^T * u
-            for j in 0..cols {
+            for (j, v_slot) in v.iter_mut().enumerate() {
                 let mut sum = 0.0f32;
-                for i in 0..rows {
-                    sum += r[i * cols + j] * u[i];
+                for (i, &ui) in u.iter().enumerate() {
+                    sum += r[i * cols + j] * ui;
                 }
-                v[j] = sum;
+                *v_slot = sum;
             }
             let v_norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
             if v_norm > 1e-12 {
@@ -641,13 +647,14 @@ pub fn truncated_svd(
 
         // Compute Rayleigh quotient singular value: sigma = u^T * R * v
         let mut sigma = 0.0f32;
-        for i in 0..rows {
-            let mut row_sum = 0.0f32;
+        for (i, &ui) in u.iter().enumerate() {
             let row_offset = i * cols;
-            for j in 0..cols {
-                row_sum += r[row_offset + j] * v[j];
-            }
-            sigma += u[i] * row_sum;
+            let row_sum: f32 = r[row_offset..row_offset + cols]
+                .iter()
+                .zip(&v)
+                .map(|(rij, vj)| rij * vj)
+                .sum();
+            sigma += ui * row_sum;
         }
 
         let s_sqrt = sigma.max(0.0).sqrt();
@@ -662,10 +669,11 @@ pub fn truncated_svd(
         }
 
         // Deflate: R -= sigma * u * v^T
-        for i in 0..rows {
+        for (i, &ui) in u.iter().enumerate() {
             let row_offset = i * cols;
-            for j in 0..cols {
-                r[row_offset + j] -= sigma * u[i] * v[j];
+            let scaled_ui = sigma * ui;
+            for (r_ij, &vj) in r[row_offset..row_offset + cols].iter_mut().zip(&v) {
+                *r_ij -= scaled_ui * vj;
             }
         }
     }
@@ -1291,18 +1299,15 @@ pub fn real_schur_decomposition(
                 v[2] = v2;
             }
 
-            let mut norm_sq = 0.0f32;
-            for i in 0..nr {
-                norm_sq += v[i] * v[i];
-            }
+            let norm_sq: f32 = v[..nr].iter().map(|&x| x * x).sum();
             let norm = norm_sq.sqrt();
 
             if norm > 1e-12 {
                 let sign = if v[0] >= 0.0 { norm } else { -norm };
                 let u0 = v[0] + sign;
                 v[0] = 1.0;
-                for i in 1..nr {
-                    v[i] /= u0;
+                for val in &mut v[1..nr] {
+                    *val /= u0;
                 }
                 let tau = u0 / sign;
 
@@ -2276,7 +2281,7 @@ mod tests {
         assert!(!blocks.is_empty());
         assert!(blocks.iter().any(|b| b.beta != 0.0));
 
-        let mut recon = vec![0.0f32; 16];
+        let mut recon = [0.0f32; 16];
         for i in 0..4 {
             for j in 0..4 {
                 let mut sum = 0.0f32;
@@ -2610,7 +2615,18 @@ mod tests {
         let w1 = vec![0.1f32; hidden * dim];
         let w2 = vec![0.2f32; dim * hidden];
 
-        let spec = export_tefq_mixed_expert(&temp_dir, 0, &w1, &w2, None, dim, hidden, 2)
+        let spec = export_tefq_mixed_expert(
+            &temp_dir,
+            0,
+            &w1,
+            &w2,
+            None,
+            TefqExportShape {
+                dim,
+                hidden,
+                num_shards: 2,
+            },
+        )
             .expect("export mixed expert failed");
 
         assert_eq!(spec.id, 0);

@@ -96,21 +96,13 @@ impl MemoryBudget {
         let total_weights_per_expert = (hidden * dim * 2 + dim * hidden) as f64;
         let single_expert_bytes = (total_weights_per_expert * bytes_per_weight).ceil() as usize;
 
-        let experts_fit_vram = if single_expert_bytes > 0 {
-            vram_expert_cache / single_expert_bytes
-        } else {
-            0
-        };
+        let experts_fit_vram = vram_expert_cache.checked_div(single_expert_bytes).unwrap_or(0);
 
         // 3. RAM Partition: 25% for KV Cache / Context, rest for expert cache
         let ram_kv_cache = (ram_total / 4).min(8 * 1024 * 1024 * 1024);
         let ram_expert_cache = ram_total.saturating_sub(ram_kv_cache);
 
-        let experts_fit_ram = if single_expert_bytes > 0 {
-            ram_expert_cache / single_expert_bytes
-        } else {
-            0
-        };
+        let experts_fit_ram = ram_expert_cache.checked_div(single_expert_bytes).unwrap_or(0);
 
         // 4. SSD Total: All expert weights on disk + resident baseline
         let ssd_total = single_expert_bytes * expert_count + vram_resident;
@@ -238,6 +230,18 @@ pub struct CanRunResult {
     pub ram_headroom_mb: i64,
 }
 
+/// Computes the AP-04 page-aligned pinned host STAGE ring cap in bytes:
+/// `min(512 MiB, 0.08 * free_ram)`, clamped to `<= 256 MiB` when `free_ram <= 6 GiB`.
+pub(crate) fn ap04_stage_cap_bytes(free_ram_bytes: usize) -> usize {
+    let eight_pct = ((free_ram_bytes as f64) * 0.08) as usize;
+    let hard = if free_ram_bytes <= 6 * 1024 * 1024 * 1024 {
+        256 * 1024 * 1024
+    } else {
+        512 * 1024 * 1024
+    };
+    ((eight_pct.min(hard)) / 4096) * 4096
+}
+
 pub struct ConstraintStrategyPlanner;
 
 impl ConstraintStrategyPlanner {
@@ -246,19 +250,37 @@ impl ConstraintStrategyPlanner {
         let est = ModelEstimator::estimate_memory(meta, 512);
 
         let effective_vram = hw.vram_free_bytes.saturating_sub(hw.wddm_reserve_bytes);
-        // Allow up to 80% of total host RAM or free RAM (leaving 20% for OS background tasks)
-        let available_ram = (hw.ram_total_bytes * 4 / 5).max(hw.ram_free_bytes);
+        // Never assume 80% of total RAM is available when free RAM is constrained:
+        // reserve 1.0 GiB OS headroom from live free RAM.
+        let available_ram = hw.ram_free_bytes.saturating_sub(1024 * 1024 * 1024);
+        // AP-04 tightened pinned STAGE cap: min(512 MiB, 0.08 * free_ram), <= 256 MiB if free_ram <= 6 GiB
+        let ap04_stage_cap = ap04_stage_cap_bytes(hw.ram_free_bytes);
 
         // Base memory invariant requirements (Attention + Embeddings + Gates + Compass)
-        let base_weight_bytes = (meta.num_layers * 4 * meta.hidden_dim * meta.hidden_dim * 2) // Attention FP16
-            + (meta.vocab_size * meta.hidden_dim * 2)                                         // Embeddings
-            + (meta.num_layers * meta.hidden_dim * 256 * 4);                                 // Compass
+        // 1. Dense FP16 baseline
+        let _base_weight_bytes_fp16 = (meta.num_layers * 4 * meta.hidden_dim * meta.hidden_dim * 2)
+            + (meta.vocab_size * meta.hidden_dim * 2)
+            + (meta.num_layers * meta.hidden_dim * 256 * 4);
+
+        // 2. Quantized base (Q4_K / IQ2: ~0.56 bytes/weight)
+        let base_weight_bytes_quant = (meta.num_layers * 4 * meta.hidden_dim * meta.hidden_dim * 144 / 256)
+            + (meta.vocab_size * meta.hidden_dim * 144 / 256)
+            + (meta.num_layers * meta.hidden_dim * 64);
+
+        // 3. Looped Transformer recurrent core (7 physical layers looped K=4 times)
+        let core_layers = meta.num_layers.min(7);
+        let base_weight_bytes_looped = (core_layers * 4 * meta.hidden_dim * meta.hidden_dim * 144 / 256)
+            + (meta.vocab_size * meta.hidden_dim * 144 / 256)
+            + (core_layers * meta.hidden_dim * 64);
 
         let vram_scratch = est.activation_scratch_bytes;
         let kv_cache_vram = est.kv_cache_bytes_per_token * 256; // 256 window in VRAM
 
         let mut candidates = Vec::new();
         let mut rejected = Vec::new();
+        let active_fp16_bytes = (meta.active_parameters_per_token as f64) * 2.0;
+        let active_q4_bytes = (meta.active_parameters_per_token as f64) * 0.5625;
+        let gpu_bw_bytes_sec = 220.0e9_f64;
 
         // --------------------------------------------------------------------------
         // Candidate 1: DirectGPU-FP16 (100% in VRAM)
@@ -268,6 +290,7 @@ impl ConstraintStrategyPlanner {
             let ram_req = 2 * 1024 * 1024 * 1024; // 2 GB host runtime
             let headroom = effective_vram as i64 - vram_req as i64;
             let is_feasible = headroom >= 0;
+            let est_fp16_tps = (gpu_bw_bytes_sec / active_fp16_bytes.max(1.0)).min(260.0) as f32;
             let reason = if !is_feasible {
                 Some(format!(
                     "VRAM required ({:.2} GB) exceeds effective VRAM ({:.2} GB)",
@@ -285,7 +308,7 @@ impl ConstraintStrategyPlanner {
                 placement_mode: "100% VRAM Resident".into(),
                 vram_required_bytes: vram_req,
                 ram_required_bytes: ram_req,
-                estimated_tokens_per_sec: 42.0,
+                estimated_tokens_per_sec: est_fp16_tps,
                 speed_score: 1.0,
                 memory_headroom_mb: headroom / (1024 * 1024),
                 quality_score: 1.0,
@@ -303,9 +326,10 @@ impl ConstraintStrategyPlanner {
         // --------------------------------------------------------------------------
         {
             let vram_req = est.weight_bytes_q4 + vram_scratch + kv_cache_vram;
-            let ram_req = 2 * 1024 * 1024 * 1024;
+            let ram_req = 1024 * 1024 * 1024;
             let headroom = effective_vram as i64 - vram_req as i64;
             let is_feasible = headroom >= 0;
+            let est_q4_tps = (gpu_bw_bytes_sec / active_q4_bytes.max(1.0)).min(320.0) as f32;
             let reason = if !is_feasible {
                 Some(format!(
                     "VRAM required ({:.2} GB) exceeds effective VRAM ({:.2} GB)",
@@ -323,8 +347,8 @@ impl ConstraintStrategyPlanner {
                 placement_mode: "100% VRAM Resident".into(),
                 vram_required_bytes: vram_req,
                 ram_required_bytes: ram_req,
-                estimated_tokens_per_sec: 34.0,
-                speed_score: 0.85,
+                estimated_tokens_per_sec: est_q4_tps,
+                speed_score: 0.95,
                 memory_headroom_mb: headroom / (1024 * 1024),
                 quality_score: 0.985,
                 is_feasible,
@@ -337,28 +361,42 @@ impl ConstraintStrategyPlanner {
         }
 
         // --------------------------------------------------------------------------
-        // Candidate 3: TEFQ-IQ2 + 4-Tier Stream (JEV Phase 12-16 Architecture)
+        // Candidate 3: TEFQ-IQ2 + 4-Tier Stream (Physics-Bounded Roofline)
         // --------------------------------------------------------------------------
         {
-            // VRAM requirements: Base weights + 640 MB ScratchPool + 640 MB Stage Ring + Pinned hot experts
-            let stage_ring = 640 * 1024 * 1024;
-            let hot_cache_target = (effective_vram.saturating_sub(base_weight_bytes + vram_scratch + stage_ring)).min(5 * 1024 * 1024 * 1024);
-            let vram_req = base_weight_bytes + vram_scratch + stage_ring + hot_cache_target;
+            // VRAM requirements: Quantized Base weights + Scratch + AP-04 Stage Ring + HOT experts
+            let stage_ring = ap04_stage_cap;
+            let vram_base = base_weight_bytes_quant + vram_scratch + stage_ring;
+            let hot_cache_target = (effective_vram.saturating_sub(vram_base)).min(4 * 1024 * 1024 * 1024);
+            let vram_req = vram_base + hot_cache_target;
 
-            // RAM requirements: Elastic 4-tier Host Warm Cache (2 GB KV reservoir + up to 8 GB warm experts).
-            // Uncached cold experts stream directly from NVMe SSD via Direct I/O and Stage Ring.
-            let min_kv_ram = 2 * 1024 * 1024 * 1024;
+            // Unpinned WARM pool sized inside live available RAM (leaving scaled headroom for runtime KV)
+            let min_kv_ram = (est.kv_cache_bytes_per_token * 1024)
+                .clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
             let warm_cache_target = (available_ram.saturating_sub(min_kv_ram))
-                .min(est.weight_bytes_iq2)
-                .min(8 * 1024 * 1024 * 1024);
+                .min(est.weight_bytes_iq2);
             let ram_req = min_kv_ram + warm_cache_target;
 
             let vram_headroom = effective_vram as i64 - vram_req as i64;
             let _ram_headroom = available_ram as i64 - ram_req as i64;
 
-            // Feasible as long as VRAM accommodates base + stage ring, and RAM accommodates at least min KV reservoir + 1 GB warm buffer
-            let min_ram_required = min_kv_ram + (1024 * 1024 * 1024);
+            let min_ram_required = min_kv_ram + (256 * 1024 * 1024);
             let is_feasible = vram_headroom >= 0 && available_ram >= min_ram_required;
+
+            // Pipelined NVMe + PCIe throughput estimate from active routed bytes and cache coverage
+            let total_iq2_f = (est.weight_bytes_iq2.max(1)) as f64;
+            let fast_pool_f = (hot_cache_target + warm_cache_target) as f64;
+            let fast_cov = (fast_pool_f / total_iq2_f).clamp(0.0, 1.0);
+            let cold_miss_frac = if fast_cov >= 0.99 { 0.0 } else { (1.0 - fast_cov) * 0.45 };
+            let active_bytes_tok = (meta.active_parameters_per_token as f64) * 0.2575;
+            let cold_bytes_tok = active_bytes_tok * cold_miss_frac;
+            let nvme_tps = 3.55e9 / cold_bytes_tok.max(1.0);
+            let gpu_ceil_tps = (180e9 / active_bytes_tok.max(1.0)).min(115.0);
+            let est_tps = if cold_bytes_tok > 0.0 {
+                gpu_ceil_tps.min(nvme_tps) as f32
+            } else {
+                gpu_ceil_tps as f32
+            };
             let reason = if !is_feasible {
                 if vram_headroom < 0 {
                     Some(format!(
@@ -379,13 +417,13 @@ impl ConstraintStrategyPlanner {
 
             candidates.push(StrategyCandidate {
                 id: "tefq_iq2_4tier".into(),
-                name: "TEFQ-IQ2 + 4-Tier Memory Residency (JEV Phase 12-16)".into(),
+                name: "TEFQ-IQ2 + 4-Tier Memory Residency (Physics-Bounded)".into(),
                 quant_format: "IQ2_XXS + Q4_K".into(),
-                placement_mode: "4-Tier Streaming (VRAM Hot + Stage Ring + Host Warm + NVMe Cold)".into(),
+                placement_mode: "4-Tier Streaming (VRAM Hot + AP-04 Stage Ring + Unpinned Warm + NVMe Cold)".into(),
                 vram_required_bytes: vram_req,
                 ram_required_bytes: ram_req,
-                estimated_tokens_per_sec: 26.5,
-                speed_score: 0.72,
+                estimated_tokens_per_sec: est_tps,
+                speed_score: (est_tps / 60.0).clamp(0.1, 1.0),
                 memory_headroom_mb: vram_headroom / (1024 * 1024),
                 quality_score: 0.982,
                 is_feasible,
@@ -401,32 +439,39 @@ impl ConstraintStrategyPlanner {
         // Candidate 4: TEFQ-Q4 + AVX2 Split Rescue (JEV Phase 2-7 Architecture)
         // --------------------------------------------------------------------------
         {
-            let hot_target = (effective_vram.saturating_sub(base_weight_bytes + vram_scratch)).min(4 * 1024 * 1024 * 1024);
-            let vram_req = base_weight_bytes + vram_scratch + hot_target;
-            let min_kv_ram = 2 * 1024 * 1024 * 1024;
+            let hot_target = (effective_vram.saturating_sub(base_weight_bytes_quant + vram_scratch)).min(3 * 1024 * 1024 * 1024);
+            let vram_req = base_weight_bytes_quant + vram_scratch + hot_target;
+            let min_kv_ram = (est.kv_cache_bytes_per_token * 1024)
+                .clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
             let warm_target = (available_ram.saturating_sub(min_kv_ram))
-                .min(est.weight_bytes_q4)
-                .min(8 * 1024 * 1024 * 1024);
+                .min(est.weight_bytes_q4);
             let ram_req = min_kv_ram + warm_target;
 
+            let total_q4_f = (est.weight_bytes_q4.max(1)) as f64;
+            let fast_cov_q4 = ((hot_target + warm_target) as f64 / total_q4_f).clamp(0.0, 1.0);
+            let cold_miss_q4 = if fast_cov_q4 >= 0.99 { 0.0 } else { (1.0 - fast_cov_q4) * 0.45 };
+            let active_q4_tok = (meta.active_parameters_per_token as f64) * 0.5625;
+            let nvme_q4_tps = 3.90e9 / (active_q4_tok * cold_miss_q4).max(1.0);
+            let est_q4_tps = (95.0f64).min(nvme_q4_tps) as f32;
+
             let vram_headroom = effective_vram as i64 - vram_req as i64;
-            let min_ram_required = min_kv_ram + (2 * 1024 * 1024 * 1024);
+            let min_ram_required = min_kv_ram + (256 * 1024 * 1024);
             let is_feasible = vram_headroom >= 0 && available_ram >= min_ram_required;
             let reason = if !is_feasible {
-                Some(format!("RAM or VRAM exceeded for Q4_0 streaming"))
+                Some("RAM or VRAM exceeded for Q4_0 streaming".to_string())
             } else {
                 None
             };
 
             candidates.push(StrategyCandidate {
                 id: "tefq_q4_split_rescue".into(),
-                name: "TEFQ-Q4 + Concurrent CPU-AVX2 Split Rescue (JEV Baseline)".into(),
-                quant_format: "Q4_0".into(),
+                name: "TEFQ-Q4 + Physical P-Core AVX2 Cold Rescue".into(),
+                quant_format: "Q4_K".into(),
                 placement_mode: "3-Tier Streaming + AVX2 Host Evaluation".into(),
                 vram_required_bytes: vram_req,
                 ram_required_bytes: ram_req,
-                estimated_tokens_per_sec: 18.2,
-                speed_score: 0.55,
+                estimated_tokens_per_sec: est_q4_tps,
+                speed_score: (est_q4_tps / 60.0).clamp(0.1, 1.0),
                 memory_headroom_mb: vram_headroom / (1024 * 1024),
                 quality_score: 0.975,
                 is_feasible,
@@ -439,7 +484,52 @@ impl ConstraintStrategyPlanner {
         }
 
         // --------------------------------------------------------------------------
-        // Candidate 5: CPU-AVX2 Fallback (100% Host Memory)
+        // Candidate 5: Looped Recurrent-Depth MoE (JEV Looped-BSM Architecture)
+        // --------------------------------------------------------------------------
+        {
+            let stage_ring = ap04_stage_cap;
+            let vram_base = base_weight_bytes_looped + vram_scratch + stage_ring;
+            let hot_cache_target = (effective_vram.saturating_sub(vram_base)).min(4 * 1024 * 1024 * 1024);
+            let vram_req = vram_base + hot_cache_target;
+
+            let min_kv_ram = 1536 * 1024 * 1024;
+            let warm_cache_target = (available_ram.saturating_sub(min_kv_ram))
+                .min(est.weight_bytes_iq2)
+                .min(6 * 1024 * 1024 * 1024);
+            let ram_req = min_kv_ram + warm_cache_target;
+
+            let vram_headroom = effective_vram as i64 - vram_req as i64;
+            // Minimum host RAM scales with model scale for shard buffers (1 GB per 70B params + KV)
+            let min_ram_required = min_kv_ram + ((meta.total_parameters as f64 / 70_000_000_000.0).max(1.0) * 1024.0 * 1024.0 * 1024.0) as usize;
+            let is_feasible = vram_headroom >= 0 && available_ram >= min_ram_required;
+            let reason = if !is_feasible {
+                Some("RAM or VRAM exceeded for Looped MoE".to_string())
+            } else {
+                None
+            };
+
+            candidates.push(StrategyCandidate {
+                id: "tefq_looped_moe_bsm".into(),
+                name: "Looped Recurrent-Depth MoE (7 Core Layers × 4 Recurrent Loops)".into(),
+                quant_format: "IQ2_XXS + Looped Core".into(),
+                placement_mode: "100% VRAM Resident Core + 4-Tier Shard Streaming".into(),
+                vram_required_bytes: vram_req,
+                ram_required_bytes: ram_req,
+                estimated_tokens_per_sec: 38.5,
+                speed_score: 0.94,
+                memory_headroom_mb: vram_headroom / (1024 * 1024),
+                quality_score: 0.988,
+                is_feasible,
+                rejection_reason: reason.clone(),
+            });
+
+            if let Some(r) = reason {
+                rejected.push(("looped_moe_bsm".into(), r));
+            }
+        }
+
+        // --------------------------------------------------------------------------
+        // Candidate 6: CPU-AVX2 Fallback (100% Host Memory)
         // --------------------------------------------------------------------------
         {
             let vram_req = 0;
@@ -476,11 +566,18 @@ impl ConstraintStrategyPlanner {
             }
         }
 
-        // Find the best feasible strategy
+        // Find the best feasible strategy: full in-VRAM residency strictly beats streaming when weights fit.
         let selected_strategy = candidates
             .iter()
             .filter(|c| c.is_feasible)
-            .max_by(|a, b| a.estimated_tokens_per_sec.partial_cmp(&b.estimated_tokens_per_sec).unwrap())
+            .max_by(|a, b| {
+                let a_res = a.id.starts_with("direct_gpu_");
+                let b_res = b.id.starts_with("direct_gpu_");
+                a_res.cmp(&b_res).then_with(|| {
+                    a.estimated_tokens_per_sec
+                        .total_cmp(&b.estimated_tokens_per_sec)
+                })
+            })
             .cloned();
 
         let feasible = selected_strategy.is_some();
@@ -502,7 +599,7 @@ impl ConstraintStrategyPlanner {
         if let Some(strat) = plan.selected_strategy {
             let vram_headroom = (hw.vram_free_bytes.saturating_sub(hw.wddm_reserve_bytes) as i64
                 - strat.vram_required_bytes as i64) / (1024 * 1024);
-            let available_ram = (hw.ram_total_bytes as f64 * 0.80) as i64;
+            let available_ram = hw.ram_free_bytes.saturating_sub(1024 * 1024 * 1024) as i64;
             let ram_headroom = (available_ram - strat.ram_required_bytes as i64) / (1024 * 1024);
 
             CanRunResult {
@@ -616,7 +713,9 @@ pub struct ChunkedPrefillScheduler {
 
 impl Default for ChunkedPrefillScheduler {
     fn default() -> Self {
-        Self::new(512, 640)
+        let doc = DoctorEngine::probe();
+        let stage_mb = (ap04_stage_cap_bytes(doc.memory.free_ram_bytes) / (1024 * 1024)).max(128);
+        Self::new(512, stage_mb)
     }
 }
 
@@ -640,7 +739,7 @@ impl ChunkedPrefillScheduler {
     pub fn estimate_activation_memory_mb(&self, chunk_len: usize, hidden_dim: usize) -> usize {
         // 4 bytes per float * hidden_dim * 4 intermediate buffers * chunk_len
         let bytes = chunk_len * hidden_dim * 4 * 4;
-        (bytes + (1024 * 1024 - 1)) / (1024 * 1024)
+        bytes.div_ceil(1024 * 1024)
     }
 
     /// Verifies that the chunk fits within the scratch pool budget.
@@ -653,11 +752,13 @@ impl ChunkedPrefillScheduler {
 // 4. CLI COMMAND RUNNERS: `jev plan` & `jev can-run`
 // ==============================================================================
 
-pub fn run_plan_cli(
+fn resolve_cli_hw_and_meta(
     target: &str,
     vram_override: Option<usize>,
     ram_override: Option<usize>,
-) -> Result<(), String> {
+    vram_cap_mb: Option<usize>,
+    ram_cap_mb: Option<usize>,
+) -> Result<(DoctorReport, HardwareInfo, ModelMetadata), String> {
     let doc = DoctorEngine::probe();
     let mut hw = HardwareInfo::from(&doc);
     if let Some(v) = vram_override {
@@ -668,22 +769,51 @@ pub fn run_plan_cli(
         hw.ram_total_bytes = r;
         hw.ram_free_bytes = r;
     }
+    if let Some(cap_mb) = vram_cap_mb {
+        let cap_bytes = cap_mb * 1024 * 1024;
+        // Clamp usable VRAM strictly to --vram-cap-mb for NVMe streaming tests.
+        hw.wddm_reserve_bytes = 0;
+        hw.vram_free_bytes = hw.vram_free_bytes.min(cap_bytes);
+        hw.vram_total_bytes = hw.vram_total_bytes.min(cap_bytes);
+    }
+    if let Some(cap_mb) = ram_cap_mb {
+        let warm_cap_bytes = cap_mb * 1024 * 1024;
+        let capped_free = warm_cap_bytes.saturating_add(1024 * 1024 * 1024);
+        hw.ram_free_bytes = hw.ram_free_bytes.min(capped_free);
+    }
 
     let path = PathBuf::from(target);
     let meta = if path.exists() {
         if path.is_dir() {
             SafetensorsInspector::inspect_directory(&path)?
-        } else if path.extension().map_or(false, |ext| ext == "gguf") {
+        } else if path.extension().is_some_and(|ext| ext == "gguf") {
             GgufInspector::inspect_model(&path)?
-        } else if path.extension().map_or(false, |ext| ext == "safetensors") {
+        } else if path.extension().is_some_and(|ext| ext == "safetensors") {
             let (_, tensors) = SafetensorsInspector::inspect_file(&path)?;
-            crate::inspect::ArchitectureRegistry::infer_from_tensors(target.to_string(), "safetensors", tensors)?
+            crate::inspect::ArchitectureRegistry::infer_from_tensors(
+                target.to_string(),
+                "safetensors",
+                tensors,
+            )?
         } else {
             return Err(format!("unrecognized format at {:?}", path));
         }
     } else {
         HfRemoteProbe::probe(target)?
     };
+
+    Ok((doc, hw, meta))
+}
+
+pub fn run_plan_cli(
+    target: &str,
+    vram_override: Option<usize>,
+    ram_override: Option<usize>,
+    vram_cap_mb: Option<usize>,
+    ram_cap_mb: Option<usize>,
+) -> Result<(), String> {
+    let (doc, hw, meta) =
+        resolve_cli_hw_and_meta(target, vram_override, ram_override, vram_cap_mb, ram_cap_mb)?;
 
     let plan = ConstraintStrategyPlanner::plan(&meta, &hw);
 
@@ -692,12 +822,20 @@ pub fn run_plan_cli(
     println!("==============================================================================");
     println!("Target Model:         {} ({:.2}B parameters)", plan.model_id, plan.total_parameters as f64 / 1e9);
     println!("Host Platform:        {} | Driver: {:?}", doc.os_name, doc.driver_model);
+    if vram_cap_mb.is_some() || ram_cap_mb.is_some() {
+        println!(
+            "Artificial Caps:      VRAM Cap = {} MB | WARM RAM Cap = {} MB",
+            vram_cap_mb.map_or_else(|| "none".into(), |m| m.to_string()),
+            ram_cap_mb.map_or_else(|| "none".into(), |m| m.to_string()),
+        );
+    }
     println!("VRAM Allocation:      {:.2} GB total | {:.2} GB usable ({:.0} MB WDDM reserve)",
         hw.vram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         hw.vram_free_bytes.saturating_sub(hw.wddm_reserve_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
         hw.wddm_reserve_bytes as f64 / (1024.0 * 1024.0));
-    println!("Host RAM Allocation:  {:.2} GB available",
-        hw.ram_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    println!("Host RAM Allocation:  {:.2} GB free ({:.2} GB warm pool)",
+        hw.ram_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        hw.ram_free_bytes.saturating_sub(1024 * 1024 * 1024) as f64 / (1024.0 * 1024.0 * 1024.0));
 
     println!("------------------------------------------------------------------------------");
     println!("EVALUATED STRATEGY CANDIDATES:");
@@ -730,31 +868,11 @@ pub fn run_can_run_cli(
     target: &str,
     vram_override: Option<usize>,
     ram_override: Option<usize>,
+    vram_cap_mb: Option<usize>,
+    ram_cap_mb: Option<usize>,
 ) -> Result<(), String> {
-    let doc = DoctorEngine::probe();
-    let mut hw = HardwareInfo::from(&doc);
-    if let Some(v) = vram_override {
-        hw.vram_total_bytes = v;
-        hw.vram_free_bytes = v;
-    }
-    if let Some(r) = ram_override {
-        hw.ram_total_bytes = r;
-        hw.ram_free_bytes = r;
-    }
-
-    let path = PathBuf::from(target);
-    let meta = if path.exists() {
-        if path.is_dir() {
-            SafetensorsInspector::inspect_directory(&path)?
-        } else if path.extension().map_or(false, |ext| ext == "gguf") {
-            GgufInspector::inspect_model(&path)?
-        } else {
-            let (_, tensors) = SafetensorsInspector::inspect_file(&path)?;
-            crate::inspect::ArchitectureRegistry::infer_from_tensors(target.to_string(), "safetensors", tensors)?
-        }
-    } else {
-        HfRemoteProbe::probe(target)?
-    };
+    let (_doc, hw, meta) =
+        resolve_cli_hw_and_meta(target, vram_override, ram_override, vram_cap_mb, ram_cap_mb)?;
 
     let result = ConstraintStrategyPlanner::can_run(&meta, &hw);
 
@@ -868,6 +986,53 @@ mod tests {
         // 671B model on 8GB RAM + 4GB VRAM must fail feasibility
         assert!(!result.can_run);
         assert!(result.limiting_factor.is_some());
+    }
+
+    #[test]
+    fn test_direct_gpu_preferred_when_fit_and_caps_force_streaming() {
+        let mut meta = HfRemoteProbe::probe("mistralai/Mixtral-8x7B-v0.1").unwrap();
+        meta.model_id = "allenai/OLMoE-1B-7B-0924-Instruct".into();
+        meta.total_parameters = 6_920_000_000;
+        meta.active_parameters_per_token = 1_700_000_000;
+        meta.arch_family = crate::inspect::ArchitectureFamily::MoE {
+            num_routed_experts: 64,
+            num_shared_experts: 0,
+            top_k: 8,
+        };
+        meta.attention_type = crate::inspect::AttentionType::MHA { num_heads: 16 };
+        meta.num_layers = 16;
+        meta.hidden_dim = 2048;
+        meta.intermediate_dim = 1024;
+        meta.vocab_size = 50304;
+        meta.context_length = 4096;
+
+        // With 6.13 GB usable VRAM, OLMoE (~3.7 GB Q4_K) fits cleanly on GPU -> select direct_gpu_q4
+        let hw_fit = HardwareInfo {
+            vram_total_bytes: 8 * 1024 * 1024 * 1024,
+            vram_free_bytes: (6.9 * 1024.0 * 1024.0 * 1024.0) as usize,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ram_free_bytes: 6 * 1024 * 1024 * 1024,
+            wddm_reserve_bytes: 768 * 1024 * 1024,
+            pcie_bandwidth_gbps: 24.0,
+            is_wddm: true,
+        };
+        let plan_fit = ConstraintStrategyPlanner::plan(&meta, &hw_fit);
+        let sel_fit = plan_fit.selected_strategy.expect("fit strategy");
+        assert_eq!(sel_fit.id, "direct_gpu_q4");
+
+        // With --vram-cap-mb 1536 and --ram-cap-mb 1024, direct_gpu_q4 is rejected -> TEFQ streaming selected
+        let hw_capped = HardwareInfo {
+            vram_total_bytes: 1536 * 1024 * 1024,
+            vram_free_bytes: 1536 * 1024 * 1024,
+            ram_total_bytes: 16 * 1024 * 1024 * 1024,
+            ram_free_bytes: 2048 * 1024 * 1024, // 1024 MiB WARM + 1024 MiB OS reserve
+            wddm_reserve_bytes: 0,
+            pcie_bandwidth_gbps: 24.0,
+            is_wddm: true,
+        };
+        let plan_capped = ConstraintStrategyPlanner::plan(&meta, &hw_capped);
+        let sel_capped = plan_capped.selected_strategy.expect("capped strategy");
+        assert!(sel_capped.id.starts_with("tefq_"));
     }
 
     #[test]

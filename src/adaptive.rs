@@ -43,7 +43,7 @@ impl Actor for GateComponent {
 
     fn receive_local(&mut self, request: Self::Message) -> HandlerResult {
         let queue_us = elapsed_us(request.queued_at.elapsed());
-        let affinity_pinned = core_affinity::get_core_ids().map_or(false, |ids| {
+        let affinity_pinned = core_affinity::get_core_ids().is_some_and(|ids| {
             if ids.is_empty() {
                 return false;
             }
@@ -56,7 +56,7 @@ impl Actor for GateComponent {
                 // Topology-aware pinning: default to logical core 0 (dedicated Performance core on hybrid CPUs)
                 ids.first().copied()
             };
-            target_core.map_or(false, core_affinity::set_for_current)
+            target_core.is_some_and(core_affinity::set_for_current)
         });
         let started = Instant::now();
         let mut result = semantic_route(
