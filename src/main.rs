@@ -1,12 +1,12 @@
-use jev::adaptive::{select_cascade_pair, KompactRouter};
-use jev::cuda_sparse::CudaSparseExecutor;
-use jev::import::{
+use sri::adaptive::{select_cascade_pair, KompactRouter};
+use sri::cuda_sparse::CudaSparseExecutor;
+use sri::import::{
     build_schur_layer, compress_svd_layer, create_demo_schur, decompose_layer, import_mixtral_layer,
 };
-use jev::semantic::{elapsed_us, CpuEncoder, Encoding, LearnedGate, MemoryIndex};
-use jev::sparse::{create_demo, create_demo_ncm, create_demo_q8, NcmHierarchy, SparseModel};
-use jev::{
-    cascade, gpu_state, hybrid_solve, installed_models, load_config, resident_models, solve, GpuState, JevInput,
+use sri::semantic::{elapsed_us, CpuEncoder, Encoding, LearnedGate, MemoryIndex};
+use sri::sparse::{create_demo, create_demo_ncm, create_demo_q8, NcmHierarchy, SparseModel};
+use sri::{
+    cascade, gpu_state, hybrid_solve, installed_models, load_config, resident_models, solve, GpuState, SriInput,
     MoERoutePlan, ModelProfile, RouterConfig,
 };
 use std::collections::HashSet;
@@ -65,13 +65,36 @@ fn workspace_path(raw: &str) -> Result<PathBuf, String> {
 
 impl App {
     fn new() -> Result<Self, String> {
-        let config_path =
-            workspace_path(&std::env::var("JEV_CONFIG").unwrap_or_else(|_| "jev.json".into()))?;
-        let memory_path = workspace_path(
-            &std::env::var("JEV_MEMORY").unwrap_or_else(|_| "jev-memory.json".into()),
-        )?;
-        let gate_path =
-            workspace_path(&std::env::var("JEV_GATE").unwrap_or_else(|_| "jev-gate.json".into()))?;
+        let config_raw = std::env::var("SRI_CONFIG")
+            .or_else(|_| std::env::var("JEV_CONFIG"))
+            .unwrap_or_else(|_| {
+                if Path::new("sri.json").exists() || !Path::new("jev.json").exists() {
+                    "sri.json".into()
+                } else {
+                    "jev.json".into()
+                }
+            });
+        let config_path = workspace_path(&config_raw)?;
+        let memory_raw = std::env::var("SRI_MEMORY")
+            .or_else(|_| std::env::var("JEV_MEMORY"))
+            .unwrap_or_else(|_| {
+                if Path::new("sri-memory.json").exists() || !Path::new("jev-memory.json").exists() {
+                    "sri-memory.json".into()
+                } else {
+                    "jev-memory.json".into()
+                }
+            });
+        let memory_path = workspace_path(&memory_raw)?;
+        let gate_raw = std::env::var("SRI_GATE")
+            .or_else(|_| std::env::var("JEV_GATE"))
+            .unwrap_or_else(|_| {
+                if Path::new("sri-gate.json").exists() || !Path::new("jev-gate.json").exists() {
+                    "sri-gate.json".into()
+                } else {
+                    "jev-gate.json".into()
+                }
+            });
+        let gate_path = workspace_path(&gate_raw)?;
         let config = load_config(&config_path)?;
         let encoder = CpuEncoder {
             endpoint: config.ollama.clone(),
@@ -91,23 +114,23 @@ impl App {
         })
     }
 
-    fn prompt(&mut self, text: String) -> JevInput {
+    fn prompt(&mut self, text: String) -> SriInput {
         let id = self.next_id;
         self.next_id += 1;
-        JevInput::Prompt { id, text }
+        SriInput::Prompt { id, text }
     }
 
-    fn activity(&mut self, event_type: String, text: String) -> JevInput {
+    fn activity(&mut self, event_type: String, text: String) -> SriInput {
         let id = self.next_id;
         self.next_id += 1;
-        JevInput::Activity {
+        SriInput::Activity {
             id,
             event_type,
             text,
         }
     }
 
-    fn plan(&self, input: JevInput) -> Result<MoERoutePlan, String> {
+    fn plan(&self, input: SriInput) -> Result<MoERoutePlan, String> {
         let encoding = self.encoder.encode(&input.text())?;
         let started = Instant::now();
         let memory_context = self.memory.search(&encoding.vector, 3)?;
@@ -246,7 +269,7 @@ impl App {
         if !(1..=10000).contains(&iterations) {
             return Err("benchmark iterations must be 1..10000".into());
         }
-        let input = JevInput::Prompt {
+        let input = SriInput::Prompt {
             id: 1,
             text: "benchmark the CPU routing gate".into(),
         };
@@ -482,7 +505,7 @@ fn bench_local(iterations: usize) -> Result<String, String> {
         return Err("benchmark iterations must be 1..10000".into());
     }
     let router = KompactRouter::start(32)?;
-    let input = JevInput::Prompt {
+    let input = SriInput::Prompt {
         id: 1,
         text: "local worker benchmark".into(),
     };
@@ -621,7 +644,7 @@ fn run() -> Result<(), String> {
             }
         }
 
-        let config = jev::edme::EdmeConfig {
+        let config = sri::edme::EdmeConfig {
             vram_capacity_bytes: vram,
             ram_capacity_bytes: ram,
             num_layers: layers,
@@ -632,7 +655,7 @@ fn run() -> Result<(), String> {
             ..Default::default()
         };
 
-        let mut engine = jev::edme::EdmeEngine::new(config)?;
+        let mut engine = sri::edme::EdmeEngine::new(config)?;
         let single_expert_bytes = 40 * 1024 * 1024; // 40 MB Q4 expert
 
         // Register all canonical experts
@@ -732,14 +755,14 @@ fn run() -> Result<(), String> {
     if command == "doctor" {
         if raw_args.iter().any(|a| a == "--phase0") {
             let shard = raw_args.iter().find(|a| !a.starts_with("--")).map(|s| s.as_str());
-            return jev::doctor::run_phase0_cli(shard);
+            return sri::doctor::run_phase0_cli(shard);
         }
-        return jev::doctor::run_doctor_cli();
+        return sri::doctor::run_doctor_cli();
     }
 
     if command == "phase0" {
         let shard = raw_args.iter().find(|a| !a.starts_with("--")).map(|s| s.as_str());
-        return jev::doctor::run_phase0_cli(shard);
+        return sri::doctor::run_phase0_cli(shard);
     }
 
     if command == "inspect" {
@@ -748,7 +771,7 @@ fn run() -> Result<(), String> {
             .filter(|s| !s.starts_with("--"))
             .cloned()
             .unwrap_or_else(|| "mistralai/Mixtral-8x7B-v0.1".to_string());
-        return jev::inspect::run_inspect_cli(&target);
+        return sri::inspect::run_inspect_cli(&target);
     }
 
     if command == "can-run" || command == "plan" {
@@ -784,9 +807,9 @@ fn run() -> Result<(), String> {
         }
 
         if command == "can-run" {
-            return jev::budget::run_can_run_cli(&target, vram_opt, ram_opt, vram_cap_mb, ram_cap_mb);
+            return sri::budget::run_can_run_cli(&target, vram_opt, ram_opt, vram_cap_mb, ram_cap_mb);
         } else {
-            return jev::budget::run_plan_cli(&target, vram_opt, ram_opt, vram_cap_mb, ram_cap_mb);
+            return sri::budget::run_plan_cli(&target, vram_opt, ram_opt, vram_cap_mb, ram_cap_mb);
         }
     }
 
@@ -844,10 +867,10 @@ fn run() -> Result<(), String> {
             .as_deref()
             .or_else(|| raw_args.first().filter(|s| !s.starts_with("--")).map(String::as_str));
         if let Some(dir) = candidate_dir {
-            if jev::model::TefqOlmoeEngine::is_tefq_pack_dir(dir) {
-                let mut engine = jev::model::TefqOlmoeEngine::load(
+            if sri::model::TefqOlmoeEngine::is_tefq_pack_dir(dir) {
+                let mut engine = sri::model::TefqOlmoeEngine::load(
                     dir,
-                    jev::model::OlmoeLoadOptions {
+                    sri::model::OlmoeLoadOptions {
                         vram_cap_mb,
                         ram_cap_mb,
                         is_looped: false,
@@ -856,7 +879,7 @@ fn run() -> Result<(), String> {
                 )?;
                 let res = engine.generate(
                     "def fibonacci(n):",
-                    &jev::model::OlmoeGenerateConfig {
+                    &sri::model::OlmoeGenerateConfig {
                         max_tokens: num_tokens,
                         greedy: true,
                         temperature: 0.0,
@@ -878,7 +901,7 @@ fn run() -> Result<(), String> {
             create_demo_schur(&demo_dir)?
         };
 
-        let bench_result = jev::bench::run_bench(&manifest, &draft_ks, num_tokens, seed)?;
+        let bench_result = sri::bench::run_bench(&manifest, &draft_ks, num_tokens, seed)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&bench_result).map_err(|e| e.to_string())?
@@ -918,11 +941,11 @@ fn run() -> Result<(), String> {
             }
         }
 
-        let manifest: jev::sparse::SparseManifest =
+        let manifest: sri::sparse::SparseManifest =
             serde_json::from_slice(&std::fs::read(&manifest_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
 
-        let budget = jev::budget::MemoryBudget::compute(&manifest, vram, ram)?;
+        let budget = sri::budget::MemoryBudget::compute(&manifest, vram, ram)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&budget).map_err(|e| e.to_string())?
@@ -938,7 +961,7 @@ fn run() -> Result<(), String> {
             create_demo_schur(&demo_dir)?
         };
 
-        let model = jev::sparse::SparseModel::load(&manifest_path)?;
+        let model = sri::sparse::SparseModel::load(&manifest_path)?;
         let first_exp = model.experts.first().ok_or("no experts in model")?;
         let w1_vals = first_exp.w1.as_ref().ok_or("expert has no w1")?.values();
         let w2_vals = first_exp.w2.as_ref().ok_or("expert has no w2")?.values();
@@ -956,7 +979,7 @@ fn run() -> Result<(), String> {
             })
             .collect();
 
-        let report = jev::import::validate_expert_surrogates(
+        let report = sri::import::validate_expert_surrogates(
             &w1_vals,
             &w2_vals,
             w3_vals.as_deref(),
@@ -975,10 +998,10 @@ fn run() -> Result<(), String> {
     if command == "efpe-demo" {
         let demo_dir = workspace_path("demo-moe-schur")?;
         let manifest_path = create_demo_schur(&demo_dir)?;
-        let model = jev::sparse::SparseModel::load(&manifest_path)?;
+        let model = sri::sparse::SparseModel::load(&manifest_path)?;
 
         let input = vec![0.5f32, -0.25f32, 0.75f32, -0.5f32];
-        let report = model.forward_efpe(None, &input, jev::sparse::EfpeMode::Exact, 0.05, false)?;
+        let report = model.forward_efpe(None, &input, sri::sparse::EfpeMode::Exact, 0.05, false)?;
 
         println!(
             "{}",
@@ -989,10 +1012,10 @@ fn run() -> Result<(), String> {
 
     if command == "efpe-run" {
         if raw_args.is_empty() {
-            return Err("Usage: jev efpe-run <manifest> [vector_comma_separated_or_file] [tau]".into());
+            return Err("Usage: sri efpe-run <manifest> [vector_comma_separated_or_file] [tau]".into());
         }
         let manifest_path = workspace_path(&raw_args[0])?;
-        let model = jev::sparse::SparseModel::load(&manifest_path)?;
+        let model = sri::sparse::SparseModel::load(&manifest_path)?;
         let dim = model.manifest.dim;
 
         let input: Vec<f32> = if let Some(vec_arg) = raw_args.get(1) {
@@ -1025,9 +1048,9 @@ fn run() -> Result<(), String> {
 
         let tau: f32 = raw_args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.05);
         let mode = if tau <= 0.0 {
-            jev::sparse::EfpeMode::Exact
+            sri::sparse::EfpeMode::Exact
         } else {
-            jev::sparse::EfpeMode::Approximate
+            sri::sparse::EfpeMode::Approximate
         };
 
         let report = model.forward_efpe(None, &input, mode, tau, false)?;
@@ -1065,19 +1088,19 @@ fn run() -> Result<(), String> {
             }
         }
 
-        let symbol_table = jev::guardrail::SymbolGuardrail::extract_symbols(
+        let symbol_table = sri::guardrail::SymbolGuardrail::extract_symbols(
             "Benchmark with symbols 42 0xDEADBEEF and delimiter {",
             None,
         );
 
-        let config = jev::kv_cache::KvCacheConfig {
+        let config = sri::kv_cache::KvCacheConfig {
             dim,
             similarity_threshold: sim_thresh,
             entropy_threshold: None,
             use_q4_quant: true,
             use_two_token_pooling: true,
         };
-        let mut layer = jev::kv_cache::KvCacheLayer::new(config);
+        let mut layer = sri::kv_cache::KvCacheLayer::new(config);
 
         for t in 0..num_tokens {
             let angle = (t / 2) as f32 * 0.15;
@@ -1150,8 +1173,8 @@ fn run() -> Result<(), String> {
             }
         }
 
-        let temp_dir = std::env::temp_dir().join(format!("jev_prefix_bench_{}", std::process::id()));
-        let mut store = jev::prefix_kv::PrefixKvStore::open(&temp_dir, embed_dim, dim)?;
+        let temp_dir = std::env::temp_dir().join(format!("sri_prefix_bench_{}", std::process::id()));
+        let mut store = sri::prefix_kv::PrefixKvStore::open(&temp_dir, embed_dim, dim)?;
 
         // 1. Index prefix (e.g. system instructions)
         let prefix_tokens = 256;
@@ -1163,12 +1186,12 @@ fn run() -> Result<(), String> {
             for (idx, &val) in k.iter().enumerate() {
                 prefix_emb[idx % embed_dim] += val;
             }
-            let q4_k = jev::kv_cache::quantize_vector_q4(&k);
-            let q4_v = jev::kv_cache::quantize_vector_q4(&v);
-            prefix_entries.push(jev::kv_cache::KvEntry {
+            let q4_k = sri::kv_cache::quantize_vector_q4(&k);
+            let q4_v = sri::kv_cache::quantize_vector_q4(&v);
+            prefix_entries.push(sri::kv_cache::KvEntry {
                 is_pooled: false,
                 dim,
-                payload: jev::kv_cache::KvPayload::Q4 { k: q4_k, v: q4_v },
+                payload: sri::kv_cache::KvPayload::Q4 { k: q4_k, v: q4_v },
                 pythagorean_gamma: 1.0,
                 tokens_represented: 1,
                 token_labels: vec!["system_prompt".into()],
@@ -1203,7 +1226,7 @@ fn run() -> Result<(), String> {
         let prefill_flops_saved = 2u64 * (prefetch_bypassed_tokens as u64) * (mixtral_dim as u64) * (mixtral_hidden as u64) * (mixtral_layers as u64);
 
         // 2. Sliding Window Attention with Bounded Replay
-        let mut swa = jev::prefix_kv::SwaBoundedReplayManager::new(
+        let mut swa = sri::prefix_kv::SwaBoundedReplayManager::new(
             window_size,
             replay_size,
             chunk_size,
@@ -1213,12 +1236,12 @@ fn run() -> Result<(), String> {
         for t in 0..num_tokens {
             let k: Vec<f32> = (0..dim).map(|d| ((t + d) as f32 * 0.02).cos()).collect();
             let v: Vec<f32> = (0..dim).map(|d| ((t + d) as f32 * 0.01).sin()).collect();
-            let q4_k = jev::kv_cache::quantize_vector_q4(&k);
-            let q4_v = jev::kv_cache::quantize_vector_q4(&v);
-            let entry = jev::kv_cache::KvEntry {
+            let q4_k = sri::kv_cache::quantize_vector_q4(&k);
+            let q4_v = sri::kv_cache::quantize_vector_q4(&v);
+            let entry = sri::kv_cache::KvEntry {
                 is_pooled: false,
                 dim,
-                payload: jev::kv_cache::KvPayload::Q4 { k: q4_k, v: q4_v },
+                payload: sri::kv_cache::KvPayload::Q4 { k: q4_k, v: q4_v },
                 pythagorean_gamma: 1.0,
                 tokens_represented: 1,
                 token_labels: Vec::new(),
@@ -1239,16 +1262,16 @@ fn run() -> Result<(), String> {
         let theoretical_bound = window_size + chunk_size + replay_size;
 
         // 3. Indirect Device Descriptor Table (CUDA Graph zero invalidation)
-        let mut table = jev::prefix_kv::IndirectDescriptorTable::new(8);
+        let mut table = sri::prefix_kv::IndirectDescriptorTable::new(8);
         for slot in 0..8 {
             table.update_slot(
                 slot,
-                jev_hal::IndirectDeviceDescriptor {
-                    w1_handle: jev_hal::DeviceBufHandle(0x1000_0000 + (slot as u64) * 0x10_0000),
+                sri_hal::IndirectDeviceDescriptor {
+                    w1_handle: sri_hal::DeviceBufHandle(0x1000_0000 + (slot as u64) * 0x10_0000),
                     w1_offset: 0,
-                    w2_handle: jev_hal::DeviceBufHandle(0x2000_0000),
+                    w2_handle: sri_hal::DeviceBufHandle(0x2000_0000),
                     w2_offset: 0,
-                    w3_handle: jev_hal::DeviceBufHandle(0x3000_0000),
+                    w3_handle: sri_hal::DeviceBufHandle(0x3000_0000),
                     w3_offset: 0,
                     rows: 4096,
                     cols: 14336,
@@ -1260,12 +1283,12 @@ fn run() -> Result<(), String> {
         // In-place pointer swap without invalidating graph topology
         table.update_slot(
             0,
-            jev_hal::IndirectDeviceDescriptor {
-                w1_handle: jev_hal::DeviceBufHandle(0x5000_0000),
+            sri_hal::IndirectDeviceDescriptor {
+                w1_handle: sri_hal::DeviceBufHandle(0x5000_0000),
                 w1_offset: 0,
-                w2_handle: jev_hal::DeviceBufHandle(0x2000_0000),
+                w2_handle: sri_hal::DeviceBufHandle(0x2000_0000),
                 w2_offset: 0,
-                w3_handle: jev_hal::DeviceBufHandle(0x3000_0000),
+                w3_handle: sri_hal::DeviceBufHandle(0x3000_0000),
                 w3_offset: 0,
                 rows: 4096,
                 cols: 14336,
@@ -1338,7 +1361,7 @@ fn run() -> Result<(), String> {
             }
         }
 
-        let config = jev::speculative::SpeculativeConfig {
+        let config = sri::speculative::SpeculativeConfig {
             draft_length_k: draft_k,
             top_k,
             lambda_cache,
@@ -1378,7 +1401,7 @@ fn run() -> Result<(), String> {
                     logits[e] = base_logits[e] + (token_seed + e as f32 * 0.2).cos() * 0.25;
                 }
 
-                let naive_sel = jev::speculative::SubmodularRouter::route_draft_token(
+                let naive_sel = sri::speculative::SubmodularRouter::route_draft_token(
                     &logits,
                     &resident_vram,
                     &naive_burst_union,
@@ -1389,7 +1412,7 @@ fn run() -> Result<(), String> {
                     naive_burst_union.insert(e);
                 }
 
-                let biased_sel = jev::speculative::SubmodularRouter::route_draft_token(
+                let biased_sel = sri::speculative::SubmodularRouter::route_draft_token(
                     &logits,
                     &resident_vram,
                     &biased_burst_union,
@@ -1403,7 +1426,7 @@ fn run() -> Result<(), String> {
                 let draft_p = 0.80 + ((token_seed + t as f32).sin() * 0.1);
                 let target_p = 0.82 + ((token_seed * 1.3 + t as f32).cos() * 0.1);
 
-                draft_tokens.push(jev::speculative::DraftToken {
+                draft_tokens.push(sri::speculative::DraftToken {
                     step: t,
                     token_id: burst_idx * 100 + t,
                     draft_prob: draft_p,
@@ -1412,7 +1435,7 @@ fn run() -> Result<(), String> {
                 target_probs.push(target_p);
             }
 
-            let report = jev::speculative::TierSplitVerifier::verify_burst(
+            let report = sri::speculative::TierSplitVerifier::verify_burst(
                 &draft_tokens,
                 &target_probs,
                 &resident_vram,
@@ -1435,10 +1458,10 @@ fn run() -> Result<(), String> {
         let w2_floats: Vec<f32> = (0..dim * hidden_dim)
             .map(|i| (i as f32 * 0.01).sin() * 0.2)
             .collect();
-        let w2_q4 = jev::sparse::quantize_q4_0(&w2_floats, dim, hidden_dim);
+        let w2_q4 = sri::sparse::quantize_q4_0(&w2_floats, dim, hidden_dim);
 
         let fused_start = Instant::now();
-        let fused_out = jev::speculative::fused_dequant_swiglu_w2_cpu(&gate, &up, &w2_q4, dim, hidden_dim)?;
+        let fused_out = sri::speculative::fused_dequant_swiglu_w2_cpu(&gate, &up, &w2_q4, dim, hidden_dim)?;
         let fused_us = fused_start.elapsed().as_micros() as u64;
 
         let avg_naive_union = total_naive_union_size as f32 / bursts as f32;
@@ -1511,7 +1534,7 @@ fn run() -> Result<(), String> {
             }
         }
 
-        let report = jev::stability::FullStackAblationEngine::run_ablation_sweep(
+        let report = sri::stability::FullStackAblationEngine::run_ablation_sweep(
             tokens, dim, hidden_dim, num_experts, top_k,
         );
 
@@ -1579,7 +1602,7 @@ fn run() -> Result<(), String> {
 
     if command == "compress-svd" {
         if raw_args.is_empty() {
-            return Err("Usage: jev compress-svd <layer-dir> [rank]".into());
+            return Err("Usage: sri compress-svd <layer-dir> [rank]".into());
         }
         let layer_dir = workspace_path(&raw_args[0])?;
         let rank: usize = raw_args
@@ -1604,7 +1627,7 @@ fn run() -> Result<(), String> {
 
     if command == "decompose-layer" {
         if raw_args.is_empty() {
-            return Err("Usage: jev decompose-layer <model_dir> [layer_idx] [num_sub_experts]".into());
+            return Err("Usage: sri decompose-layer <model_dir> [layer_idx] [num_sub_experts]".into());
         }
         let model_dir = workspace_path(&raw_args[0])?;
         let layer_idx: usize = raw_args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -1627,7 +1650,7 @@ fn run() -> Result<(), String> {
 
     if command == "import-mixtral" {
         if raw_args.is_empty() {
-            return Err("Usage: jev import-mixtral <source-dir> [layer] [--quant q8_0]".into());
+            return Err("Usage: sri import-mixtral <source-dir> [layer] [--quant q8_0]".into());
         }
         let source = workspace_path(&raw_args[0])?;
         let layer: usize = raw_args
@@ -1642,7 +1665,7 @@ fn run() -> Result<(), String> {
         let suffix = if quant.is_some() { "-q8" } else { "" };
         let destination = workspace_path(
             &source
-                .join(format!("jev-layer-{layer}{suffix}"))
+                .join(format!("sri-layer-{layer}{suffix}"))
                 .to_string_lossy(),
         )?;
         println!(
@@ -1684,7 +1707,7 @@ fn run() -> Result<(), String> {
 
     if command == "sparse-run" {
         if raw_args.len() < 3 {
-            return Err("Usage: jev sparse-run <manifest> <comma-input> <auto|id:weight,...>".into());
+            return Err("Usage: sri sparse-run <manifest> <comma-input> <auto|id:weight,...>".into());
         }
         let manifest = workspace_path(&raw_args[0])?;
         let input = raw_args[1]
@@ -1716,7 +1739,7 @@ fn run() -> Result<(), String> {
     if command == "build-schur" {
         if raw_args.is_empty() {
             return Err(
-                "Usage: jev build-schur <layer_dir> [num_compass_pairs] [num_subspace_blocks]".into(),
+                "Usage: sri build-schur <layer_dir> [num_compass_pairs] [num_subspace_blocks]".into(),
             );
         }
         let layer_dir = workspace_path(&raw_args[0])?;
@@ -1783,11 +1806,11 @@ fn run() -> Result<(), String> {
             create_demo_schur(&demo_dir)?
         };
 
-        let prefix_dir = workspace_path("jev-prefix-storage")?;
+        let prefix_dir = workspace_path("sri-prefix-storage")?;
         let state = std::sync::Arc::new(std::sync::Mutex::new(
-            jev::server::JevDaemonState::new(&manifest, &prefix_dir)?
+            sri::server::SriDaemonState::new(&manifest, &prefix_dir)?
         ));
-        jev::server::serve_daemon(state, port)?;
+        sri::server::serve_daemon(state, port)?;
         return Ok(());
     }
 
@@ -1813,11 +1836,11 @@ fn run() -> Result<(), String> {
             create_demo_schur(&demo_dir)?
         };
 
-        let prefix_dir = workspace_path("jev-prefix-storage")?;
+        let prefix_dir = workspace_path("sri-prefix-storage")?;
         let state = std::sync::Arc::new(std::sync::Mutex::new(
-            jev::server::JevDaemonState::new(&manifest, &prefix_dir)?
+            sri::server::SriDaemonState::new(&manifest, &prefix_dir)?
         ));
-        jev::server::run_mcp_server(state)?;
+        sri::server::run_mcp_server(state)?;
         return Ok(());
     }
 
@@ -1868,7 +1891,7 @@ fn run() -> Result<(), String> {
             schur_path
         };
 
-        let result = jev::bench::run_bench_colibri(&manifest, tokens, experts, top_k)?;
+        let result = sri::bench::run_bench_colibri(&manifest, tokens, experts, top_k)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
@@ -1878,7 +1901,7 @@ fn run() -> Result<(), String> {
 
     if command == "schur-run" {
         if raw_args.is_empty() {
-            return Err("Usage: jev schur-run <manifest> [comma-vector] [tau_stop]".into());
+            return Err("Usage: sri schur-run <manifest> [comma-vector] [tau_stop]".into());
         }
         let manifest = workspace_path(&raw_args[0])?;
         let model = SparseModel::load(&manifest)?;
@@ -1904,7 +1927,7 @@ fn run() -> Result<(), String> {
         let mut prompt = String::new();
         let mut max_tokens = 64usize;
         let mut is_looped = false;
-        let mut loop_cfg = jev::bsm::LoopedMoEConfig::default();
+        let mut loop_cfg = sri::bsm::LoopedMoEConfig::default();
         let mut vram_cap_mb: Option<usize> = None;
         let mut ram_cap_mb: Option<usize> = None;
         let mut greedy = true;
@@ -1982,21 +2005,21 @@ fn run() -> Result<(), String> {
         }
 
         if prompt.is_empty() {
-            return Err("Usage: jev generate --model <dir> --prompt \"<text>\" [--max-tokens N] [--vram-cap-mb MB] [--ram-cap-mb MB] [--greedy | --temp F] [--looped]".into());
+            return Err("Usage: sri generate --model <dir> --prompt \"<text>\" [--max-tokens N] [--vram-cap-mb MB] [--ram-cap-mb MB] [--greedy | --temp F] [--looped]".into());
         }
 
-        if jev::model::TefqOlmoeEngine::is_tefq_pack_dir(&model_path) {
+        if sri::model::TefqOlmoeEngine::is_tefq_pack_dir(&model_path) {
             println!("Loading native .tefq OLMoE engine from {}...", model_path);
-            let mut engine = jev::model::TefqOlmoeEngine::load(
+            let mut engine = sri::model::TefqOlmoeEngine::load(
                 &model_path,
-                jev::model::OlmoeLoadOptions {
+                sri::model::OlmoeLoadOptions {
                     vram_cap_mb,
                     ram_cap_mb,
                     is_looped,
                     force_cpu: false,
                 },
             )?;
-            let gen_cfg = jev::model::OlmoeGenerateConfig {
+            let gen_cfg = sri::model::OlmoeGenerateConfig {
                 max_tokens,
                 greedy,
                 temperature,
@@ -2023,7 +2046,7 @@ fn run() -> Result<(), String> {
         }
 
         println!("Loading model from {}...", model_path);
-        let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
+        let model = sri::model::CausalMoEModel::load_from_dir(&model_path)?;
 
         if is_looped {
             println!("Generating up to {} tokens in Looped Recurrent-Depth Mode (max_loops={}, min_loops={}, tau={:.3}) for prompt: \"{}\"...", max_tokens, loop_cfg.max_loops, loop_cfg.min_loops, loop_cfg.loop_tau, prompt);
@@ -2085,7 +2108,7 @@ fn run() -> Result<(), String> {
         println!("Model: {}", model_path);
         println!("Prompt: \"{}\" ({} tokens)", prompt, max_tokens);
 
-        let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
+        let model = sri::model::CausalMoEModel::load_from_dir(&model_path)?;
 
         // 1. Standard Linear Depth Run
         println!("\n--- 1. Standard Linear Feed-Forward Pass ---");
@@ -2094,7 +2117,7 @@ fn run() -> Result<(), String> {
 
         // 2. Looped Transformer Recurrent Run
         println!("\n--- 2. Looped Recurrent-Depth Pass (K_max={}, ACT tau={:.3}) ---", max_loops, loop_tau);
-        let loop_cfg = jev::bsm::LoopedMoEConfig {
+        let loop_cfg = sri::bsm::LoopedMoEConfig {
             max_loops,
             loop_tau,
             ..Default::default()
@@ -2139,14 +2162,14 @@ fn run() -> Result<(), String> {
         }
 
         if file_path.is_empty() {
-            return Err("Usage: jev eval-ppl --model <dir> --file <eval_corpus.txt>".into());
+            return Err("Usage: sri eval-ppl --model <dir> --file <eval_corpus.txt>".into());
         }
 
         let content = std::fs::read_to_string(&file_path)
             .map_err(|e| format!("Failed to read {}: {}", file_path, e))?;
 
         println!("Loading model from {}...", model_path);
-        let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
+        let model = sri::model::CausalMoEModel::load_from_dir(&model_path)?;
         println!("Evaluating perplexity over {} characters from {}...", content.len(), file_path);
         let ppl = model.eval_perplexity(&content)?;
         println!("Perplexity: {:.4}", ppl);
@@ -2192,16 +2215,16 @@ fn run() -> Result<(), String> {
 
         println!("Loading sweep search space from {}...", space_path);
         let space = if Path::new(&space_path).exists() {
-            jev::sweep::SweepSpace::load_from_file(&space_path)?
+            sri::sweep::SweepSpace::load_from_file(&space_path)?
         } else {
-            jev::sweep::SweepSpace::default()
+            sri::sweep::SweepSpace::default()
         };
 
         println!("Loading model from {}...", model_path);
-        let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
+        let model = sri::model::CausalMoEModel::load_from_dir(&model_path)?;
 
         println!("Starting combinatorial optimization sweep (budget: {} runs, out: {})...", budget_runs, out_csv);
-        let _results = jev::sweep::run_sweep(&model, &space, budget_runs, Path::new(&out_csv), &prompt, max_tokens)?;
+        let _results = sri::sweep::run_sweep(&model, &space, budget_runs, Path::new(&out_csv), &prompt, max_tokens)?;
         println!("Sweep completed successfully. Results saved to {}", out_csv);
         return Ok(());
     }
@@ -2230,7 +2253,7 @@ fn run() -> Result<(), String> {
         ];
 
         println!("Converting model from {} to page-aligned TEFQ shards in {}...", model_path, out_dir);
-        let manifest = jev::convert::convert_model_to_tefq_shards(&model_path, &out_dir, &calibration)?;
+        let manifest = sri::convert::convert_model_to_tefq_shards(&model_path, &out_dir, &calibration)?;
         println!("Conversion complete. Generated {} shards with 4096-byte page alignment.", manifest.shards.len());
         return Ok(());
     }
@@ -2253,9 +2276,9 @@ fn run() -> Result<(), String> {
         }
 
         println!("Loading model from {}...", model_path);
-        let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
+        let model = sri::model::CausalMoEModel::load_from_dir(&model_path)?;
         println!("Running 50-prompt System-1 / System-2 triage comparative benchmark from {}...", prompts_path);
-        let _report = jev::triage::run_triage_benchmark(&model, &prompts_path)?;
+        let _report = sri::triage::run_triage_benchmark(&model, &prompts_path)?;
         return Ok(());
     }
 
@@ -2291,7 +2314,7 @@ fn run() -> Result<(), String> {
         }
 
         println!("=======================================================================");
-        println!("       JEV NATIVE COGNITIVE DUAL-SYSTEM ENGINE // AUTONOMOUS CHAT       ");
+        println!("       SRI NATIVE COGNITIVE DUAL-SYSTEM ENGINE // AUTONOMOUS CHAT       ");
         println!("=======================================================================");
         println!("  Gateway:  Pass-0 Tool Bypass (<50µs) -> System-1 -> System-2 MoE");
         println!("  Looped:   Recurrent-Depth MoE Core (Max Loops: {}, ACT tau: {:.3})", max_loops, loop_tau);
@@ -2299,9 +2322,9 @@ fn run() -> Result<(), String> {
         println!("  Commands: /auto (default), /s1, /s2, /clear, /exit");
         println!("=======================================================================");
         println!("Loading neural engine...");
-        let model = jev::model::CausalMoEModel::load_from_dir(&model_path)?;
-        let triage = jev::triage::TriageClassifier::new();
-        let loop_cfg = jev::bsm::LoopedMoEConfig {
+        let model = sri::model::CausalMoEModel::load_from_dir(&model_path)?;
+        let triage = sri::triage::TriageClassifier::new();
+        let loop_cfg = sri::bsm::LoopedMoEConfig {
             max_loops,
             loop_tau,
             ..Default::default()
@@ -2347,7 +2370,7 @@ fn run() -> Result<(), String> {
 
             // 1. Pass-0 Tool Bypass (<50µs)
             let (decision, intent) = triage.classify(prompt);
-            if let jev::triage::TriageDecision::Bypass(res) = &decision {
+            if let sri::triage::TriageDecision::Bypass(res) = &decision {
                 println!("\n\x1b[33m⚡ [PASS-0 TOOL BYPASS (<50µs | 0 VRAM)]\x1b[0m");
                 println!("AI > {}\n", res.result);
                 continue;
@@ -2359,7 +2382,7 @@ fn run() -> Result<(), String> {
             } else if mode == "S1" {
                 false
             } else {
-                matches!(decision, jev::triage::TriageDecision::System2ModeE)
+                matches!(decision, sri::triage::TriageDecision::System2ModeE)
             };
 
             if target_s2 {
@@ -2388,21 +2411,21 @@ fn run() -> Result<(), String> {
         "cascade" => {
             let text = raw_args.join(" ");
             if text.is_empty() {
-                return Err("Usage: jev cascade <prompt>".into());
+                return Err("Usage: sri cascade <prompt>".into());
             }
             println!("{}", app.cascade_route(text)?);
         }
         "hybrid-solve" => {
             let text = raw_args.join(" ");
             if text.is_empty() {
-                return Err("Usage: jev hybrid-solve <prompt>".into());
+                return Err("Usage: sri hybrid-solve <prompt>".into());
             }
             println!("{}", app.hybrid_solve_route(text)?);
         }
         "route" | "solve" => {
             let text = raw_args.join(" ");
             if text.is_empty() {
-                return Err(format!("Usage: jev {command} <prompt>"));
+                return Err(format!("Usage: sri {command} <prompt>"));
             }
             println!(
                 "{}",
@@ -2415,7 +2438,7 @@ fn run() -> Result<(), String> {
         }
         "activity" => {
             if raw_args.is_empty() {
-                return Err("Usage: jev activity <type> <description>".into());
+                return Err("Usage: sri activity <type> <description>".into());
             }
             let event_type = raw_args.remove(0);
             let text = raw_args.join(" ");
@@ -2427,7 +2450,7 @@ fn run() -> Result<(), String> {
         "remember" => println!("{}", app.remember(raw_args.join(" "))?),
         "teach" => {
             if raw_args.len() < 2 {
-                return Err("Usage: jev teach <model> <example prompt>".into());
+                return Err("Usage: sri teach <model> <example prompt>".into());
             }
             let model = raw_args.remove(0);
             let text = raw_args.join(" ");
@@ -2441,9 +2464,9 @@ fn run() -> Result<(), String> {
             println!("{}", app.bench(count)?);
         }
         "interactive" => {
-            println!("jev | /models | /cascade <prompt> | /hybrid-solve <prompt> | /remember <text> | /teach <model> <example> | /route <prompt> | /activity <type> <text> | /quit");
+            println!("sri | /models | /cascade <prompt> | /hybrid-solve <prompt> | /remember <text> | /teach <model> <example> | /route <prompt> | /activity <type> <text> | /quit");
             loop {
-                print!("jev> ");
+                print!("sri> ");
                 io::stdout().flush().map_err(|e| e.to_string())?;
                 let mut line = String::new();
                 if io::stdin()
@@ -2467,7 +2490,7 @@ fn run() -> Result<(), String> {
             }
         }
         _ => return Err(
-            "Usage: jev [chat|generate|bench-looped|eval-ppl|sweep|convert|bench-triage|doctor|inspect|can-run|plan|serve|mcp|bench-colibri|interactive|models|route|solve|cascade|hybrid-solve|activity|remember|teach|bench|bench-local|bench-sparse|kv-bench|prefix-bench|spec-bench|audit|efpe-demo|efpe-run|sparse-demo|sparse-demo-q8|sparse-demo-ncm|sparse-run|compress-svd|decompose-layer|import-mixtral|build-schur|schur-demo|schur-run]"
+            "Usage: sri [chat|generate|bench-looped|eval-ppl|sweep|convert|bench-triage|doctor|inspect|can-run|plan|serve|mcp|bench-colibri|interactive|models|route|solve|cascade|hybrid-solve|activity|remember|teach|bench|bench-local|bench-sparse|kv-bench|prefix-bench|spec-bench|audit|efpe-demo|efpe-run|sparse-demo|sparse-demo-q8|sparse-demo-ncm|sparse-run|compress-svd|decompose-layer|import-mixtral|build-schur|schur-demo|schur-run]"
                 .into(),
         ),
     }

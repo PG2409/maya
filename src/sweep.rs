@@ -510,7 +510,7 @@ pub fn generate_pareto_markdown(pareto: &[BsmTelemetry], all: &[BsmTelemetry]) -
         .map_err(|e| e.to_string())?;
     writeln!(
         file,
-        "> Generated automatically by `jev sweep`. Evaluated {} total configurations across the 9-axis optimization matrix on commodity laptop envelope (RTX 5060 8 GB VRAM + 16 GB RAM + NVMe SSD).\n",
+        "> Generated automatically by `sri sweep`. Evaluated {} total configurations across the 9-axis optimization matrix on commodity laptop envelope (RTX 5060 8 GB VRAM + 16 GB RAM + NVMe SSD).\n",
         all.len()
     )
     .map_err(|e| e.to_string())?;

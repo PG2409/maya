@@ -826,7 +826,7 @@ mod tests {
             let silu = g / (1.0 + (-g).exp());
             gated_ref[j] = silu * up[j];
         }
-        let temp_dir = std::env::temp_dir().join(format!("jev_w2_test_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("sri_w2_test_{}", std::process::id()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let temp_file = temp_dir.join("w2.q4");
         std::fs::write(&temp_file, &w2_q4).unwrap();

@@ -1,12 +1,12 @@
-//! Stage 3 Adversarial Numerical Parity Tests for `jev-hal` Phase-0 Kernels & AVX2 GEMV.
+//! Stage 3 Adversarial Numerical Parity Tests for `sri-hal` Phase-0 Kernels & AVX2 GEMV.
 //!
 //! Verifies:
-//! - `jev_hal::phase0_bench::phase0_ptx_source()` kernels:
+//! - `sri_hal::phase0_bench::phase0_ptx_source()` kernels:
 //!   - `q4k_gemv_gate_up_fused_v4`
 //!   - `q4k_gemv_batched_v4`
 //!   - `iq2_gemv_gate_up_fused_v4`
 //!   - `iq2_gemv_down_v4`
-//! - `jev_hal::phase0_bench::avx2_dot_rows_checked(...)` across `cols in {256, 512, 1024, 2048, 2304}`
+//! - `sri_hal::phase0_bench::avx2_dot_rows_checked(...)` across `cols in {256, 512, 1024, 2048, 2304}`
 //!   (catching `% 248` wraparound on elements `248..255` and 16B load tail OOB).
 //!
 //! Edge cases covered:
@@ -20,8 +20,8 @@
 
 use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
-use jev_hal::phase0_bench::{avx2_dot_rows_checked, phase0_ptx_source};
-use jev_hal::QuantKind;
+use sri_hal::phase0_bench::{avx2_dot_rows_checked, phase0_ptx_source};
+use sri_hal::QuantKind;
 
 #[inline]
 fn f16_to_f32(h: u16) -> f32 {

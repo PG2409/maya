@@ -2,13 +2,13 @@
 //!
 //! Covers:
 //! - `LockFreeTelemetryBus` monotonic ordering under concurrent publishers & readers
-//! - `jev_hal::SpinBarrier` oversubscribed thread stress (`>= 2x` logical cores, watchdog timeout)
-//! - `jev_hal::SpinBarrier` worker-panic poison/recovery (never deadlocks waiter)
+//! - `sri_hal::SpinBarrier` oversubscribed thread stress (`>= 2x` logical cores, watchdog timeout)
+//! - `sri_hal::SpinBarrier` worker-panic poison/recovery (never deadlocks waiter)
 //! - Deterministic `avx2_dot_rows_checked` parallel pool reduction
 //! - `AlignedPageBuffer::try_new(usize::MAX)` overflow guard & `new(0)` semantics
 
-use jev_hal::phase0_bench::avx2_dot_rows_checked;
-use jev_hal::{
+use sri_hal::phase0_bench::avx2_dot_rows_checked;
+use sri_hal::{
     AlignedPageBuffer, LockFreeTelemetryBus, QuantKind, SpinBarrier, TelemetryBus, TelemetrySample,
     STORAGE_PAGE_ALIGN,
 };

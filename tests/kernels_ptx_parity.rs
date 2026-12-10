@@ -1,18 +1,18 @@
 //! Stage 3 Numerical Parity Tests for `src/kernels.ptx` vs `src/sparse.rs` & `src/speculative.rs`.
 //!
-//! Compiles and runs directly against existing public `src/kernels.ptx` and `jev::sparse` /
-//! `jev::speculative` / `jev::prefix_kv` symbols to expose GPU/CPU parity defects (including
+//! Compiles and runs directly against existing public `src/kernels.ptx` and `sri::sparse` /
+//! `sri::speculative` / `sri::prefix_kv` symbols to expose GPU/CPU parity defects (including
 //! `fused_swiglu_matvec_iq2_tefq` warp-shuffle cross-row corruption).
 
 use cudarc::driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
-use jev_hal::{DeviceBufHandle, IndirectDeviceDescriptor};
-use jev::sparse::{
+use sri_hal::{DeviceBufHandle, IndirectDeviceDescriptor};
+use sri::sparse::{
     dequantize_iq2_xxs_slice, f16_to_f32, f32_to_f16, get_iq2_codebook, matvec_q4_k_cpu,
     matvec_q6_k_cpu, quantize_iq2_xxs_slice, quantize_q4_0, quantize_q4_k_slice,
     quantize_q6_k_slice, MappedQ4Matrix, IQ2_XXS_BLOCK_SIZE, Q4_BLOCK_SIZE,
 };
-use jev::speculative::fused_dequant_swiglu_w2_cpu;
+use sri::speculative::fused_dequant_swiglu_w2_cpu;
 
 fn cpu_fused_swiglu_iq2_tefq_ref(
     w2_bytes: &[u8],
@@ -233,7 +233,7 @@ fn test_kernels_ptx_matvec_q4_indirect_vs_mapped_q4_matrix() {
         .map(|c| if c % 3 == 0 { -1.25 } else { 0.75 })
         .collect();
 
-    let tmp_dir = std::env::temp_dir().join(format!("jev_q4_ind_test_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("sri_q4_ind_test_{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let q4_path = tmp_dir.join("w.q4");
     std::fs::write(&q4_path, &q4_bytes).unwrap();
@@ -455,7 +455,7 @@ fn test_kernels_ptx_fused_swiglu_olmoe_q4k_q6k_parity() {
 
 #[test]
 fn test_olmoe_gpu_runtime_warp_kernels_and_axpy_parity() {
-    use jev::cuda_sparse::{FusedSwigluOlmoeArgs, OlmoeGpuRuntime};
+    use sri::cuda_sparse::{FusedSwigluOlmoeArgs, OlmoeGpuRuntime};
 
     let rt = match OlmoeGpuRuntime::new() {
         Ok(r) => r,

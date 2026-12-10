@@ -3813,7 +3813,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-sparse-{}", std::process::id()));
+            .join(format!("sri-sparse-{}", std::process::id()));
         let path = create_demo(&dir).unwrap();
         let model = SparseModel::load(&path).unwrap();
         let output = model
@@ -3829,7 +3829,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-swiglu-parity-{}", std::process::id()));
+            .join(format!("sri-swiglu-parity-{}", std::process::id()));
         let path = create_demo_v2(&dir).unwrap();
         let model = SparseModel::load(&path).unwrap();
         let input = vec![0.8, -0.4, 0.2, 0.6];
@@ -3854,7 +3854,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-q8-parity-{}", std::process::id()));
+            .join(format!("sri-q8-parity-{}", std::process::id()));
         let path = create_demo_q8(&dir).unwrap();
         let model = SparseModel::load(&path).unwrap();
         let input = vec![0.5f32; 32];
@@ -3870,7 +3870,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-ncm-test-{}", std::process::id()));
+            .join(format!("sri-ncm-test-{}", std::process::id()));
         let path = create_demo_ncm(&dir).unwrap();
         let model = SparseModel::load(&path).unwrap();
         let hierarchy = NcmHierarchy::default_4level(32);
@@ -3896,7 +3896,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-efpe-mode-e-{}", std::process::id()));
+            .join(format!("sri-efpe-mode-e-{}", std::process::id()));
         let path = create_demo_v2(&dir).unwrap();
         let model = SparseModel::load(&path).unwrap();
 
@@ -3917,7 +3917,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-efpe-boundary-{}", std::process::id()));
+            .join(format!("sri-efpe-boundary-{}", std::process::id()));
         let path = create_demo_v2(&dir).unwrap();
         let model = SparseModel::load(&path).unwrap();
 
@@ -3936,7 +3936,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-efpe-mode-a-{}", std::process::id()));
+            .join(format!("sri-efpe-mode-a-{}", std::process::id()));
         let path = create_demo_v2(&dir).unwrap();
         let model = SparseModel::load(&path).unwrap();
 
@@ -3972,7 +3972,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-q4-roundtrip-{}", std::process::id()));
+            .join(format!("sri-q4-roundtrip-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mat_path = dir.join("test.q4");
         fs::write(&mat_path, &bytes).unwrap();
@@ -4045,7 +4045,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-q4-exec-{}", std::process::id()));
+            .join(format!("sri-q4-exec-{}", std::process::id()));
         let path = create_demo_q4(&dir).unwrap();
         let model = SparseModel::load(&path).unwrap();
 

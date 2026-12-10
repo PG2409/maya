@@ -1,5 +1,5 @@
 # ==============================================================================
-# JEV "CORE RABBIT" AUTOMATED RUNNER & BENCHMARK HARNESS
+# SRI "CORE RABBIT" AUTOMATED RUNNER & BENCHMARK HARNESS
 # ==============================================================================
 $ErrorActionPreference = "Stop"
 
@@ -25,8 +25,8 @@ else {
     exit 1
 }
 
-# 3. Head-to-Head Colibri vs JEV Benchmark
-Write-Host "`n==> [Core Rabbit] Executing Colibri vs JEV Benchmark..." -ForegroundColor Yellow
+# 3. Head-to-Head Colibri vs SRI Benchmark
+Write-Host "`n==> [Core Rabbit] Executing Colibri vs SRI Benchmark..." -ForegroundColor Yellow
 cargo run -- bench-colibri --tokens 256 --experts 32 --topk 2
 if ($LASTEXITCODE -ne 0) {
     Write-Host "    [FAIL] Benchmark failed with exit code $LASTEXITCODE." -ForegroundColor Red
@@ -34,7 +34,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 4. Launch Persistent Application Server
-Write-Host "`n==> [Core Rabbit] Launching JEV Persistent Daemon (Port 8080)..." -ForegroundColor Cyan
+Write-Host "`n==> [Core Rabbit] Launching SRI Persistent Daemon (Port 8080)..." -ForegroundColor Cyan
 Write-Host "    Endpoints:"
 Write-Host "      - Mission Control 2.0: http://127.0.0.1:8080/"
 Write-Host "      - REST/SSE API:        http://127.0.0.1:8080/v1/efpe/infer"

@@ -398,7 +398,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-memory-{}.json", std::process::id()));
+            .join(format!("sri-memory-{}.json", std::process::id()));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("hnsw"));

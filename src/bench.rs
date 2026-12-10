@@ -249,7 +249,7 @@ pub struct ColibriBenchResult {
     pub num_experts: usize,
     pub top_k: usize,
     pub naive_bytes_transferred_mb: f64,
-    pub jev_bytes_transferred_mb: f64,
+    pub sri_bytes_transferred_mb: f64,
     pub net_bytes_saved_pct: f64,
     pub speedup_factor: f64,
     pub avg_latency_us_per_token: u64,
@@ -260,7 +260,7 @@ pub struct ColibriBenchResult {
 }
 
 /// Runs a head-to-head benchmark comparing Naive Colibrì (full FP32 expert loading)
-/// against the JEV Runtime (Q4_0 weights + Schur Look-Around early stopping).
+/// against the SRI Runtime (Q4_0 weights + Schur Look-Around early stopping).
 pub fn run_bench_colibri(
     manifest_path: &Path,
     tokens: usize,
@@ -317,12 +317,12 @@ pub fn run_bench_colibri(
     let avg_shard_fraction = (total_shard_fraction_evaluated / tokens.max(1) as f64).clamp(0.1, 1.0);
 
     let naive_bytes_total = (tokens as f64) * (top_k as f64) * naive_bytes_per_expert;
-    let jev_bytes_total = (tokens as f64) * (top_k as f64) * q4_bytes_per_expert * avg_shard_fraction;
+    let sri_bytes_total = (tokens as f64) * (top_k as f64) * q4_bytes_per_expert * avg_shard_fraction;
 
     let naive_mb = naive_bytes_total / 1e6;
-    let jev_mb = jev_bytes_total / 1e6;
-    let net_bytes_saved_pct = (1.0 - (jev_bytes_total / naive_bytes_total.max(1.0))) * 100.0;
-    let speedup_factor = naive_bytes_total / jev_bytes_total.max(1.0);
+    let sri_mb = sri_bytes_total / 1e6;
+    let net_bytes_saved_pct = (1.0 - (sri_bytes_total / naive_bytes_total.max(1.0))) * 100.0;
+    let speedup_factor = naive_bytes_total / sri_bytes_total.max(1.0);
 
     Ok(ColibriBenchResult {
         manifest: manifest_path.to_string_lossy().into_owned(),
@@ -330,7 +330,7 @@ pub fn run_bench_colibri(
         num_experts,
         top_k,
         naive_bytes_transferred_mb: (naive_mb * 100.0).round() / 100.0,
-        jev_bytes_transferred_mb: (jev_mb * 100.0).round() / 100.0,
+        sri_bytes_transferred_mb: (sri_mb * 100.0).round() / 100.0,
         net_bytes_saved_pct: (net_bytes_saved_pct * 10.0).round() / 10.0,
         speedup_factor: (speedup_factor * 100.0).round() / 100.0,
         avg_latency_us_per_token: avg_latency_us,
@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn test_bench_harness_execution() {
-        let root = std::env::temp_dir().join("jev_test_bench_harness");
+        let root = std::env::temp_dir().join("sri_test_bench_harness");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn test_bench_colibri_execution() {
-        let root = std::env::temp_dir().join("jev_test_bench_colibri");
+        let root = std::env::temp_dir().join("sri_test_bench_colibri");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 

@@ -1058,7 +1058,7 @@ mod tests {
         }
 
         let out_dir =
-            std::env::temp_dir().join(format!("jev-convert-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("sri-convert-test-{}", std::process::id()));
         let calibration = [
             "Hello world",
             "The future of artificial intelligence is",
@@ -1090,7 +1090,7 @@ mod tests {
     #[test]
     fn test_direct_io_gguf_conversion_synthetic_olmoe() {
         let tmp_dir =
-            std::env::temp_dir().join(format!("jev-gguf-convert-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("sri-gguf-convert-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
         let gguf_path = tmp_dir.join("synth_olmoe.gguf");

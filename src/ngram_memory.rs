@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Magic bytes for Jev N-gram binary file header ("JEV_NGRAM_V1\0\0\0\0").
+/// Magic bytes for Sri N-gram binary file header ("JEV_NGRAM_V1\0\0\0\0").
 pub const NGRAM_FILE_MAGIC: &[u8; 16] = b"JEV_NGRAM_V1\0\0\0\0";
 pub const NGRAM_FILE_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 64;

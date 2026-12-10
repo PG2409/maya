@@ -6,7 +6,7 @@
 //! Exposes:
 //! 1. POST /v1/chat/completions & POST /v1/efpe/infer (OpenAI + Native Streaming SSE)
 //! 2. GET /v1/telemetry/live (60 Hz Real-Time SSE Telemetry Stream)
-//! 3. stdio JSON-RPC 2.0 MCP Server (jev_prefix_lookup, jev_efpe_infer, jev_guardrail_audit)
+//! 3. stdio JSON-RPC 2.0 MCP Server (sri_prefix_lookup, sri_efpe_infer, sri_guardrail_audit)
 
 use crate::budget::{LyapunovPrecisionController, MemoryBudget};
 use crate::cuda_sparse::{CudaSparseExecutor, TierHitStats};
@@ -175,7 +175,7 @@ pub struct SpectralTelemetrySummary {
 }
 
 /// Thread-safe persistent daemon state holding all warm memory tiers.
-pub struct JevDaemonState {
+pub struct SriDaemonState {
     pub model: SparseModel,
     pub budget: MemoryBudget,
     pub executor: Option<CudaSparseExecutor>,
@@ -193,7 +193,7 @@ pub struct JevDaemonState {
     pub bytes_streamed_cpu: u64,
 }
 
-impl JevDaemonState {
+impl SriDaemonState {
     /// Initializes warm daemon state across 3 memory tiers.
     pub fn new(manifest_path: &Path, prefix_dir: &Path) -> Result<Self, String> {
         let model = SparseModel::load(manifest_path)?;
@@ -463,10 +463,10 @@ impl JevDaemonState {
             .as_secs();
 
         let response = InferResponse {
-            id: format!("chatcmpl-jev-{}", now_unix),
+            id: format!("chatcmpl-sri-{}", now_unix),
             object: "chat.completion".into(),
             created: now_unix,
-            model: "jev-moe".into(),
+            model: "sri-moe".into(),
             output_text: verified_output.clone(),
             choices: vec![ChatChoice {
                 index: 0,
@@ -500,7 +500,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>JEV MISSION CONTROL // MoE Routing &amp; Schur Telemetry</title>
+  <title>SRI MISSION CONTROL // MoE Routing &amp; Schur Telemetry</title>
   <style>
     :root {
       --bg: #000000;
@@ -912,7 +912,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
   <div class="container">
     <header>
       <div class="header-title">
-        JEV <span>MISSION CONTROL</span> // WARM DAEMON
+        SRI <span>MISSION CONTROL</span> // WARM DAEMON
       </div>
       <div class="status-badge">
         <div id="statusDot" class="status-dot"></div>
@@ -1280,7 +1280,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 
 /// Dispatches a single HTTP/1.1 connection for REST and streaming SSE endpoints.
 pub fn handle_http_connection<R: Read, W: Write>(
-    state: Arc<Mutex<JevDaemonState>>,
+    state: Arc<Mutex<SriDaemonState>>,
     reader: R,
     mut writer: W,
 ) -> Result<(), String> {
@@ -1365,42 +1365,42 @@ pub fn handle_http_connection<R: Read, W: Write>(
         };
 
         let metrics_text = format!(
-            "# HELP jev_vram_hits_total Total cache hits in VRAM tier\n\
-             # TYPE jev_vram_hits_total counter\n\
-             jev_vram_hits_total {}\n\
-             # HELP jev_ram_hits_total Total cache hits in RAM tier\n\
-             # TYPE jev_ram_hits_total counter\n\
-             jev_ram_hits_total {}\n\
-             # HELP jev_ssd_misses_total Total cache misses falling back to SSD\n\
-             # TYPE jev_ssd_misses_total counter\n\
-             jev_ssd_misses_total {}\n\
-             # HELP jev_tau_current Current dynamic early-stopping threshold\n\
-             # TYPE jev_tau_current gauge\n\
-             jev_tau_current {:.6}\n\
-             # HELP jev_lyapunov_cumulative_error Running Lyapunov cumulative error\n\
-             # TYPE jev_lyapunov_cumulative_error gauge\n\
-             jev_lyapunov_cumulative_error {:.6}\n\
-             # HELP jev_timesfm_polar_r TimesFM forecasted polar conviction amplitude\n\
-             # TYPE jev_timesfm_polar_r gauge\n\
-             jev_timesfm_polar_r {:.6}\n\
-             # HELP jev_timesfm_polar_theta TimesFM forecasted steering angle in radians\n\
-             # TYPE jev_timesfm_polar_theta gauge\n\
-             jev_timesfm_polar_theta {:.6}\n\
-             # HELP jev_edme_expert_precision EDME expert prediction precision\n\
-             # TYPE jev_edme_expert_precision gauge\n\
-             jev_edme_expert_precision {:.6}\n\
-             # HELP jev_edme_expert_recall EDME expert prediction recall\n\
-             # TYPE jev_edme_expert_recall gauge\n\
-             jev_edme_expert_recall {:.6}\n\
-             # HELP jev_edme_prefetch_waste_pct EDME prefetch waste percentage\n\
-             # TYPE jev_edme_prefetch_waste_pct gauge\n\
-             jev_edme_prefetch_waste_pct {:.2}\n\
-             # HELP jev_edme_transfer_overlap_pct EDME transfer overlap percentage\n\
-             # TYPE jev_edme_transfer_overlap_pct gauge\n\
-             jev_edme_transfer_overlap_pct {:.2}\n\
-             # HELP jev_roofline_operational_intensity Operational arithmetic intensity in FLOPs/Byte\n\
-             # TYPE jev_roofline_operational_intensity gauge\n\
-             jev_roofline_operational_intensity {:.2}\n",
+            "# HELP sri_vram_hits_total Total cache hits in VRAM tier\n\
+             # TYPE sri_vram_hits_total counter\n\
+             sri_vram_hits_total {}\n\
+             # HELP sri_ram_hits_total Total cache hits in RAM tier\n\
+             # TYPE sri_ram_hits_total counter\n\
+             sri_ram_hits_total {}\n\
+             # HELP sri_ssd_misses_total Total cache misses falling back to SSD\n\
+             # TYPE sri_ssd_misses_total counter\n\
+             sri_ssd_misses_total {}\n\
+             # HELP sri_tau_current Current dynamic early-stopping threshold\n\
+             # TYPE sri_tau_current gauge\n\
+             sri_tau_current {:.6}\n\
+             # HELP sri_lyapunov_cumulative_error Running Lyapunov cumulative error\n\
+             # TYPE sri_lyapunov_cumulative_error gauge\n\
+             sri_lyapunov_cumulative_error {:.6}\n\
+             # HELP sri_timesfm_polar_r TimesFM forecasted polar conviction amplitude\n\
+             # TYPE sri_timesfm_polar_r gauge\n\
+             sri_timesfm_polar_r {:.6}\n\
+             # HELP sri_timesfm_polar_theta TimesFM forecasted steering angle in radians\n\
+             # TYPE sri_timesfm_polar_theta gauge\n\
+             sri_timesfm_polar_theta {:.6}\n\
+             # HELP sri_edme_expert_precision EDME expert prediction precision\n\
+             # TYPE sri_edme_expert_precision gauge\n\
+             sri_edme_expert_precision {:.6}\n\
+             # HELP sri_edme_expert_recall EDME expert prediction recall\n\
+             # TYPE sri_edme_expert_recall gauge\n\
+             sri_edme_expert_recall {:.6}\n\
+             # HELP sri_edme_prefetch_waste_pct EDME prefetch waste percentage\n\
+             # TYPE sri_edme_prefetch_waste_pct gauge\n\
+             sri_edme_prefetch_waste_pct {:.2}\n\
+             # HELP sri_edme_transfer_overlap_pct EDME transfer overlap percentage\n\
+             # TYPE sri_edme_transfer_overlap_pct gauge\n\
+             sri_edme_transfer_overlap_pct {:.2}\n\
+             # HELP sri_roofline_operational_intensity Operational arithmetic intensity in FLOPs/Byte\n\
+             # TYPE sri_roofline_operational_intensity gauge\n\
+             sri_roofline_operational_intensity {:.2}\n",
             vram_hits, ram_hits, ssd_misses, tau, lyapunov, r, theta, precision, recall, waste, overlap, intensity
         );
 
@@ -1565,9 +1565,9 @@ pub fn handle_http_connection<R: Read, W: Write>(
 }
 
 /// Starts the lightweight persistent HTTP daemon listening on `127.0.0.1:port`.
-pub fn serve_daemon(state: Arc<Mutex<JevDaemonState>>, port: u16) -> Result<(), String> {
+pub fn serve_daemon(state: Arc<Mutex<SriDaemonState>>, port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).map_err(|e| e.to_string())?;
-    println!("jev warm daemon online: http://127.0.0.1:{port}");
+    println!("sri warm daemon online: http://127.0.0.1:{port}");
     println!("  - GET  /                    (Interactive Mission Control 2.0 Dashboard)");
     println!("  - POST /v1/chat/completions (OpenAI Compatible + Streaming)");
     println!("  - POST /v1/efpe/infer       (Native EFPE Progressive Routing)");
@@ -1594,7 +1594,7 @@ pub fn serve_daemon(state: Arc<Mutex<JevDaemonState>>, port: u16) -> Result<(), 
 
 /// Handles a line-delimited JSON-RPC 2.0 MCP session over arbitrary streams.
 pub fn handle_mcp_session<R: BufRead, W: Write>(
-    state: Arc<Mutex<JevDaemonState>>,
+    state: Arc<Mutex<SriDaemonState>>,
     mut reader: R,
     mut writer: W,
 ) -> Result<(), String> {
@@ -1628,7 +1628,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
                             "tools": {}
                         },
                         "serverInfo": {
-                            "name": "jev-mcp-server",
+                            "name": "sri-mcp-server",
                             "version": "1.0.0"
                         }
                     }
@@ -1655,7 +1655,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
                     "result": {
                         "tools": [
                             {
-                                "name": "jev_prefix_lookup",
+                                "name": "sri_prefix_lookup",
                                 "description": "Queries the SSD HNSW PrefixKvStore and returns matched prefix chunks and GFLOPs bypassed in microseconds.",
                                 "inputSchema": {
                                     "type": "object",
@@ -1674,7 +1674,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
                                 }
                             },
                             {
-                                "name": "jev_efpe_infer",
+                                "name": "sri_efpe_infer",
                                 "description": "Runs the warm EFPE + Schur Compass router with specified effort (1-100) and returns output + spectral telemetry.",
                                 "inputSchema": {
                                     "type": "object",
@@ -1699,7 +1699,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
                                 }
                             },
                             {
-                                "name": "jev_guardrail_audit",
+                                "name": "sri_guardrail_audit",
                                 "description": "Extracts a SymbolTable from source context, patches drifted identifiers/numerals, balances AST delimiters, and returns the verified text + per-token tau map.",
                                 "inputSchema": {
                                     "type": "object",
@@ -1729,7 +1729,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
                 let tool_result: Result<Value, String> = match name {
-                    "jev_prefix_lookup" => {
+                    "sri_prefix_lookup" => {
                         let embedding: Vec<f32> = args
                             .get("embedding")
                             .and_then(|e| serde_json::from_value(e.clone()).ok())
@@ -1763,7 +1763,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
                             }))
                         }
                     }
-                    "jev_efpe_infer" => {
+                    "sri_efpe_infer" => {
                         let input: Vec<f32> = args
                             .get("input")
                             .and_then(|i| serde_json::from_value(i.clone()).ok())
@@ -1792,7 +1792,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
                         };
                         Ok(json!(resp))
                     }
-                    "jev_guardrail_audit" => {
+                    "sri_guardrail_audit" => {
                         let text = args
                             .get("text")
                             .and_then(|t| t.as_str())
@@ -1877,7 +1877,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
 }
 
 /// Runs the standard line-delimited JSON-RPC 2.0 MCP server loop over stdin/stdout.
-pub fn run_mcp_server(state: Arc<Mutex<JevDaemonState>>) -> Result<(), String> {
+pub fn run_mcp_server(state: Arc<Mutex<SriDaemonState>>) -> Result<(), String> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     handle_mcp_session(state, stdin.lock(), stdout.lock())
@@ -1906,14 +1906,14 @@ mod tests {
 
     #[test]
     fn test_http_efpe_infer_and_sse_telemetry_frame() {
-        let temp_dir = std::env::temp_dir().join(format!("jev_test_daemon_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("sri_test_daemon_{}", std::process::id()));
         let model_dir = temp_dir.join("model");
         let prefix_dir = temp_dir.join("prefix");
         let _ = std::fs::remove_dir_all(&temp_dir);
 
         let manifest = crate::sparse::create_demo_v2(&model_dir).expect("create demo model");
         let state = Arc::new(Mutex::new(
-            JevDaemonState::new(&manifest, &prefix_dir).expect("daemon state init"),
+            SriDaemonState::new(&manifest, &prefix_dir).expect("daemon state init"),
         ));
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
@@ -2006,14 +2006,14 @@ mod tests {
 
     #[test]
     fn test_mcp_jsonrpc_tools_lifecycle() {
-        let temp_dir = std::env::temp_dir().join(format!("jev_test_mcp_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("sri_test_mcp_{}", std::process::id()));
         let model_dir = temp_dir.join("model");
         let prefix_dir = temp_dir.join("prefix");
         let _ = std::fs::remove_dir_all(&temp_dir);
 
         let manifest = crate::sparse::create_demo_v2(&model_dir).expect("create demo model");
         let state = Arc::new(Mutex::new(
-            JevDaemonState::new(&manifest, &prefix_dir).expect("daemon state init"),
+            SriDaemonState::new(&manifest, &prefix_dir).expect("daemon state init"),
         ));
 
         let input_messages = [
@@ -2025,7 +2025,7 @@ mod tests {
                 "id": 3,
                 "method": "tools/call",
                 "params": {
-                    "name": "jev_guardrail_audit",
+                    "name": "sri_guardrail_audit",
                     "arguments": {
                         "text": "Call sparse_runn with port=11434 on 0x7fff {",
                         "blueprint": "{\"port\": \"11434\"}"
@@ -2037,7 +2037,7 @@ mod tests {
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "jev_efpe_infer",
+                    "name": "sri_efpe_infer",
                     "arguments": {
                         "input": [1.0, 0.5, -0.25, 0.75],
                         "effort": 80
@@ -2049,7 +2049,7 @@ mod tests {
                 "id": 5,
                 "method": "tools/call",
                 "params": {
-                    "name": "jev_prefix_lookup",
+                    "name": "sri_prefix_lookup",
                     "arguments": {
                         "embedding": vec![0.0f32; 64],
                         "similarity_threshold": 0.5
@@ -2073,30 +2073,30 @@ mod tests {
 
         // 1. initialize response
         let init_resp: Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(init_resp["result"]["serverInfo"]["name"], "jev-mcp-server");
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "sri-mcp-server");
 
         // 2. tools/list response
         let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 3);
         let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert!(tool_names.contains(&"jev_prefix_lookup"));
-        assert!(tool_names.contains(&"jev_efpe_infer"));
-        assert!(tool_names.contains(&"jev_guardrail_audit"));
+        assert!(tool_names.contains(&"sri_prefix_lookup"));
+        assert!(tool_names.contains(&"sri_efpe_infer"));
+        assert!(tool_names.contains(&"sri_guardrail_audit"));
 
-        // 3. jev_guardrail_audit tool call
+        // 3. sri_guardrail_audit tool call
         let audit_resp: Value = serde_json::from_str(lines[2]).unwrap();
         let audit_text = audit_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(audit_text.contains("sparse_run"), "Drifted identifier must be patched");
         assert!(audit_text.contains("}"), "Delimiters must be balanced");
         assert!(audit_text.contains("token_tau_map"));
 
-        // 4. jev_efpe_infer tool call
+        // 4. sri_efpe_infer tool call
         let infer_resp: Value = serde_json::from_str(lines[3]).unwrap();
         let infer_text = infer_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(infer_text.contains("spectral_telemetry"));
 
-        // 5. jev_prefix_lookup tool call
+        // 5. sri_prefix_lookup tool call
         let prefix_resp: Value = serde_json::from_str(lines[4]).unwrap();
         let prefix_text = prefix_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(prefix_text.contains("matched"));
@@ -2106,14 +2106,14 @@ mod tests {
 
     #[test]
     fn test_root_dashboard_handler() {
-        let temp_dir = std::env::temp_dir().join(format!("jev_test_dashboard_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("sri_test_dashboard_{}", std::process::id()));
         let model_dir = temp_dir.join("model");
         let prefix_dir = temp_dir.join("prefix");
         let _ = std::fs::remove_dir_all(&temp_dir);
 
         let manifest = crate::sparse::create_demo_v2(&model_dir).expect("create demo model");
         let state = Arc::new(Mutex::new(
-            JevDaemonState::new(&manifest, &prefix_dir).expect("daemon state init"),
+            SriDaemonState::new(&manifest, &prefix_dir).expect("daemon state init"),
         ));
 
         // 1. Test GET /
@@ -2126,7 +2126,7 @@ mod tests {
             assert!(resp.contains("HTTP/1.1 200 OK"));
             assert!(resp.contains("Content-Type: text/html; charset=utf-8"));
             assert!(resp.contains("<!DOCTYPE html>"));
-            assert!(resp.contains("JEV"));
+            assert!(resp.contains("SRI"));
             assert!(resp.contains("MISSION CONTROL"));
             assert!(resp.contains("/v1/telemetry/live"));
             assert!(resp.contains("/v1/efpe/infer"));
@@ -2163,10 +2163,10 @@ mod tests {
                 .expect("handle metrics request");
             let resp = String::from_utf8_lossy(&out);
             assert!(resp.contains("HTTP/1.1 200 OK"));
-            assert!(resp.contains("jev_vram_hits_total"));
-            assert!(resp.contains("jev_timesfm_polar_r"));
-            assert!(resp.contains("jev_edme_expert_precision"));
-            assert!(resp.contains("jev_roofline_operational_intensity"));
+            assert!(resp.contains("sri_vram_hits_total"));
+            assert!(resp.contains("sri_timesfm_polar_r"));
+            assert!(resp.contains("sri_edme_expert_precision"));
+            assert!(resp.contains("sri_roofline_operational_intensity"));
         }
 
         // 5. Test GET /v1/doctor

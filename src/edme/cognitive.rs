@@ -901,13 +901,13 @@ mod tests {
         assert!(res.latency_us < 50_000);
 
         // 2. JSON validation
-        let json_res = router.try_bypass("validate json: {\"name\": \"jev\", \"active\": true}");
+        let json_res = router.try_bypass("validate json: {\"name\": \"sri\", \"active\": true}");
         assert!(json_res.is_some());
         let j_res = json_res.unwrap();
         assert_eq!(j_res.kind, BypassKind::JsonValidation);
         assert_eq!(j_res.result, "VALID_JSON");
 
-        let invalid_json = router.try_bypass("validate json: {\"name\": \"jev\", unclosed");
+        let invalid_json = router.try_bypass("validate json: {\"name\": \"sri\", unclosed");
         assert!(invalid_json.is_some());
         assert_eq!(invalid_json.unwrap().result, "INVALID_JSON");
 

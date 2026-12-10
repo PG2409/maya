@@ -254,7 +254,7 @@ mod tests {
         buf[4095] = 0xBB;
         buf[4096] = 0xCC;
 
-        let temp_dir = std::env::temp_dir().join(format!("jev_direct_io_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("sri_direct_io_{}", std::process::id()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("direct_io.bin");
 

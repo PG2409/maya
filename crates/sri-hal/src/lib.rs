@@ -1,4 +1,4 @@
-//! `jev-hal`: Generalized Hardware Abstraction Layer, Phase-0 Micro-Profiler & Patched Runtime Contracts.
+//! `sri-hal`: Generalized Hardware Abstraction Layer, Phase-0 Micro-Profiler & Patched Runtime Contracts.
 //!
 //! Enforces:
 //! - Interior mutability (`&self`) on shared HAL registries (`StorageBackend`, `ModelOrchestrator`)

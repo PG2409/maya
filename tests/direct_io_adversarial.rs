@@ -1,13 +1,13 @@
-//! Stage 3 Adversarial Direct I/O Tests for `jev::os_prefetch` (`AlignedBuffer`, `DirectIoReader`).
+//! Stage 3 Adversarial Direct I/O Tests for `sri::os_prefetch` (`AlignedBuffer`, `DirectIoReader`).
 //!
-//! Compiles and runs directly against currently public `jev::os_prefetch` APIs.
+//! Compiles and runs directly against currently public `sri::os_prefetch` APIs.
 
-use jev::os_prefetch::{AlignedBuffer, DirectIoReader, PAGE_SECTOR_ALIGNMENT};
+use sri::os_prefetch::{AlignedBuffer, DirectIoReader, PAGE_SECTOR_ALIGNMENT};
 use std::io::ErrorKind;
 
 #[test]
 fn test_direct_io_reader_5000b_tail_and_unaligned_offsets() {
-    let dir = std::env::temp_dir().join(format!("jev_dio_adv_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sri_dio_adv_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tail_5000.bin");
 

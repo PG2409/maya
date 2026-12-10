@@ -1,4 +1,12 @@
 /target/
+/sri.json
+/sri-memory.json
+/sri-memory.hnsw
+/sri-gate.json
+/jev.json
+/jev-memory.json
+/jev-memory.hnsw
+/jev-gate.json
 /jev.json
 /jev-memory.json
 /jev-memory.hnsw
@@ -15,9 +23,9 @@
 /models/**/jev-layer-*/
 
 # Transient prefix storage (keep .gitkeep and README.md)
-/jev-prefix-storage/*
-!/jev-prefix-storage/.gitkeep
-!/jev-prefix-storage/README.md
+/sri-prefix-storage/*
+!/sri-prefix-storage/.gitkeep
+!/sri-prefix-storage/README.md
 
 # Legacy demo models (canonical demo is demo-moe-schur)
 /demo-moe/
@@ -31,5 +39,5 @@
 models/
 data/
 demo-moe-schur/
-jev-prefix-storage/
+sri-prefix-storage/
 graphify-out/

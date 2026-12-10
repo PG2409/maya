@@ -1280,7 +1280,7 @@ mod tests {
             }
 
             println!(
-                "Prompt '{}' -> JEV argmax: {}, HF argmax: {}",
+                "Prompt '{}' -> SRI argmax: {}, HF argmax: {}",
                 prompt, best_tok, expected_argmax
             );
             assert_eq!(best_tok, expected_argmax, "Argmax token mismatch on prompt: {}", prompt);
@@ -1551,7 +1551,7 @@ mod tests {
 
     #[test]
     fn test_olmoe_non_looped_guard() {
-        let dir = std::env::temp_dir().join("jev_olmoe_loop_guard");
+        let dir = std::env::temp_dir().join("sri_olmoe_loop_guard");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = crate::convert::StreamingManifest {
@@ -1593,7 +1593,7 @@ mod tests {
         use crate::sparse::{quantize_q4_k_slice, quantize_q6_k_slice};
         use std::io::Write;
 
-        let dir = std::env::temp_dir().join("jev_olmoe_synth_tefq");
+        let dir = std::env::temp_dir().join("sri_olmoe_synth_tefq");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

@@ -1,6 +1,6 @@
 use crate::semantic::{elapsed_us, Encoding, LearnedGate};
 use crate::{
-    GpuState, JevInput, MoERoutePlan, ModelProfile, RouteTiming, RouterConfig, SelectedExpert,
+    GpuState, SriInput, MoERoutePlan, ModelProfile, RouteTiming, RouterConfig, SelectedExpert,
 };
 use kompact::prelude::*;
 use std::collections::HashSet;
@@ -10,7 +10,7 @@ use std::time::Instant;
 
 #[derive(Debug)]
 struct GateRequest {
-    input: JevInput,
+    input: SriInput,
     models: Vec<ModelProfile>,
     resident: HashSet<String>,
     gpu: GpuState,
@@ -116,7 +116,7 @@ impl KompactRouter {
     #[allow(clippy::too_many_arguments)]
     pub fn route(
         &self,
-        input: JevInput,
+        input: SriInput,
         models: Vec<ModelProfile>,
         resident: HashSet<String>,
         gpu: GpuState,
@@ -167,7 +167,7 @@ impl Drop for KompactRouter {
 
 #[allow(clippy::too_many_arguments)]
 pub fn semantic_route(
-    input: &JevInput,
+    input: &SriInput,
     models: &[ModelProfile],
     resident: &HashSet<String>,
     gpu: GpuState,
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn learned_gate_controls_route() {
-        let input = JevInput::Prompt {
+        let input = SriInput::Prompt {
             id: 1,
             text: "question".into(),
         };

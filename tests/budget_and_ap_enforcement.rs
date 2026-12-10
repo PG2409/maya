@@ -1,14 +1,14 @@
 //! Stage 3 CLI, Hardware Floor (`AP-01`), Pinned Stage Cap (`AP-04`), and
 //! Zero-Hardcoded-Capacity Enforcement Tests.
 //!
-//! Uses ONLY currently public `jev`, `jev_hal`, and CLI binary (`CARGO_BIN_EXE_jev`) APIs.
+//! Uses ONLY currently public `sri`, `sri_hal`, and CLI binary (`CARGO_BIN_EXE_sri`) APIs.
 
-use jev::bsm::RunConfig;
-use jev::budget::{ConstraintStrategyPlanner, HardwareInfo};
-use jev::doctor::DoctorEngine;
-use jev::edme::residency::AdaptiveResidencyManager;
-use jev::inspect::{ArchitectureFamily, AttentionType, ModelMetadata};
-use jev_hal::{HardwareProfile, MemoryTopology, SimdIsa, STORAGE_PAGE_ALIGN};
+use sri::bsm::RunConfig;
+use sri::budget::{ConstraintStrategyPlanner, HardwareInfo};
+use sri::doctor::DoctorEngine;
+use sri::edme::residency::AdaptiveResidencyManager;
+use sri::inspect::{ArchitectureFamily, AttentionType, ModelMetadata};
+use sri_hal::{HardwareProfile, MemoryTopology, SimdIsa, STORAGE_PAGE_ALIGN};
 use std::process::Command;
 
 fn sample_hw_profile(free_vram_bytes: u64, os_reserve: u64, free_ram_bytes: u64) -> HardwareProfile {
@@ -141,7 +141,7 @@ fn test_constraint_planner_no_128mb_floor_override_and_no_640mb_hardcode() {
     let base_q = (meta.num_layers * 4 * meta.hidden_dim * meta.hidden_dim * 144 / 256)
         + (meta.vocab_size * meta.hidden_dim * 144 / 256)
         + (meta.num_layers * meta.hidden_dim * 64);
-    let est = jev::inspect::ModelEstimator::estimate_memory(&meta, 512);
+    let est = sri::inspect::ModelEstimator::estimate_memory(&meta, 512);
     let exact_budget_for_8pct = base_q + est.activation_scratch_bytes + eight_pct;
 
     let hw_tight_1_5g = HardwareInfo {
@@ -219,7 +219,7 @@ fn test_no_640mb_hardcode_in_bsm_and_residency_manager() {
 
 #[test]
 fn test_cli_vram_and_ram_caps_e2e() {
-    let dir = std::env::temp_dir().join(format!("jev_cli_caps_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sri_cli_caps_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     // Minimal Mixtral-style config.json (parsed offline by SafetensorsInspector::inspect_directory)
@@ -238,9 +238,9 @@ fn test_cli_vram_and_ram_caps_e2e() {
     }"#;
     std::fs::write(dir.join("config.json"), config_json).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_jev");
+    let bin = env!("CARGO_BIN_EXE_sri");
 
-    // 1. `jev plan <model_dir> --vram-cap-mb 1536 --ram-cap-mb 1024`
+    // 1. `sri plan <model_dir> --vram-cap-mb 1536 --ram-cap-mb 1024`
     let plan_out = Command::new(bin)
         .args([
             "plan",
@@ -251,10 +251,10 @@ fn test_cli_vram_and_ram_caps_e2e() {
             "1024",
         ])
         .output()
-        .expect("run jev plan");
+        .expect("run sri plan");
     assert!(
         plan_out.status.success(),
-        "jev plan failed: stderr={}",
+        "sri plan failed: stderr={}",
         String::from_utf8_lossy(&plan_out.stderr)
     );
     let plan_stdout = String::from_utf8_lossy(&plan_out.stdout);
@@ -275,7 +275,7 @@ fn test_cli_vram_and_ram_caps_e2e() {
         "expected TEFQ-IQ2 strategy under tight 1536 MB cap:\n{plan_stdout}"
     );
 
-    // 2. `jev can-run <model_dir> --vram-cap-mb 1536 --ram-cap-mb 1024`
+    // 2. `sri can-run <model_dir> --vram-cap-mb 1536 --ram-cap-mb 1024`
     let can_out = Command::new(bin)
         .args([
             "can-run",
@@ -286,14 +286,14 @@ fn test_cli_vram_and_ram_caps_e2e() {
             "1024",
         ])
         .output()
-        .expect("run jev can-run");
+        .expect("run sri can-run");
     assert!(
         can_out.status.success(),
-        "jev can-run failed: stderr={}",
+        "sri can-run failed: stderr={}",
         String::from_utf8_lossy(&can_out.stderr)
     );
     let can_stdout = String::from_utf8_lossy(&can_out.stdout);
-    assert!(can_stdout.contains("jev_cli_caps_"));
+    assert!(can_stdout.contains("sri_cli_caps_"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

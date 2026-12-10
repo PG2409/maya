@@ -2168,7 +2168,7 @@ pub fn create_demo_schur(dest: &Path) -> Result<PathBuf, String> {
     if manifest_path.exists() {
         return Ok(manifest_path);
     }
-    let temp_dir = std::env::temp_dir().join(format!("jev-schur-build-{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("sri-schur-build-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
     let v2_dir = temp_dir.join("v2");
     crate::sparse::create_demo_v2(&v2_dir)?;
@@ -2225,7 +2225,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-svd-test-{}", std::process::id()));
+            .join(format!("sri-svd-test-{}", std::process::id()));
         let v2_dir = test_dir.join("v2");
         let svd_dir = test_dir.join("svd");
 
@@ -2251,7 +2251,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-decompose-test-{}", std::process::id()));
+            .join(format!("sri-decompose-test-{}", std::process::id()));
         let v2_dir = test_dir.join("v2");
         let ncm_dir = test_dir.join("ncm");
 
@@ -2305,7 +2305,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-schur-test-{}", std::process::id()));
+            .join(format!("sri-schur-test-{}", std::process::id()));
         let v2_dir = test_dir.join("v2");
         let schur_dir = test_dir.join("schur");
 
@@ -2609,7 +2609,7 @@ mod tests {
 
     #[test]
     fn test_resumable_streaming_tefq_manifest_integrity() {
-        let temp_dir = std::env::temp_dir().join(format!("jev-tefq-test-{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("sri-tefq-test-{}", std::process::id()));
         let dim = 256;
         let hidden = 256;
         let w1 = vec![0.1f32; hidden * dim];

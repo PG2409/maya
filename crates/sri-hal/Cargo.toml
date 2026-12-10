@@ -1,8 +1,8 @@
 [package]
-name = "jev-hal"
+name = "sri-hal"
 version = "0.1.0"
 edition = "2021"
-description = "Hardware Abstraction Layer, Phase-0 micro-profiler, Windows IoRing Direct I/O, and compute traits for jev"
+description = "Hardware Abstraction Layer, Phase-0 micro-profiler, Windows IoRing Direct I/O, and compute traits for sri"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

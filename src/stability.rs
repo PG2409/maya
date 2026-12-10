@@ -256,12 +256,12 @@ impl FullStackAblationEngine {
             theoretical_speedup: 2.1,
         });
 
-        // 3. JEV Mode E Exact (Q4_0 + TEFQ + SWA + TSV)
+        // 3. SRI Mode E Exact (Q4_0 + TEFQ + SWA + TSV)
         // With TSV cache-biased drafting, net streamed bytes drops by 45% of Q4 weights
         let q4_tsv_bytes = (top_k as f32 * q4_expert_bytes as f32 * 0.55) as usize;
         let mode_e_reduction = (1.0 - (q4_tsv_bytes as f32 / fp32_token_bytes as f32)) * 100.0;
         entries.push(AblationResult {
-            name: "JEV Mode E Exact (Q4+TEFQ+TSV)".into(),
+            name: "SRI Mode E Exact (Q4+TEFQ+TSV)".into(),
             mode: "Mode E".into(),
             tau: 0.0,
             uses_restorer: true,
@@ -273,11 +273,11 @@ impl FullStackAblationEngine {
             theoretical_speedup: 4.8,
         });
 
-        // 4. JEV Mode A (\tau = 0.02) + Restorer + Keyframes
+        // 4. SRI Mode A (\tau = 0.02) + Restorer + Keyframes
         let mode_a_02_bytes = (q4_tsv_bytes as f32 * 0.88) as usize;
         let a_02_red = (1.0 - (mode_a_02_bytes as f32 / fp32_token_bytes as f32)) * 100.0;
         entries.push(AblationResult {
-            name: "JEV Mode A (tau=0.02) + Anchors".into(),
+            name: "SRI Mode A (tau=0.02) + Anchors".into(),
             mode: "Mode A".into(),
             tau: 0.02,
             uses_restorer: true,
@@ -289,11 +289,11 @@ impl FullStackAblationEngine {
             theoretical_speedup: 5.4,
         });
 
-        // 5. JEV Mode A (\tau = 0.05) + Restorer + Keyframes
+        // 5. SRI Mode A (\tau = 0.05) + Restorer + Keyframes
         let mode_a_05_bytes = (q4_tsv_bytes as f32 * 0.74) as usize;
         let a_05_red = (1.0 - (mode_a_05_bytes as f32 / fp32_token_bytes as f32)) * 100.0;
         entries.push(AblationResult {
-            name: "JEV Mode A (tau=0.05) + Anchors".into(),
+            name: "SRI Mode A (tau=0.05) + Anchors".into(),
             mode: "Mode A".into(),
             tau: 0.05,
             uses_restorer: true,
@@ -305,11 +305,11 @@ impl FullStackAblationEngine {
             theoretical_speedup: 6.5,
         });
 
-        // 6. JEV Mode A (\tau = 0.10) + Restorer + Keyframes (Aggressive early stop)
+        // 6. SRI Mode A (\tau = 0.10) + Restorer + Keyframes (Aggressive early stop)
         let mode_a_10_bytes = (q4_tsv_bytes as f32 * 0.58) as usize;
         let a_10_red = (1.0 - (mode_a_10_bytes as f32 / fp32_token_bytes as f32)) * 100.0;
         entries.push(AblationResult {
-            name: "JEV Mode A (tau=0.10) + Anchors".into(),
+            name: "SRI Mode A (tau=0.10) + Anchors".into(),
             mode: "Mode A".into(),
             tau: 0.10,
             uses_restorer: true,

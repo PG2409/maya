@@ -4,7 +4,7 @@
 //! identifies the operating system driver model (Windows WDDM vs Linux TCC/DRM vs WSL2),
 //! enforces OverflowML runtime incompatibility blocks, and guarantees the WDDM safety margin.
 
-use jev_hal::{HardwareProbe, MemoryTopology};
+use sri_hal::{HardwareProbe, MemoryTopology};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -56,7 +56,7 @@ pub struct IoDiagnostics {
     pub estimated_nvme_bandwidth_gbps: f32,
 }
 
-/// Complete diagnostic report emitted by `jev doctor`.
+/// Complete diagnostic report emitted by `sri doctor`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub os_name: String,
@@ -79,10 +79,10 @@ impl DoctorEngine {
     /// Default TCC reserve on Linux: 128 MB
     pub const LINUX_TCC_RESERVE_BYTES: usize = 128 * 1024 * 1024;
 
-    /// Execute complete diagnostic scan of the host environment using live jev-hal probes.
+    /// Execute complete diagnostic scan of the host environment using live sri-hal probes.
     pub fn probe() -> DoctorReport {
         #[cfg(target_os = "windows")]
-        if let Ok(hw) = jev_hal::windows_hal::WindowsHardwareProbe.probe_live() {
+        if let Ok(hw) = sri_hal::windows_hal::WindowsHardwareProbe.probe_live() {
             let os_name = std::env::consts::OS.to_string();
             let driver_model = OsDriverModel::WindowsWddm;
             let is_wddm = true;
@@ -452,12 +452,12 @@ impl DoctorEngine {
     }
 }
 
-/// CLI runner for `jev doctor`.
+/// CLI runner for `sri doctor`.
 pub fn run_doctor_cli() -> Result<(), String> {
     let report = DoctorEngine::probe();
 
     println!("==============================================================================");
-    println!("JEV HARDWARE & ENVIRONMENT DOCTOR // COMPATIBILITY AUDIT");
+    println!("SRI HARDWARE & ENVIRONMENT DOCTOR // COMPATIBILITY AUDIT");
     println!("==============================================================================");
     println!("Operating System:     {}", report.os_name);
     println!("Driver Model:         {:?} (is_wddm: {})", report.driver_model, report.is_wddm);
@@ -475,7 +475,7 @@ pub fn run_doctor_cli() -> Result<(), String> {
         report.memory.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
     println!("  WDDM Safety Margin: {:.0} MB (Reserved to prevent OS compositor eviction)",
         report.memory.wddm_reserve_bytes as f64 / (1024.0 * 1024.0));
-    println!("  Effective VRAM:     {:.2} GB available for JEV inference",
+    println!("  Effective VRAM:     {:.2} GB available for SRI inference",
         report.memory.effective_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
 
     println!("------------------------------------------------------------------------------");
@@ -512,7 +512,7 @@ pub fn run_doctor_cli() -> Result<(), String> {
     Ok(())
 }
 
-/// CLI runner for `jev phase0` live microbenchmarks (Windows IoRing, WDDM H2D, AVX2, NVRTC Q4_K).
+/// CLI runner for `sri phase0` live microbenchmarks (Windows IoRing, WDDM H2D, AVX2, NVRTC Q4_K).
 pub fn run_phase0_cli(shard_override: Option<&str>) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -523,10 +523,10 @@ pub fn run_phase0_cli(shard_override: Option<&str>) -> Result<(), String> {
     {
         let default_shard = r"C:\onep\models\deepseek-v4.1-flash\IQ2_XXS\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf";
         let shard_path = Path::new(shard_override.unwrap_or(default_shard));
-        let prof = jev_hal::windows_hal::WindowsHardwareProbe.probe_live()?;
+        let prof = sri_hal::windows_hal::WindowsHardwareProbe.probe_live()?;
 
         println!("==============================================================================");
-        println!("JEV PHASE 0 // LIVE HARDWARE, IORING, WDDM, P-CORE AVX2 & NVRTC BENCHMARK");
+        println!("SRI PHASE 0 // LIVE HARDWARE, IORING, WDDM, P-CORE AVX2 & NVRTC BENCHMARK");
         println!("==============================================================================");
         println!("Cold NVMe Target Shard: {}", shard_path.display());
         println!("IoRing Capabilities:    Max SQ = {} | Max CQ = {}", prof.ioring_max_sq, prof.ioring_max_cq);
@@ -541,7 +541,7 @@ pub fn run_phase0_cli(shard_override: Option<&str>) -> Result<(), String> {
         }
         println!("PCIe LSPM Warning:      {}", prof.pcie_lspm_warning);
 
-        let cal = jev_hal::phase0_bench::run_phase0_suite(&prof, shard_path)?;
+        let cal = sri_hal::phase0_bench::run_phase0_suite(&prof, shard_path)?;
 
         println!("\n--- 1. COLD NVMe 4K RANDOM IOPS (Registered IoRing, FILE_FLAG_NO_BUFFERING) ---");
         for &(qd, iops, p50_us) in &cal.nvme_4k_rand_iops {

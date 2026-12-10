@@ -218,7 +218,7 @@ pub struct PlanResult {
     pub rejected_strategies: Vec<(String, String)>,
 }
 
-/// Fast feasibility result for `jev can-run`.
+/// Fast feasibility result for `sri can-run`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CanRunResult {
     pub can_run: bool,
@@ -436,7 +436,7 @@ impl ConstraintStrategyPlanner {
         }
 
         // --------------------------------------------------------------------------
-        // Candidate 4: TEFQ-Q4 + AVX2 Split Rescue (JEV Phase 2-7 Architecture)
+        // Candidate 4: TEFQ-Q4 + AVX2 Split Rescue (SRI Phase 2-7 Architecture)
         // --------------------------------------------------------------------------
         {
             let hot_target = (effective_vram.saturating_sub(base_weight_bytes_quant + vram_scratch)).min(3 * 1024 * 1024 * 1024);
@@ -484,7 +484,7 @@ impl ConstraintStrategyPlanner {
         }
 
         // --------------------------------------------------------------------------
-        // Candidate 5: Looped Recurrent-Depth MoE (JEV Looped-BSM Architecture)
+        // Candidate 5: Looped Recurrent-Depth MoE (SRI Looped-BSM Architecture)
         // --------------------------------------------------------------------------
         {
             let stage_ring = ap04_stage_cap;
@@ -593,7 +593,7 @@ impl ConstraintStrategyPlanner {
         }
     }
 
-    /// Fast feasibility check for `jev can-run`.
+    /// Fast feasibility check for `sri can-run`.
     pub fn can_run(meta: &ModelMetadata, hw: &HardwareInfo) -> CanRunResult {
         let plan = Self::plan(meta, hw);
         if let Some(strat) = plan.selected_strategy {
@@ -749,7 +749,7 @@ impl ChunkedPrefillScheduler {
 }
 
 // ==============================================================================
-// 4. CLI COMMAND RUNNERS: `jev plan` & `jev can-run`
+// 4. CLI COMMAND RUNNERS: `sri plan` & `sri can-run`
 // ==============================================================================
 
 fn resolve_cli_hw_and_meta(
@@ -818,7 +818,7 @@ pub fn run_plan_cli(
     let plan = ConstraintStrategyPlanner::plan(&meta, &hw);
 
     println!("==============================================================================");
-    println!("JEV CONSTRAINT-BASED STRATEGY PLANNER // EXECUTION BLUEPRINT");
+    println!("SRI CONSTRAINT-BASED STRATEGY PLANNER // EXECUTION BLUEPRINT");
     println!("==============================================================================");
     println!("Target Model:         {} ({:.2}B parameters)", plan.model_id, plan.total_parameters as f64 / 1e9);
     println!("Host Platform:        {} | Driver: {:?}", doc.os_name, doc.driver_model);

@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn test_registered_ioring_unbuffered_aligned_read() {
-        let tmp_dir = std::env::temp_dir().join(format!("jev_ioring_test_{}", std::process::id()));
+        let tmp_dir = std::env::temp_dir().join(format!("sri_ioring_test_{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let path = tmp_dir.join("aligned_shard.bin");
 

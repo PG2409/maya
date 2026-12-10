@@ -1209,7 +1209,7 @@ pub fn run_inspect_cli(target: &str) -> Result<(), String> {
     let est = ModelEstimator::estimate_memory(&meta, 512);
 
     println!("==============================================================================");
-    println!("JEV ZERO-WEIGHT MODEL INSPECTOR // PRE-FLIGHT REPORT");
+    println!("SRI ZERO-WEIGHT MODEL INSPECTOR // PRE-FLIGHT REPORT");
     println!("==============================================================================");
     println!("Model ID:             {}", meta.model_id);
     println!("Architecture:         {}", meta.architecture_name);

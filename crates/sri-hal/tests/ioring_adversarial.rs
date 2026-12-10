@@ -1,14 +1,14 @@
-//! Stage 3 Adversarial Direct I/O & Windows IoRing Safety Tests (`crates/jev-hal`).
+//! Stage 3 Adversarial Direct I/O & Windows IoRing Safety Tests (`crates/sri-hal`).
 //!
-//! Uses ONLY currently public `jev_hal` APIs so this suite compiles and executes
+//! Uses ONLY currently public `sri_hal` APIs so this suite compiles and executes
 //! immediately in Stage 3, exposing Win32 Error 87, alignment, OOB, queue-depth,
 //! `INFINITE` deadlock, and handle-leak defects.
 
 #![cfg(target_os = "windows")]
 
 use core::ffi::c_void;
-use jev_hal::windows_hal::{query_ioring_capabilities, WindowsIoRingStorage};
-use jev_hal::{AlignedPageBuffer, IoReadRequest, PinnedBufferSlice, StorageBackend};
+use sri_hal::windows_hal::{query_ioring_capabilities, WindowsIoRingStorage};
+use sri_hal::{AlignedPageBuffer, IoReadRequest, PinnedBufferSlice, StorageBackend};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ fn current_handle_count() -> u32 {
 }
 
 fn make_temp_file(name: &str, bytes: &[u8]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jev_ioring_adv_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sri_ioring_adv_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let path = dir.join(name);
     std::fs::write(&path, bytes).expect("write temp file");

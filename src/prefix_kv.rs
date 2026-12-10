@@ -2,7 +2,7 @@ use crate::kv_cache::{cosine_similarity, dequantize_vector_q4, KvEntry, KvPayloa
 use crate::os_prefetch;
 use hnsw::distance::Cosine;
 use hnsw::{persist, Builder, Hnsw};
-use jev_hal::IndirectDeviceDescriptor;
+use sri_hal::IndirectDeviceDescriptor;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -693,7 +693,7 @@ impl RadixBlockTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jev_hal::DeviceBufHandle;
+    use sri_hal::DeviceBufHandle;
 
     #[test]
     fn test_prefix_kv_hnsw_persistence() {
@@ -701,7 +701,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-prefix-test-{}", std::process::id()));
+            .join(format!("sri-prefix-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_dir);
 
         let mut store = PrefixKvStore::open(&test_dir, 4, 32).unwrap();
@@ -761,7 +761,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-swa-test-{}", std::process::id()));
+            .join(format!("sri-swa-test-{}", std::process::id()));
 
         let store = PrefixKvStore::open(&test_dir, 4, 32).unwrap();
 

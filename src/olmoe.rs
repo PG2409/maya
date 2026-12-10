@@ -7,7 +7,7 @@ use crate::cuda_sparse::{FusedSwigluOlmoeArgs, OlmoeGpuRuntime};
 use crate::model::LayerKvCache;
 use crate::sparse::{dequantize_q4_k_slice, matvec_q4_k_cpu, matvec_q6_k_cpu};
 use cudarc::driver::CudaSlice;
-use jev_hal::{
+use sri_hal::{
     stage_sub_chunks, AlignedPageBuffer, IoReadRequest, PinnedBufferSlice, RegisteredBufferId,
     RegisteredFileHandle, StorageBackend, STORAGE_PAGE_ALIGN,
 };
@@ -246,7 +246,7 @@ struct ColdIoRingReader {
 impl ColdIoRingReader {
     #[cfg(target_os = "windows")]
     fn open(tefq_path: &Path, stage_ring_bytes: usize) -> Result<Self, String> {
-        let backend = jev_hal::windows_hal::WindowsIoRingStorage::new(16)?;
+        let backend = sri_hal::windows_hal::WindowsIoRingStorage::new(16)?;
         let handles = backend.register_files_batch(&[tefq_path])?;
         let file_handle = *handles
             .first()
@@ -965,8 +965,8 @@ impl TefqOlmoeEngine {
 
         #[cfg(target_os = "windows")]
         let (effective_vram, free_ram, ap04_cap) = {
-            use jev_hal::HardwareProbe;
-            if let Ok(hw) = jev_hal::windows_hal::WindowsHardwareProbe.probe_live() {
+            use sri_hal::HardwareProbe;
+            if let Ok(hw) = sri_hal::windows_hal::WindowsHardwareProbe.probe_live() {
                 (
                     hw.free_vram_bytes.saturating_sub(hw.os_vram_reserve_bytes) as usize,
                     hw.free_ram_bytes as usize,

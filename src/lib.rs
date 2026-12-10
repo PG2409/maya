@@ -37,7 +37,7 @@ pub mod server;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum JevInput {
+pub enum SriInput {
     Prompt {
         id: u64,
         text: String,
@@ -49,7 +49,7 @@ pub enum JevInput {
     },
 }
 
-impl JevInput {
+impl SriInput {
     pub fn id(&self) -> u64 {
         match self {
             Self::Prompt { id, .. } | Self::Activity { id, .. } => *id,
@@ -193,7 +193,7 @@ pub struct CascadeResult {
 }
 
 pub fn cascade(
-    input: &JevInput,
+    input: &SriInput,
     config: &RouterConfig,
     architect: &str,
     drafter: &str,
@@ -302,7 +302,7 @@ pub struct HybridSolveResult {
 }
 
 pub fn hybrid_solve(
-    input: &JevInput,
+    input: &SriInput,
     config: &RouterConfig,
     planner: &str,
     drafter: &str,
@@ -554,7 +554,7 @@ impl TelemetryService {
         let shutdown_clone = Arc::clone(&shutdown);
         let interval = Duration::from_millis(config.telemetry_interval_ms.max(50));
         let handle = thread::Builder::new()
-            .name("jev-telemetry".into())
+            .name("sri-telemetry".into())
             .spawn(move || {
                 while !shutdown_clone.load(Ordering::Relaxed) {
                     let gpu = gpu_state();
@@ -598,7 +598,7 @@ impl Drop for TelemetryService {
 }
 
 pub fn solve(
-    input: &JevInput,
+    input: &SriInput,
     plan: MoERoutePlan,
     config: &RouterConfig,
 ) -> Result<SolveResult, String> {
@@ -677,7 +677,7 @@ mod tests {
             .unwrap()
             .join("target")
             .join("test-fixtures")
-            .join(format!("jev-ncm-int-{}", std::process::id()));
+            .join(format!("sri-ncm-int-{}", std::process::id()));
 
         // 1. Create NCM demo model
         let manifest_path = create_demo_ncm(&test_dir).unwrap();
