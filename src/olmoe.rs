@@ -791,6 +791,70 @@ impl TefqOlmoeEngine {
             out_norm_desc.size_bytes,
         )?)?;
 
+        let est_total_expert_bytes: usize = manifest.shards.iter().map(|s| s.size_bytes).sum();
+        let est_base_gpu_bytes: usize = if opts.force_cpu {
+            0
+        } else {
+            let mut sum = base_map.get("output.weight").map_or(0, |d| d.size_bytes);
+            for l in 0..num_layers {
+                for suffix in ["attn_q", "attn_k", "attn_v", "attn_output"] {
+                    let key = format!("blk.{l}.{suffix}.weight");
+                    if let Some(d) = base_map.get(key.as_str()) {
+                        sum = sum.saturating_add(d.size_bytes);
+                    }
+                }
+            }
+            sum
+        };
+
+        #[cfg(target_os = "windows")]
+        let hw_info = {
+            use sri_hal::HardwareProbe;
+            if let Ok(hw) = sri_hal::windows_hal::WindowsHardwareProbe.probe_live() {
+                crate::budget::HardwareInfo {
+                    vram_total_bytes: hw.total_vram_bytes as usize,
+                    vram_free_bytes: hw.free_vram_bytes as usize,
+                    ram_total_bytes: hw.total_ram_bytes as usize,
+                    ram_free_bytes: hw.free_ram_bytes as usize,
+                    wddm_reserve_bytes: hw.os_vram_reserve_bytes as usize,
+                    os_ram_reserve_bytes: hw.os_ram_reserve_bytes() as usize,
+                    pcie_bandwidth_gbps: match hw.topology {
+                        sri_hal::MemoryTopology::DiscretePcie { gen, lanes } => {
+                            let per_lane = match gen {
+                                5 => 3.938 * 0.80,
+                                4 => 1.969 * 0.80,
+                                _ => 0.985 * 0.80,
+                            };
+                            per_lane * (lanes.max(1) as f32)
+                        }
+                        sri_hal::MemoryTopology::Unified { .. } => 24.0,
+                    },
+                    is_wddm: true,
+                }
+            } else {
+                crate::budget::HardwareInfo::from(&crate::doctor::DoctorEngine::probe())
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let hw_info = crate::budget::HardwareInfo::from(&crate::doctor::DoctorEngine::probe());
+
+        let budget_spec = crate::budget::BudgetModelSpec {
+            num_layers,
+            num_kv_heads,
+            head_dim,
+            context_len: arch.map_or(4096, |a| a.context_length.clamp(1, 4096)),
+            kv_dtype: crate::budget::KvDtype::F16,
+            base_gpu_bytes: est_base_gpu_bytes,
+            total_expert_bytes: est_total_expert_bytes,
+            host_embd_bytes: token_embd_bytes.len(),
+        };
+        let budget = crate::budget::ResolvedBudget::resolve_with_caps(
+            &hw_info,
+            &budget_spec,
+            opts.vram_cap_mb,
+            opts.ram_cap_mb,
+        );
+
         let gpu = if opts.force_cpu {
             None
         } else {
@@ -963,58 +1027,49 @@ impl TefqOlmoeEngine {
         let avg_expert_bytes = (total_expert_bytes / total_experts.max(1)).max(1);
         let tefq_path = dir.join("experts.tefq");
 
-        #[cfg(target_os = "windows")]
-        let (effective_vram, free_ram, ap04_cap) = {
-            use sri_hal::HardwareProbe;
-            if let Ok(hw) = sri_hal::windows_hal::WindowsHardwareProbe.probe_live() {
-                (
-                    hw.free_vram_bytes.saturating_sub(hw.os_vram_reserve_bytes) as usize,
-                    hw.free_ram_bytes as usize,
-                    hw.max_pinned_stage_bytes(),
-                )
-            } else {
-                let rep = crate::doctor::DoctorEngine::probe();
-                (
-                    rep.memory.effective_vram_bytes,
-                    rep.memory.free_ram_bytes,
-                    256 * 1024 * 1024,
-                )
-            }
-        };
-        #[cfg(not(target_os = "windows"))]
-        let (effective_vram, free_ram, ap04_cap) = {
-            let rep = crate::doctor::DoctorEngine::probe();
-            (
-                rep.memory.effective_vram_bytes,
-                rep.memory.free_ram_bytes,
-                256 * 1024 * 1024,
-            )
-        };
-
-        let vram_cap_bytes = opts
-            .vram_cap_mb
-            .map_or(effective_vram, |mb| mb * 1024 * 1024);
-        let ram_cap_bytes = opts.ram_cap_mb.map_or(free_ram, |mb| mb * 1024 * 1024);
-        let kv_reserve = 64 * 1024 * 1024;
+        let kv_reserve = budget.kv_reserve_bytes;
         let host_resident_bytes = token_embd_bytes.len();
+        let ap04_cap = crate::budget::ap04_stage_cap_bytes(hw_info.ram_free_bytes);
 
         let is_direct_gpu = gpu.is_some()
             && opts.vram_cap_mb.is_none()
             && opts.ram_cap_mb.is_none()
-            && vram_cap_bytes >= resident_gpu_bytes + total_expert_bytes + kv_reserve;
+            && budget.effective_vram_bytes
+                >= resident_gpu_bytes
+                    + total_expert_bytes
+                    + kv_reserve
+                    + budget.cuda_ctx_bytes
+                    + budget.scratch_bytes;
 
         let (hot_capacity, warm_capacity, mode_name, stage_bytes) = if is_direct_gpu {
             (total_experts, 0usize, "DirectGPU".to_string(), 0usize)
         } else {
-            let stage_bytes = ap04_cap
-                .min((vram_cap_bytes / 8).max(STORAGE_PAGE_ALIGN * 2))
-                .min((ram_cap_bytes / 8).max(STORAGE_PAGE_ALIGN * 2))
+            let base_stage = if budget.stage_bytes > 0 {
+                budget.stage_bytes
+            } else {
+                ap04_cap
+            };
+            let stage_bytes = base_stage
+                .min((budget.effective_vram_bytes / 8).max(STORAGE_PAGE_ALIGN * 2))
+                .min((budget.effective_ram_bytes / 8).max(STORAGE_PAGE_ALIGN * 2))
                 .max(max_expert_bytes * 2);
 
-            let hot_budget = vram_cap_bytes.saturating_sub(resident_gpu_bytes + stage_bytes + kv_reserve);
+            let hot_budget = budget.effective_vram_bytes.saturating_sub(
+                resident_gpu_bytes
+                    + stage_bytes
+                    + kv_reserve
+                    + budget.cuda_ctx_bytes
+                    + budget.scratch_bytes,
+            );
             let hot_cap = (hot_budget / avg_expert_bytes).clamp(1, total_experts);
 
-            let warm_budget = ram_cap_bytes.saturating_sub(host_resident_bytes + stage_bytes);
+            let warm_budget = if opts.ram_cap_mb.is_some() {
+                budget
+                    .warm_cap_bytes
+                    .saturating_sub(host_resident_bytes + stage_bytes)
+            } else {
+                budget.warm_cap_bytes
+            };
             let warm_cap = warm_budget / avg_expert_bytes;
 
             let mode = if gpu.is_some() {

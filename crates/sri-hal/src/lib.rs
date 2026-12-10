@@ -22,6 +22,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub const STORAGE_PAGE_ALIGN: usize = 4096;
+pub const MIB: u64 = 1024 * 1024;
+pub const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Dynamic OS/WDDM VRAM reserve: `clamp(0.19 * total_vram, 768 MiB, 2048 MiB)`.
+pub fn os_reserve_vram_bytes(total_vram_bytes: u64) -> u64 {
+    const MIN_BYTES: u64 = 768 * MIB;
+    const MAX_BYTES: u64 = 2048 * MIB;
+    ((total_vram_bytes as f64) * 0.19)
+        .round()
+        .clamp(MIN_BYTES as f64, MAX_BYTES as f64) as u64
+}
+
+/// Dynamic OS RAM reserve: `clamp(0.28 * total_ram, 2048 MiB, 8192 MiB)`.
+pub fn os_reserve_ram_bytes(total_ram_bytes: u64) -> u64 {
+    const MIN_BYTES: u64 = 2048 * MIB;
+    const MAX_BYTES: u64 = 8192 * MIB;
+    ((total_ram_bytes as f64) * 0.28)
+        .round()
+        .clamp(MIN_BYTES as f64, MAX_BYTES as f64) as u64
+}
 
 // ============================================================================
 // LAYER 1: HARDWARE PROBE, LOCK-FREE TELEMETRY BUS & GOVERNOR
@@ -85,11 +105,31 @@ impl HardwareProfile {
         (bytes / STORAGE_PAGE_ALIGN) * STORAGE_PAGE_ALIGN
     }
 
-    /// Enforce floor: >= 6 GiB usable VRAM and >= 4 GiB free system RAM.
+    pub fn vram_ceiling_bytes(&self) -> u64 {
+        self.total_vram_bytes.saturating_sub(self.os_vram_reserve_bytes)
+    }
+
+    pub fn effective_vram_bytes(&self) -> u64 {
+        self.free_vram_bytes.min(self.vram_ceiling_bytes())
+    }
+
+    pub fn os_ram_reserve_bytes(&self) -> u64 {
+        os_reserve_ram_bytes(self.total_ram_bytes)
+    }
+
+    pub fn ram_ceiling_bytes(&self) -> u64 {
+        self.total_ram_bytes.saturating_sub(self.os_ram_reserve_bytes())
+    }
+
+    pub fn effective_ram_bytes(&self) -> u64 {
+        self.free_ram_bytes.min(self.ram_ceiling_bytes())
+    }
+
+    /// Enforce AP-01 floor: >= 6 GiB effective VRAM and >= 4 GiB free system RAM.
     pub fn passes_minimum_floor(&self) -> Result<(), String> {
-        let usable_vram = self.free_vram_bytes.saturating_sub(self.os_vram_reserve_bytes);
-        let min_vram = 6 * 1024 * 1024 * 1024;
-        let min_ram = 4 * 1024 * 1024 * 1024;
+        let usable_vram = self.effective_vram_bytes();
+        let min_vram = 6 * GIB;
+        let min_ram = 4 * GIB;
         if usable_vram < min_vram {
             return Err(format!(
                 "AP-01 FLOOR_BREACH: usable VRAM {:.2} GiB < 6.00 GiB floor",
@@ -876,9 +916,9 @@ mod tests {
     #[test]
     fn test_ap04_tightened_pinned_cap() {
         let low_ram = HardwareProfile {
-            total_vram_bytes: 8 * 1024 * 1024 * 1024,
-            free_vram_bytes: 7 * 1024 * 1024 * 1024,
-            os_vram_reserve_bytes: 768 * 1024 * 1024,
+            total_vram_bytes: 8 * GIB,
+            free_vram_bytes: 7 * GIB,
+            os_vram_reserve_bytes: os_reserve_vram_bytes(8 * GIB),
             total_ram_bytes: 16 * 1024 * 1024 * 1024,
             free_ram_bytes: 4 * 1024 * 1024 * 1024, // 4 GiB floor
             topology: MemoryTopology::DiscretePcie { gen: 5, lanes: 8 },
@@ -949,5 +989,54 @@ mod tests {
         let (t_dma_0, t_cpu_0, prefer_0) = b.evaluate_multi_miss_layer_latency(8, 0);
         assert!(!prefer_0);
         assert_eq!(t_dma_0, t_cpu_0);
+    }
+
+    #[test]
+    fn test_os_reserve_vram_and_ram_clamps() {
+        assert_eq!(os_reserve_vram_bytes(4 * GIB), 778 * MIB + 251_658); // round(0.19 * 4 GiB)
+        assert!(os_reserve_vram_bytes(2 * GIB) == 768 * MIB);
+        assert!(os_reserve_vram_bytes(16 * GIB) == 2048 * MIB);
+        assert!(os_reserve_vram_bytes(24 * GIB) == 2048 * MIB);
+
+        assert!(os_reserve_ram_bytes(4 * GIB) == 2048 * MIB);
+        assert!(os_reserve_ram_bytes(32 * GIB) == 8192 * MIB);
+        assert!(os_reserve_ram_bytes(64 * GIB) == 8192 * MIB);
+    }
+
+    #[test]
+    fn test_hardware_profile_ceilings_and_effective_bytes() {
+        let total_vram = 8120 * MIB;
+        let total_ram = 16087 * MIB;
+        let hw = HardwareProfile {
+            total_vram_bytes: total_vram,
+            free_vram_bytes: 7045 * MIB,
+            os_vram_reserve_bytes: os_reserve_vram_bytes(total_vram),
+            total_ram_bytes: total_ram,
+            free_ram_bytes: 12000 * MIB,
+            topology: MemoryTopology::DiscretePcie { gen: 5, lanes: 8 },
+            p_core_physical_ids: vec![0, 2, 4, 6, 8, 10, 12, 14],
+            p_core_smt_ids: vec![1, 3, 5, 7, 9, 11, 13, 15],
+            e_core_ids: (16..28).collect(),
+            simd: SimdIsa::Avx2Fma,
+            numa_nodes: 1,
+            pcie_lspm_warning: false,
+            ioring_max_sq: 1024,
+            ioring_max_cq: 1024,
+            top_ram_consumers: vec![],
+        };
+        assert_eq!(hw.vram_ceiling_bytes(), total_vram - hw.os_vram_reserve_bytes);
+        assert_eq!(hw.effective_vram_bytes(), hw.vram_ceiling_bytes());
+        assert_eq!(hw.ram_ceiling_bytes(), total_ram - hw.os_ram_reserve_bytes());
+        assert_eq!(hw.effective_ram_bytes(), hw.ram_ceiling_bytes());
+        assert!(hw.passes_minimum_floor().is_ok());
+
+        let low_free = HardwareProfile {
+            free_vram_bytes: 5500 * MIB,
+            free_ram_bytes: 3500 * MIB,
+            ..hw
+        };
+        assert_eq!(low_free.effective_vram_bytes(), 5500 * MIB);
+        assert_eq!(low_free.effective_ram_bytes(), 3500 * MIB);
+        assert!(low_free.passes_minimum_floor().is_err());
     }
 }

@@ -14,7 +14,7 @@ use std::process::Command;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OsDriverModel {
     /// Windows Display Driver Model (Desktop compositor shares GPU).
-    /// Requires mandatory VRAM safety reserve (>= 768 MB).
+    /// Requires mandatory probe-scaled VRAM safety reserve (`clamp(0.19 * total, 768 MiB, 2048 MiB)`).
     WindowsWddm,
     /// Linux Tesla Compute Cluster / Direct DRM mode.
     LinuxTcc,
@@ -41,9 +41,13 @@ pub struct CpuDiagnostics {
 pub struct MemoryDiagnostics {
     pub total_ram_bytes: usize,
     pub free_ram_bytes: usize,
+    pub os_ram_reserve_bytes: usize,
+    pub ram_ceiling_bytes: usize,
+    pub effective_ram_bytes: usize,
     pub total_vram_bytes: usize,
     pub free_vram_bytes: usize,
     pub wddm_reserve_bytes: usize,
+    pub vram_ceiling_bytes: usize,
     pub effective_vram_bytes: usize,
 }
 
@@ -74,10 +78,18 @@ pub struct DoctorReport {
 pub struct DoctorEngine;
 
 impl DoctorEngine {
-    /// Default WDDM reserve on Windows: 768 MB
-    pub const WINDOWS_WDDM_RESERVE_BYTES: usize = 768 * 1024 * 1024;
     /// Default TCC reserve on Linux: 128 MB
     pub const LINUX_TCC_RESERVE_BYTES: usize = 128 * 1024 * 1024;
+
+    /// Dynamic OS/WDDM VRAM reserve: `clamp(0.19 * total_vram, 768 MiB, 2048 MiB)`.
+    pub fn os_reserve_vram_bytes(total_vram_bytes: usize) -> usize {
+        sri_hal::os_reserve_vram_bytes(total_vram_bytes as u64) as usize
+    }
+
+    /// Dynamic OS RAM reserve: `clamp(0.28 * total_ram, 2048 MiB, 8192 MiB)`.
+    pub fn os_reserve_ram_bytes(total_ram_bytes: usize) -> usize {
+        sri_hal::os_reserve_ram_bytes(total_ram_bytes as u64) as usize
+    }
 
     /// Execute complete diagnostic scan of the host environment using live sri-hal probes.
     pub fn probe() -> DoctorReport {
@@ -93,15 +105,27 @@ impl DoctorEngine {
                 has_avx512f: is_x86_feature_detected!("avx512f"),
                 has_neon: false,
             };
-            let wddm_reserve_bytes = hw.os_vram_reserve_bytes as usize;
+            let total_ram_bytes = hw.total_ram_bytes as usize;
+            let free_ram_bytes = hw.free_ram_bytes as usize;
+            let os_ram_reserve_bytes = hw.os_ram_reserve_bytes() as usize;
+            let ram_ceiling_bytes = hw.ram_ceiling_bytes() as usize;
+            let effective_ram_bytes = hw.effective_ram_bytes() as usize;
+            let total_vram_bytes = hw.total_vram_bytes as usize;
             let free_vram_bytes = hw.free_vram_bytes as usize;
+            let wddm_reserve_bytes = hw.os_vram_reserve_bytes as usize;
+            let vram_ceiling_bytes = hw.vram_ceiling_bytes() as usize;
+            let effective_vram_bytes = hw.effective_vram_bytes() as usize;
             let memory = MemoryDiagnostics {
-                total_ram_bytes: hw.total_ram_bytes as usize,
-                free_ram_bytes: hw.free_ram_bytes as usize,
-                total_vram_bytes: hw.total_vram_bytes as usize,
+                total_ram_bytes,
+                free_ram_bytes,
+                os_ram_reserve_bytes,
+                ram_ceiling_bytes,
+                effective_ram_bytes,
+                total_vram_bytes,
                 free_vram_bytes,
                 wddm_reserve_bytes,
-                effective_vram_bytes: free_vram_bytes.saturating_sub(wddm_reserve_bytes),
+                vram_ceiling_bytes,
+                effective_vram_bytes,
             };
             let (pcie_gen, pcie_lanes) = match hw.topology {
                 MemoryTopology::DiscretePcie { gen, lanes } => (gen as u32, lanes as u32),
@@ -150,6 +174,9 @@ impl DoctorEngine {
             recommended_settings.insert("ioring_max_sq_cq".into(), format!("{}/{}", hw.ioring_max_sq, hw.ioring_max_cq));
             recommended_settings.insert("ap04_max_stage_mb".into(), (hw.max_pinned_stage_bytes() / (1024 * 1024)).to_string());
             recommended_settings.insert("wddm_reserve_mb".into(), (wddm_reserve_bytes / (1024 * 1024)).to_string());
+            recommended_settings.insert("vram_ceiling_mb".into(), (vram_ceiling_bytes / (1024 * 1024)).to_string());
+            recommended_settings.insert("ram_reserve_mb".into(), (os_ram_reserve_bytes / (1024 * 1024)).to_string());
+            recommended_settings.insert("ram_ceiling_mb".into(), (ram_ceiling_bytes / (1024 * 1024)).to_string());
 
             let is_ready_for_moe = hw.passes_minimum_floor().is_ok();
             return DoctorReport {
@@ -191,9 +218,11 @@ impl DoctorEngine {
                     .to_string(),
             );
             // Ensure minimum safety reserve
-            if memory.wddm_reserve_bytes < Self::WINDOWS_WDDM_RESERVE_BYTES {
-                memory.wddm_reserve_bytes = Self::WINDOWS_WDDM_RESERVE_BYTES;
-                memory.effective_vram_bytes = memory.free_vram_bytes.saturating_sub(memory.wddm_reserve_bytes);
+            let min_wddm = Self::os_reserve_vram_bytes(memory.total_vram_bytes);
+            if memory.wddm_reserve_bytes < min_wddm {
+                memory.wddm_reserve_bytes = min_wddm;
+                memory.vram_ceiling_bytes = memory.total_vram_bytes.saturating_sub(memory.wddm_reserve_bytes);
+                memory.effective_vram_bytes = memory.free_vram_bytes.min(memory.vram_ceiling_bytes);
             }
         }
 
@@ -226,6 +255,22 @@ impl DoctorEngine {
         recommended_settings.insert(
             "wddm_reserve_mb".to_string(),
             (memory.wddm_reserve_bytes / (1024 * 1024)).to_string(),
+        );
+        recommended_settings.insert(
+            "vram_ceiling_mb".to_string(),
+            (memory.vram_ceiling_bytes / (1024 * 1024)).to_string(),
+        );
+        recommended_settings.insert(
+            "ram_reserve_mb".to_string(),
+            (memory.os_ram_reserve_bytes / (1024 * 1024)).to_string(),
+        );
+        recommended_settings.insert(
+            "ram_ceiling_mb".to_string(),
+            (memory.ram_ceiling_bytes / (1024 * 1024)).to_string(),
+        );
+        recommended_settings.insert(
+            "ap04_max_stage_mb".to_string(),
+            (crate::budget::ap04_stage_cap_bytes(memory.free_ram_bytes) / (1024 * 1024)).to_string(),
         );
 
         if is_wddm {
@@ -319,20 +364,28 @@ impl DoctorEngine {
         let (total_vram, free_vram) = Self::probe_gpu_vram();
 
         let wddm_reserve = match driver {
-            OsDriverModel::WindowsWddm => Self::WINDOWS_WDDM_RESERVE_BYTES,
+            OsDriverModel::WindowsWddm => Self::os_reserve_vram_bytes(total_vram),
             OsDriverModel::LinuxTcc => Self::LINUX_TCC_RESERVE_BYTES,
             OsDriverModel::Wsl2Passthrough => 512 * 1024 * 1024,
             _ => 256 * 1024 * 1024,
         };
 
-        let effective_vram = free_vram.saturating_sub(wddm_reserve);
+        let vram_ceiling = total_vram.saturating_sub(wddm_reserve);
+        let effective_vram = free_vram.min(vram_ceiling);
+        let os_ram_reserve = Self::os_reserve_ram_bytes(total_ram);
+        let ram_ceiling = total_ram.saturating_sub(os_ram_reserve);
+        let effective_ram = free_ram.min(ram_ceiling);
 
         MemoryDiagnostics {
             total_ram_bytes: total_ram,
             free_ram_bytes: free_ram,
+            os_ram_reserve_bytes: os_ram_reserve,
+            ram_ceiling_bytes: ram_ceiling,
+            effective_ram_bytes: effective_ram,
             total_vram_bytes: total_vram,
             free_vram_bytes: free_vram,
             wddm_reserve_bytes: wddm_reserve,
+            vram_ceiling_bytes: vram_ceiling,
             effective_vram_bytes: effective_vram,
         }
     }
@@ -467,16 +520,24 @@ pub fn run_doctor_cli() -> Result<(), String> {
 
     println!("------------------------------------------------------------------------------");
     println!("PHYSICAL MEMORY TOPOLOGY:");
+    const MIB_F64: f64 = 1024.0 * 1024.0;
+    const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
     println!("  System RAM:         {:.2} GB total | {:.2} GB free",
-        report.memory.total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        report.memory.free_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        report.memory.total_ram_bytes as f64 / GIB_F64,
+        report.memory.free_ram_bytes as f64 / GIB_F64);
+    println!("  RAM Ceiling:        {:.0} MiB ({:.2} GiB) | OS Reserve: {:.0} MiB | Effective RAM: {:.0} MiB",
+        report.memory.ram_ceiling_bytes as f64 / MIB_F64,
+        report.memory.ram_ceiling_bytes as f64 / GIB_F64,
+        report.memory.os_ram_reserve_bytes as f64 / MIB_F64,
+        report.memory.effective_ram_bytes as f64 / MIB_F64);
     println!("  GPU VRAM:           {:.2} GB total | {:.2} GB free",
-        report.memory.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        report.memory.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
-    println!("  WDDM Safety Margin: {:.0} MB (Reserved to prevent OS compositor eviction)",
-        report.memory.wddm_reserve_bytes as f64 / (1024.0 * 1024.0));
-    println!("  Effective VRAM:     {:.2} GB available for SRI inference",
-        report.memory.effective_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        report.memory.total_vram_bytes as f64 / GIB_F64,
+        report.memory.free_vram_bytes as f64 / GIB_F64);
+    println!("  VRAM Ceiling:       {:.0} MiB ({:.2} GiB) | WDDM OS Reserve: {:.0} MiB | Effective VRAM: {:.0} MiB",
+        report.memory.vram_ceiling_bytes as f64 / MIB_F64,
+        report.memory.vram_ceiling_bytes as f64 / GIB_F64,
+        report.memory.wddm_reserve_bytes as f64 / MIB_F64,
+        report.memory.effective_vram_bytes as f64 / MIB_F64);
 
     println!("------------------------------------------------------------------------------");
     println!("BUS & I/O BANDWIDTH CEILINGS:");
@@ -587,6 +648,9 @@ mod tests {
         assert!(report.cpu.logical_cores > 0);
         assert!(report.memory.total_ram_bytes > 0);
         assert!(report.memory.effective_vram_bytes <= report.memory.free_vram_bytes);
+        assert!(report.memory.effective_vram_bytes <= report.memory.vram_ceiling_bytes);
+        assert!(report.memory.effective_ram_bytes <= report.memory.free_ram_bytes);
+        assert!(report.memory.effective_ram_bytes <= report.memory.ram_ceiling_bytes);
     }
 
     #[test]
@@ -607,7 +671,11 @@ mod tests {
     fn test_doctor_wddm_safety_margin_enforced() {
         let report = DoctorEngine::probe();
         if report.is_wddm {
-            assert!(report.memory.wddm_reserve_bytes >= DoctorEngine::WINDOWS_WDDM_RESERVE_BYTES);
+            assert!(
+                report.memory.wddm_reserve_bytes
+                    >= DoctorEngine::os_reserve_vram_bytes(report.memory.total_vram_bytes)
+            );
+            assert!(report.memory.wddm_reserve_bytes >= 768 * sri_hal::MIB as usize);
         }
     }
 }

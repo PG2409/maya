@@ -61,29 +61,38 @@ fn synthetic_small_moe_meta() -> ModelMetadata {
 #[test]
 fn test_ap01_hardware_floor_matrix_and_doctor_consistency() {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const RESERVE: u64 = 768 * 1024 * 1024;
+    let os_reserve = sri_hal::os_reserve_vram_bytes(8 * GIB);
 
-    // Usable VRAM = 6 GiB - 1 B -> FAIL AP-01
-    let below_vram = sample_hw_profile(6 * GIB + RESERVE - 1, RESERVE, 8 * GIB);
-    let err_vram = below_vram
+    // 1. Hardware ceiling breach: total_vram = 6 GiB + os_reserve - 1, free_vram = total_vram -> FAIL AP-01
+    let mut ceiling_breach = sample_hw_profile(6 * GIB + os_reserve - 1, os_reserve, 8 * GIB);
+    ceiling_breach.total_vram_bytes = 6 * GIB + os_reserve - 1;
+    let err_ceiling = ceiling_breach
         .passes_minimum_floor()
-        .expect_err("5.99 GiB usable VRAM must fail AP-01");
-    assert!(err_vram.contains("AP-01"));
+        .expect_err("5.99 GiB VRAM ceiling must fail AP-01");
+    assert!(err_ceiling.contains("AP-01"));
 
-    // Usable VRAM = exact 6 GiB -> PASS AP-01
-    let exact_vram = sample_hw_profile(6 * GIB + RESERVE, RESERVE, 4 * GIB);
+    // 2. Live free VRAM breach: total_vram = 8 GiB, free_vram = 6 GiB - 1 -> FAIL AP-01
+    let mut free_breach = sample_hw_profile(6 * GIB - 1, os_reserve, 8 * GIB);
+    free_breach.total_vram_bytes = 8 * GIB;
+    let err_free = free_breach
+        .passes_minimum_floor()
+        .expect_err("5.99 GiB free VRAM must fail AP-01");
+    assert!(err_free.contains("AP-01"));
+
+    // 3. Exact boundary pass: total_vram = 6 GiB + os_reserve, free_vram = 6 GiB, free_ram = 4 GiB -> PASS AP-01
+    let exact_vram = sample_hw_profile(6 * GIB, os_reserve, 4 * GIB);
     exact_vram
         .passes_minimum_floor()
-        .expect("exact 6 GiB usable VRAM + 4 GiB free RAM must pass AP-01");
+        .expect("exact 6 GiB effective VRAM + 4 GiB free RAM must pass AP-01");
 
-    // Free RAM = 4 GiB - 1 B -> FAIL AP-01
-    let below_ram = sample_hw_profile(8 * GIB, RESERVE, 4 * GIB - 1);
+    // 4. Free RAM = 4 GiB - 1 B -> FAIL AP-01
+    let below_ram = sample_hw_profile(8 * GIB, os_reserve, 4 * GIB - 1);
     let err_ram = below_ram
         .passes_minimum_floor()
         .expect_err("3.99 GiB free RAM must fail AP-01");
     assert!(err_ram.contains("AP-01"));
 
-    // DoctorEngine::probe() must agree with AP-01 floor on effective_vram & free_ram
+    // 5. DoctorEngine::probe() must agree with AP-01 floor on effective_vram & free_ram
     let doc = DoctorEngine::probe();
     let meets_ap01 = (doc.memory.effective_vram_bytes as u64) >= 6 * GIB
         && (doc.memory.free_ram_bytes as u64) >= 4 * GIB;
@@ -150,6 +159,7 @@ fn test_constraint_planner_no_128mb_floor_override_and_no_640mb_hardcode() {
         ram_total_bytes: 4 * 1024 * 1024 * 1024,
         ram_free_bytes: free_ram_1_5g,
         wddm_reserve_bytes: 0,
+        os_ram_reserve_bytes: 0,
         pcie_bandwidth_gbps: 24.0,
         is_wddm: true,
     };
@@ -174,6 +184,7 @@ fn test_constraint_planner_no_128mb_floor_override_and_no_640mb_hardcode() {
         ram_total_bytes: 8 * 1024 * 1024 * 1024,
         ram_free_bytes: 4 * 1024 * 1024 * 1024,
         wddm_reserve_bytes: 0,
+        os_ram_reserve_bytes: 0,
         pcie_bandwidth_gbps: 24.0,
         is_wddm: true,
     };

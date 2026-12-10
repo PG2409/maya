@@ -163,6 +163,300 @@ impl LyapunovPrecisionController {
 // 3. CONSTRAINT-BASED STRATEGY PLANNER (PHASE 11 OVERFLOWML COMPLIANT)
 // ==============================================================================
 
+/// KV cache quantization / storage dtype for metadata-driven reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KvDtype {
+    F32,
+    F16,
+    Q8_0,
+    KiviQ4Q2,
+}
+
+/// Compute 4096-byte page-aligned KV cache bytes from model geometry and context length.
+pub fn kv_bytes(
+    layers: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    ctx: usize,
+    dtype: KvDtype,
+) -> usize {
+    if layers == 0 || kv_heads == 0 || head_dim == 0 || ctx == 0 {
+        return 0;
+    }
+    let total_elems = (layers as u128)
+        .saturating_mul(2)
+        .saturating_mul(kv_heads as u128)
+        .saturating_mul(head_dim as u128)
+        .saturating_mul(ctx as u128);
+    let raw_bytes = match dtype {
+        KvDtype::F32 => total_elems.saturating_mul(4),
+        KvDtype::F16 => total_elems.saturating_mul(2),
+        KvDtype::Q8_0 => total_elems,
+        KvDtype::KiviQ4Q2 => total_elems.saturating_mul(3).div_ceil(8),
+    };
+    let aligned = raw_bytes.div_ceil(4096).saturating_mul(4096);
+    aligned.min(usize::MAX as u128) as usize
+}
+
+/// Model footprint and KV geometry inputs for `ResolvedBudget`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetModelSpec {
+    pub num_layers: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub context_len: usize,
+    pub kv_dtype: KvDtype,
+    pub base_gpu_bytes: usize,
+    pub total_expert_bytes: usize,
+    pub host_embd_bytes: usize,
+}
+
+/// Probe-derived, metadata-driven VRAM and host RAM budget envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedBudget {
+    pub total_vram_bytes: usize,
+    pub total_ram_bytes: usize,
+    pub free_vram_bytes: usize,
+    pub free_ram_bytes: usize,
+    pub os_reserve_vram_bytes: usize,
+    pub os_reserve_ram_bytes: usize,
+    pub vram_ceiling_bytes: usize,
+    pub ram_ceiling_bytes: usize,
+    pub effective_vram_bytes: usize,
+    pub effective_ram_bytes: usize,
+    pub kv_reserve_bytes: usize,
+    pub cuda_ctx_bytes: usize,
+    pub landing_bytes: usize,
+    pub scratch_bytes: usize,
+    pub runtime_vram_buffers_bytes: usize,
+    pub stage_bytes: usize,
+    pub host_base_bytes: usize,
+    pub host_kv_spill_bytes: usize,
+    pub ram_slack_bytes: usize,
+    pub hot_cap_bytes: usize,
+    pub warm_cap_bytes: usize,
+}
+
+impl ResolvedBudget {
+    /// Resolve a live hardware envelope without artificial CLI caps.
+    pub fn resolve_envelope(
+        total_vram_bytes: usize,
+        free_vram_bytes: usize,
+        total_ram_bytes: usize,
+        free_ram_bytes: usize,
+        is_wddm: bool,
+        spec: &BudgetModelSpec,
+    ) -> Self {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * 1024 * 1024;
+
+        let os_reserve_vram_bytes = if is_wddm {
+            sri_hal::os_reserve_vram_bytes(total_vram_bytes as u64) as usize
+        } else {
+            (128 * MIB).min(total_vram_bytes)
+        };
+        let os_reserve_ram_bytes =
+            (sri_hal::os_reserve_ram_bytes(total_ram_bytes as u64) as usize).min(total_ram_bytes);
+
+        let vram_ceiling_bytes = total_vram_bytes.saturating_sub(os_reserve_vram_bytes);
+        let ram_ceiling_bytes = total_ram_bytes.saturating_sub(os_reserve_ram_bytes);
+        let effective_vram_bytes = free_vram_bytes.min(vram_ceiling_bytes);
+        let effective_ram_bytes = free_ram_bytes.min(ram_ceiling_bytes);
+
+        let kv_reserve_bytes = kv_bytes(
+            spec.num_layers,
+            spec.num_kv_heads,
+            spec.head_dim,
+            spec.context_len,
+            spec.kv_dtype,
+        );
+
+        let scale_vram = |nominal: usize| -> usize {
+            if effective_vram_bytes >= GIB {
+                nominal
+            } else {
+                ((nominal as u128 * effective_vram_bytes as u128) / GIB as u128) as usize
+            }
+        };
+
+        let cuda_ctx_bytes = if effective_vram_bytes > 0 {
+            scale_vram(320 * MIB)
+        } else {
+            0
+        };
+        let scratch_bytes = scale_vram(64 * MIB);
+
+        let direct_fit = effective_vram_bytes
+            >= spec
+                .base_gpu_bytes
+                .saturating_add(spec.total_expert_bytes)
+                .saturating_add(kv_reserve_bytes)
+                .saturating_add(cuda_ctx_bytes)
+                .saturating_add(scratch_bytes);
+
+        let landing_bytes = if direct_fit || effective_vram_bytes == 0 {
+            0
+        } else {
+            scale_vram(128 * MIB)
+        };
+        let stage_bytes = if direct_fit {
+            0
+        } else {
+            ap04_stage_cap_bytes(free_ram_bytes).min(effective_ram_bytes / 4)
+        };
+
+        let runtime_vram_buffers_bytes = kv_reserve_bytes
+            .saturating_add(cuda_ctx_bytes)
+            .saturating_add(landing_bytes)
+            .saturating_add(scratch_bytes);
+        let hot_cap_bytes = effective_vram_bytes
+            .saturating_sub(spec.base_gpu_bytes.saturating_add(runtime_vram_buffers_bytes));
+
+        let raw_host_base = (192 * MIB).saturating_add(spec.host_embd_bytes);
+        let host_base_bytes = if effective_ram_bytes >= GIB {
+            raw_host_base.min(effective_ram_bytes / 2)
+        } else {
+            raw_host_base.min(effective_ram_bytes / 4)
+        };
+        let host_kv_spill_bytes = 0;
+        let ram_slack_bytes = if effective_ram_bytes >= 2 * GIB {
+            512 * MIB
+        } else {
+            ((512 * MIB as u128 * effective_ram_bytes as u128) / (2 * GIB as u128)) as usize
+        };
+        let warm_cap_bytes = effective_ram_bytes.saturating_sub(
+            host_base_bytes
+                .saturating_add(stage_bytes)
+                .saturating_add(host_kv_spill_bytes)
+                .saturating_add(ram_slack_bytes),
+        );
+
+        Self {
+            total_vram_bytes,
+            total_ram_bytes,
+            free_vram_bytes,
+            free_ram_bytes,
+            os_reserve_vram_bytes,
+            os_reserve_ram_bytes,
+            vram_ceiling_bytes,
+            ram_ceiling_bytes,
+            effective_vram_bytes,
+            effective_ram_bytes,
+            kv_reserve_bytes,
+            cuda_ctx_bytes,
+            landing_bytes,
+            scratch_bytes,
+            runtime_vram_buffers_bytes,
+            stage_bytes,
+            host_base_bytes,
+            host_kv_spill_bytes,
+            ram_slack_bytes,
+            hot_cap_bytes,
+            warm_cap_bytes,
+        }
+    }
+
+    /// Resolve budget from probed `HardwareInfo` with optional explicit `--vram-cap-mb` / `--ram-cap-mb`.
+    pub fn resolve_with_caps(
+        hw: &HardwareInfo,
+        spec: &BudgetModelSpec,
+        vram_cap_mb: Option<usize>,
+        ram_cap_mb: Option<usize>,
+    ) -> Self {
+        const MIB: usize = 1024 * 1024;
+        let mut budget = Self::resolve_envelope(
+            hw.vram_total_bytes,
+            hw.vram_free_bytes,
+            hw.ram_total_bytes,
+            hw.ram_free_bytes,
+            hw.is_wddm,
+            spec,
+        );
+
+        if let Some(mb) = vram_cap_mb {
+            let cap_bytes = mb.saturating_mul(MIB);
+            budget.os_reserve_vram_bytes = 0;
+            budget.vram_ceiling_bytes = cap_bytes.min(hw.vram_total_bytes);
+            budget.effective_vram_bytes = cap_bytes.min(hw.vram_free_bytes);
+            budget.cuda_ctx_bytes = 0;
+            budget.runtime_vram_buffers_bytes = budget
+                .kv_reserve_bytes
+                .saturating_add(budget.landing_bytes)
+                .saturating_add(budget.scratch_bytes);
+            budget.hot_cap_bytes = budget.effective_vram_bytes.saturating_sub(
+                spec.base_gpu_bytes
+                    .saturating_add(budget.runtime_vram_buffers_bytes),
+            );
+        }
+
+        if let Some(mb) = ram_cap_mb {
+            let cap_bytes = mb.saturating_mul(MIB);
+            budget.os_reserve_ram_bytes = 0;
+            budget.ram_ceiling_bytes = cap_bytes.min(hw.ram_total_bytes);
+            budget.effective_ram_bytes = cap_bytes.min(hw.ram_free_bytes);
+            budget.host_base_bytes = 0;
+            budget.host_kv_spill_bytes = 0;
+            budget.ram_slack_bytes = 0;
+            budget.warm_cap_bytes = budget.effective_ram_bytes;
+        }
+
+        budget
+    }
+
+    /// Live available host RAM respecting `os_ram_reserve_bytes` (which is 0 under `--ram-cap-mb`).
+    pub fn available_ram_bytes(hw: &HardwareInfo) -> usize {
+        let ram_ceiling = hw.ram_total_bytes.saturating_sub(hw.os_ram_reserve_bytes);
+        hw.ram_free_bytes.min(ram_ceiling)
+    }
+
+    /// Host runtime RAM baseline (process base + host embeddings + KV reservation).
+    pub fn host_runtime_ram_bytes(&self) -> usize {
+        self.host_base_bytes.saturating_add(self.kv_reserve_bytes)
+    }
+}
+
+/// Infer `(num_kv_heads, head_dim)` from `ModelMetadata` (MHA, GQA, MQA, MLA).
+pub fn infer_kv_geometry(meta: &ModelMetadata) -> (usize, usize) {
+    match &meta.attention_type {
+        crate::inspect::AttentionType::MHA { num_heads } => {
+            let heads = (*num_heads).max(1);
+            let head_dim = (meta.hidden_dim / heads).max(1);
+            (heads, head_dim)
+        }
+        crate::inspect::AttentionType::GQA {
+            num_query_heads,
+            num_kv_heads,
+        } => {
+            let kv_heads = (*num_kv_heads).max(1);
+            let k_proj_dim = meta
+                .tensors
+                .iter()
+                .find(|t| t.name.ends_with("attn_k.weight") && t.shape.len() == 2)
+                .map(|t| {
+                    if t.shape[0] == meta.hidden_dim && t.shape[1] != meta.hidden_dim {
+                        t.shape[1]
+                    } else {
+                        t.shape[0]
+                    }
+                });
+            let head_dim = match k_proj_dim {
+                Some(k_out) if k_out >= kv_heads => (k_out / kv_heads).max(1),
+                _ => (meta.hidden_dim / (*num_query_heads).max(1)).max(1),
+            };
+            (kv_heads, head_dim)
+        }
+        crate::inspect::AttentionType::MQA { num_query_heads } => {
+            let head_dim = (meta.hidden_dim / (*num_query_heads).max(1)).max(1);
+            (1, head_dim)
+        }
+        crate::inspect::AttentionType::MLA {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            ..
+        } => (1, kv_lora_rank.saturating_add(*qk_rope_head_dim).max(1)),
+    }
+}
+
 /// Hardware profile input for constraint evaluation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HardwareInfo {
@@ -171,6 +465,8 @@ pub struct HardwareInfo {
     pub ram_total_bytes: usize,
     pub ram_free_bytes: usize,
     pub wddm_reserve_bytes: usize,
+    #[serde(default)]
+    pub os_ram_reserve_bytes: usize,
     pub pcie_bandwidth_gbps: f32,
     pub is_wddm: bool,
 }
@@ -183,6 +479,7 @@ impl From<&DoctorReport> for HardwareInfo {
             ram_total_bytes: d.memory.total_ram_bytes,
             ram_free_bytes: d.memory.free_ram_bytes,
             wddm_reserve_bytes: d.memory.wddm_reserve_bytes,
+            os_ram_reserve_bytes: d.memory.os_ram_reserve_bytes,
             pcie_bandwidth_gbps: d.io.estimated_pcie_bandwidth_gbps,
             is_wddm: d.is_wddm,
         }
@@ -249,12 +546,27 @@ impl ConstraintStrategyPlanner {
     pub fn plan(meta: &ModelMetadata, hw: &HardwareInfo) -> PlanResult {
         let est = ModelEstimator::estimate_memory(meta, 512);
 
-        let effective_vram = hw.vram_free_bytes.saturating_sub(hw.wddm_reserve_bytes);
-        // Never assume 80% of total RAM is available when free RAM is constrained:
-        // reserve 1.0 GiB OS headroom from live free RAM.
-        let available_ram = hw.ram_free_bytes.saturating_sub(1024 * 1024 * 1024);
+        let effective_vram = hw
+            .vram_free_bytes
+            .min(hw.vram_total_bytes.saturating_sub(hw.wddm_reserve_bytes));
+        let available_ram = ResolvedBudget::available_ram_bytes(hw);
         // AP-04 tightened pinned STAGE cap: min(512 MiB, 0.08 * free_ram), <= 256 MiB if free_ram <= 6 GiB
         let ap04_stage_cap = ap04_stage_cap_bytes(hw.ram_free_bytes);
+
+        let (kv_heads, head_dim) = infer_kv_geometry(meta);
+        let budget_spec = BudgetModelSpec {
+            num_layers: meta.num_layers,
+            num_kv_heads: kv_heads,
+            head_dim,
+            context_len: meta.context_length.clamp(1, 1024),
+            kv_dtype: KvDtype::F16,
+            base_gpu_bytes: 0,
+            total_expert_bytes: est.weight_bytes_q4,
+            host_embd_bytes: meta.vocab_size.saturating_mul(meta.hidden_dim).saturating_mul(2),
+        };
+        let resolved_budget = ResolvedBudget::resolve_with_caps(hw, &budget_spec, None, None);
+        let min_kv_ram = resolved_budget.kv_reserve_bytes;
+        let host_runtime_ram = resolved_budget.host_runtime_ram_bytes();
 
         // Base memory invariant requirements (Attention + Embeddings + Gates + Compass)
         // 1. Dense FP16 baseline
@@ -287,7 +599,7 @@ impl ConstraintStrategyPlanner {
         // --------------------------------------------------------------------------
         {
             let vram_req = est.weight_bytes_fp16 + vram_scratch + kv_cache_vram;
-            let ram_req = 2 * 1024 * 1024 * 1024; // 2 GB host runtime
+            let ram_req = host_runtime_ram;
             let headroom = effective_vram as i64 - vram_req as i64;
             let is_feasible = headroom >= 0;
             let est_fp16_tps = (gpu_bw_bytes_sec / active_fp16_bytes.max(1.0)).min(260.0) as f32;
@@ -326,7 +638,7 @@ impl ConstraintStrategyPlanner {
         // --------------------------------------------------------------------------
         {
             let vram_req = est.weight_bytes_q4 + vram_scratch + kv_cache_vram;
-            let ram_req = 1024 * 1024 * 1024;
+            let ram_req = host_runtime_ram;
             let headroom = effective_vram as i64 - vram_req as i64;
             let is_feasible = headroom >= 0;
             let est_q4_tps = (gpu_bw_bytes_sec / active_q4_bytes.max(1.0)).min(320.0) as f32;
@@ -367,12 +679,10 @@ impl ConstraintStrategyPlanner {
             // VRAM requirements: Quantized Base weights + Scratch + AP-04 Stage Ring + HOT experts
             let stage_ring = ap04_stage_cap;
             let vram_base = base_weight_bytes_quant + vram_scratch + stage_ring;
-            let hot_cache_target = (effective_vram.saturating_sub(vram_base)).min(4 * 1024 * 1024 * 1024);
+            let hot_cache_target = effective_vram.saturating_sub(vram_base).min(est.weight_bytes_iq2);
             let vram_req = vram_base + hot_cache_target;
 
-            // Unpinned WARM pool sized inside live available RAM (leaving scaled headroom for runtime KV)
-            let min_kv_ram = (est.kv_cache_bytes_per_token * 1024)
-                .clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
+            // Unpinned WARM pool sized inside live available RAM (leaving metadata-derived KV headroom)
             let warm_cache_target = (available_ram.saturating_sub(min_kv_ram))
                 .min(est.weight_bytes_iq2);
             let ram_req = min_kv_ram + warm_cache_target;
@@ -439,10 +749,10 @@ impl ConstraintStrategyPlanner {
         // Candidate 4: TEFQ-Q4 + AVX2 Split Rescue (SRI Phase 2-7 Architecture)
         // --------------------------------------------------------------------------
         {
-            let hot_target = (effective_vram.saturating_sub(base_weight_bytes_quant + vram_scratch)).min(3 * 1024 * 1024 * 1024);
+            let hot_target = effective_vram
+                .saturating_sub(base_weight_bytes_quant + vram_scratch)
+                .min(est.weight_bytes_q4);
             let vram_req = base_weight_bytes_quant + vram_scratch + hot_target;
-            let min_kv_ram = (est.kv_cache_bytes_per_token * 1024)
-                .clamp(128 * 1024 * 1024, 1024 * 1024 * 1024);
             let warm_target = (available_ram.saturating_sub(min_kv_ram))
                 .min(est.weight_bytes_q4);
             let ram_req = min_kv_ram + warm_target;
@@ -489,13 +799,11 @@ impl ConstraintStrategyPlanner {
         {
             let stage_ring = ap04_stage_cap;
             let vram_base = base_weight_bytes_looped + vram_scratch + stage_ring;
-            let hot_cache_target = (effective_vram.saturating_sub(vram_base)).min(4 * 1024 * 1024 * 1024);
+            let hot_cache_target = effective_vram.saturating_sub(vram_base).min(est.weight_bytes_iq2);
             let vram_req = vram_base + hot_cache_target;
 
-            let min_kv_ram = 1536 * 1024 * 1024;
             let warm_cache_target = (available_ram.saturating_sub(min_kv_ram))
-                .min(est.weight_bytes_iq2)
-                .min(6 * 1024 * 1024 * 1024);
+                .min(est.weight_bytes_iq2);
             let ram_req = min_kv_ram + warm_cache_target;
 
             let vram_headroom = effective_vram as i64 - vram_req as i64;
@@ -533,7 +841,7 @@ impl ConstraintStrategyPlanner {
         // --------------------------------------------------------------------------
         {
             let vram_req = 0;
-            let ram_req = est.weight_bytes_q4 + (4 * 1024 * 1024 * 1024);
+            let ram_req = est.weight_bytes_q4 + host_runtime_ram;
             let ram_headroom = available_ram as i64 - ram_req as i64;
             let is_feasible = ram_headroom >= 0;
             let reason = if !is_feasible {
@@ -597,9 +905,12 @@ impl ConstraintStrategyPlanner {
     pub fn can_run(meta: &ModelMetadata, hw: &HardwareInfo) -> CanRunResult {
         let plan = Self::plan(meta, hw);
         if let Some(strat) = plan.selected_strategy {
-            let vram_headroom = (hw.vram_free_bytes.saturating_sub(hw.wddm_reserve_bytes) as i64
-                - strat.vram_required_bytes as i64) / (1024 * 1024);
-            let available_ram = hw.ram_free_bytes.saturating_sub(1024 * 1024 * 1024) as i64;
+            let effective_vram = hw
+                .vram_free_bytes
+                .min(hw.vram_total_bytes.saturating_sub(hw.wddm_reserve_bytes));
+            let vram_headroom = (effective_vram as i64 - strat.vram_required_bytes as i64)
+                / (1024 * 1024);
+            let available_ram = ResolvedBudget::available_ram_bytes(hw) as i64;
             let ram_headroom = (available_ram - strat.ram_required_bytes as i64) / (1024 * 1024);
 
             CanRunResult {
@@ -778,8 +1089,9 @@ fn resolve_cli_hw_and_meta(
     }
     if let Some(cap_mb) = ram_cap_mb {
         let warm_cap_bytes = cap_mb * 1024 * 1024;
-        let capped_free = warm_cap_bytes.saturating_add(1024 * 1024 * 1024);
-        hw.ram_free_bytes = hw.ram_free_bytes.min(capped_free);
+        hw.os_ram_reserve_bytes = 0;
+        hw.ram_free_bytes = hw.ram_free_bytes.min(warm_cap_bytes);
+        hw.ram_total_bytes = hw.ram_total_bytes.min(warm_cap_bytes);
     }
 
     let path = PathBuf::from(target);
@@ -835,7 +1147,7 @@ pub fn run_plan_cli(
         hw.wddm_reserve_bytes as f64 / (1024.0 * 1024.0));
     println!("Host RAM Allocation:  {:.2} GB free ({:.2} GB warm pool)",
         hw.ram_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        hw.ram_free_bytes.saturating_sub(1024 * 1024 * 1024) as f64 / (1024.0 * 1024.0 * 1024.0));
+        ResolvedBudget::available_ram_bytes(&hw) as f64 / (1024.0 * 1024.0 * 1024.0));
 
     println!("------------------------------------------------------------------------------");
     println!("EVALUATED STRATEGY CANDIDATES:");
@@ -951,7 +1263,8 @@ mod tests {
             vram_free_bytes: (7.5 * 1024.0 * 1024.0 * 1024.0) as usize,
             ram_total_bytes: 16 * 1024 * 1024 * 1024,
             ram_free_bytes: 14 * 1024 * 1024 * 1024,
-            wddm_reserve_bytes: 768 * 1024 * 1024,
+            wddm_reserve_bytes: sri_hal::os_reserve_vram_bytes(8 * sri_hal::GIB) as usize,
+            os_ram_reserve_bytes: sri_hal::os_reserve_ram_bytes(16 * sri_hal::GIB) as usize,
             pcie_bandwidth_gbps: 24.0,
             is_wddm: true,
         };
@@ -977,7 +1290,8 @@ mod tests {
             vram_free_bytes: 3 * 1024 * 1024 * 1024,
             ram_total_bytes: 8 * 1024 * 1024 * 1024,
             ram_free_bytes: 6 * 1024 * 1024 * 1024,
-            wddm_reserve_bytes: 768 * 1024 * 1024,
+            wddm_reserve_bytes: sri_hal::os_reserve_vram_bytes(4 * sri_hal::GIB) as usize,
+            os_ram_reserve_bytes: sri_hal::os_reserve_ram_bytes(8 * sri_hal::GIB) as usize,
             pcie_bandwidth_gbps: 16.0,
             is_wddm: true,
         };
@@ -1012,7 +1326,8 @@ mod tests {
             vram_free_bytes: (6.9 * 1024.0 * 1024.0 * 1024.0) as usize,
             ram_total_bytes: 16 * 1024 * 1024 * 1024,
             ram_free_bytes: 6 * 1024 * 1024 * 1024,
-            wddm_reserve_bytes: 768 * 1024 * 1024,
+            wddm_reserve_bytes: sri_hal::os_reserve_vram_bytes(8 * sri_hal::GIB) as usize,
+            os_ram_reserve_bytes: sri_hal::os_reserve_ram_bytes(16 * sri_hal::GIB) as usize,
             pcie_bandwidth_gbps: 24.0,
             is_wddm: true,
         };
@@ -1024,9 +1339,10 @@ mod tests {
         let hw_capped = HardwareInfo {
             vram_total_bytes: 1536 * 1024 * 1024,
             vram_free_bytes: 1536 * 1024 * 1024,
-            ram_total_bytes: 16 * 1024 * 1024 * 1024,
-            ram_free_bytes: 2048 * 1024 * 1024, // 1024 MiB WARM + 1024 MiB OS reserve
+            ram_total_bytes: 1024 * 1024 * 1024,
+            ram_free_bytes: 1024 * 1024 * 1024,
             wddm_reserve_bytes: 0,
+            os_ram_reserve_bytes: 0,
             pcie_bandwidth_gbps: 24.0,
             is_wddm: true,
         };

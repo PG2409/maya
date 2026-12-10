@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 type Handle = *mut c_void;
 type HIoRing = *mut c_void;
@@ -395,18 +395,24 @@ pub fn query_live_system_ram() -> (u64, u64) {
     try_query_live_system_ram().unwrap_or((0, 0))
 }
 
+static CUDA_PROBE_CTX: OnceLock<Option<Arc<cudarc::driver::CudaContext>>> = OnceLock::new();
+static PCIE_LINK_INFO: OnceLock<(u8, u8)> = OnceLock::new();
+
+pub fn try_query_live_cuda_vram_fast() -> Result<(u64, u64), String> {
+    let ctx = CUDA_PROBE_CTX
+        .get_or_init(|| cudarc::driver::CudaContext::new(0).ok())
+        .as_ref()
+        .ok_or_else(|| "AP-06 CUDA context initialization failed".to_string())?;
+    let (free, total) = ctx
+        .mem_get_info()
+        .map_err(|e| format!("AP-06 cuMemGetInfo failed: {e}"))?;
+    Ok((total as u64, free as u64))
+}
+
 pub fn try_query_live_cuda_vram() -> Result<(u64, u64, u8, u8), String> {
-    if let Ok(ctx) = cudarc::driver::CudaContext::new(0) {
-        if let Ok((free, total)) = cudarc::driver::result::mem_get_info() {
-            let _ = ctx;
-            let (gen, lanes) = query_nvidia_smi_pcie().unwrap_or((0, 0));
-            return Ok((total as u64, free as u64, gen, lanes));
-        }
-    }
-    if let Some((total, free, gen, lanes)) = query_nvidia_smi_full() {
-        return Ok((total, free, gen, lanes));
-    }
-    Err("AP-06 live CUDA/nvidia-smi VRAM probe failed".into())
+    let (total, free) = try_query_live_cuda_vram_fast()?;
+    let (gen, lanes) = *PCIE_LINK_INFO.get_or_init(|| query_nvidia_smi_pcie().unwrap_or((0, 0)));
+    Ok((total, free, gen, lanes))
 }
 
 pub fn query_live_cuda_vram() -> (u64, u64, u8, u8) {
@@ -425,25 +431,6 @@ fn query_nvidia_smi_pcie() -> Option<(u8, u8)> {
     let parts: Vec<&str> = text.lines().next()?.split(',').map(str::trim).collect();
     if parts.len() >= 2 {
         Some((parts[0].parse().ok()?, parts[1].parse().ok()?))
-    } else {
-        None
-    }
-}
-
-fn query_nvidia_smi_full() -> Option<(u64, u64, u8, u8)> {
-    let out = Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total,memory.free,pcie.link.gen.current,pcie.link.width.current", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let parts: Vec<&str> = text.lines().next()?.split(',').map(str::trim).collect();
-    if parts.len() >= 4 {
-        let tot = parts[0].parse::<u64>().ok()? * 1024 * 1024;
-        let free = parts[1].parse::<u64>().ok()? * 1024 * 1024;
-        Some((tot, free, parts[2].parse().ok()?, parts[3].parse().ok()?))
     } else {
         None
     }
@@ -498,7 +485,7 @@ impl HardwareProbe for WindowsHardwareProbe {
         Ok(HardwareProfile {
             total_vram_bytes,
             free_vram_bytes,
-            os_vram_reserve_bytes: 768 * 1024 * 1024,
+            os_vram_reserve_bytes: crate::os_reserve_vram_bytes(total_vram_bytes),
             total_ram_bytes,
             free_ram_bytes,
             topology: MemoryTopology::DiscretePcie {
@@ -964,6 +951,25 @@ mod tests {
         assert!(prof.total_ram_bytes > 0);
         assert!(prof.ioring_max_sq >= 64);
         assert!(!prof.p_core_physical_ids.is_empty());
+        assert_eq!(
+            prof.os_vram_reserve_bytes,
+            crate::os_reserve_vram_bytes(prof.total_vram_bytes)
+        );
+    }
+
+    #[test]
+    fn test_try_query_live_cuda_vram_fast_across_threads() {
+        let (total1, free1) = try_query_live_cuda_vram_fast().expect("fast CUDA VRAM probe");
+        assert!(total1 > 0);
+        assert!(free1 <= total1);
+
+        let handle = std::thread::spawn(try_query_live_cuda_vram_fast);
+        let (total2, free2) = handle
+            .join()
+            .expect("thread join")
+            .expect("fast CUDA VRAM probe on spawned thread");
+        assert_eq!(total1, total2);
+        assert!(free2 <= total2);
     }
 
     #[test]
