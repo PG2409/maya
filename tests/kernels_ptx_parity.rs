@@ -736,12 +736,11 @@ fn test_rms_norm_and_rope_neox_ptx_parity() {
             rt.rope_neox_f32_inplace(&mut d_vec, num_heads, head_dim, pos, theta)
                 .unwrap();
             let gpu = rt.download_f32(&d_vec).unwrap();
-            let tol = if pos >= 1024 { 2e-3 } else { 1e-4 };
             assert_parity(
                 &format!("rope_neox_f32(theta={theta},pos={pos})"),
                 &gpu,
                 &cpu,
-                tol,
+                1e-4,
             );
         }
     }

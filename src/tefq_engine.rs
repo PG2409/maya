@@ -1163,7 +1163,19 @@ impl TefqMoeEngine {
         let avg_expert_bytes = (total_expert_bytes / total_experts.max(1)).max(1);
         let tefq_path = dir.join("experts.tefq");
 
-        let kv_reserve = budget.kv_reserve_bytes;
+        let initial_kv_tokens = INITIAL_GPU_KV_TOKENS.min(context_len.max(1));
+        let initial_kv_bytes = crate::budget::kv_bytes(
+            num_layers,
+            num_kv_heads,
+            head_dim,
+            initial_kv_tokens,
+            crate::budget::KvDtype::F32,
+        );
+        let kv_reserve = if opts.vram_cap_mb.is_some() {
+            initial_kv_bytes.min(budget.kv_reserve_bytes)
+        } else {
+            budget.kv_reserve_bytes
+        };
         let host_resident_bytes = token_embd_bytes.len();
         let ap04_cap = crate::budget::ap04_stage_cap_bytes(hw_info.ram_free_bytes);
 
@@ -1417,7 +1429,7 @@ impl TefqMoeEngine {
                     && entry.w3_dtype == WeightDtype::Q4K
                     && (entry.w2_dtype == WeightDtype::Q4K || entry.w2_dtype == WeightDtype::Q6K)
                 {
-                    rt.fused_swiglu_into(
+                    rt.fused_swiglu_into_accum(
                         FusedSwigluArgs {
                             w1_weights: w1_view,
                             w3_weights: w3_view,
@@ -1427,8 +1439,9 @@ impl TefqMoeEngine {
                             inter_dim: self.intermediate_size,
                             w2_is_q6k: entry.w2_dtype == WeightDtype::Q6K,
                         },
-                        &mut scratch.d_exp_out,
+                        &mut scratch.d_ffn_accum,
                         &mut scratch.d_inter,
+                        prob,
                     )?;
                 } else {
                     matvec_gpu_view_into(
@@ -1463,13 +1476,13 @@ impl TefqMoeEngine {
                         self.hidden_size,
                         self.intermediate_size,
                     )?;
+                    rt.axpy_f32_inplace(
+                        &mut scratch.d_ffn_accum,
+                        &scratch.d_exp_out,
+                        prob,
+                        self.hidden_size,
+                    )?;
                 }
-                rt.axpy_f32_inplace(
-                    &mut scratch.d_ffn_accum,
-                    &scratch.d_exp_out,
-                    prob,
-                    self.hidden_size,
-                )?;
                 Ok(true)
             }
             CachedExpert::CpuPack(pack) => {
@@ -1529,7 +1542,12 @@ impl TefqMoeEngine {
         )
     }
 
-    fn select_top_k(&self, router_logits: &[f32]) -> Vec<(usize, f32)> {
+    fn select_top_k_into(
+        &self,
+        router_logits: &[f32],
+        probs: &mut Vec<f32>,
+        ranked: &mut Vec<(usize, f32)>,
+    ) {
         let mut max_r = f32::NEG_INFINITY;
         for &r in router_logits {
             if r > max_r {
@@ -1537,21 +1555,27 @@ impl TefqMoeEngine {
             }
         }
         let mut sum_r = 0.0f32;
-        let mut probs = vec![0.0f32; self.num_experts];
+        probs.resize(self.num_experts, 0.0);
         for (p, &r) in probs.iter_mut().zip(router_logits.iter()) {
             let e = (r - max_r).exp();
             *p = e;
             sum_r += e;
         }
         let denom = sum_r.max(1e-9);
-        for p in &mut probs {
+        ranked.clear();
+        for (idx, p) in probs.iter_mut().enumerate() {
             *p /= denom;
+            ranked.push((idx, *p));
         }
-
-        let mut ranked: Vec<(usize, f32)> = probs.into_iter().enumerate().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         ranked.truncate(self.top_k);
-        renormalize_topk_probs(&mut ranked, self.spec.norm_topk_prob);
+        renormalize_topk_probs(ranked, self.spec.norm_topk_prob);
+    }
+
+    fn select_top_k(&self, router_logits: &[f32]) -> Vec<(usize, f32)> {
+        let mut probs = Vec::with_capacity(self.num_experts);
+        let mut ranked = Vec::with_capacity(self.num_experts);
+        self.select_top_k_into(router_logits, &mut probs, &mut ranked);
         ranked
     }
 
@@ -1567,6 +1591,9 @@ impl TefqMoeEngine {
         let kv_dim = self.num_kv_heads * self.head_dim;
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
         let mut router_logits = vec![0.0f32; self.num_experts];
+        let mut router_probs = Vec::with_capacity(self.num_experts);
+        let mut ranked = Vec::with_capacity(self.num_experts);
+        let mut cold_ids = Vec::with_capacity(self.top_k);
         let mut ffn_cpu_unused = Vec::new();
 
         {
@@ -1690,16 +1717,17 @@ impl TefqMoeEngine {
                 rt.zero_f32(&mut scratch.d_ffn_accum)?;
             }
 
-            let ranked = self.select_top_k(&router_logits);
-            let cold_ids: Vec<u32> = ranked
-                .iter()
-                .filter(|&&(eid, _)| {
-                    !self.store.contains_hot(l, eid) && !self.store.contains_warm(l, eid)
-                })
-                .map(|&(eid, _)| eid as u32)
-                .collect();
-            self.store
-                .stage_cold_experts_batch(l, &cold_ids, self.gpu.as_ref())?;
+            self.select_top_k_into(&router_logits, &mut router_probs, &mut ranked);
+            cold_ids.clear();
+            for &(eid, _) in &ranked {
+                if !self.store.contains_hot(l, eid) && !self.store.contains_warm(l, eid) {
+                    cold_ids.push(eid as u32);
+                }
+            }
+            if !cold_ids.is_empty() {
+                self.store
+                    .stage_cold_experts_batch(l, &cold_ids, self.gpu.as_ref())?;
+            }
 
             for &(eid, prob) in &ranked {
                 self.run_expert_accum(l, eid, prob, None, &mut ffn_cpu_unused)?;

@@ -272,6 +272,8 @@ pub struct FourTierExpertStore {
     warm_lru: LruIndex,
     ioring: Option<ColdIoRingReader>,
     fallback_file: Option<File>,
+    gpu_free_pool: Vec<CudaSlice<u8>>,
+    cpu_free_pool: Vec<Vec<u8>>,
     stats: StoreStats,
 }
 
@@ -301,6 +303,8 @@ impl FourTierExpertStore {
             warm_lru: LruIndex::with_capacity(est_warm),
             ioring,
             fallback_file,
+            gpu_free_pool: Vec::new(),
+            cpu_free_pool: Vec::new(),
             stats: StoreStats::default(),
         }
     }
@@ -374,12 +378,18 @@ impl FourTierExpertStore {
             self.warm_used_bytes = self.warm_used_bytes.saturating_sub(pack.len() as u64);
             self.stats.warm_hits += 1;
             self.promote_to_hot(key, &pack, gpu)?;
+            if self.cpu_free_pool.len() < 32 {
+                self.cpu_free_pool.push(pack);
+            }
             return Ok(Tier::Warm);
         }
 
         let pack = self.read_cold_pack(key)?;
         // EXCLUSIVE: cold miss promotes directly into HOT (never into WARM).
         self.promote_to_hot(key, &pack, gpu)?;
+        if self.cpu_free_pool.len() < 32 {
+            self.cpu_free_pool.push(pack);
+        }
         Ok(Tier::Cold)
     }
 
@@ -425,6 +435,9 @@ impl FourTierExpertStore {
                 self.stats.cold_bytes += pack.len() as u64;
                 if self.hot_cache.contains_key(&key) {
                     self.hot_lru.touch(key);
+                    if self.cpu_free_pool.len() < 32 {
+                        self.cpu_free_pool.push(pack);
+                    }
                     continue;
                 }
                 if let Some(old_warm) = self.warm_cache.remove(&key) {
@@ -432,8 +445,14 @@ impl FourTierExpertStore {
                     self.warm_used_bytes = self
                         .warm_used_bytes
                         .saturating_sub(old_warm.len() as u64);
+                    if self.cpu_free_pool.len() < 32 {
+                        self.cpu_free_pool.push(old_warm);
+                    }
                 }
                 self.promote_to_hot(key, &pack, gpu)?;
+                if self.cpu_free_pool.len() < 32 {
+                    self.cpu_free_pool.push(pack);
+                }
             }
         }
         Ok(())
@@ -504,10 +523,30 @@ impl FourTierExpertStore {
             self.warm_used_bytes = self
                 .warm_used_bytes
                 .saturating_sub(old_warm.len() as u64);
+            if self.cpu_free_pool.len() < 32 {
+                self.cpu_free_pool.push(old_warm);
+            }
+        }
+
+        // Evict before allocating/uploading so pooled GPU buffers can be reused without cuMemAlloc/cuMemFree.
+        while self.hot_used_bytes + pack_bytes > self.caps.hot_bytes {
+            if !self.evict_one_hot(gpu)? {
+                break;
+            }
         }
 
         let cached = if let Some(rt) = gpu {
-            let d_pack = rt.upload_u8(pack)?;
+            let d_pack = if let Some(idx) = self
+                .gpu_free_pool
+                .iter()
+                .rposition(|buf| buf.len() >= pack.len())
+            {
+                let mut recycled = self.gpu_free_pool.swap_remove(idx);
+                rt.upload_u8_into(pack, &mut recycled)?;
+                recycled
+            } else {
+                rt.upload_u8(pack)?
+            };
             rt.synchronize_transfer()?;
             self.stats.h2d_bytes += pack_bytes;
             CachedExpert::Gpu {
@@ -515,14 +554,14 @@ impl FourTierExpertStore {
                 size_bytes: pack.len(),
             }
         } else {
-            CachedExpert::CpuPack(pack.to_vec())
+            let mut host_pack = self
+                .cpu_free_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(pack.len()));
+            host_pack.clear();
+            host_pack.extend_from_slice(pack);
+            CachedExpert::CpuPack(host_pack)
         };
-
-        while self.hot_used_bytes + pack_bytes > self.caps.hot_bytes {
-            if !self.evict_one_hot(gpu)? {
-                break;
-            }
-        }
 
         self.hot_cache.insert(key, cached);
         self.hot_lru.touch(key);
@@ -540,20 +579,42 @@ impl FourTierExpertStore {
         let evicted_bytes = evicted_val.size_bytes() as u64;
         self.hot_used_bytes = self.hot_used_bytes.saturating_sub(evicted_bytes);
 
-        if self.caps.warm_bytes >= evicted_bytes && evicted_bytes > 0 {
-            let demoted_pack = match evicted_val {
-                CachedExpert::CpuPack(v) => v,
-                CachedExpert::Gpu { pack, size_bytes } => {
+        let need_demote = self.caps.warm_bytes >= evicted_bytes && evicted_bytes > 0;
+        let demoted_pack = match evicted_val {
+            CachedExpert::CpuPack(v) => {
+                if need_demote {
+                    Some(v)
+                } else {
+                    if self.cpu_free_pool.len() < 32 {
+                        self.cpu_free_pool.push(v);
+                    }
+                    None
+                }
+            }
+            CachedExpert::Gpu { pack, size_bytes } => {
+                let res = if need_demote {
                     let rt = gpu.ok_or_else(|| {
                         "GPU runtime required for async D2H demotion of GPU CachedExpert"
                             .to_string()
                     })?;
-                    let mut host_vec = Vec::with_capacity(size_bytes);
+                    let mut host_vec = self
+                        .cpu_free_pool
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(size_bytes));
                     rt.download_u8_async_into_vec(&pack, &mut host_vec)?;
-                    host_vec
+                    Some(host_vec)
+                } else {
+                    None
+                };
+                if self.gpu_free_pool.len() < 32 {
+                    self.gpu_free_pool.push(pack);
                 }
-            };
-            self.insert_warm(evicted_key, demoted_pack);
+                res
+            }
+        };
+
+        if let Some(demoted) = demoted_pack {
+            self.insert_warm(evicted_key, demoted);
             self.stats.d2h_demotions += 1;
         }
         Ok(true)
@@ -586,6 +647,9 @@ impl FourTierExpertStore {
             self.warm_used_bytes = self
                 .warm_used_bytes
                 .saturating_sub(evicted_pack.len() as u64);
+            if self.cpu_free_pool.len() < 32 {
+                self.cpu_free_pool.push(evicted_pack);
+            }
             true
         } else {
             false

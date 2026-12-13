@@ -29,11 +29,13 @@ pub struct TefqGpuRuntime {
     context: Arc<CudaContext>,
     compute: Arc<CudaStream>,
     transfer: Arc<CudaStream>,
-    d2h_bounce: Mutex<PinnedHostSlice<u8>>,
+    h2d_bounce: Mutex<PinnedHostSlice<u8>>,
     fn_matvec_f32: CudaFunction,
     fn_matvec_q4k_warp: CudaFunction,
+    fn_matvec_q4k_warp_axpy: CudaFunction,
     fn_matvec_q5k_warp: CudaFunction,
     fn_matvec_q6k_warp: CudaFunction,
+    fn_matvec_q6k_warp_axpy: CudaFunction,
     fn_matvec_q8_0_ggml_warp: CudaFunction,
     fn_fused_swiglu_olmoe_p1_warp: CudaFunction,
     fn_axpy_f32_inplace: CudaFunction,
@@ -49,7 +51,7 @@ impl TefqGpuRuntime {
         let context = CudaContext::new(0).map_err(|e| e.to_string())?;
         let compute = context.new_stream().map_err(|e| e.to_string())?;
         let transfer = context.new_stream().map_err(|e| e.to_string())?;
-        let d2h_bounce = unsafe {
+        let h2d_bounce = unsafe {
             context
                 .alloc_pinned::<u8>(ASYNC_D2H_BOUNCE_BYTES)
                 .map_err(|e| e.to_string())?
@@ -66,11 +68,13 @@ impl TefqGpuRuntime {
             context,
             compute,
             transfer,
-            d2h_bounce: Mutex::new(d2h_bounce),
-            fn_matvec_f32: load("matvec")?,
+            h2d_bounce: Mutex::new(h2d_bounce),
+            fn_matvec_f32: load("matvec_f32_warp")?,
             fn_matvec_q4k_warp: load("matvec_q4_k_ggml_warp")?,
+            fn_matvec_q4k_warp_axpy: load("matvec_q4_k_ggml_warp_axpy")?,
             fn_matvec_q5k_warp: load("matvec_q5_k_ggml_warp")?,
             fn_matvec_q6k_warp: load("matvec_q6_k_ggml_warp")?,
+            fn_matvec_q6k_warp_axpy: load("matvec_q6_k_ggml_warp_axpy")?,
             fn_matvec_q8_0_ggml_warp: load("matvec_q8_0_ggml_warp")?,
             fn_fused_swiglu_olmoe_p1_warp: load("fused_swiglu_olmoe_p1_q4k_warp")?,
             fn_axpy_f32_inplace: load("axpy_f32_inplace")?,
@@ -96,7 +100,44 @@ impl TefqGpuRuntime {
 
     /// Single contiguous H2D upload on the `transfer` stream.
     pub fn upload_u8(&self, data: &[u8]) -> Result<CudaSlice<u8>, String> {
-        self.transfer.clone_htod(data).map_err(|e| e.to_string())
+        let mut dst = unsafe { self.transfer.alloc::<u8>(data.len()) }.map_err(|e| e.to_string())?;
+        self.upload_u8_into(data, &mut dst)?;
+        Ok(dst)
+    }
+
+    /// Reuses an existing `CudaSlice<u8>` via the pinned H2D bounce buffer on `transfer`.
+    pub fn upload_u8_into(&self, data: &[u8], dst: &mut CudaSlice<u8>) -> Result<(), String> {
+        let total = data.len();
+        if total == 0 {
+            return Ok(());
+        }
+        if dst.len() < total {
+            return Err(format!(
+                "upload_u8_into destination len {} < source len {}",
+                dst.len(),
+                total
+            ));
+        }
+        let mut bounce = self
+            .h2d_bounce
+            .lock()
+            .map_err(|_| "h2d_bounce mutex poisoned".to_string())?;
+        let mut offset = 0usize;
+        while offset < total {
+            let chunk = (total - offset).min(ASYNC_D2H_BOUNCE_BYTES);
+            {
+                let bounce_slice = bounce.as_mut_slice().map_err(|e| e.to_string())?;
+                bounce_slice[..chunk].copy_from_slice(&data[offset..offset + chunk]);
+            }
+            let bounce_ro = bounce.as_slice().map_err(|e| e.to_string())?;
+            let mut dst_view = dst.slice_mut(offset..offset + chunk);
+            self.transfer
+                .memcpy_htod(&bounce_ro[..chunk], &mut dst_view)
+                .map_err(|e| e.to_string())?;
+            self.transfer.synchronize().map_err(|e| e.to_string())?;
+            offset += chunk;
+        }
+        Ok(())
     }
 
     pub fn upload_f32(&self, data: &[f32]) -> Result<CudaSlice<f32>, String> {
@@ -123,8 +164,8 @@ impl TefqGpuRuntime {
             .map_err(|e| e.to_string())
     }
 
-    /// Async D2H copy on the `transfer` stream using a bounded pinned bounce buffer,
-    /// synchronized via a `transfer` stream event so `compute` is never stalled.
+    /// Async D2H copy on the `transfer` stream directly into `dst`,
+    /// synchronized on `transfer` so `compute` is never stalled.
     pub fn download_u8_async_into_vec(
         &self,
         src: &CudaSlice<u8>,
@@ -135,27 +176,10 @@ impl TefqGpuRuntime {
         if total == 0 {
             return Ok(());
         }
-        let mut bounce = self
-            .d2h_bounce
-            .lock()
-            .map_err(|_| "d2h_bounce mutex poisoned".to_string())?;
-        let mut offset = 0usize;
-        while offset < total {
-            let chunk = (total - offset).min(ASYNC_D2H_BOUNCE_BYTES);
-            let src_view = src.slice(offset..offset + chunk);
-            let bounce_slice = bounce.as_mut_slice().map_err(|e| e.to_string())?;
-            self.transfer
-                .memcpy_dtoh(&src_view, &mut bounce_slice[..chunk])
-                .map_err(|e| e.to_string())?;
-            let ev = self
-                .transfer
-                .record_event(None)
-                .map_err(|e| e.to_string())?;
-            ev.synchronize().map_err(|e| e.to_string())?;
-            let bounce_ro = bounce.as_slice().map_err(|e| e.to_string())?;
-            dst[offset..offset + chunk].copy_from_slice(&bounce_ro[..chunk]);
-            offset += chunk;
-        }
+        self.transfer
+            .memcpy_dtoh(src, dst.as_mut_slice())
+            .map_err(|e| e.to_string())?;
+        self.transfer.synchronize().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -203,8 +227,11 @@ impl TefqGpuRuntime {
     ) -> Result<(), String> {
         let rows_u32 = rows as u32;
         let cols_u32 = cols as u32;
-        let relu_u32 = 0u32;
-        let config = LaunchConfig::for_num_elems(rows_u32);
+        let config = LaunchConfig {
+            grid_dim: (rows_u32.div_ceil(8).max(1), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
         unsafe {
             self.compute
                 .launch_builder(&self.fn_matvec_f32)
@@ -213,7 +240,6 @@ impl TefqGpuRuntime {
                 .arg(input)
                 .arg(&rows_u32)
                 .arg(&cols_u32)
-                .arg(&relu_u32)
                 .launch(config)
         }
         .map_err(|e| e.to_string())?;
@@ -332,6 +358,61 @@ impl TefqGpuRuntime {
         } else {
             self.matvec_q4_k_into(args.w2_weights, inter_buf, out, args.hidden_dim, args.inter_dim)
         }
+    }
+
+    /// Fused SwiGLU expert evaluation accumulating `accum += alpha * expert_out` directly.
+    pub fn fused_swiglu_into_accum(
+        &self,
+        args: FusedSwigluArgs<'_>,
+        accum: &mut CudaSlice<f32>,
+        inter_buf: &mut CudaSlice<f32>,
+        alpha: f32,
+    ) -> Result<(), String> {
+        let hidden_u32 = args.hidden_dim as u32;
+        let inter_u32 = args.inter_dim as u32;
+        let config = LaunchConfig {
+            grid_dim: (inter_u32.div_ceil(8).max(1), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.compute
+                .launch_builder(&self.fn_fused_swiglu_olmoe_p1_warp)
+                .arg(&mut *inter_buf)
+                .arg(&args.w1_weights)
+                .arg(&args.w3_weights)
+                .arg(args.input)
+                .arg(&hidden_u32)
+                .arg(&inter_u32)
+                .launch(config)
+        }
+        .map_err(|e| e.to_string())?;
+
+        let func = if args.w2_is_q6k {
+            &self.fn_matvec_q6k_warp_axpy
+        } else {
+            &self.fn_matvec_q4k_warp_axpy
+        };
+        let rows_u32 = args.hidden_dim as u32;
+        let cols_u32 = args.inter_dim as u32;
+        let down_cfg = LaunchConfig {
+            grid_dim: (rows_u32.div_ceil(8).max(1), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            self.compute
+                .launch_builder(func)
+                .arg(accum)
+                .arg(&args.w2_weights)
+                .arg(&*inter_buf)
+                .arg(&rows_u32)
+                .arg(&cols_u32)
+                .arg(&alpha)
+                .launch(down_cfg)
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn rms_norm_f32_into(

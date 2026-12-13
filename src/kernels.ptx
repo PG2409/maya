@@ -2138,6 +2138,161 @@ DONE_MV_Q6KW:
     ret;
 }
 
+.visible .entry matvec_f32_warp(
+    .param .u64 out_ptr,
+    .param .u64 weights_ptr,
+    .param .u64 input_ptr,
+    .param .u32 rows,
+    .param .u32 cols
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<10>;
+    .reg .b64 %rd<9>;
+    .reg .f32 %f<5>;
+
+    ld.param.u64 %rd0, [out_ptr];
+    ld.param.u64 %rd1, [weights_ptr];
+    ld.param.u64 %rd2, [input_ptr];
+    ld.param.u32 %r0, [rows];
+    ld.param.u32 %r1, [cols];
+
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mad.lo.u32 %r5, %r3, %r4, %r2;    // global_tid
+    shr.u32 %r2, %r5, 5;              // row = global_tid >> 5
+    and.b32 %r6, %r5, 31;             // lane = global_tid & 31
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 bra DONE_MV_F32W;
+
+    mul.lo.u32 %r7, %r2, %r1;         // row * cols
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r8, %r6;                 // col = lane
+LOOP_MV_F32W:
+    setp.ge.u32 %p1, %r8, %r1;
+    @%p1 bra REDUCE_MV_F32W;
+    add.u32 %r9, %r7, %r8;
+    mul.wide.u32 %rd3, %r9, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    mul.wide.u32 %rd5, %r8, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    ld.global.f32 %f2, [%rd6];
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u32 %r8, %r8, 32;
+    bra LOOP_MV_F32W;
+
+REDUCE_MV_F32W:
+    shfl.sync.down.b32 %f3, %f0, 16, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f3;
+    shfl.sync.down.b32 %f3, %f0, 8, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f3;
+    shfl.sync.down.b32 %f3, %f0, 4, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f3;
+    shfl.sync.down.b32 %f3, %f0, 2, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f3;
+    shfl.sync.down.b32 %f3, %f0, 1, 31, 0xFFFFFFFF;
+    add.f32 %f0, %f0, %f3;
+
+    setp.ne.u32 %p2, %r6, 0;
+    @%p2 bra DONE_MV_F32W;
+    mul.wide.u32 %rd7, %r2, 4;
+    add.u64 %rd8, %rd0, %rd7;
+    st.global.f32 [%rd8], %f0;
+
+DONE_MV_F32W:
+    ret;
+}
+
+.visible .entry matvec_q4_k_ggml_warp_axpy(
+    .param .u64 accum_ptr,
+    .param .u64 weights_ptr,
+    .param .u64 input_ptr,
+    .param .u32 rows,
+    .param .u32 cols,
+    .param .f32 alpha
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<7>;
+    .reg .b64 %rd<5>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd0, [accum_ptr];
+    ld.param.u64 %rd1, [weights_ptr];
+    ld.param.u64 %rd2, [input_ptr];
+    ld.param.u32 %r0, [rows];
+    ld.param.u32 %r1, [cols];
+    ld.param.f32 %f1, [alpha];
+
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mad.lo.u32 %r5, %r3, %r4, %r2;    // global_tid
+    shr.u32 %r2, %r5, 5;              // row = global_tid >> 5
+    and.b32 %r6, %r5, 31;             // lane = global_tid & 31
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 bra DONE_MV_Q4KWA;
+
+    call (%f0), dot_q4k_row_ggml_warp, (%rd1, %rd2, %r2, %r1, %r6);
+    setp.ne.u32 %p1, %r6, 0;
+    @%p1 bra DONE_MV_Q4KWA;
+
+    mul.wide.u32 %rd3, %r2, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f2, [%rd4];
+    fma.rn.f32 %f0, %f0, %f1, %f2;
+    st.global.f32 [%rd4], %f0;
+
+DONE_MV_Q4KWA:
+    ret;
+}
+
+.visible .entry matvec_q6_k_ggml_warp_axpy(
+    .param .u64 accum_ptr,
+    .param .u64 weights_ptr,
+    .param .u64 input_ptr,
+    .param .u32 rows,
+    .param .u32 cols,
+    .param .f32 alpha
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<7>;
+    .reg .b64 %rd<5>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd0, [accum_ptr];
+    ld.param.u64 %rd1, [weights_ptr];
+    ld.param.u64 %rd2, [input_ptr];
+    ld.param.u32 %r0, [rows];
+    ld.param.u32 %r1, [cols];
+    ld.param.f32 %f1, [alpha];
+
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mad.lo.u32 %r5, %r3, %r4, %r2;    // global_tid
+    shr.u32 %r2, %r5, 5;              // row = global_tid >> 5
+    and.b32 %r6, %r5, 31;             // lane = global_tid & 31
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 bra DONE_MV_Q6KWA;
+
+    call (%f0), dot_q6k_row_ggml_warp, (%rd1, %rd2, %r2, %r1, %r6);
+    setp.ne.u32 %p1, %r6, 0;
+    @%p1 bra DONE_MV_Q6KWA;
+
+    mul.wide.u32 %rd3, %r2, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f2, [%rd4];
+    fma.rn.f32 %f0, %f0, %f1, %f2;
+    st.global.f32 [%rd4], %f0;
+
+DONE_MV_Q6KWA:
+    ret;
+}
+
 .visible .entry fused_swiglu_olmoe_p1_q4k_warp(
     .param .u64 inter_buf_ptr,
     .param .u64 w1_ptr,
@@ -2627,10 +2782,11 @@ DONE_RMS:
     .param .f32 rope_theta
 )
 {
-    .reg .pred %p<2>;
-    .reg .b32 %r<12>;
-    .reg .b64 %rd<7>;
+    .reg .pred %p<3>;
+    .reg .b32 %r<13>;
+    .reg .b64 %rd<12>;
     .reg .f32 %f<14>;
+    .reg .f64 %fd<16>;
 
     ld.param.u64 %rd0, [vec_ptr];
     ld.param.u32 %r0, [num_heads];
@@ -2651,17 +2807,83 @@ DONE_RMS:
     div.u32 %r9, %r8, %r3;            // head = gid / half_dim
     rem.u32 %r10, %r8, %r3;           // i = gid % half_dim
 
-    cvt.rn.f32.u32 %f1, %r10;
-    cvt.rn.f32.u32 %f2, %r1;
-    mul.f32 %f1, %f1, 0fC0000000;     // -2.0 * i
-    div.rn.f32 %f3, %f1, %f2;         // -2.0 * i / head_dim
-    lg2.approx.f32 %f4, %f0;          // log2(rope_theta)
-    mul.f32 %f4, %f3, %f4;
-    ex2.approx.f32 %f5, %f4;          // inv_freq
-    cvt.rn.f32.u32 %f6, %r2;          // float(pos)
-    mul.f32 %f7, %f6, %f5;            // angle
-    cos.approx.f32 %f8, %f7;          // c
-    sin.approx.f32 %f9, %f7;          // s
+    // x = +2.0 * i / head_dim in f64
+    cvt.rn.f64.u32 %fd0, %r10;
+    cvt.rn.f64.u32 %fd1, %r1;
+    mul.f64 %fd0, %fd0, 0d4000000000000000; // +2.0 * i
+    div.rn.f64 %fd0, %fd0, %fd1;            // x in [0, 1]
+
+    // ln(rope_theta) in f64 via mantissa reduction to [sqrt(0.5), sqrt(2)]
+    cvt.f64.f32 %fd2, %f0;
+    mov.b64 %rd7, %fd2;
+    shr.u64 %rd8, %rd7, 52;
+    and.b64 %rd8, %rd8, 0x7FF;
+    cvt.u32.u64 %r11, %rd8;
+    sub.s32 %r11, %r11, 1023;               // e
+    and.b64 %rd9, %rd7, 0x000FFFFFFFFFFFFF;
+    or.b64 %rd9, %rd9, 0x3FF0000000000000;  // m in [1, 2)
+    mov.b64 %fd3, %rd9;
+    setp.ge.f64 %p1, %fd3, 0d3FF6A09E667F3BCD; // m >= sqrt(2)
+    @%p1 mul.f64 %fd3, %fd3, 0d3FE0000000000000; // m *= 0.5
+    @%p1 add.s32 %r11, %r11, 1;
+
+    // u = (m - 1) / (m + 1), |u| <= 0.1716
+    sub.f64 %fd4, %fd3, 0d3FF0000000000000;
+    add.f64 %fd5, %fd3, 0d3FF0000000000000;
+    div.rn.f64 %fd4, %fd4, %fd5;            // u
+    mul.f64 %fd5, %fd4, %fd4;               // u2
+
+    // ln(m) = 2 * u * (1 + u2*(1/3 + u2*(1/5 + u2*(1/7 + u2*(1/9 + u2/11)))))
+    mov.f64 %fd6, 0d3FB745D1745D1746;       // 1/11
+    fma.rn.f64 %fd6, %fd5, %fd6, 0d3FBC71C71C71C71C; // 1/9
+    fma.rn.f64 %fd6, %fd5, %fd6, 0d3FC2492492492492; // 1/7
+    fma.rn.f64 %fd6, %fd5, %fd6, 0d3FC999999999999A; // 1/5
+    fma.rn.f64 %fd6, %fd5, %fd6, 0d3FD5555555555555; // 1/3
+    fma.rn.f64 %fd6, %fd5, %fd6, 0d3FF0000000000000; // 1.0
+    mul.f64 %fd6, %fd6, %fd4;
+    mul.f64 %fd6, %fd6, 0d4000000000000000; // ln(m)
+
+    cvt.rn.f64.s32 %fd7, %r11;
+    fma.rn.f64 %fd6, %fd7, 0d3FE62E42FEFA39EF, %fd6; // e*ln(2) + ln(m)
+
+    // y = x * ln(theta) = k*ln(2) + r
+    mul.f64 %fd8, %fd0, %fd6;
+    mul.f64 %fd9, %fd8, 0d3FF71547652B82FE; // y * log2(e)
+    cvt.rni.s32.f64 %r12, %fd9;             // k
+    cvt.rn.f64.s32 %fd9, %r12;
+    neg.f64 %fd9, %fd9;
+    fma.rn.f64 %fd8, %fd9, 0d3FE62E42FEFA39EF, %fd8; // r = y - k*ln(2)
+
+    // exp(r) via Horner (degree 8, |r| <= 0.3466)
+    mov.f64 %fd10, 0d3EFA01A01A01A01A;      // 1/40320
+    fma.rn.f64 %fd10, %fd8, %fd10, 0d3F2A01A01A01A01A; // 1/5040
+    fma.rn.f64 %fd10, %fd8, %fd10, 0d3F56C16C16C16C17; // 1/720
+    fma.rn.f64 %fd10, %fd8, %fd10, 0d3F81111111111111; // 1/120
+    fma.rn.f64 %fd10, %fd8, %fd10, 0d3FA5555555555555; // 1/24
+    fma.rn.f64 %fd10, %fd8, %fd10, 0d3FC5555555555555; // 1/6
+    fma.rn.f64 %fd10, %fd8, %fd10, 0d3FE0000000000000; // 1/2
+    fma.rn.f64 %fd10, %fd8, %fd10, 0d3FF0000000000000; // 1
+    fma.rn.f64 %fd10, %fd8, %fd10, 0d3FF0000000000000; // 1
+
+    // Scale exp(r) by 2^k, convert to f32, inv_freq = 1.0f32 / pow, angle in f32, then f64 mod 2*pi
+    cvt.s64.s32 %rd10, %r12;
+    shl.b64 %rd10, %rd10, 52;
+    mov.b64 %rd11, %fd10;
+    add.u64 %rd11, %rd11, %rd10;
+    mov.b64 %fd10, %rd11;                   // theta^x in f64
+    cvt.rn.f32.f64 %f5, %fd10;              // theta^x in f32
+    mov.f32 %f4, 0f3F800000;                // 1.0f32
+    div.rn.f32 %f5, %f4, %f5;               // inv_freq = 1.0f32 / theta^x
+    cvt.rn.f32.u32 %f6, %r2;                // float(pos)
+    mul.f32 %f7, %f6, %f5;                  // angle in f32
+    cvt.f64.f32 %fd12, %f7;                 // exact f64 of f32 angle
+    mul.f64 %fd13, %fd12, 0d3FC45F306DC9C883; // angle / (2*pi)
+    cvt.rni.f64.f64 %fd13, %fd13;           // n = round(angle / 2pi)
+    neg.f64 %fd13, %fd13;
+    fma.rn.f64 %fd12, %fd13, 0d401921FB54442D18, %fd12; // angle - n*2pi
+    cvt.rn.f32.f64 %f7, %fd12;              // reduced angle in [-pi, pi]
+    cos.approx.f32 %f8, %f7;                // c
+    sin.approx.f32 %f9, %f7;                // s
 
     mad.lo.u32 %r11, %r9, %r1, %r10;  // head * head_dim + i
     mul.wide.u32 %rd1, %r11, 4;
