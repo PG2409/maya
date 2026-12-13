@@ -6,15 +6,22 @@
 //! - Resumable CSV output (`results.csv`) skipping previously evaluated configs.
 //! - Automatic generation of `docs/PARETO.md` highlighting the optimal knee-point configuration.
 
+#[cfg(any(test, feature = "research"))]
+use crate::bsm::BsmEngine;
 use crate::bsm::{
-    AttentionKv, BsmEngine, BsmTelemetry, ComputePlacement, DecodingStrategy, ExpertPrefetch,
+    AttentionKv, BsmTelemetry, ComputePlacement, DecodingStrategy, ExpertPrefetch,
     IoPath, PartialCompute, ResidencyPolicy, RunConfig, StabilityGuards, WeightPrecision,
 };
+#[cfg(any(test, feature = "research"))]
 use crate::model::CausalMoEModel;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+#[cfg(any(test, feature = "research"))]
+use std::fs::OpenOptions;
+use std::fs::File;
+#[cfg(any(test, feature = "research"))]
+use std::io::{BufRead, BufReader};
+use std::io::Write;
 use std::path::Path;
 
 /// Definition of the discrete search space loaded from `sweep.json`.
@@ -382,6 +389,7 @@ pub fn compute_pareto_front(runs: &[BsmTelemetry]) -> Vec<BsmTelemetry> {
 }
 
 /// Executes the full sweep over the model, saving resumable CSV and generating `docs/PARETO.md`.
+#[cfg(any(test, feature = "research"))]
 pub fn run_sweep(
     model: &CausalMoEModel,
     space: &SweepSpace,

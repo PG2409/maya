@@ -6,13 +6,19 @@
 //!   vs. complex code/math proofs (System-2).
 //! - Evaluates throughput speedup and accuracy retention over a 50-prompt labeled benchmark dataset.
 
-use crate::bsm::{BsmEngine, RunConfig, StabilityGuards, PartialCompute};
+#[cfg(any(test, feature = "research"))]
+use crate::bsm::{BsmEngine, PartialCompute, RunConfig, StabilityGuards};
 use crate::edme::cognitive::{CognitiveDirectionEngine, CognitiveIntent, ToolBypassRouter, BypassResponse};
+#[cfg(any(test, feature = "research"))]
 use crate::model::CausalMoEModel;
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "research"))]
 use std::fs::File;
+#[cfg(any(test, feature = "research"))]
 use std::io::{BufRead, BufReader};
+#[cfg(any(test, feature = "research"))]
 use std::path::Path;
+#[cfg(any(test, feature = "research"))]
 use std::time::Instant;
 
 /// Labeled benchmark prompt record from `data/triage_prompts.jsonl`.
@@ -106,6 +112,7 @@ impl TriageReport {
 }
 
 /// Executes the 50-prompt triage comparative benchmark against the model.
+#[cfg(any(test, feature = "research"))]
 pub fn run_triage_benchmark<P: AsRef<Path>>(
     model: &CausalMoEModel,
     prompts_path: P,

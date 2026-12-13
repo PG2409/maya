@@ -1,0 +1,243 @@
+use sri::gpu_runtime::TefqGpuRuntime;
+use sri::tefq_store::{
+    ExpertCatalogEntry, FourTierExpertStore, Tier, TierCaps, WeightDtype,
+};
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+
+const PACK_BYTES: usize = 4096;
+
+fn make_synthetic_store_file(
+    name: &str,
+    num_experts: usize,
+) -> (PathBuf, Vec<Vec<u8>>, Vec<Vec<ExpertCatalogEntry>>) {
+    let dir = std::env::temp_dir().join("sri_tefq_store_tiering_tests");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join(format!("{name}_{}.tefq", std::process::id()));
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .expect("create synthetic tefq file");
+
+    let mut packs = Vec::with_capacity(num_experts);
+    let mut entries = Vec::with_capacity(num_experts);
+
+    for e in 0..num_experts {
+        let mut pack = vec![0u8; PACK_BYTES];
+        for (i, b) in pack.iter_mut().enumerate() {
+            *b = ((e * 37 + i * 13 + 7) & 0xFF) as u8;
+        }
+        file.write_all(&pack).expect("write pack");
+        packs.push(pack);
+
+        entries.push(ExpertCatalogEntry {
+            offset: (e * PACK_BYTES) as u64,
+            size_bytes: PACK_BYTES,
+            w1_offset: 0,
+            w1_bytes: 1024,
+            w1_dtype: WeightDtype::Q4K,
+            w3_offset: 1024,
+            w3_bytes: 1024,
+            w3_dtype: WeightDtype::Q4K,
+            w2_offset: 2048,
+            w2_bytes: 2048,
+            w2_dtype: WeightDtype::Q6K,
+        });
+    }
+    file.flush().expect("flush synthetic file");
+    (path, packs, vec![entries])
+}
+
+#[test]
+fn test_exclusive_tiering_zero_redundant_cold_reads() {
+    let num_experts = 16usize;
+    let (path, _packs, catalog) = make_synthetic_store_file("exclusive_512", num_experts);
+    let file = File::open(&path).expect("open synthetic tefq");
+
+    let caps = TierCaps {
+        hot_bytes: (8 * PACK_BYTES) as u64,
+        warm_bytes: (8 * PACK_BYTES) as u64,
+        stage_bytes: (64 * 1024) as u64,
+    };
+    let mut store = FourTierExpertStore::from_reader(catalog, caps, None, Some(file));
+
+    let mut unique_touched = HashSet::new();
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    for step in 0..512usize {
+        // Mix sequential sweeps and pseudo-random jumps across all 16 experts.
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let eid = if step % 3 == 0 {
+            step % num_experts
+        } else {
+            ((state >> 32) as usize) % num_experts
+        };
+
+        unique_touched.insert((0usize, eid));
+        store
+            .ensure_expert_hot(0, eid, None)
+            .expect("ensure_expert_hot succeeds");
+
+        assert!(store.contains_hot(0, eid));
+        assert!(!store.contains_warm(0, eid));
+        assert!(store.hot_used_bytes() <= caps.hot_bytes);
+        assert!(store.warm_used_bytes() <= caps.warm_bytes);
+
+        let hot_set: HashSet<(usize, usize)> = store.hot_keys().into_iter().collect();
+        let warm_set: HashSet<(usize, usize)> = store.warm_keys().into_iter().collect();
+        assert!(
+            hot_set.is_disjoint(&warm_set),
+            "EXCLUSIVE invariant violated at step {step}"
+        );
+    }
+
+    let stats = store.stats();
+    assert_eq!(
+        stats.cold_reads,
+        unique_touched.len() as u64,
+        "Expected zero redundant cold reads across 512-step trace"
+    );
+    assert!(stats.warm_hits > 0, "Expected WARM hits under HOT<working_set");
+    assert!(stats.d2h_demotions > 0, "Expected HOT->WARM demotions");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_demoted_pack_byte_equal_to_cold_pack() {
+    let (path, packs, catalog) = make_synthetic_store_file("demote_eq", 4);
+
+    // 1. CPU path
+    {
+        let file = File::open(&path).expect("open synthetic tefq");
+        let caps = TierCaps {
+            hot_bytes: (2 * PACK_BYTES) as u64,
+            warm_bytes: (4 * PACK_BYTES) as u64,
+            stage_bytes: (64 * 1024) as u64,
+        };
+        let mut store = FourTierExpertStore::from_reader(catalog.clone(), caps, None, Some(file));
+
+        assert_eq!(store.ensure_expert_hot(0, 0, None).unwrap(), Tier::Cold);
+        assert_eq!(store.ensure_expert_hot(0, 1, None).unwrap(), Tier::Cold);
+        assert_eq!(store.ensure_expert_hot(0, 2, None).unwrap(), Tier::Cold);
+
+        assert!(!store.contains_hot(0, 0));
+        assert!(store.contains_warm(0, 0));
+        assert!(store.stats().d2h_demotions >= 1);
+        assert_eq!(
+            store.warm_pack(0, 0).expect("expert 0 in WARM"),
+            packs[0].as_slice()
+        );
+    }
+
+    // 2. Optional GPU async D2H path (only if CUDA is available)
+    if let Ok(rt) = TefqGpuRuntime::new() {
+        let file = File::open(&path).expect("open synthetic tefq");
+        let caps = TierCaps {
+            hot_bytes: (2 * PACK_BYTES) as u64,
+            warm_bytes: (4 * PACK_BYTES) as u64,
+            stage_bytes: (64 * 1024) as u64,
+        };
+        let mut store = FourTierExpertStore::from_reader(catalog, caps, None, Some(file));
+
+        assert_eq!(store.ensure_expert_hot(0, 0, Some(&rt)).unwrap(), Tier::Cold);
+        assert_eq!(store.ensure_expert_hot(0, 1, Some(&rt)).unwrap(), Tier::Cold);
+        assert_eq!(store.ensure_expert_hot(0, 2, Some(&rt)).unwrap(), Tier::Cold);
+
+        assert!(!store.contains_hot(0, 0));
+        assert!(store.contains_warm(0, 0));
+        assert!(store.stats().h2d_bytes >= (3 * PACK_BYTES) as u64);
+        assert!(store.stats().d2h_demotions >= 1);
+        assert_eq!(
+            store.warm_pack(0, 0).expect("GPU-demoted expert 0 in WARM"),
+            packs[0].as_slice()
+        );
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_ologn_lru_eviction_order() {
+    let (path, _packs, catalog) = make_synthetic_store_file("lru_order", 6);
+    let file = File::open(&path).expect("open synthetic tefq");
+    let caps = TierCaps {
+        hot_bytes: (3 * PACK_BYTES) as u64,
+        warm_bytes: (8 * PACK_BYTES) as u64,
+        stage_bytes: (64 * 1024) as u64,
+    };
+    let mut store = FourTierExpertStore::from_reader(catalog, caps, None, Some(file));
+
+    store.ensure_expert_hot(0, 0, None).unwrap();
+    store.ensure_expert_hot(0, 1, None).unwrap();
+    store.ensure_expert_hot(0, 2, None).unwrap();
+
+    // Touch 0 so 1 becomes the oldest in HOT.
+    assert_eq!(store.ensure_expert_hot(0, 0, None).unwrap(), Tier::Hot);
+
+    // Loading 3 must evict 1 (not 0).
+    store.ensure_expert_hot(0, 3, None).unwrap();
+    assert!(!store.contains_hot(0, 1));
+    assert!(store.contains_warm(0, 1));
+    assert!(store.contains_hot(0, 0));
+    assert!(store.contains_hot(0, 2));
+    assert!(store.contains_hot(0, 3));
+
+    // Touch 2 so 0 becomes the oldest in HOT.
+    assert_eq!(store.ensure_expert_hot(0, 2, None).unwrap(), Tier::Hot);
+
+    // Loading 4 must evict 0 (not 2).
+    store.ensure_expert_hot(0, 4, None).unwrap();
+    assert!(!store.contains_hot(0, 0));
+    assert!(store.contains_warm(0, 0));
+    assert!(store.contains_hot(0, 2));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_shrink_to_evicts_lowest_priority_first() {
+    let (path, _packs, catalog) = make_synthetic_store_file("shrink_to", 6);
+    let file = File::open(&path).expect("open synthetic tefq");
+    let caps = TierCaps {
+        hot_bytes: (4 * PACK_BYTES) as u64,
+        warm_bytes: (4 * PACK_BYTES) as u64,
+        stage_bytes: (64 * 1024) as u64,
+    };
+    let mut store = FourTierExpertStore::from_reader(catalog, caps, None, Some(file));
+
+    // Populate HOT with 0, 1, 2, 3, then touch 0 -> LRU order: 1, 2, 3, 0.
+    for e in 0..4 {
+        store.ensure_expert_hot(0, e, None).unwrap();
+    }
+    assert_eq!(store.ensure_expert_hot(0, 0, None).unwrap(), Tier::Hot);
+
+    // Load 4 and 5 -> 1 and 2 demote to WARM (WARM LRU: 1, 2; HOT LRU: 3, 0, 4, 5).
+    store.ensure_expert_hot(0, 4, None).unwrap();
+    store.ensure_expert_hot(0, 5, None).unwrap();
+
+    let smaller = TierCaps {
+        hot_bytes: (2 * PACK_BYTES) as u64,
+        warm_bytes: (2 * PACK_BYTES) as u64,
+        stage_bytes: (64 * 1024) as u64,
+    };
+    store.shrink_to(smaller, None).expect("shrink_to succeeds");
+
+    assert!(store.hot_used_bytes() <= smaller.hot_bytes);
+    assert!(store.warm_used_bytes() <= smaller.warm_bytes);
+
+    // HOT retains newest 2: {4, 5}; 3 and 0 demoted into WARM, evicting 1 and 2.
+    assert!(store.contains_hot(0, 4));
+    assert!(store.contains_hot(0, 5));
+    assert!(store.contains_warm(0, 3));
+    assert!(store.contains_warm(0, 0));
+    assert!(!store.contains_hot(0, 1) && !store.contains_warm(0, 1));
+    assert!(!store.contains_hot(0, 2) && !store.contains_warm(0, 2));
+
+    let _ = std::fs::remove_file(&path);
+}

@@ -4,15 +4,15 @@
 
 use crate::convert::{GgufTokenizerMetadata, ShardDescriptor, StreamingManifest};
 use crate::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime as OlmoeGpuRuntime};
-use crate::model::LayerKvCache;
-use crate::sparse::{dequantize_q4_k_slice, matvec_q4_k_cpu, matvec_q6_k_cpu};
-use cudarc::driver::CudaSlice;
-use sri_hal::{
-    stage_sub_chunks, AlignedPageBuffer, IoReadRequest, PinnedBufferSlice, RegisteredBufferId,
-    RegisteredFileHandle, StorageBackend, STORAGE_PAGE_ALIGN,
+use crate::kv_cache::LayerKvCache;
+use crate::quant::{dequantize_q4_k_slice, matvec_q4_k_cpu, matvec_q6_k_cpu};
+use crate::tefq_store::{
+    CachedExpert, ColdIoRingReader, ExpertCatalogEntry, FourTierExpertStore, TierCaps, WeightDtype,
 };
+use cudarc::driver::CudaSlice;
+use sri_hal::STORAGE_PAGE_ALIGN;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -158,24 +158,6 @@ pub struct OlmoeGenerateResult {
     pub telemetry: OlmoeTelemetry,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WeightDtype {
-    F32,
-    Q4K,
-    Q6K,
-}
-
-impl WeightDtype {
-    fn parse(s: &str) -> Result<Self, String> {
-        match s.to_ascii_uppercase().as_str() {
-            "F32" => Ok(Self::F32),
-            "Q4_K" => Ok(Self::Q4K),
-            "Q6_K" => Ok(Self::Q6K),
-            other => Err(format!("Unsupported OLMoE weight dtype '{other}'")),
-        }
-    }
-}
-
 enum MatrixWeight {
     Cpu {
         bytes: Vec<u8>,
@@ -210,304 +192,6 @@ struct OlmoeLayerWeights {
     attn_k_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
     ffn_gate_inp: Vec<f32>,
-}
-
-#[derive(Clone, Debug)]
-struct ExpertCatalogEntry {
-    offset: u64,
-    size_bytes: usize,
-    w1_offset: usize,
-    w1_bytes: usize,
-    w3_offset: usize,
-    w3_bytes: usize,
-    w2_offset: usize,
-    w2_bytes: usize,
-    w2_is_q6k: bool,
-}
-
-enum CachedExpert {
-    Gpu {
-        w1: CudaSlice<u8>,
-        w3: CudaSlice<u8>,
-        w2: CudaSlice<u8>,
-        w2_is_q6k: bool,
-    },
-    CpuPack(Vec<u8>),
-}
-
-struct ColdIoRingReader {
-    backend: Box<dyn StorageBackend>,
-    file_handle: RegisteredFileHandle,
-    stage_buf: AlignedPageBuffer,
-    stage_buf_id: RegisteredBufferId,
-    stage_ring_bytes: usize,
-}
-
-impl ColdIoRingReader {
-    #[cfg(target_os = "windows")]
-    fn open(tefq_path: &Path, stage_ring_bytes: usize) -> Result<Self, String> {
-        let backend = sri_hal::windows_hal::WindowsIoRingStorage::new(16)?;
-        let handles = backend.register_files_batch(&[tefq_path])?;
-        let file_handle = *handles
-            .first()
-            .ok_or_else(|| "WindowsIoRingStorage returned empty file handle list".to_string())?;
-        let aligned_stage = stage_ring_bytes.max(STORAGE_PAGE_ALIGN * 2);
-        let mut stage_buf = AlignedPageBuffer::try_new(aligned_stage)?;
-        let slices = [PinnedBufferSlice::from_aligned_page_buf(&mut stage_buf)];
-        let buf_ids = backend.register_buffers_batch(&slices)?;
-        let stage_buf_id = *buf_ids
-            .first()
-            .ok_or_else(|| "WindowsIoRingStorage returned empty buffer ID list".to_string())?;
-        Ok(Self {
-            backend: Box::new(backend),
-            file_handle,
-            stage_buf,
-            stage_buf_id,
-            stage_ring_bytes: aligned_stage,
-        })
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    fn open(_tefq_path: &Path, _stage_ring_bytes: usize) -> Result<Self, String> {
-        Err("WindowsIoRingStorage is only available on Windows".into())
-    }
-
-    fn read_expert_pack(&mut self, offset: u64, size_bytes: usize) -> Result<Vec<u8>, String> {
-        let mut out = self.read_expert_packs_batch(&[(offset, size_bytes)])?;
-        out.pop()
-            .ok_or_else(|| "IoRing single cold read returned empty result".to_string())
-    }
-
-    fn read_expert_packs_batch(&mut self, items: &[(u64, usize)]) -> Result<Vec<Vec<u8>>, String> {
-        const MAX_IORING_QD: usize = 16;
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut results: Vec<Vec<u8>> = Vec::with_capacity(items.len());
-        let mut idx = 0usize;
-
-        while idx < items.len() {
-            let mut reqs: Vec<IoReadRequest> = Vec::with_capacity(MAX_IORING_QD);
-            let mut layout: Vec<(usize, usize)> = Vec::with_capacity(MAX_IORING_QD);
-            let mut stage_cursor = 0usize;
-
-            while idx < items.len() && reqs.len() < MAX_IORING_QD {
-                let (offset, size_bytes) = items[idx];
-                let aligned_len = size_bytes.div_ceil(STORAGE_PAGE_ALIGN) * STORAGE_PAGE_ALIGN;
-                if aligned_len > self.stage_buf.len() {
-                    return Err(format!(
-                        "Expert pack size {aligned_len} exceeds registered STAGE buffer {}",
-                        self.stage_buf.len()
-                    ));
-                }
-                if stage_cursor + aligned_len > self.stage_buf.len() {
-                    break;
-                }
-                reqs.push(IoReadRequest {
-                    file: self.file_handle,
-                    file_offset: offset,
-                    dst_buf: self.stage_buf_id,
-                    dst_offset: stage_cursor as u32,
-                    len: aligned_len as u32,
-                    user_tag: reqs.len() as u64,
-                });
-                layout.push((stage_cursor, size_bytes));
-                stage_cursor += aligned_len;
-                idx += 1;
-            }
-
-            self.backend.submit_batch(&reqs)?;
-            let mut completions = Vec::with_capacity(reqs.len());
-            self.backend.poll_completions(&mut completions, reqs.len())?;
-            for (_, hr) in &completions {
-                if *hr < 0 {
-                    return Err(format!("IoRing cold read failed: HRESULT 0x{:08x}", *hr as u32));
-                }
-            }
-            for &(dst_off, size_bytes) in &layout {
-                results.push(self.stage_buf[dst_off..dst_off + size_bytes].to_vec());
-            }
-        }
-
-        Ok(results)
-    }
-}
-
-struct FourTierExpertStore {
-    catalog: Vec<Vec<ExpertCatalogEntry>>,
-    hot_capacity: usize,
-    warm_capacity: usize,
-    hot_cache: HashMap<(usize, usize), CachedExpert>,
-    hot_lru: VecDeque<(usize, usize)>,
-    warm_cache: HashMap<(usize, usize), Vec<u8>>,
-    warm_lru: VecDeque<(usize, usize)>,
-    ioring: Option<ColdIoRingReader>,
-    fallback_file: Option<File>,
-    hot_hits: u64,
-    warm_hits: u64,
-    cold_ioring_reads: u64,
-    cold_nvme_bytes_read: u64,
-}
-
-impl FourTierExpertStore {
-    fn touch_lru(lru: &mut VecDeque<(usize, usize)>, key: (usize, usize)) {
-        if let Some(pos) = lru.iter().position(|&k| k == key) {
-            lru.remove(pos);
-        }
-        lru.push_back(key);
-    }
-
-    fn insert_warm(&mut self, key: (usize, usize), pack: Vec<u8>) {
-        if self.warm_capacity == 0 {
-            return;
-        }
-        if self.warm_cache.contains_key(&key) {
-            Self::touch_lru(&mut self.warm_lru, key);
-            return;
-        }
-        while self.warm_cache.len() >= self.warm_capacity {
-            if let Some(evicted) = self.warm_lru.pop_front() {
-                self.warm_cache.remove(&evicted);
-            } else {
-                break;
-            }
-        }
-        self.warm_cache.insert(key, pack);
-        self.warm_lru.push_back(key);
-    }
-
-    fn promote_to_hot(
-        &mut self,
-        key: (usize, usize),
-        pack: &[u8],
-        gpu: Option<&OlmoeGpuRuntime>,
-    ) -> Result<(), String> {
-        if self.hot_capacity == 0 {
-            return Err("HOT cache capacity must be >= 1".into());
-        }
-        let entry = &self.catalog[key.0][key.1];
-        let cached = if let Some(rt) = gpu {
-            let w1 = rt.upload_u8(&pack[entry.w1_offset..entry.w1_offset + entry.w1_bytes])?;
-            let w3 = rt.upload_u8(&pack[entry.w3_offset..entry.w3_offset + entry.w3_bytes])?;
-            let w2 = rt.upload_u8(&pack[entry.w2_offset..entry.w2_offset + entry.w2_bytes])?;
-            rt.synchronize_transfer()?;
-            CachedExpert::Gpu {
-                w1,
-                w3,
-                w2,
-                w2_is_q6k: entry.w2_is_q6k,
-            }
-        } else {
-            CachedExpert::CpuPack(pack.to_vec())
-        };
-
-        while self.hot_cache.len() >= self.hot_capacity {
-            if let Some(evicted) = self.hot_lru.pop_front() {
-                if let Some(CachedExpert::CpuPack(ev_pack)) = self.hot_cache.remove(&evicted) {
-                    self.insert_warm(evicted, ev_pack);
-                }
-            } else {
-                break;
-            }
-        }
-        self.hot_cache.insert(key, cached);
-        self.hot_lru.push_back(key);
-        Ok(())
-    }
-
-    fn read_cold_pack(&mut self, key: (usize, usize)) -> Result<Vec<u8>, String> {
-        let entry = &self.catalog[key.0][key.1];
-        let offset = entry.offset;
-        let size_bytes = entry.size_bytes;
-
-        let pack = if let Some(ioring) = &mut self.ioring {
-            ioring.read_expert_pack(offset, size_bytes)?
-        } else if let Some(file) = &mut self.fallback_file {
-            let mut buf = vec![0u8; size_bytes];
-            file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-            file.read_exact(&mut buf).map_err(|e| e.to_string())?;
-            buf
-        } else {
-            return Err("No cold storage backend available for experts.tefq".into());
-        };
-
-        self.cold_ioring_reads += 1;
-        self.cold_nvme_bytes_read += size_bytes as u64;
-        Ok(pack)
-    }
-
-    fn ensure_expert_hot(
-        &mut self,
-        layer: usize,
-        expert: usize,
-        gpu: Option<&OlmoeGpuRuntime>,
-    ) -> Result<(), String> {
-        let key = (layer, expert);
-        if self.hot_cache.contains_key(&key) {
-            self.hot_hits += 1;
-            Self::touch_lru(&mut self.hot_lru, key);
-            return Ok(());
-        }
-
-        if let Some(pack) = self.warm_cache.remove(&key) {
-            self.warm_hits += 1;
-            if let Some(pos) = self.warm_lru.iter().position(|&k| k == key) {
-                self.warm_lru.remove(pos);
-            }
-            self.promote_to_hot(key, &pack, gpu)?;
-            return Ok(());
-        }
-
-        let pack = self.read_cold_pack(key)?;
-        if self.warm_capacity > 0 {
-            self.insert_warm(key, pack.clone());
-        }
-        self.promote_to_hot(key, &pack, gpu)?;
-        Ok(())
-    }
-
-    fn stage_cold_experts_batch(
-        &mut self,
-        layer: usize,
-        cold_ids: &[u32],
-        gpu: Option<&OlmoeGpuRuntime>,
-    ) -> Result<(), String> {
-        if cold_ids.is_empty() {
-            return Ok(());
-        }
-        let Some(stage_bytes) = self.ioring.as_ref().map(|r| r.stage_ring_bytes) else {
-            for &eid in cold_ids {
-                self.ensure_expert_hot(layer, eid as usize, gpu)?;
-            }
-            return Ok(());
-        };
-        let exp_bytes = self.catalog[layer][0].size_bytes;
-        for chunk in stage_sub_chunks(cold_ids, exp_bytes, stage_bytes) {
-            let items: Vec<(u64, usize)> = chunk
-                .iter()
-                .map(|&eid| {
-                    let entry = &self.catalog[layer][eid as usize];
-                    (entry.offset, entry.size_bytes)
-                })
-                .collect();
-            let packs = self
-                .ioring
-                .as_mut()
-                .ok_or_else(|| "IoRing reader missing during batch stage".to_string())?
-                .read_expert_packs_batch(&items)?;
-            for (&eid, pack) in chunk.iter().zip(packs) {
-                let key = (layer, eid as usize);
-                self.cold_ioring_reads += 1;
-                self.cold_nvme_bytes_read += pack.len() as u64;
-                if self.warm_capacity > 0 {
-                    self.insert_warm(key, pack.clone());
-                }
-                self.promote_to_hot(key, &pack, gpu)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 struct OlmoeGpuScratch {
@@ -1089,36 +773,22 @@ impl TefqOlmoeEngine {
                 .max(STORAGE_PAGE_ALIGN * 2);
             ColdIoRingReader::open(&tefq_path, stage_ring).ok()
         };
-        let fallback_file = if !is_direct_gpu && ioring.is_none() {
+        let caps = TierCaps {
+            hot_bytes: (hot_capacity * max_expert_bytes) as u64,
+            warm_bytes: (warm_capacity * max_expert_bytes) as u64,
+            stage_bytes: stage_bytes as u64,
+        };
+        let fallback_file = if is_direct_gpu || ioring.is_none() {
             Some(File::open(&tefq_path).map_err(|e| format!("Failed to open experts.tefq: {e}"))?)
         } else {
             None
         };
-
-        let mut store = FourTierExpertStore {
-            catalog,
-            hot_capacity,
-            warm_capacity,
-            hot_cache: HashMap::with_capacity(hot_capacity),
-            hot_lru: VecDeque::with_capacity(hot_capacity),
-            warm_cache: HashMap::with_capacity(warm_capacity),
-            warm_lru: VecDeque::with_capacity(warm_capacity),
-            ioring,
-            fallback_file,
-            hot_hits: 0,
-            warm_hits: 0,
-            cold_ioring_reads: 0,
-            cold_nvme_bytes_read: 0,
-        };
+        let mut store = FourTierExpertStore::from_reader(catalog, caps, ioring, fallback_file);
 
         if is_direct_gpu {
-            let mut file =
-                File::open(&tefq_path).map_err(|e| format!("Failed to open experts.tefq: {e}"))?;
             for l in 0..num_layers {
                 for e in 0..num_experts {
-                    let entry = &store.catalog[l][e];
-                    let pack = read_bytes_at(&mut file, entry.offset, entry.size_bytes)?;
-                    store.promote_to_hot((l, e), &pack, gpu.as_ref())?;
+                    store.ensure_expert_hot(l, e, gpu.as_ref())?;
                 }
             }
         }
@@ -1177,20 +847,36 @@ impl TefqOlmoeEngine {
         let w2_bytes = s
             .w2_bytes
             .ok_or_else(|| format!("Shard ({}, {}) missing w2_bytes", s.layer, s.expert))?;
-        let w2_is_q6k = s
+        let w1_dtype = s
+            .w1_dtype
+            .as_deref()
+            .map(WeightDtype::parse)
+            .transpose()?
+            .unwrap_or(WeightDtype::Q4K);
+        let w3_dtype = s
+            .w3_dtype
+            .as_deref()
+            .map(WeightDtype::parse)
+            .transpose()?
+            .unwrap_or(WeightDtype::Q4K);
+        let w2_dtype = s
             .w2_dtype
             .as_deref()
-            .is_some_and(|d| d.eq_ignore_ascii_case("Q6_K"));
+            .map(WeightDtype::parse)
+            .transpose()?
+            .unwrap_or(WeightDtype::Q4K);
         Ok(ExpertCatalogEntry {
             offset: s.offset,
             size_bytes: s.size_bytes,
             w1_offset,
             w1_bytes,
+            w1_dtype,
             w3_offset,
             w3_bytes,
+            w3_dtype,
             w2_offset,
             w2_bytes,
-            w2_is_q6k,
+            w2_dtype,
         })
     }
 
@@ -1218,6 +904,9 @@ impl TefqOlmoeEngine {
                         matvec_f32_cpu(&f, input_host, *rows, *cols, &mut out);
                         out
                     }
+                    other => {
+                        return Err(format!("Unsupported CPU matrix dtype {other:?} in OLMoE"))
+                    }
                 };
                 out_host[..*rows].copy_from_slice(&res[..*rows]);
                 Ok(())
@@ -1239,6 +928,9 @@ impl TefqOlmoeEngine {
                     WeightDtype::F32 => {
                         return Err("F32 GPU matrix matvec not supported; use Q4_K/Q6_K".into())
                     }
+                    other => {
+                        return Err(format!("Unsupported GPU matrix dtype {other:?} in OLMoE"))
+                    }
                 }
                 rt.download_f32_into(d_out, &mut out_host[..*rows])
             }
@@ -1255,20 +947,18 @@ impl TefqOlmoeEngine {
     ) -> Result<bool, String> {
         self.experts
             .ensure_expert_hot(layer, expert, self.gpu.as_ref())?;
-        let entry = &self.experts.catalog[layer][expert];
+        let entry = self
+            .experts
+            .catalog_entry(layer, expert)
+            .ok_or_else(|| format!("Expert ({layer}, {expert}) missing from catalog"))?
+            .clone();
         let cached = self
             .experts
-            .hot_cache
-            .get(&(layer, expert))
+            .hot_expert(layer, expert)
             .ok_or_else(|| format!("Expert ({layer}, {expert}) missing from HOT cache"))?;
 
         match cached {
-            CachedExpert::Gpu {
-                w1,
-                w3,
-                w2,
-                w2_is_q6k,
-            } => {
+            CachedExpert::Gpu { pack, .. } => {
                 let rt = self
                     .gpu
                     .as_ref()
@@ -1279,13 +969,13 @@ impl TefqOlmoeEngine {
                     .ok_or_else(|| "GPU expert cached without GPU scratch".to_string())?;
                 rt.fused_swiglu_into(
                     FusedSwigluArgs {
-                        w1_weights: w1.as_view(),
-                        w3_weights: w3.as_view(),
-                        w2_weights: w2.as_view(),
+                        w1_weights: pack.slice(entry.w1_offset..entry.w1_offset + entry.w1_bytes),
+                        w3_weights: pack.slice(entry.w3_offset..entry.w3_offset + entry.w3_bytes),
+                        w2_weights: pack.slice(entry.w2_offset..entry.w2_offset + entry.w2_bytes),
                         input: &scratch.d_in_hidden,
                         hidden_dim: self.hidden_size,
                         inter_dim: self.intermediate_size,
-                        w2_is_q6k: *w2_is_q6k,
+                        w2_is_q6k: entry.w2_dtype == WeightDtype::Q6K,
                     },
                     &mut scratch.d_exp_out,
                     &mut scratch.d_inter,
@@ -1310,7 +1000,7 @@ impl TefqOlmoeEngine {
                     let silu = *g / (1.0f32 + (-*g).exp());
                     *g = silu * *u;
                 }
-                let exp_out = if entry.w2_is_q6k {
+                let exp_out = if entry.w2_dtype == WeightDtype::Q6K {
                     matvec_q6_k_cpu(w2_slice, &gate, self.hidden_size, self.intermediate_size)
                 } else {
                     matvec_q4_k_cpu(w2_slice, &gate, self.hidden_size, self.intermediate_size)
@@ -1517,8 +1207,7 @@ impl TefqOlmoeEngine {
             let cold_ids: Vec<u32> = ranked
                 .iter()
                 .filter(|&&(eid, _)| {
-                    !self.experts.hot_cache.contains_key(&(l, eid))
-                        && !self.experts.warm_cache.contains_key(&(l, eid))
+                    !self.experts.contains_hot(l, eid) && !self.experts.contains_warm(l, eid)
                 })
                 .map(|&(eid, _)| eid as u32)
                 .collect();
@@ -1599,10 +1288,7 @@ impl TefqOlmoeEngine {
             return Err("Empty prompt produced zero tokens".into());
         }
 
-        self.experts.hot_hits = 0;
-        self.experts.warm_hits = 0;
-        self.experts.cold_ioring_reads = 0;
-        self.experts.cold_nvme_bytes_read = 0;
+        self.experts.reset_stats();
 
         let mut kv_caches = vec![LayerKvCache::default(); self.num_layers];
         let mut logits = vec![0.0f32; self.vocab_size];
@@ -1637,14 +1323,21 @@ impl TefqOlmoeEngine {
             .decode(&generated, true)
             .map_err(|e| format!("Detokenization failed: {e}"))?;
 
+        let avg_exp_bytes = self
+            .experts
+            .catalog_entry(0, 0)
+            .map(|e| e.size_bytes.max(1))
+            .unwrap_or(1);
+        let stats = self.experts.stats();
+        let caps = self.experts.caps();
         let telemetry = OlmoeTelemetry {
             mode: self.mode_name.clone(),
-            hot_hits: self.experts.hot_hits,
-            warm_hits: self.experts.warm_hits,
-            cold_ioring_reads: self.experts.cold_ioring_reads,
-            cold_nvme_bytes_read: self.experts.cold_nvme_bytes_read,
-            hot_capacity_experts: self.experts.hot_capacity,
-            warm_capacity_experts: self.experts.warm_capacity,
+            hot_hits: stats.hot_hits,
+            warm_hits: stats.warm_hits,
+            cold_ioring_reads: stats.cold_reads,
+            cold_nvme_bytes_read: stats.cold_bytes,
+            hot_capacity_experts: (caps.hot_bytes as usize) / avg_exp_bytes,
+            warm_capacity_experts: (caps.warm_bytes as usize) / avg_exp_bytes,
             prefill_tokens: prompt_tokens.len(),
             prefill_tok_per_sec: prompt_tokens.len() as f64 / prefill_secs,
             decode_tokens: generated.len(),

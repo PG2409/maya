@@ -23,6 +23,7 @@ pub mod guardrail;
 pub mod import;
 pub mod inspect;
 pub mod kv_cache;
+#[cfg(any(test, feature = "research"))]
 pub mod model;
 pub mod ngram_memory;
 pub mod olmoe;
@@ -34,6 +35,7 @@ pub mod sparse;
 pub mod speculative;
 pub mod stability;
 pub mod sweep;
+pub mod tefq_store;
 pub mod triage;
 pub mod server;
 

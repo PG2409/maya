@@ -9,9 +9,13 @@
 //! - Streaming execution engine tracking exact telemetry: tok/s, TTFT, VRAM/RAM hit rates,
 //!   NVMe bytes/tok, PCIe bytes/tok, prefetch waste %, and quality retention (ΔPPL, top-1 agreement).
 
-use crate::model::{CausalMoEModel, LayerKvCache, BlockScratch};
+#[cfg(any(test, feature = "research"))]
+use crate::kv_cache::LayerKvCache;
+#[cfg(any(test, feature = "research"))]
+use crate::model::{BlockScratch, CausalMoEModel};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+#[cfg(any(test, feature = "research"))]
 use std::time::Instant;
 
 /// Axis A: Weight Precision and Sharding Format.
@@ -736,11 +740,13 @@ impl BsmCacheManager {
 }
 
 /// Budgeted Streaming MoE Engine.
+#[cfg(any(test, feature = "research"))]
 pub struct BsmEngine<'a> {
     pub model: &'a CausalMoEModel,
     pub config: RunConfig,
 }
 
+#[cfg(any(test, feature = "research"))]
 impl<'a> BsmEngine<'a> {
     pub fn new(model: &'a CausalMoEModel, config: RunConfig) -> Self {
         Self { model, config }
@@ -901,6 +907,7 @@ impl<'a> BsmEngine<'a> {
     }
 }
 
+#[cfg(any(test, feature = "research"))]
 fn l_exit_condition(exit_layer: usize, tau: f32) -> bool {
     exit_layer > 0 && tau > 0.01
 }

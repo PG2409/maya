@@ -884,10 +884,10 @@ fn run() -> Result<(), String> {
             .as_deref()
             .or_else(|| raw_args.first().filter(|s| !s.starts_with("--")).map(String::as_str));
         if let Some(dir) = candidate_dir {
-            if sri::model::TefqOlmoeEngine::is_tefq_pack_dir(dir) {
-                let mut engine = sri::model::TefqOlmoeEngine::load(
+            if sri::olmoe::TefqOlmoeEngine::is_tefq_pack_dir(dir) {
+                let mut engine = sri::olmoe::TefqOlmoeEngine::load(
                     dir,
-                    sri::model::OlmoeLoadOptions {
+                    sri::olmoe::OlmoeLoadOptions {
                         vram_cap_mb,
                         ram_cap_mb,
                         is_looped: false,
@@ -896,7 +896,7 @@ fn run() -> Result<(), String> {
                 )?;
                 let res = engine.generate(
                     "def fibonacci(n):",
-                    &sri::model::OlmoeGenerateConfig {
+                    &sri::olmoe::OlmoeGenerateConfig {
                         max_tokens: num_tokens,
                         greedy: true,
                         temperature: 0.0,
@@ -2025,18 +2025,18 @@ fn run() -> Result<(), String> {
             return Err("Usage: sri generate --model <dir> --prompt \"<text>\" [--max-tokens N] [--vram-cap-mb MB] [--ram-cap-mb MB] [--greedy | --temp F] [--looped]".into());
         }
 
-        if sri::model::TefqOlmoeEngine::is_tefq_pack_dir(&model_path) {
+        if sri::olmoe::TefqOlmoeEngine::is_tefq_pack_dir(&model_path) {
             println!("Loading native .tefq OLMoE engine from {}...", model_path);
-            let mut engine = sri::model::TefqOlmoeEngine::load(
+            let mut engine = sri::olmoe::TefqOlmoeEngine::load(
                 &model_path,
-                sri::model::OlmoeLoadOptions {
+                sri::olmoe::OlmoeLoadOptions {
                     vram_cap_mb,
                     ram_cap_mb,
                     is_looped,
                     force_cpu: false,
                 },
             )?;
-            let gen_cfg = sri::model::OlmoeGenerateConfig {
+            let gen_cfg = sri::olmoe::OlmoeGenerateConfig {
                 max_tokens,
                 greedy,
                 temperature,
@@ -2062,30 +2062,39 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
 
-        println!("Loading model from {}...", model_path);
-        let model = sri::model::CausalMoEModel::load_from_dir(&model_path)?;
+        #[cfg(not(feature = "research"))]
+        {
+            let _ = (prompt, max_tokens, is_looped, loop_cfg);
+            return Err("Safetensors CausalMoEModel requires '--features research'; pass a .tefq pack directory or rebuild with --features research".into());
+        }
+        #[cfg(feature = "research")]
+        {
+            println!("Loading model from {}...", model_path);
+            let model = sri::model::CausalMoEModel::load_from_dir(&model_path)?;
 
-        if is_looped {
-            println!("Generating up to {} tokens in Looped Recurrent-Depth Mode (max_loops={}, min_loops={}, tau={:.3}) for prompt: \"{}\"...", max_tokens, loop_cfg.max_loops, loop_cfg.min_loops, loop_cfg.loop_tau, prompt);
-            let (text, _tokens, tps, count, depths) = model.generate_looped(&prompt, max_tokens, &loop_cfg)?;
+            if is_looped {
+                println!("Generating up to {} tokens in Looped Recurrent-Depth Mode (max_loops={}, min_loops={}, tau={:.3}) for prompt: \"{}\"...", max_tokens, loop_cfg.max_loops, loop_cfg.min_loops, loop_cfg.loop_tau, prompt);
+                let (text, _tokens, tps, count, depths) = model.generate_looped(&prompt, max_tokens, &loop_cfg)?;
+                println!("\n--- Generated Output ({} tokens, {:.2} tok/s) ---", count, tps);
+                println!("{}", text);
+                let avg_depth: f32 = if !depths.is_empty() {
+                    depths.iter().sum::<usize>() as f32 / depths.len() as f32
+                } else {
+                    1.0
+                };
+                println!("\n[ACT Telemetry: Mean Computational Depth = {:.2} loops/tok | Range = [{}, {}]]", avg_depth, depths.iter().min().unwrap_or(&1), depths.iter().max().unwrap_or(&1));
+                return Ok(());
+            }
+
+            println!("Generating up to {} tokens for prompt: \"{}\"...", max_tokens, prompt);
+            let (text, _tokens, tps, count) = model.generate(&prompt, max_tokens)?;
             println!("\n--- Generated Output ({} tokens, {:.2} tok/s) ---", count, tps);
             println!("{}", text);
-            let avg_depth: f32 = if !depths.is_empty() {
-                depths.iter().sum::<usize>() as f32 / depths.len() as f32
-            } else {
-                1.0
-            };
-            println!("\n[ACT Telemetry: Mean Computational Depth = {:.2} loops/tok | Range = [{}, {}]]", avg_depth, depths.iter().min().unwrap_or(&1), depths.iter().max().unwrap_or(&1));
             return Ok(());
         }
-
-        println!("Generating up to {} tokens for prompt: \"{}\"...", max_tokens, prompt);
-        let (text, _tokens, tps, count) = model.generate(&prompt, max_tokens)?;
-        println!("\n--- Generated Output ({} tokens, {:.2} tok/s) ---", count, tps);
-        println!("{}", text);
-        return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "bench-looped" {
         let mut model_path = "models/tinymoe".to_string();
         let mut prompt = "The future of artificial intelligence is".to_string();
@@ -2158,6 +2167,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "eval-ppl" {
         let mut model_path = "models/tinymoe".to_string();
         let mut file_path = String::new();
@@ -2193,6 +2203,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "sweep" {
         let mut model_path = "models/tinymoe".to_string();
         let mut space_path = "sweep.json".to_string();
@@ -2275,6 +2286,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "bench-triage" {
         let mut model_path = "models/tinymoe".to_string();
         let mut prompts_path = "data/triage_prompts.jsonl".to_string();
@@ -2299,6 +2311,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "chat" {
         let mut model_path = "models/tinymoe".to_string();
         let mut max_tokens = 48usize;

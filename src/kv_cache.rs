@@ -1,6 +1,15 @@
 use crate::guardrail::{SymbolGuardrail, SymbolTable};
-use crate::sparse::{butterfly_reduce_32, f16_to_f32, f32_to_f16, Q4_BLOCK_SIZE};
+use crate::quant::{butterfly_reduce_32, f16_to_f32, f32_to_f16, Q4_BLOCK_SIZE};
 use serde::{Deserialize, Serialize};
+
+/// Key-Value Cache for one attention layer across sequence history.
+#[derive(Clone, Debug, Default)]
+pub struct LayerKvCache {
+    /// Flattened cached keys: [tokens, num_kv_heads * head_dim]
+    pub keys: Vec<Vec<f32>>,
+    /// Flattened cached values: [tokens, num_kv_heads * head_dim]
+    pub values: Vec<Vec<f32>>,
+}
 
 /// Quantized Q4 representation for KV vectors: 18 bytes per 32 floats (4.5 bits/element).
 pub const KV_BLOCK_SIZE: usize = Q4_BLOCK_SIZE; // 32

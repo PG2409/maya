@@ -6,16 +6,12 @@
 //! - Bit-exact numerical equivalence against Hugging Face reference (`max|Δ| < 1e-3` on logits, 100% greedy token parity)
 //! - Standalone `generate` and `eval-ppl` commands
 
+use crate::kv_cache::LayerKvCache;
 use serde::Deserialize;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use tokenizers::Tokenizer;
-
-pub use crate::olmoe::{
-    build_tokenizer_from_gguf_metadata, OlmoeGenerateConfig, OlmoeGenerateResult,
-    OlmoeLoadOptions, OlmoeTelemetry, TefqOlmoeEngine,
-};
 
 /// Architecture configuration parsed from `config.json`.
 #[derive(Clone, Debug, Deserialize)]
@@ -400,15 +396,6 @@ impl AttentionLayer {
             }
         }
     }
-}
-
-/// Key-Value Cache for one attention layer across sequence history.
-#[derive(Clone, Debug, Default)]
-pub struct LayerKvCache {
-    /// Flattened cached keys: [tokens, num_kv_heads * head_dim]
-    pub keys: Vec<Vec<f32>>,
-    /// Flattened cached values: [tokens, num_kv_heads * head_dim]
-    pub values: Vec<Vec<f32>>,
 }
 
 /// Single Transformer block.
@@ -1236,6 +1223,9 @@ impl CausalMoEModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::olmoe::{
+        build_tokenizer_from_gguf_metadata, OlmoeGenerateConfig, OlmoeLoadOptions, TefqOlmoeEngine,
+    };
 
     #[test]
     fn test_model_forward_parity_vs_huggingface_reference() {
