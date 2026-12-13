@@ -75,6 +75,8 @@ pub struct ModelMetadata {
     pub total_parameters: u64,
     pub active_parameters_per_token: u64,
     pub is_tied_embeddings: bool,
+    #[serde(default)]
+    pub head_dim: Option<usize>,
     pub lora_ranks: Vec<usize>,
     pub tensors: Vec<TensorMeta>,
 }
@@ -286,8 +288,8 @@ impl GgufInspector {
 
         let mut metadata = HashMap::new();
 
-        // Read metadata KV pairs (bounded up to 4096 entries)
-        let bound_kvs = kv_count.min(4096);
+        // Read metadata KV pairs (bounded up to 8192 entries)
+        let bound_kvs = kv_count.min(8192);
         for _ in 0..bound_kvs {
             if let Ok(key) = read_gguf_string(&mut reader) {
                 let mut type_buf = [0u8; 4];
@@ -305,7 +307,7 @@ impl GgufInspector {
 
         // Read tensor info entries
         let mut tensors = Vec::new();
-        let bound_tensors = tensor_count.min(8192);
+        let bound_tensors = tensor_count.min(16384);
         for _ in 0..bound_tensors {
             if let Ok(name) = read_gguf_string(&mut reader) {
                 let mut ndim_buf = [0u8; 4];
@@ -336,7 +338,7 @@ impl GgufInspector {
 
                 let dtype_str = gguf_type_to_string(t_type);
                 let num_elements: usize = shape.iter().product();
-                let size_bytes = num_elements * dtype_to_bytes(&dtype_str);
+                let size_bytes = ggml_tensor_bytes(&dtype_str, num_elements);
 
                 tensors.push(TensorMeta {
                     name,
@@ -424,12 +426,17 @@ fn read_gguf_value<R: Read>(reader: &mut R, val_type: u32) -> Result<Value, Stri
             let elem_type = u32::from_le_bytes(type_buf);
             let mut len_buf = [0u8; 8];
             reader.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
-            let arr_len = (u64::from_le_bytes(len_buf) as usize).min(1024);
+            let raw_len = u64::from_le_bytes(len_buf);
+            if raw_len > 262_144 {
+                for _ in 0..raw_len {
+                    skip_gguf_value(reader, elem_type)?;
+                }
+                return Ok(Value::Array(Vec::new()));
+            }
+            let arr_len = raw_len as usize;
             let mut items = Vec::with_capacity(arr_len);
             for _ in 0..arr_len {
-                if let Ok(v) = read_gguf_value(reader, elem_type) {
-                    items.push(v);
-                }
+                items.push(read_gguf_value(reader, elem_type)?);
             }
             Ok(Value::Array(items))
         }
@@ -452,15 +459,62 @@ fn read_gguf_value<R: Read>(reader: &mut R, val_type: u32) -> Result<Value, Stri
     }
 }
 
+fn skip_gguf_value<R: Read>(reader: &mut R, val_type: u32) -> Result<(), String> {
+    match val_type {
+        0 | 1 | 7 => {
+            let mut b = [0u8; 1];
+            reader.read_exact(&mut b).map_err(|e| e.to_string())
+        }
+        2 | 3 => {
+            let mut b = [0u8; 2];
+            reader.read_exact(&mut b).map_err(|e| e.to_string())
+        }
+        4..=6 => {
+            let mut b = [0u8; 4];
+            reader.read_exact(&mut b).map_err(|e| e.to_string())
+        }
+        10..=12 => {
+            let mut b = [0u8; 8];
+            reader.read_exact(&mut b).map_err(|e| e.to_string())
+        }
+        8 => {
+            let mut len_bytes = [0u8; 8];
+            reader.read_exact(&mut len_bytes).map_err(|e| e.to_string())?;
+            let len = u64::from_le_bytes(len_bytes);
+            std::io::copy(&mut reader.by_ref().take(len), &mut std::io::sink())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        9 => {
+            let mut type_buf = [0u8; 4];
+            reader.read_exact(&mut type_buf).map_err(|e| e.to_string())?;
+            let elem_type = u32::from_le_bytes(type_buf);
+            let mut len_buf = [0u8; 8];
+            reader.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+            let raw_len = u64::from_le_bytes(len_buf);
+            for _ in 0..raw_len {
+                skip_gguf_value(reader, elem_type)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("unknown gguf value type {val_type}")),
+    }
+}
+
 fn gguf_type_to_string(t: u32) -> String {
     match t {
         0 => "F32",
         1 => "F16",
         2 => "Q4_0",
         3 => "Q4_1",
-        7 => "Q8_0",
-        8 => "Q8_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
         12 => "Q4_K",
+        13 => "Q5_K",
         14 => "Q6_K",
         15 => "Q8_K",
         16 => "IQ2_XXS",
@@ -468,11 +522,50 @@ fn gguf_type_to_string(t: u32) -> String {
         18 => "IQ3_XXS",
         19 => "IQ1_S",
         20 => "IQ4_NL",
-        24 => "IQ3_S",
-        28 => "BF16",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        28 => "F64",
+        29 => "IQ1_M",
+        30 => "BF16",
         _ => "UNKNOWN",
     }
     .to_string()
+}
+
+fn ggml_tensor_bytes(dtype: &str, num_elements: usize) -> usize {
+    match dtype {
+        "F32" | "I32" => num_elements * 4,
+        "F16" | "BF16" | "I16" => num_elements * 2,
+        "I8" => num_elements,
+        "F64" | "I64" => num_elements * 8,
+        "Q4_0" => num_elements.div_ceil(32) * 18,
+        "Q4_1" => num_elements.div_ceil(32) * 20,
+        "Q5_0" => num_elements.div_ceil(32) * 22,
+        "Q5_1" => num_elements.div_ceil(32) * 24,
+        "Q8_0" => num_elements.div_ceil(32) * 34,
+        "Q8_1" => num_elements.div_ceil(32) * 36,
+        "Q2_K" => num_elements.div_ceil(256) * 84,
+        "Q3_K" => num_elements.div_ceil(256) * 110,
+        "Q4_K" => num_elements.div_ceil(256) * 144,
+        "Q5_K" => num_elements.div_ceil(256) * 176,
+        "Q6_K" => num_elements.div_ceil(256) * 210,
+        "Q8_K" => num_elements.div_ceil(256) * 292,
+        "IQ2_XXS" => num_elements.div_ceil(256) * 66,
+        "IQ2_XS" => num_elements.div_ceil(256) * 74,
+        "IQ2_S" => num_elements.div_ceil(256) * 82,
+        "IQ3_XXS" => num_elements.div_ceil(256) * 98,
+        "IQ3_S" => num_elements.div_ceil(256) * 110,
+        "IQ1_S" => num_elements.div_ceil(256) * 50,
+        "IQ1_M" => num_elements.div_ceil(256) * 56,
+        "IQ4_NL" => num_elements.div_ceil(32) * 18,
+        "IQ4_XS" => num_elements.div_ceil(256) * 136,
+        _ => num_elements * 2,
+    }
 }
 
 fn dtype_to_bytes(dtype: &str) -> usize {
@@ -651,6 +744,7 @@ impl ArchitectureRegistry {
             total_parameters: total_params,
             active_parameters_per_token: active_params,
             is_tied_embeddings: is_tied,
+            head_dim: config.get("head_dim").and_then(|v| v.as_u64()).map(|n| n as usize),
             lora_ranks: Vec::new(),
             tensors,
         })
@@ -736,6 +830,7 @@ impl ArchitectureRegistry {
             total_parameters: total_params,
             active_parameters_per_token: active_params,
             is_tied_embeddings: false,
+            head_dim: None,
             lora_ranks: Vec::new(),
             tensors,
         })
@@ -764,15 +859,37 @@ impl ArchitectureRegistry {
         let context_length = get_u64("context_length").unwrap_or(4096) as usize;
 
         let num_routed_experts = get_u64("expert_count").map(|n| n as usize).unwrap_or(0);
+        let num_shared_experts = get_u64("expert_shared_count").map(|n| n as usize).unwrap_or(0);
         let top_k = get_u64("expert_used_count").map(|n| n as usize).unwrap_or(2);
 
         let num_q_heads = get_u64("attention.head_count").unwrap_or(32) as usize;
         let num_kv_heads = get_u64("attention.head_count_kv").map(|n| n as usize).unwrap_or(num_q_heads);
+        let head_dim = get_u64("attention.key_length").map(|n| n as usize);
 
-        let arch_family = if num_routed_experts > 0 {
+        let vocab_size = get_u64("vocab_size")
+            .map(|n| n as usize)
+            .or_else(|| {
+                meta.get("tokenizer.ggml.tokens")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .filter(|&n| n > 0)
+            })
+            .unwrap_or(32000);
+
+        let has_output_weight = tensors.iter().any(|t| t.name == "output.weight");
+        let is_tied_embeddings = meta
+            .get(&format!("{arch}.tie_word_embeddings"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(!tensors.is_empty() && !has_output_weight);
+
+        let arch_lower = arch.to_ascii_lowercase();
+        let arch_family = if num_routed_experts > 0
+            || arch_lower.contains("qwen3moe")
+            || arch_lower.contains("olmoe")
+        {
             ArchitectureFamily::MoE {
                 num_routed_experts,
-                num_shared_experts: 0,
+                num_shared_experts,
                 top_k,
             }
         } else {
@@ -795,8 +912,8 @@ impl ArchitectureRegistry {
             num_layers,
             hidden_dim,
             intermediate_dim,
-            32000,
-            false,
+            vocab_size,
+            is_tied_embeddings,
         );
 
         Ok(ModelMetadata {
@@ -808,11 +925,12 @@ impl ArchitectureRegistry {
             num_layers,
             hidden_dim,
             intermediate_dim,
-            vocab_size: 32000,
+            vocab_size,
             context_length,
             total_parameters: total_params,
             active_parameters_per_token: active_params,
-            is_tied_embeddings: false,
+            is_tied_embeddings,
+            head_dim,
             lora_ranks: Vec::new(),
             tensors,
         })
@@ -906,7 +1024,31 @@ impl ModelEstimator {
 
         // KV Cache per token:
         // Standard: 2 * num_layers * num_kv_heads * head_dim * bytes_per_elem
-        let head_dim = meta.hidden_dim / 32;
+        let head_dim = meta.head_dim.unwrap_or_else(|| {
+            let num_q_heads = match meta.attention_type {
+                AttentionType::MHA { num_heads } => num_heads,
+                AttentionType::GQA { num_query_heads, .. } => num_query_heads,
+                AttentionType::MQA { num_query_heads } => num_query_heads,
+                AttentionType::MLA { .. } => 32,
+            };
+            let kv_h = match meta.attention_type {
+                AttentionType::GQA { num_kv_heads, .. } => num_kv_heads.max(1),
+                AttentionType::MHA { num_heads } => num_heads.max(1),
+                AttentionType::MQA { .. } | AttentionType::MLA { .. } => 1,
+            };
+            meta.tensors
+                .iter()
+                .find(|t| t.name.ends_with("attn_k.weight") && t.shape.len() == 2)
+                .and_then(|t| {
+                    let k_out = if t.shape[0] == meta.hidden_dim && t.shape[1] != meta.hidden_dim {
+                        t.shape[1]
+                    } else {
+                        t.shape[0]
+                    };
+                    (k_out >= kv_h).then(|| (k_out / kv_h).max(1))
+                })
+                .unwrap_or_else(|| (meta.hidden_dim / num_q_heads.max(1)).max(1))
+        });
         let kv_heads = match meta.attention_type {
             AttentionType::MHA { num_heads } => num_heads,
             AttentionType::GQA { num_kv_heads, .. } => num_kv_heads,
@@ -969,6 +1111,10 @@ impl HfRemoteProbe {
             return Self::build_preset_deepseek_v3(repo_id);
         } else if repo_lower.contains("deepseek-v2") {
             return Self::build_preset_deepseek_v2(repo_id);
+        } else if repo_lower.contains("qwen3")
+            && (repo_lower.contains("30b") || repo_lower.contains("moe") || repo_lower.contains("a3b"))
+        {
+            return Self::build_preset_qwen3_moe(repo_id);
         } else if repo_lower.contains("qwen2") && repo_lower.contains("moe") {
             return Self::build_preset_qwen2_moe(repo_id);
         } else if repo_lower.contains("llama-4") || repo_lower.contains("744b") {
@@ -1002,6 +1148,7 @@ impl HfRemoteProbe {
             total_parameters: total,
             active_parameters_per_token: active,
             is_tied_embeddings: false,
+            head_dim: None,
             lora_ranks: Vec::new(),
             tensors: Vec::new(),
         })
@@ -1031,6 +1178,7 @@ impl HfRemoteProbe {
             total_parameters: total,
             active_parameters_per_token: active,
             is_tied_embeddings: false,
+            head_dim: None,
             lora_ranks: Vec::new(),
             tensors: Vec::new(),
         })
@@ -1060,6 +1208,7 @@ impl HfRemoteProbe {
             total_parameters: total,
             active_parameters_per_token: active,
             is_tied_embeddings: false,
+            head_dim: None,
             lora_ranks: Vec::new(),
             tensors: Vec::new(),
         })
@@ -1092,6 +1241,7 @@ impl HfRemoteProbe {
             total_parameters: total,
             active_parameters_per_token: active,
             is_tied_embeddings: false,
+            head_dim: None,
             lora_ranks: Vec::new(),
             tensors: Vec::new(),
         })
@@ -1124,6 +1274,7 @@ impl HfRemoteProbe {
             total_parameters: total,
             active_parameters_per_token: active,
             is_tied_embeddings: false,
+            head_dim: None,
             lora_ranks: Vec::new(),
             tensors: Vec::new(),
         })
@@ -1153,6 +1304,37 @@ impl HfRemoteProbe {
             total_parameters: total,
             active_parameters_per_token: active,
             is_tied_embeddings: false,
+            head_dim: None,
+            lora_ranks: Vec::new(),
+            tensors: Vec::new(),
+        })
+    }
+
+    fn build_preset_qwen3_moe(repo_id: &str) -> Result<ModelMetadata, String> {
+        let arch = ArchitectureFamily::MoE {
+            num_routed_experts: 128,
+            num_shared_experts: 0,
+            top_k: 8,
+        };
+        let (total, active) = ModelEstimator::compute_param_counts(&arch, 48, 2048, 768, 151936, false);
+        Ok(ModelMetadata {
+            model_id: repo_id.to_string(),
+            format: "hf-remote".to_string(),
+            architecture_name: "Qwen3MoeForCausalLM".to_string(),
+            arch_family: arch,
+            attention_type: AttentionType::GQA {
+                num_query_heads: 32,
+                num_kv_heads: 4,
+            },
+            num_layers: 48,
+            hidden_dim: 2048,
+            intermediate_dim: 768,
+            vocab_size: 151936,
+            context_length: 262144,
+            total_parameters: total,
+            active_parameters_per_token: active,
+            is_tied_embeddings: false,
+            head_dim: Some(128),
             lora_ranks: Vec::new(),
             tensors: Vec::new(),
         })
@@ -1182,6 +1364,7 @@ impl HfRemoteProbe {
             total_parameters: total,
             active_parameters_per_token: active,
             is_tied_embeddings: false,
+            head_dim: None,
             lora_ranks: Vec::new(),
             tensors: Vec::new(),
         })

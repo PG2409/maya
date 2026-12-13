@@ -455,7 +455,7 @@ fn test_kernels_ptx_fused_swiglu_olmoe_q4k_q6k_parity() {
 
 #[test]
 fn test_olmoe_gpu_runtime_warp_kernels_and_axpy_parity() {
-    use sri::cuda_sparse::{FusedSwigluOlmoeArgs, OlmoeGpuRuntime};
+    use sri::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime as OlmoeGpuRuntime};
 
     let rt = match OlmoeGpuRuntime::new() {
         Ok(r) => r,
@@ -490,9 +490,9 @@ fn test_olmoe_gpu_runtime_warp_kernels_and_axpy_parity() {
         let mut d_out_q4k = rt.alloc_f32(rows).unwrap();
         let mut d_out_q6k = rt.alloc_f32(rows).unwrap();
 
-        rt.matvec_q4_k_into(&d_q4k, &d_x, &mut d_out_q4k, rows, cols)
+        rt.matvec_q4_k_into(d_q4k.as_view(), &d_x, &mut d_out_q4k, rows, cols)
             .unwrap();
-        rt.matvec_q6_k_into(&d_q6k, &d_x, &mut d_out_q6k, rows, cols)
+        rt.matvec_q6_k_into(d_q6k.as_view(), &d_x, &mut d_out_q6k, rows, cols)
             .unwrap();
 
         let gpu_q4k = rt.download_f32(&d_out_q4k).unwrap();
@@ -548,11 +548,11 @@ fn test_olmoe_gpu_runtime_warp_kernels_and_axpy_parity() {
     let mut d_accum = rt.alloc_f32(hidden).unwrap();
     rt.zero_f32(&mut d_accum).unwrap();
 
-    rt.fused_swiglu_olmoe_into(
-        FusedSwigluOlmoeArgs {
-            w1_weights: &d_w1,
-            w3_weights: &d_w3,
-            w2_weights: &d_w2,
+    rt.fused_swiglu_into(
+        FusedSwigluArgs {
+            w1_weights: d_w1.as_view(),
+            w3_weights: d_w3.as_view(),
+            w2_weights: d_w2.as_view(),
             input: &d_x,
             hidden_dim: hidden,
             inter_dim: inter,

@@ -1452,6 +1452,7 @@ pub fn handle_http_connection<R: Read, W: Write>(
                 total_parameters: 46_700_000_000,
                 active_parameters_per_token: 12_800_000_000,
                 is_tied_embeddings: false,
+                head_dim: None,
                 lora_ranks: Vec::new(),
                 tensors: Vec::new(),
             });

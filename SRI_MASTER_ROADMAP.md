@@ -8,7 +8,7 @@
 
 ### How agents should read the whole project
 
-- **Whole-project code graph:** `C:/onep/graphs/baseairouting/graph.json` has 1,688 nodes, 3,763 edges and 92 communities. Its summary is `C:/onep/graphs/baseairouting/GRAPH_REPORT.md`. Load it before refactors to get callers, callees, import cycles and god nodes.
+- **Whole-project code graph (update 2026-12-13):** the current graph is `graphify-out/graph.json` (1,817 nodes, 3,948 edges, 136 communities, built at `c5eee30`), with `graphify-out/GRAPH_REPORT.md`, `graph.html` and `baseairouting-callflow.html`. The older snapshot below is kept for history. `C:/onep/graphs/baseairouting/graph.json` has 1,688 nodes, 3,763 edges and 92 communities. Its summary is `C:/onep/graphs/baseairouting/GRAPH_REPORT.md`. Load it before refactors to get callers, callees, import cycles and god nodes.
   **Staleness warning:** the graph was built from commit `906b9864`, but the working tree has uncommitted edits. Run `graphify update .` (no API cost) before trusting the edges.
 - **Future-context documents (read in this order):**
   1. `IMPLEMENTATION_PLAN.md`: current gate status, the Phase 1B Qwen3 specification, and the failed DeepSeek Pre-Gate record.
@@ -1050,6 +1050,10 @@ pub enum ExpertExec { GpuHot, H2dThenGpu, CpuRescue }                  // chosen
 | 7 | Voice agent + connectors | 4–5 | Voice-to-patch p50 ≤ 4 s, gate matrix 100% |
 | 8 | Sleep + frontier | 3–4+ | −15% cold bytes after sleep, safe rollback |
 
+**Update 2026-12-11:**
+- **Done:** P0 and P1.0 (commits `cb9139b`, `ebb02c1`, `c5eee30`).
+- **Added work:** Appendix D adds ≈ 7–8 weeks across P2–P8 (D.11), which brings the total to ≈ 32–40 weeks.
+
 ---
 
 ## 5. Mandatory Benchmark and Correctness Matrix
@@ -1351,3 +1355,652 @@ Only combinations that move SRI's binding constraints are planned: **bytes per t
   - TimesFM: P2 hook, P8.
   - X1–X14: per the table.
 - **Every new item has a kill test**, so none of them can grow the schedule unbounded. If a kill test fails, the item is removed and the evidence record of the failure stays.
+
+---
+
+## Appendix D: Brief v3: KV vs. RAG, Stable Expert Placement, Needle 3 Planner, AirLLM Bottlenecks
+
+This appendix answers the v3 brief: MFlashKV, residency stability, Needle 3, AirLLM, TimesFM gating, evidence-chained loops, the runtime and connectors.
+
+**Status since the §1 audit (verified 2026-12-11 in git):**
+- Phase 0 (`cb9139b`, `ebb02c1`) is committed: the crate is `sri` and the HAL is `crates/sri-hal`.
+- Phase 1.0 (`c5eee30`) is committed: `ResolvedBudget`, `tests/budget_resolve.rs`, and the fast `cuMemGetInfo` probe.
+- Leftover `jev` strings remain in `src/{bench,budget,import,main,prefix_kv,sparse}.rs`. Example: `prefix_kv.rs:37` writes the on-disk format tag `"jev-prefix-kv-v1"`. Keep that one until a format migration exists.
+
+**Rule for this appendix:** every number is either measured on the reference machine (§3.1) or derived from it with the arithmetic shown. Vendor claims are labeled as vendor claims.
+
+### D.1 MFlashKV is a KV-cache engine, not a knowledge store
+
+**What MFlashKV is.** MiniMax open-sourced it (MIT license) on 2026-12-06. It is an **SSD-backed KV-cache block offload and prefetch engine** for sparse-attention serving:
+- MiniMax Sparse Attention 2 (MSA2) chooses which KV blocks a layer will need **two layers ahead**, so fetches overlap with compute.
+- Each 16-token block is stored as FP8 in one aligned 4 KiB page, so one missing block costs exactly one SSD read.
+- Missing blocks are fetched by GPU-initiated reads (DOCA GPUNetIO or Ascend UDMA) from 32 NVMe drives across 4 nodes.
+
+Vendor claim: 14.2 ms median TPOT at 768 sessions, matching an all-HBM baseline. This has not been reproduced.
+
+**What MFlashKV is not.** It stores **attention state (K/V tensors) of text the model has already read**. It is not a semantic or graph index, and a model cannot "answer from SSD" with it. Knowledge retrieval (RAG) returns **text**. The model must then read that text (prefill), and only then does KV exist.
+
+**Why MFlashKV does not transfer directly to Qwen3-30B-A3B:**
+- Qwen3 uses **dense** GQA attention, so every decode step reads **every** KV block.
+- Qwen3 KV costs 2 KiB per token per layer, or 96 KiB per token across 48 layers.
+- At 32K context that is 3 GiB per token. From NVMe (3.2 GB/s) that is ≈ 1 s per token, which is banned. From RAM (44.6 GB/s) it is ≈ 70 ms per token, a usable fallback.
+- Per-token KV streaming from SSD therefore only pays for sparse-attention models (DSA, MSA-class). It lands in P6 with the MLA/DSA adapter, not before.
+
+**What SRI takes from MFlashKV now:** 4 KiB-aligned KV block layout, lookahead fetch, and SSD as a **session** tier rather than a per-token tier.
+
+| Component | What it stores | Key | Exactness | Phase |
+|---|---|---|---|---|
+| **Retrieval index** (RAG) | Text chunks from code, docs and email. Code uses the existing `C:/onep/graphs/<project>/graph.json` symbol graph plus BM25 for identifiers. Prose and email use HNSW over embeddings (Needle 3 or `semantic.rs`). | Embedding / symbol / term | Approximate is **fine**: it only chooses which text to read | P5 (local docs), P7 (code, email) |
+| **Exact prefix KV** (radix) | K/V pages for token prefixes already computed: system prompt, tool schemas, pinned docs | **Token-ID hash chain per 16-token block** | **Must be exact**: reused only when token IDs match | P3 (in-memory), P6 (paged, cross-session) |
+| **KV hibernate** (MFlashKV-inspired) | A whole idle session's KV written to NVMe in 4 KiB-aligned 16-token blocks (32 KiB per layer-block at fp16, 16 KiB at Q8) | Session ID + token hash chain | Exact (bit-identical restore) | P3 |
+| **Long-context KV split** | Recent blocks in VRAM, older blocks in RAM. GPU attends to the recent part and CPU (AVX2, P-cores) to the old part; results merged by log-sum-exp. | Position | Mathematically exact. Not bit-identical (fp reordering), so Mode E parity is checked on ≤ 4K and long contexts use a Δlogit tolerance. | P6 |
+| **Sparse-attention KV streaming** (true MFlashKV path) | Per-token selected KV blocks fetched from NVMe 2 layers ahead by the E-core IoRing | Block ID from the model's sparse selector | Exact (it is the model's own selection) | P6, only with a DSA/MSA model |
+
+**KV hibernate arithmetic.** A 4K-token session is 384 MiB (192 MiB at Q8). Restoring it at ~3 GB/s takes ≈ 0.13 s, versus re-prefilling 4K tokens through streamed experts (seconds; measure in P4). Disk is capped by `kv_hibernate.max_gb` (default 8) with LRU eviction.
+
+**Fix to existing code (P3).** `src/prefix_kv.rs:55-56` reuses prefix KV when the HNSW **cosine** score is ≥ θ. Two different prompts can be semantically close, and reusing one's KV for the other yields wrong state. That is the RAG-vs-KV confusion in code. The HNSW stays only as a **hint** to find candidate cached sessions. Reuse requires the exact token-hash chain to match, block by block. Test: two prompts with cosine > 0.95 but different tokens must not share KV.
+
+**RAG layout that maximizes exact KV hits.** Assemble every prompt in a fixed order:
+1. System prompt.
+2. Tool schemas.
+3. Pinned documents, sorted by stable ID.
+4. Retrieved chunks, sorted by stable ID, not by score.
+5. Conversation.
+6. User turn.
+
+Everything before the first changed chunk is reused exactly. Reusing a chunk's KV under a **different** prefix (CacheBlend-style) is approximate: Mode A only, behind the lossy gate, research only, never a default.
+
+**Data contracts:**
+```rust
+struct RetrievalHit { source: SourceRef /*file+line | email id | graph node*/, text: String, score: f32, index: IndexKind /*Graph|Bm25|Hnsw*/ }
+struct KvBlockKey  { model_sha: [u8;32], kv_dtype: KvDtype, block_idx: u32, chain_hash: [u8;32] /* H(prev_chain, 16 token ids) */ }
+struct KvBlockRef  { key: KvBlockKey, tier: KvTier /*Vram|Ram|Nvme*/, file_off: u64 /*4 KiB aligned*/, bytes_per_layer: u32 }
+```
+
+### D.2 Stable expert placement when task state changes
+
+**Goal:** a change of task state (explain → code → math, or agent plan → edit → tool output) should only move experts that actually change. Experts the router keeps choosing must not churn.
+
+**Hard invariant:** residency **never changes which experts are used** in Mode E. Placement only changes where an expert is read from, so it affects speed, never output.
+
+**Signals, all cheap and computed per layer:**
+
+| Signal | Definition | Source |
+|---|---|---|
+| Overlap `r_l(t)` | \|E_l(t) ∩ E_l(t−1)\| / 8 | Router top-8 sets |
+| Working set `W_l` | Experts used in the last 32 tokens | Ring buffer, 48 × 32 × 8 entries |
+| Router shift `JS` | Jensen–Shannon divergence between gate histograms over consecutive 16-token windows, averaged over layers | Router logits (already computed) |
+| Intent change | Tier 1A label differs from the previous request or agent step | Needle 3 / Tier 1A (D.3) |
+| Lookahead set `P_{l+1..l+2}` | Predicted experts for the next two layers | P4 predictor (lookahead + co-activation) |
+
+**Policy: two states with hysteresis.**
+
+```
+STEADY:
+  evict-candidate score  s(e) = f_decay(e) · reload_cost(tier_after_evict(e)) · (1 + p_next(e))
+  protected (never evicted): e ∈ W_l over last 8 tokens ∪ P_{l+1..l+2} ∪ current domain pin set
+  HOT eviction  = demote to WARM on the copy stream (I1), never drop
+  admission to HOT: W-TinyLFU with 1.25× hysteresis (existing P4 item)
+  if r_l = 1 (same 8 experts as last token): no residency work for that layer
+  if r_l ≥ 7/8: at most one prefetch for that layer
+
+enter TRANSITION when JS > τ_hi for 2 consecutive windows, OR intent changes with confidence ≥ 0.8
+TRANSITION (≥ 64 tokens):
+  new experts are admitted to WARM first; promoted to HOT only on a 2nd use within 64 tokens (doorkeeper)
+  the previous domain's pin set moves HOT→WARM as a "ghost set" kept for 256 tokens (not dropped)
+  the new domain pin set (I3) streams NVMe→WARM on the E-core IoRing at QD ≤ 16 (never stalls decode)
+return to STEADY when JS < τ_lo for 4 windows   (τ_lo < τ_hi; this gap is the hysteresis)
+```
+
+**Agent loops.** Agent loops alternate between a few states: plan, code edit, tool output, plan.
+- SRI keeps the **two most recent domain pin sets** resident: HOT holds the current set plus the intersection of both, and WARM holds the other.
+- A pin set is ≤ 1,760 experts (HOT capacity) and WARM holds 3,413, so the alternate set fits.
+- On the reference machine a code ↔ prose flip then costs H2D promotion (0.12 ms per expert), not NVMe (0.85 ms per expert).
+
+**Optional lossy mode (Mode A only, off by default).** "Resident-biased tie-break": when the 8th and 9th router logits differ by less than ε = 0.02, choose the resident expert. This changes output, so it goes through the §5 lossy gate and is never allowed on code or numbers.
+
+**Where:** `src/tefq_store.rs` residency policy (P4, +1 week), domain pin sets (P8).
+
+**Metrics:**
+- Thrash rate (evicted experts re-admitted within 64 tokens / evictions) **< 5%**.
+- HOT churn per token.
+- Cold misses in the first 64 tokens after a domain switch: ≥ 30% fewer than plain W-TinyLFU.
+- Mode E parity unchanged (3/3).
+
+### D.3 Needle 3 as the Tier 1A front, plus the live placement planner
+
+**What Needle 3 is** (Cactus Compute, Apache-2.0; vendor and secondhand numbers):
+- A tool-calling, structured-extraction and embedding model with 8K context.
+- One 20-layer set of weights in which every 2–20-layer prefix works on its own, from ~9 MB (2 layers) to ~29 MB (20 layers, 121M parameters).
+- 86.0% on Cactus's own Mobile Actions benchmark, but **50.2% on BFCL v4**, which penalizes calls made when no tool fits.
+- Runtime is the Cactus engine (`.cact` files); `.safetensors` weights are also published. **Windows x86 support is unverified.**
+
+**Role in SRI.** Needle 3 is the Tier 1A front end: intent, tool or trigger routing, extraction, and partial-input domain tags for prewarm (I2). The P5 logistic classifier (§4 P5 item 2) stays as the **fallback and the calibration baseline**.
+
+**Confidence gating cascade:**
+
+```
+Needle 4-layer prefix ─conf ≥ τ_act──► act (Tier 0 tool / extraction result, schema-validated)
+        │ else
+Needle 20-layer ──────conf ≥ τ_act──► act
+        │ τ_low ≤ conf < τ_act
+Tier 1B (Qwen3-1.7B) checks or rewrites the call
+        │ conf < τ_low, empty tool list, or intent ∈ {code, math, long-form}
+Tier 2 (streamed MoE)          Tier 3 only on explicit user request (I-2)
+```
+
+- Calibration is temperature-scaled on `data/triage_labelled.jsonl`.
+- Every tool call is validated against its JSON schema with `PdaGrammarMasker` (X7) before it runs.
+- An **empty list means escalate**, not "do nothing".
+- Optional: CLM-style ranking of candidate tools (top 8 of N) before Needle fills arguments. Details and the CLM hardware caveat are in D.10.
+
+**Live placement planner.** This extends `SlotOrchestrator` (P2) and `ResolvedBudget` (P1.0, already committed). It runs at request admission and on every governor state change:
+
+```
+vram_free  = cuMemGetInfo.free − os_reserve_vram              (live, not boot-time)
+ram_free   = GlobalMemoryStatusEx.avail − os_reserve_ram
+kv_bytes   = ctx_tokens · kv_per_token(model, kv_dtype)        (Qwen3: 96 KiB fp16 / 48 KiB Q8)
+hot_budget = min(weights_cap, vram_free − base − kv_bytes − landing − scratch − drafter)
+if hot_budget < hot_min (1,024 MiB):   kv_dtype := Q8 (X1), recompute
+if still < hot_min:                    KV split (D.1): VRAM keeps the last 4K tokens, older blocks to RAM
+if ram_free < warm_min:                shrink WARM (governor order: asr > writer > warm > hot)
+```
+
+| Decision | GPU | CPU / RAM | NVMe |
+|---|---|---|---|
+| Needle 3 | — | 1 E-core thread (P-core when idle). Target ≤ 20 ms. | Weights ≤ 29 MB, loaded once |
+| Tier 1B writer | When `vram_free` ≥ 1.4 GiB and Tier 2 is not active | 7 P-cores otherwise (`Small-Writer (CPU)`, §3.3) | Hibernate target |
+| Tier 2 attention, base weights, HOT experts | Always | — | — |
+| Tier 2 WARM-expert rescue | — | AVX2 pool on P1–P7 (14 SMT threads). AVX-VNNI int8 path if probed and faster (X12). | — |
+| IoRing submit / complete, lookahead, telemetry | — | E0–E3 pinned | COLD experts, KV hibernate |
+| Long-context old KV attention | — | P-cores, AVX2 | — |
+
+**AVX-VNNI probe (P2, 0.5 day).** `doctor.rs:105` probes `avx512f` (absent on the 14700HX) but not AVX-VNNI. Add a CPUID leaf 7 sub-leaf 1, EAX bit 4 check.
+
+**Data contracts:**
+```rust
+struct TriageResult { intent: Intent, domain: Domain, tool_calls: Vec<ToolCall>, extraction: Option<serde_json::Value>,
+                      confidence: f32, needle_layers: u8, est_output_tokens: u32 }
+struct PlacementPlan { tier: Tier, device: Device /*Gpu|Cpu*/, ctx_tokens: u32, kv_dtype: KvDtype, kv_split_at: Option<u32>,
+                       hot_budget_mib: u32, warm_budget_mib: u32, prefetch_qd: u16, pin_set: Option<DomainId>, reason: &'static str }
+```
+
+**Integration path.** Run Needle as a sidecar behind a `Tier1Router` trait: first the Python `cactus` package or the `needle --serve` CLI, chosen by whichever runs on Windows x86. A native Rust port only happens if the sidecar is the latency bottleneck. Needle's architecture is non-standard (Cactus calls it a "Simple Attention Network"), so a port is not free.
+
+**Kill tests:**
+- Needle 3's p50 latency must be ≤ 20 ms on the 14700HX.
+- It must beat the P5 logistic classifier and Qwen3-0.6B on SRI's triage set.
+- Tool-call exact-match must reach ≥ 90% on SRI's own tools after fine-tuning (vendor reports +18–36 points from fine-tuning).
+- If Windows x86 is unsupported and WSL2 latency exceeds 20 ms, drop Needle and keep the logistic classifier.
+
+### D.4 AirLLM's five bottlenecks and how SRI avoids each
+
+AirLLM loads a model **one layer at a time from disk for every forward pass**:
+- Weights are pre-split into per-layer shards.
+- Optional block-wise 4/8-bit weight compression shrinks the files.
+- It runs 70B models on 4 GB GPUs at a large per-token latency cost.
+- Its docs note that splitting needs disk space for both the original and the shards.
+
+Reference numbers below are for Qwen3-30B-A3B on the §3.1 machine.
+
+| # | AirLLM bottleneck | SRI design | Numbers (derived from §3.1/§3.5) | Where | Metric |
+|---|---|---|---|---|---|
+| 1 | **Disk I/O and PCIe wall:** every layer read from disk for every token | 4 tiers (HOT/WARM/STAGE/COLD), exclusive tiering (I1), pin sets, 1–2-layer lookahead. Only selected experts move. | Layer-granular streaming of all 128 experts per layer: ≈ 18.4 GB/token → ≈ 5.7 s/token at 3.2 GB/s. SRI touches 384 × 2.7 MiB = 1,037 MiB/token; planned cold traffic is 104 MiB/token, **≈ 170× fewer NVMe bytes**. Warm traffic is 362 MiB over PCIe at 23 GB/s. | P1, P4 | NVMe bytes/token; prefetch P/R |
+| 2 | **Sequential layer-by-layer overhead with no sparse skipping** | Expert-level granularity. Attention, norms and routers (880 MiB) stay resident. 7 of 8 work units on the critical path are HOT or overlapped. CUDA Graph replay with 64 B indirect descriptors. **Prefill is layer-major** (I5): each layer's union of experts is loaded once for the whole prompt, the one place AirLLM's order is right. | t_token ≈ 5.3 ms HOT compute + exposed misses → 12 tok/s (no overlap), 18 tok/s (lookahead) | P1, P4 | TPOT; exposed-stall ms/token |
+| 3 | **Compression vs. prefetch/decompression:** decompress stalls on the critical path | Q4_K/Q6_K stay compressed in **every** tier and are dequantized **inside** the GEMV kernel (198.5 GB/s effective, Gate 0) and the AVX2 rescue. No separate decompression stage exists. Generic zstd/LZ4 on packs is banned unless measured ratio ≥ 1.15 (Q4_K payload is near-incompressible). Precision moves through quantization type (X3 usage-aware mixed precision, I6 + X4/X5 shadow shards), always behind the lossy gate. | 0 ms decompression on the critical path by construction | P1, P4, P8 | Kernel GB/s; compression-ratio audit |
+| 4 | **High disk footprint during sharding:** original plus shards, often fp16 | `convert.rs` streams GGUF through a 4 MiB direct-I/O window (`convert.rs:113`) into final 4 KiB-aligned packs; only `manifest.json` uses tmp+rename. Packs are the same quant as the GGUF, never fp16. New: (a) `sri pull --keep-source=false` deletes the GGUF after per-pack SHA-256 verification; (b) **`store.layout = "gguf-inplace"`**: read experts straight from the GGUF. Each `ffn_{gate,up,down}_exps` tensor stores experts contiguously, so it is 3 reads per expert with 4 KiB-aligned superset reads and **0 extra disk**. Default is `tefq` when free disk ≥ 2.5× model size, otherwise `gguf-inplace`. | Peak ≈ 2× model during conversion (TEFQ), steady 1× (keep-source=false), or 1× always (gguf-inplace, cost measured: 3 IOPs vs. 1) | P4 (+0.5 week) | Disk bytes per model; gguf-inplace tok/s vs. TEFQ |
+| 5 | **Poor fit for low-latency interactive and agent loops:** every call pays a full model sweep | Persistent daemon, so models stay resident across requests (P3). System 1 resolves small tasks without Tier 2 (P5 gate: ≥ 40% low-tier share). Exact radix prefix KV for system prompt and tool schemas (D.1, X8). KV hibernate for idle sessions (D.1). Escalation prefix (I4). Batch-union speculative verify (P5). Cross-request batch-union (X2). Refinement only on flagged spans (L2). Speak-ahead prewarm (I2). | Agent step with an unchanged 2K-token prefix: prefill of only the new tokens. Resumed session: ≈ 0.13 s KV restore instead of re-prefill. | P3, P5, P6 | TTFT per agent step; low-tier share |
+
+### D.5 System 1 triage and looped refinement
+
+**Precision clamp (who decides Mode A vs. Mode E).** System 1 sets `precision_mode` per span. Code, numbers, tool-call JSON and keyframe tokens are **always Mode E**. Prose may use Mode A only after the lossy gate passes. (Mechanics are in §4 P5: `KeyframeAnchorPolicy` 32-token Mode E keyframes, `EntropyKeyframePolicy`, `LyapunovPrecisionController` in adaptive mode only.)
+
+**When System 1 starts a refinement loop:**
+- Tier 1A intent is in {code, math, structured output}, and a deterministic verifier exists.
+- **or** the mean entropy over a span is > `entropy_refine`.
+- **or** `SymbolGuardrail` (report-only, P5) flags a span.
+- **or** the user asks for "check it" or "make it better".
+
+Prose with no verifier is never looped (no measurable gain).
+
+**Loop as a Lyapunov-style descent.** Each pass k computes `V_k = (failing_tests, type/lint errors, guardrail flags, −verifier score)`, compared lexicographically:
+
+```
+accept pass k        if V_k < V_best                        → keyframe := snapshot_k (git worktree commit)
+stop (converged)     if V_k = 0, or no improvement for 2 passes
+stop + rollback      if V_k > V_{k−1} for 2 consecutive passes (drift), or diff-hash cycle (A→B→A oscillation)
+stop (budget)        if k = max_passes (config, default 3; lowered by the D.6 forecast gate)
+```
+
+Refinement re-decodes only flagged spans (L2), with the accepted prefix reused through exact KV. Every pass writes a `RefinementStep` and evidence records (D.7).
+
+```rust
+struct RefinementStep { task_id: Uuid, pass: u8, spans: Vec<Range<u32>>, mode: PrecisionMode, v: [i32; 4],
+                        decision: LoopDecision /*Accept|Converged|Rollback|Budget*/, keyframe: Option<GitSha>, evidence: Vec<EvidenceId> }
+```
+
+**Quality metric.** Loop quality delta = pass@1 after the loop minus pass@1 before it, per added second and per added NVMe GB. Kill if it is < +5 points on the code set at 3 passes.
+
+### D.6 TimesFM time-deviation modeling (extends C.5)
+
+**Physics check.** TimesFM 2.5 (200M parameters, Apache-2.0) is a Python CPU sidecar; latency must be measured, and it is expected to be far above a 1 ms per-layer budget. So it works on **seconds-to-minutes** series, never per token. Per-token deviation detection uses cheap streaming detectors.
+
+**Two levels:**
+
+| Level | Method | Cadence | Series | Gates it drives |
+|---|---|---|---|---|
+| Fast | EWMA + CUSUM change detection (Rust, O(1)) | Every token / 16.7 ms governor tick | TPOT, cold misses per token, NVMe queue latency, throttle ratio, free RAM/VRAM | Immediate: pause prefetch (precision < 0.60), drop rescue threads (throttle), ForegroundYield |
+| Slow | TimesFM 2.5 with quantile head, 512-point context | Every 10 s, 60–600 s horizon | Same series at 1 Hz, plus covariates (active intent, ctx length, foreground app class, AC/battery) | Ahead of time: raise lookahead depth / QD before a forecast miss surge; pre-shrink WARM before forecast foreground pressure; **admission control** (queue new Tier-2 sessions or lower ctx when p90 forecast TPOT > SLO); **loop depth** (`max_passes` −1 when forecast TPOT or throttling is high); idle-window sleep scheduling (C.5) |
+
+**Loop convergence is not a TimesFM job.** A single loop has ≤ 3–8 points, far too short for a forecaster, so per-loop stopping uses the D.5 rule. TimesFM only forecasts the **system** conditions that make loops expensive.
+
+**Accuracy metrics (logged to the evidence ledger):**
+- MASE vs. seasonal-naive and EWMA.
+- P10–P90 interval coverage (target 75–85%).
+- Spike recall and precision for "TPOT > 2× median within 30 s".
+
+**Kill:** keep only the fast level if TimesFM does not beat EWMA by ≥ 10% MAE **and** reach spike recall ≥ 0.6 at precision ≥ 0.5 on 2 weeks of the user's telemetry.
+
+### D.7 Evidence-chained refinement and sleep consolidation
+
+This extends C.3 and C.4.
+
+**In multi-step coding and research loops, each `RefinementStep` cites `EvidenceRecord`s:**
+- The verifier command and exit code.
+- Log ranges.
+- Artifact SHA-256 values.
+- For research answers, the `RetrievalHit`s (D.1) whose text supports each claim.
+
+A claim with no evidence record is restated conservatively. The agent cannot say "fixed" or "tests pass" without a passing record from the **current** keyframe.
+
+**Sleep consolidation (P8):**
+- Runs only in forecast idle windows (D.6), on AC power, inside the Sleep-Consolidation budget (§3.2: 3,388 MiB VRAM).
+- Inputs are wake traces plus the evidence ledger. Only **verified** outputs train anything.
+- Outputs:
+  - Pin sets and domain pin sets (D.2).
+  - Router-predictor priors.
+  - Needle 3 fine-tune on the user's verified tool calls (D.3).
+  - Optional Tier-1B LoRA memory experts (C.3).
+- Every output is an atomic snapshot, gated by the fixed regression suite, with rollback on > 1% regression.
+
+### D.8 Runtime, voice + pointing, connectors, local-first, and OS realities
+
+**Daemon and interfaces (P3).** Persistent `sri serve` daemon with:
+- OpenAI-compatible `/v1/chat/completions` and `/v1/completions`, streaming over SSE.
+- Ollama `/api/*`, Anthropic `/v1/messages`.
+- An MCP server (SRI's tools) and an MCP client (connectors).
+
+The current daemon's fake completion (`server.rs` sine-wave tokens, §1.1) is replaced by the real `TefqMoeEngine`.
+
+**Voice + pointing target capture (P7):**
+```rust
+struct PointTarget { ts_ms: u64, app: AppId /*Antigravity|Browser|Gmail|Other*/, hwnd: u64, uia_path: Vec<String>,
+                     file: Option<PathBuf>, line_range: Option<Range<u32>>, selection: Option<String>, screen_rect: Rect }
+struct VoiceCommand { transcript: String, partial_domain: Option<Domain> /* I2 prewarm */, targets: Vec<PointTarget>, triage: TriageResult }
+```
+
+How it works:
+- A push-to-talk hotkey starts a 60 s audio ring and Whisper. Needle 3 tags partial transcripts so expert prewarm starts while you are still speaking (I2).
+- Mouse position and the focused element are resolved through UI Automation.
+- In Antigravity, the bridge extension reports the exact file, selection and line range.
+- Edits go through the permission gate as diffs.
+
+**Connectors:**
+
+| Connector | Mechanism | Local-first rule |
+|---|---|---|
+| **Antigravity** | IDE bridge extension (selection, diagnostics, apply-diff) plus SRI as an MCP server inside the IDE | Code and prompts stay local. Tier 2 local by default. |
+| **Gmail** | OAuth2, local token store encrypted with DPAPI, Gmail API over HTTPS. Needle 3 extraction → `EmailTriage {category, priority, needs_reply, deadline}`. Tier 1B drafts. **Send requires explicit confirmation.** | Mail content is processed only on the laptop. No mail text goes to any AI service. |
+| Others (P7 connector SDK) | MCP client | Same rule |
+
+**Local-first enforcement (invariant I-2):**
+- All model inference and all routing and placement decisions run on the laptop.
+- The only outbound AI path is `ExternalGateway` (Tier 3). It needs a **consent token** created from an explicit user utterance or UI action in the current turn, and each call writes an evidence record (destination, byte count, content hash).
+- Connector network traffic goes to the connector's own API only, through a per-connector allowlist.
+- CI test: with Tier 3 disabled, a packet-capture run of the full agent suite shows no AI-provider endpoints.
+
+**Windows 11 / WSL2 / Linux realities:**
+
+| Topic | Reality | SRI decision |
+|---|---|---|
+| Core runtime | IoRing, `FILE_FLAG_NO_BUFFERING`, WDDM and `cuMemGetInfo` are native Windows paths. Measured numbers are native. | **SRI runs natively on Windows.** No WSL2 in the hot path. |
+| WSL2 GPU | CUDA works through the paravirtualized GPU driver, but VRAM is shared with the Windows desktop (WDDM). | Python sidecars only (CLM's vLLM encoder, TimesFM if needed, Colibrì baseline). Their VRAM is counted through the live `cuMemGetInfo` budget. |
+| WSL2 memory | The WSL2 VM can take a large share of host RAM by default, which would collide with SRI's 11,479 MiB ceiling. | `sri doctor` checks `.wslconfig`. When a WSL2 sidecar is enabled, SRI requires `memory=` and subtracts it from `ram_free` (D.3). |
+| WSL2 disk | Model files on the ext4 VHDX or on `/mnt/c` pass through virtualization layers, so direct-I/O numbers do not carry over. | Never stream experts from WSL2. |
+| Native Linux | Would need an `io_uring` `StorageBackend` (§3.9). | Out of scope until after P8. CPU fallback uses `std::fs`. |
+
+### D.9 Benchmark additions to §5
+
+| Metric | Definition | Target / gate | Phase |
+|---|---|---|---|
+| Cold vs. warm TTFT/TPOT | As in §5.2. Cold also means an **empty HOT/WARM, no KV hibernate, no prefix hit**. | §5.3 rows | P1+ |
+| NVMe bytes/token | `cold_bytes / generated_tokens`. Also reported for an AirLLM-style layer-granular replay of the same trace (computed from router logs, not run). | ≥ 100× below layer-granular | P4 |
+| Expert hit rate / thrash rate | HOT, WARM and COLD hit fractions per expert-use. Thrash as defined in D.2. | Thrash < 5% | P4 |
+| Prefetch precision / recall | §5.2 definition | P ≥ 0.60 while active, R reported | P4 |
+| Domain-switch miss burst | Cold misses in the 64 tokens after a JS-detected switch | ≥ 30% below W-TinyLFU only | P4/P8 |
+| Exact prefix KV hit rate | Reused blocks / prompt blocks on the agent replay suite | Report. 0 false reuse (cosine-trap test). | P3/P6 |
+| KV hibernate restore | NVMe restore time vs. re-prefill for a 4K session | Restore ≤ 0.1× re-prefill. Restored greedy tokens identical. | P3 |
+| Triage quality | Needle 3 vs. logistic vs. Qwen3-0.6B: accuracy, ECE, tool-call exact-match, p50 latency | D.3 kill tests | P5 |
+| Loop quality delta | pass@1 after − before, per second and per NVMe GB | ≥ +5 points at ≤ 3 passes on the code set | P5/P7 |
+| TimesFM deviation accuracy | MASE, interval coverage, spike recall/precision | D.6 kill | P8 |
+| Greedy / reference correctness | Mode E: token-ID equality vs. llama.cpp on the same GGUF, plus top-1 and Δppl vs. the HF bf16 oracle (§5.1). Mode A: §5.3 lossy gate. Long-context KV split: max \|Δlogit\| ≤ 1e-2 vs. unsplit. | 3/3 prompts | All |
+
+### D.10 New kill criteria and the CLM option
+
+| ID | Item | Kill when | Fallback |
+|---|---|---|---|
+| K-D1 | Exact-prefix KV | Any false reuse in the cosine-trap test | Disable cross-session reuse; in-session only |
+| K-D2 | KV hibernate | Restore ≥ 0.5× re-prefill, or a token mismatch after restore | Re-prefill |
+| K-D3 | Residency transition policy (D.2) | Thrash rate is not lower than plain W-TinyLFU on the agent replay | Plain W-TinyLFU + pin sets |
+| K-D4 | Needle 3 front | D.3 kill tests fail | P5 logistic classifier |
+| K-D5 | `gguf-inplace` layout | < 0.7× TEFQ tok/s | TEFQ with `--keep-source=false` |
+| K-D6 | TimesFM slow level | D.6 kill | Fast EWMA/CUSUM level only |
+| K-D7 | CLM ranking (P7, experimental) | Top-8 tool recall < 95%, or best-of-N pass@1 not above a single attempt | Needle only |
+
+**CLM (Contrastive-LM, Apache-2.0).** CLM is a **scorer**, not a generator: 20M-parameter state and action heads on a frozen **Qwen3-8B** encoder. Uses in SRI:
+- Rank ~1,000 connector tools down to the top 8 for Needle (works around Needle's 8K context).
+- Best-of-N patch or command selection in the P7 agent. Deterministic verifiers still decide.
+- A confidence signal that feeds D.5.
+
+**The 8 GB problem.** The Qwen3-8B encoder (≈ 5 GB at Q4) cannot share the GPU with Tier 2, and vLLM is WSL2-only on Windows. Order of attempts:
+1. Qwen3-8B through llama.cpp embedding mode (last-token pooling), on CPU or while Tier 2 is idle. Kill if rank agreement with the vLLM reference is < 95%.
+2. Retrain CLM-style heads on Needle 3 embeddings (≈ 50 MB scorer on CPU) using SRI's verified agent traces.
+3. Heads on Qwen3-30B-A3B's final hidden state, which prefill already produces.
+
+**Unrelated name.** The "Jev" baseline in CLM's README is an unrelated model, not this project.
+
+### D.11 Placement in the phases and schedule effect
+
+| Item | Phase | Added effort |
+|---|---|---|
+| AVX-VNNI probe, WSL2 `.wslconfig` check, fast EWMA/CUSUM detectors | P2 | +0.5 week |
+| Exact-prefix KV fix (`prefix_kv.rs`), KV hibernate, prompt layout order | P3 | +1 week |
+| Residency transition policy (D.2), `gguf-inplace` + `--keep-source` | P4 | +1.5 weeks |
+| Needle 3 sidecar + cascade + `PlacementPlan`, refinement loop contract | P5 | +1.5 weeks |
+| Long-context KV split. MFlashKV-style sparse KV streaming (only with a DSA/MSA model, stretch). | P6 | +1 week (+2 stretch) |
+| CLM experiment, `PointTarget`, Gmail `EmailTriage`, consent token + egress test | P7 | +1–2 weeks |
+| TimesFM slow level gates, Needle sleep fine-tune | P8 | +0.5 week |
+
+**Schedule:**
+- The previous total was ≈ 25–32 weeks. This appendix adds ≈ 7–8 weeks (plus a 2-week stretch), giving **≈ 32–40 weeks**.
+- P0 and P1.0 are already done (≈ 0.9 weeks), so **≈ 31–39 weeks remain**.
+- Every added item has a kill test in D.10, so the upper bound shrinks as experiments fail fast.
+
+**Sources (read 2026-12-11):**
+- MFlashKV: [StorageReview](https://www.storagereview.com/news/minimax-mflashkv-open-source-kv-cache-nvme-ssd), [NYU Shanghai RITS](https://rits.shanghai.nyu.edu/ai/minimax-moves-a-2-74t-models-kv-cache-to-ssds/).
+- AirLLM: [github.com/lyogavin/airllm](https://github.com/lyogavin/airllm).
+- Needle 3: [HF card](https://huggingface.co/Cactus-Compute/needle3), [Better Stack guide](https://betterstack.com/community/guides/ai/needle3-edge/).
+- CLM: [github.com/Contrastive-LM/CLM](https://github.com/Contrastive-LM/CLM).
+- TimesFM, Science One and the Sleep Framework: see Appendix C.
+
+---
+
+## Appendix E: Maya and Neelvaak: Affective Routing Layer (Bhav, Indra, Varuna, Neel, Vak)
+
+> The product timeline and the Bhav-center rules (B-1 to B-5), plus Context Scope (per-model minimum context and the developer graph scope), are in [MAYA_ROADMAP.md](MAYA_ROADMAP.md). Where the two differ, MAYA_ROADMAP.md wins for product scope and order.
+
+This appendix maps the user's product specification "MAYA & NEELVAAK" (2026-12-12) onto the SRI engine. It keeps the user's decisions:
+- Krishna is dropped; only Bhav remains.
+- Kundali is removed for now.
+- Neelvaak = Neel + Vak.
+- Options are always shown to the user, with Varuna preferred.
+- Low-stakes tasks default to Varuna and offer Indra's result on request.
+- Neel branch weights grow when the organization actually makes that decision.
+
+### E.0 Naming
+
+| Name | What it is | Where it runs | Code home |
+|---|---|---|---|
+| **Maya** | The user-facing product: installer, app, voice agent, connectors. The new public name for SRI / `baseairouting`. | The user's laptop | The crate stays `sri`. "SRI" becomes the internal engine codename, so no second code rename. |
+| **Bhav** | Affective state and longitudinal emotional mental model of one user | Laptop, on-device only | `src/maya/bhav.rs` (new) |
+| **Indra** | Tactical, impulsive router: the best next step for the user's **current** state (greedy) | Laptop | `src/maya/indra.rs` (new) |
+| **Varuna** | Strategic, greater-good router: the best path toward the user's **final goal** | Laptop | `src/maya/varuna.rs` (new) |
+| **Neelvaak** | Organizational routing product = Neel + Vak | Server, multi-tenant (separate product) | New service, after Maya v1 |
+| **Neel** | Graph of the emotional models of an organization's key decision-makers, with conflict branches per problem | Server | Neelvaak |
+| **Vak** | Logical ML model of what the company does and should do (constraints, objectives, outcomes) | Server | Neelvaak |
+| **Model Pool** | Local models (Tier 1/2) plus frontier APIs (Claude, GPT, DeepSeek, …), each with a measured affect profile `E_llm` | Profiles are published by the server and matched on the laptop (E.5) | `src/maya/match.rs` (new) |
+
+### E.1 Rule 1: the API boundary and session flags
+
+The user's first rule is: "do not pass the whole tool to Maya; use an API and flag the user."
+
+| Rule | Implementation |
+|---|---|
+| Never expose full tool schemas or raw routing weights to the client or model | The tool registry lives inside the SRI daemon. Per turn, the model sees **only the top-k tools** chosen by Tier 1A (Needle 3, optionally CLM ranking, D.3/D.10), as minimal stubs `{handle, name, arg_schema}`. The model calls an **opaque handle**; the daemon resolves and executes it. Raw Bhav vectors, Indra/Varuna scores and `E_llm` internals never cross the client API. The UI gets sanitized summaries only (E.6). |
+| Only sanitized state and task payloads cross the gateway | `GatewayPayload` (below) is the only type that can leave the laptop. It is built by an allowlist serializer, never by dumping internal structs. |
+| Flag immediately on violations | `SessionFlag` raised by the daemon. Severity ladder: **low** = log; **medium** = the next tool call needs user reconfirmation; **high** = tool execution frozen, user notified, evidence recorded (C.4). In Neelvaak, flags also reach the tenant admin audit log. |
+
+**What raises a flag:**
+- A call to a handle that was not offered this turn (`UnauthorizedToolCall`).
+- A tool argument that fails its schema.
+- Prompt-injection markers inside tool output or email content that attempt tool calls.
+- `AnomalousDrift`: Bhav's fast state jumps by more than 4σ while the routing pattern also changes (possible account takeover or injection).
+- Egress attempted without a consent token (I-2).
+
+```rust
+struct ToolStub      { handle: u64 /* per-turn random */, name: String, arg_schema: JsonSchema }
+struct GatewayPayload{ task: String, persona_prompt: Option<String> /* E.5, user-approved */, model_id: ModelId, consent: ConsentToken }
+enum   FlagKind      { PolicyViolation, AnomalousDrift, UnauthorizedToolCall, SchemaViolation, PromptInjection, EgressWithoutConsent }
+struct SessionFlag   { kind: FlagKind, severity: Severity, turn_id: u64, evidence: EvidenceId, action_taken: FlagAction }
+```
+
+### E.2 Bhav: affect decomposition and the emotional model
+
+**Inputs:** the same input the user gives Maya (text, plus voice prosody only if enabled, see E.7) and the local interaction history.
+
+**One shared vector space.** Three frameworks are combined in a single vector, so every component (Indra, Varuna, `E_llm` matching, Neel) compares like with like:
+
+| Layer | Dimensions | How it is computed | Reliability |
+|---|---|---|---|
+| **Plutchik base** (canonical) | 8 primaries: joy, trust, fear, surprise, sadness, disgust, anger, anticipation. Intensity 0–1 per petal (e.g. annoyance → anger → rage = low → mid → high, as on the wheel). | Text classifier head (below) | Measured (E.8) |
+| **Ekman projection** | 6: anger, disgust, fear, happiness (= joy), sadness, surprise | Fixed projection of the Plutchik base (trust and anticipation have no Ekman label) | Same as base |
+| **Plutchik dyads** | love = joy+trust, submission = trust+fear, awe = fear+surprise, disapproval = surprise+sadness, remorse = sadness+disgust, contempt = disgust+anger, aggressiveness = anger+anticipation, optimism = anticipation+joy | Geometric mean of the two primaries | Derived |
+| **Panksepp drives** (motive layer) | 7: SEEKING, RAGE, FEAR, LUST, CARE, PANIC/GRIEF, PLAY | Second head over affect plus **task context** (goal pursuit → SEEKING; protecting/affection → CARE; humor → PLAY; loss/separation → PANIC/GRIEF) | **Hypothesis-level.** No public text dataset labels Panksepp drives, so this head is trained on Maya's own opt-in confirmations (E.8). |
+
+The user's example "love = affection 40%, lust 30%, protecting 30%" is a **motive composition**. It is expressed as normalized Panksepp weights (CARE, LUST, CARE-protective) on top of the dyad *love*.
+
+**Sensitive-dimension handling:**
+- LUST is inferred only from explicit user content.
+- It is never shown by default.
+- It is never included in any gateway payload or persona prompt.
+
+**Classifier (cheap, on-device):**
+- Linear and small MLP heads over embeddings Maya already computes: Needle 3 embeddings (D.3), falling back to Tier-1B mean-pooled hidden state. Runs on CPU, ≤ 5 ms per turn.
+- Pre-training data: **GoEmotions** (Google; 58k Reddit comments, 27 emotions + neutral), mapped to Plutchik. The authors also publish an Ekman grouping. Verify the dataset license before shipping.
+- Reported baseline in the GoEmotions paper: BERT macro-F1 ≈ 0.46 on 28 classes, ≈ 0.64 on the Ekman grouping. That ceiling should set expectations: **text emotion inference is noisy**, so Bhav's outputs are probabilistic and carry `confidence`.
+
+**Two outputs per turn:**
+1. **Task motive `m_t`.** The affect and motive vector for this task, plus the evidence spans that drove it.
+2. **Emotional model `E_u`.** The whole person, updated every turn.
+   - **Fast state (mood):** half-life ≈ 3 turns or 10 minutes.
+   - **Slow trait (nature):** half-life ≈ 30 days.
+   - Per-dimension Kalman-style update with uncertainty and **volatility** (how fast each dimension changes for *this* user).
+   - CUSUM shift detection emits `MoodShift` events, satisfying "track fast changes".
+   - Kept per context (work / personal), because the same person differs across contexts.
+
+```rust
+struct AffectVector  { plutchik: [f32; 8], ekman: [f32; 6], dyads: [f32; 8], panksepp: [f32; 7], confidence: f32 }
+struct TaskMotive    { turn_id: u64, affect: AffectVector, evidence_spans: Vec<Range<u32>>, source: AffectSource /*Text|Prosody*/ }
+struct EmotionalModel{ context: Ctx, mood: AffectVector, trait_: AffectVector, volatility: [f32; 8], n_obs: u32, updated_at: u64 }
+```
+
+**Storage:** `~/.maya/bhav/` is encrypted with DPAPI and never synced. The user can view, pause, reset or delete it at any time (E.6).
+
+### E.3 Indra and Varuna: two routers, one plan format
+
+| | **Indra** (tactical) | **Varuna** (strategic) |
+|---|---|---|
+| Objective | Greedy: `argmax_a U_now(a \| m_t, task)`: what fits the user's **current** state best, fastest | `argmax_path E[Σ γ^k · progress(goal)]` subject to constraints: what serves the **final goal / greater good** |
+| Main affect input | `m_t` and **mood** | **Trait** `E_u`, with mood used only as a constraint (e.g. frustrated → shorter steps) |
+| Goal input | Current task only | Goal Registry: user-declared goals, stored locally, editable |
+| Model choice intent (E.5) | **Mirror**: a model whose profile is closest to the user's current state | **Complement**: the profile that best serves the goal (an angry user drafting to a client gets a calm, high-trust profile) |
+| Typical output | "Reply now, firmly" | "Draft now, review in 10 minutes, send after the meeting" |
+
+**Compute budget on the laptop:** both routers produce **plans**, not full answers, through Tier 1B (short structured JSON, `PdaGrammarMasker`). Only the path the user selects runs on Tier 2 or an external model. Two plans are cheap; two full executions would not be.
+
+```rust
+struct RoutePlan    { router: Router /*Indra|Varuna*/, steps: Vec<PlanStep>, model: ModelId, est_latency_ms: u32,
+                      est_cost: Cost, rationale: String /* user-visible, sanitized */ }
+struct OptionSet    { stakes: Stakes, varuna: RoutePlan, indra: RoutePlan, default: Router, shown: ShowMode }
+```
+
+**Presentation rules (from the spec and the user's answers):**
+
+| Situation | Behavior |
+|---|---|
+| **Low stakes** | Varuna runs by default. One line offers Indra: "Want the quick version instead?" |
+| **High stakes or emotionally charged** | Nothing executes. Both options are shown, **Varuna marked recommended**. |
+| User explicitly asks for Indra | Indra runs. Varuna is noted in one line. |
+
+**Stakes classifier (rules first, learned later):** high when the action is any of:
+- Irreversible: send, delete, pay, publish, merge.
+- Addressed to external recipients.
+- Legal, medical or financial in content.
+- Taken while `anger` or `fear` intensity ≥ 0.6 (an "emotionally charged" state).
+
+**Preference learning:**
+- A contextual model `P(user picks Indra | stakes, affect, task)` learns from choices and from **regret signals**: undo, edit-after-send, re-ask.
+- It may reorder or emphasize the options, but blending is capped at λ ≤ 0.5. **Varuna stays the recommended default** however often the user picks Indra, as the spec requires.
+
+### E.4 Maya end-to-end flow (single user)
+
+```
+user input (text / voice) ──► Tier 0/1A triage (Needle 3)  ──► Bhav: m_t, E_u update, MoodShift?
+                                                              │
+                         Goal Registry ──► Varuna plan ◄──────┤──► Indra plan
+                                              │               │
+                                   Stakes classifier ──► OptionSet ──► UI (Mission Control / voice)
+                                              │
+                         user choice (or low-stakes default) ──► model match (E.5) ──► execute
+                                              │                          local Tier 1B/2 by default;
+                                              │                          external only with consent (I-2)
+                         evidence ledger + regret signals ──► preference update, Bhav calibration
+```
+
+This flow runs in front of the existing SRI tiers. It never replaces exactness rules: code, numbers and tool JSON stay Mode E whatever the affect state.
+
+### E.5 Model matching and persona calibration
+
+**Measuring `E_llm` (precomputed, re-measured on every model version):**
+- Run a fixed **probe battery** (≈ 300 prompts across chat, code review, email, conflict, planning) through every model in the pool. Local Qwen3 tiers are included, not only frontier APIs.
+- Score the outputs with **Bhav's own classifier** plus style features: verbosity, formality, hedging, warmth, directness. Model profiles and user profiles then live in the same space.
+- What this measures is a model's **expressed style profile**, not emotions the model "has". The roadmap names it that way to avoid overclaiming.
+
+```rust
+struct ModelAffectProfile { model_id: ModelId, version: String, affect: AffectVector, style: StyleVector,
+                            probe_set_sha256: [u8; 32], measured_at: u64, signature: Ed25519Sig }
+```
+
+**Selection rule:** capability first, affect second.
+1. `candidates` = models allowed by privacy (local, or external with a consent token) whose capability score for this task class is within δ of the best (from §5 benches and per-task evals).
+2. Among the candidates, pick `max cosine(target_profile, E_llm)`. Indra's target is the user's current mood (mirror); Varuna's is the goal-serving profile (complement).
+
+Affect never selects a model that is materially weaker at the task.
+
+**Local-first resolution (spec §5 vs. invariant I-2).** The spec has the server "receive the chosen routing target" and compare profiles. That would send the user's emotional model off the laptop. Instead:
+- The **server publishes** the signed `E_llm` table.
+- **Maya downloads it and matches locally.**
+- When the user explicitly selects an external model, only `GatewayPayload` leaves: the task, plus an optional persona prompt the user can read. **Raw affect vectors never leave the device.** This satisfies spec §1.2 (sanitized payloads) and I-2 together.
+
+**Persona calibration ("work as if that person is doing the task"):**
+- A persona prompt is built from trait `E_u`, Goal Registry context, and a **style fingerprint** learned locally from the user's own sent writing (sentence length, vocabulary, greeting and sign-off habits, formality).
+- Output is drafts in the user's voice; sending anything still requires user confirmation (P7 permission gate).
+- The persona never adds LUST or other sensitive dimensions.
+- External provider usage policies apply to persona prompts.
+
+### E.6 User controls (required for an emotional-model product)
+
+- **Bhav panel:** shows the current mood and trait in plain words ("you seem rushed today"), with confidence. One click each to correct, pause or delete.
+- **"Did I read this right?"** An opt-in, occasional 1-tap confirmation. This is the only training signal for the Panksepp head and the main calibration signal for the others.
+- **Goal Registry editor** for Varuna's goals.
+- **Export and delete everything** under `~/.maya/`.
+- **Pause:** pausing puts Bhav in Neutral mode. Bhav still emits a neutral state with reliability 0, so the pipeline shape never changes (MAYA_ROADMAP.md rule B-4). Delete wipes stored history.
+
+### E.7 Voice prosody and legal constraints
+
+**Voice prosody (tone, pitch, energy) as a Bhav input:**
+- Personal use only.
+- Off by default.
+- Opt-in per device.
+- Computed on-device from the existing Whisper audio ring.
+
+**EU AI Act Article 5(1)(f)** (applies since 2025-02-02) prohibits AI systems that infer emotions of people **in the workplace and in education institutions**, with narrow medical and safety exceptions. The Commission's (non-binding) guidelines name webcam and voice emotion tracking of employees as examples. Whether **text-only** inference falls inside the prohibition is not settled by the sources read. **Get legal review before any EU sale of Neelvaak**, or before Maya runs in an employer-managed setting.
+
+**Design consequences:**
+- Maya in "work profile" disables prosody.
+- Neelvaak never ingests voice or camera affect.
+- Neel is built from consented, self-reviewed profiles plus observed decisions (E.9), not covert monitoring.
+- Emotional profiles are personal data under GDPR and India's DPDP Act 2023: explicit consent, purpose limitation, access, correction and deletion rights.
+
+### E.8 Maya metrics and kill criteria
+
+| ID | Component | Metric | Kill / fallback |
+|---|---|---|---|
+| K-E1 | Bhav classifier | Macro-F1 on held-out GoEmotions→Plutchik ≥ the paper's Ekman-level baseline (≈ 0.64). User "read right" agreement ≥ 70% over the first 50 confirmations. | Below either: `reliability` drops, so Bhav's routing weight α drops, and an improvement sprint starts. **Bhav is never removed** (MAYA_ROADMAP.md B-3). |
+| K-E2 | `E_u` tracking | Next-turn mood prediction beats "same as last turn" by ≥ 10% (Brier) | Tune half-lives per user. Lower the weight of the fast state until it beats persistence. |
+| K-E3 | Indra/Varuna options | Regret rate (undo / edit-after-send / re-ask) lower with Varuna-default than Indra-default on matched tasks. Users open the alternate option in ≥ 10% of high-stakes turns. | No regret gain: keep Varuna-only with a "show alternative" link |
+| K-E4 | Affect-matched model choice | Blind A/B vs. capability-only selection: user preference win rate ≥ 55% at equal task success | α_match → 0 (capability-only). Bhav keeps driving stakes, planning and engine knobs. |
+| K-E5 | Persona | "Sounds like me" ≥ 4/5 on 20 drafts; zero sensitive-dimension leaks in payload audits | Generic style |
+| K-E6 | Boundary | 0 unexpected egress in the packet-capture suite. 100% of unauthorized handle calls flagged. | Release blocker |
+
+### E.9 Neelvaak (organization product, server side)
+
+**Neel graph:**
+- Nodes = consenting decision-makers. Each node holds an emotional model built from that person's **own reviewed profile** (optionally their opt-in Maya trait export) and their decision history.
+- Edges = influence weights `w_i`.
+- No covert inference from employees' messages, voice or video (E.7).
+
+**Vak (logical model):**
+- Structured decision model over company context: objectives and KPIs, constraints, budgets, past decisions and their **measured outcomes**.
+- Generates candidate solutions `S_1..S_n` for problem X, each with a logical score (expected KPI effect, cost, risk, constraint violations) and its evidence.
+
+**Conflict branches for problem X:**
+- For each candidate, `support(S_k) = Σ_i w_i · fit(E_i, S_k)`. `fit` is learned from each person's past choices.
+- Branches backed by different subgroups are the **conflict branches**.
+
+**The output that matters.** Neelvaak shows, side by side:
+- what the organization is **likely** to choose (Neel's adoption probability),
+- what the logic **recommends** (Vak's score),
+- and an explicit flag where they **disagree**.
+
+Options are presented. Neelvaak decides nothing (spec §4.C).
+
+**Learning from real decisions** (the user's answer: "we observe which actual decision is made, then increase that branch's weight"). After the real decision on X:
+- **Multiplicative-weights update:** `w_i ← w_i · exp(η · (fit_i(chosen) − mean_k fit_i(S_k)))`, then renormalize. The person whose preferred branch won (e.g. the founder) gains influence.
+- Branch priors for similar problems update the same way.
+- Outcomes measured later update **Vak** (was the choice actually good?), so Neel learns *how the org decides* and Vak learns *what works*.
+
+```rust
+struct NeelNode     { person_id: TenantScopedId, profile: EmotionalModel /* self-reviewed */, influence: f32, consent: ConsentRecord }
+struct Problem      { id: Uuid, description: String, context_refs: Vec<EvidenceId> }
+struct Branch       { problem: Uuid, solution: String, vak_score: f32, vak_evidence: Vec<EvidenceId>,
+                      neel_support: f32, supporters: Vec<(TenantScopedId, f32)> }
+struct DecisionObs  { problem: Uuid, chosen: BranchId, decided_at: u64, outcome: Option<OutcomeMetric> }
+```
+
+**Neelvaak metrics and kill criteria:**
+- **K-N1:** Neel predicts held-out real decisions better than both "majority of past decisions" and "founder-only" baselines (Brier score and top-1). If not, Neelvaak ships Vak-only.
+- **K-N2:** Vak's recommended branches show better measured outcomes than the chosen branches, at least on the decisions where they disagreed. If Vak shows no outcome signal after N = 30 decisions, it is advisory text only.
+
+**Deployment:**
+- Separate multi-tenant service with per-tenant encryption and audit log.
+- Reuses Maya's Bhav vector space, matching (E.5) and evidence ledger (C.4).
+- Never runs on, or reads from, an individual's laptop without that person's explicit export.
+
+### E.10 Phases and schedule effect
+
+| Phase | Scope | Depends on | Effort |
+|---|---|---|---|
+| **M1: Bhav** | Plutchik/Ekman/dyad heads, Panksepp head (confirmation-trained), `E_u` fast/slow filter, encrypted store, user controls (E.6) | P5 (Needle 3 / Tier 1A embeddings) | 2–3 weeks |
+| **M2: Indra/Varuna** | Goal Registry, two planners on Tier 1B, stakes classifier, `OptionSet` UI, preference learning with λ cap | M1, P5 | 2–3 weeks |
+| **M3: Matching + boundary** | Probe battery, `E_llm` table (local + frontier), capability-first matching, persona prompts, tool handles, `SessionFlag`, `GatewayPayload` allowlist | M2, P7 (gateway, permission gate) | 2–3 weeks |
+| M4 (optional) | Voice prosody (personal profile only) | M1, P7 voice | 1–2 weeks |
+| **N1–N3: Neelvaak** | Server, Neel graph, Vak, branch learning, admin and audit, legal review | Maya v1 (M3) | 10–14 weeks, separate team or track |
+
+**Schedule:**
+- **Maya layer:** M1–M3 add ≈ 6–9 weeks to the laptop roadmap, giving ≈ 38–49 weeks total, ≈ 37–48 remaining.
+- **Neelvaak:** a separate product track, not on the laptop critical path.
+
+**Sources (read 2026-12-12):**
+- EU AI Act emotion-recognition prohibition: [FPF analysis](https://fpf.org/blog/red-lines-under-eu-ai-act-unpacking-the-prohibition-of-emotion-recognition-in-the-workplace-and-education-institutions/), [Wolters Kluwer](https://legalblogs.wolterskluwer.com/global-workplace-law-and-policy/the-prohibition-of-ai-emotion-recognition-technologies-in-the-workplace-under-the-ai-act/), [artificialintelligenceact.eu](https://artificialintelligenceact.eu/prohibited-ai-practices/).
+- GoEmotions figures are from memory of the 2020 paper (Demszky et al.). Re-check them before quoting.

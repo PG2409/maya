@@ -19,3 +19,7 @@ cudarc = { version = "0.19.10", default-features = false, features = ["std", "dr
 safetensors = "0.7"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 
+[features]
+research = []
+
+

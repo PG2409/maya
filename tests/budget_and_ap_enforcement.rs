@@ -53,6 +53,7 @@ fn synthetic_small_moe_meta() -> ModelMetadata {
         total_parameters: 600_000_000,
         active_parameters_per_token: 150_000_000,
         is_tied_embeddings: false,
+        head_dim: None,
         lora_ranks: vec![],
         tensors: vec![],
     }

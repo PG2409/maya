@@ -1442,6 +1442,7 @@ mod tests {
                 "\u{0120}worl d".into(),
             ],
             scores: Vec::new(),
+            ..Default::default()
         };
         let tok = build_tokenizer_from_gguf_metadata(&meta).expect("build GGUF tokenizer");
         let enc = tok.encode("hello world", false).expect("encode");
@@ -1492,6 +1493,7 @@ mod tests {
                 tokens,
                 merges,
                 scores: Vec::new(),
+                ..Default::default()
             };
             let gguf_tok = build_tokenizer_from_gguf_metadata(&full_meta).expect("build full GGUF tok");
             for prompt in [
@@ -1793,6 +1795,7 @@ mod tests {
                 expert_count: num_experts,
                 expert_used_count: top_k,
                 context_length: 128,
+                ..Default::default()
             }),
             tokenizer: Some(GgufTokenizerMetadata {
                 model: "gpt2".into(),
@@ -1803,6 +1806,7 @@ mod tests {
                 tokens,
                 merges: Vec::new(),
                 scores: Vec::new(),
+                ..Default::default()
             }),
             base_weights_file: Some("base_weights.bin".into()),
             base_weights: base_descs,

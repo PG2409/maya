@@ -8,7 +8,7 @@
 //!    cold shards are only streamed if verification falls inside the boundary uncertainty zone [1-delta, 1+delta]).
 //! 3. Zero-Allocation ScratchPool & Fused SwiGLU-W2 execution.
 
-use crate::sparse::{butterfly_reduce_32, f16_to_f32, Q4_BLOCK_SIZE};
+use crate::quant::{butterfly_reduce_32, f16_to_f32, Q4_BLOCK_SIZE};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -816,7 +816,7 @@ mod tests {
         let w2_floats: Vec<f32> = (0..rows * cols)
             .map(|i| (i as f32 * 0.02).sin() * 0.5)
             .collect();
-        let w2_q4 = crate::sparse::quantize_q4_0(&w2_floats, rows, cols);
+        let w2_q4 = crate::quant::quantize_q4_0(&w2_floats, rows, cols);
 
         // 1. Compute via separate multi-stage reference:
         // silu(gate) * up -> W2 * gated
@@ -830,7 +830,7 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let temp_file = temp_dir.join("w2.q4");
         std::fs::write(&temp_file, &w2_q4).unwrap();
-        let mapped_w2 = crate::sparse::MappedQ4Matrix::open(&temp_file, rows, cols).unwrap();
+        let mapped_w2 = crate::quant::MappedQ4Matrix::open(&temp_file, rows, cols).unwrap();
         let ref_output = mapped_w2.mul(&gated_ref).unwrap();
         let _ = std::fs::remove_dir_all(&temp_dir);
 

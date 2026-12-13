@@ -417,10 +417,11 @@ impl ResolvedBudget {
 
 /// Infer `(num_kv_heads, head_dim)` from `ModelMetadata` (MHA, GQA, MQA, MLA).
 pub fn infer_kv_geometry(meta: &ModelMetadata) -> (usize, usize) {
+    let explicit_head_dim = meta.head_dim.filter(|&d| d > 0);
     match &meta.attention_type {
         crate::inspect::AttentionType::MHA { num_heads } => {
             let heads = (*num_heads).max(1);
-            let head_dim = (meta.hidden_dim / heads).max(1);
+            let head_dim = explicit_head_dim.unwrap_or_else(|| (meta.hidden_dim / heads).max(1));
             (heads, head_dim)
         }
         crate::inspect::AttentionType::GQA {
@@ -428,25 +429,28 @@ pub fn infer_kv_geometry(meta: &ModelMetadata) -> (usize, usize) {
             num_kv_heads,
         } => {
             let kv_heads = (*num_kv_heads).max(1);
-            let k_proj_dim = meta
-                .tensors
-                .iter()
-                .find(|t| t.name.ends_with("attn_k.weight") && t.shape.len() == 2)
-                .map(|t| {
-                    if t.shape[0] == meta.hidden_dim && t.shape[1] != meta.hidden_dim {
-                        t.shape[1]
-                    } else {
-                        t.shape[0]
-                    }
-                });
-            let head_dim = match k_proj_dim {
-                Some(k_out) if k_out >= kv_heads => (k_out / kv_heads).max(1),
-                _ => (meta.hidden_dim / (*num_query_heads).max(1)).max(1),
-            };
+            let head_dim = explicit_head_dim.unwrap_or_else(|| {
+                let k_proj_dim = meta
+                    .tensors
+                    .iter()
+                    .find(|t| t.name.ends_with("attn_k.weight") && t.shape.len() == 2)
+                    .map(|t| {
+                        if t.shape[0] == meta.hidden_dim && t.shape[1] != meta.hidden_dim {
+                            t.shape[1]
+                        } else {
+                            t.shape[0]
+                        }
+                    });
+                match k_proj_dim {
+                    Some(k_out) if k_out >= kv_heads => (k_out / kv_heads).max(1),
+                    _ => (meta.hidden_dim / (*num_query_heads).max(1)).max(1),
+                }
+            });
             (kv_heads, head_dim)
         }
         crate::inspect::AttentionType::MQA { num_query_heads } => {
-            let head_dim = (meta.hidden_dim / (*num_query_heads).max(1)).max(1);
+            let head_dim = explicit_head_dim
+                .unwrap_or_else(|| (meta.hidden_dim / (*num_query_heads).max(1)).max(1));
             (1, head_dim)
         }
         crate::inspect::AttentionType::MLA {

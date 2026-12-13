@@ -4,15 +4,111 @@
 //! page-aligned contiguous `.tefq` expert packs (`[W1, W3, W2]`) and
 //! `base_weights.bin` + `manifest.json` with zero lossy re-quantization.
 
-use crate::import::sha256_digest;
+#[cfg(any(test, feature = "research"))]
 use crate::model::CausalMoEModel;
 use crate::os_prefetch::{AlignedBuffer, DirectIoReader, PAGE_SECTOR_ALIGNMENT};
-use crate::sparse::{quantize_iq2_xxs_slice, quantize_q4_k_slice};
+#[cfg(any(test, feature = "research"))]
+use crate::quant::{quantize_iq2_xxs_slice, quantize_q4_k_slice};
 use serde::{Deserialize, Serialize};
+use sri_hal::{KvStrategy, ModelAdapter, ModelSpec, QuantKind, RoutingFunc, StorageBackend};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+
+/// Zero-dependency standard FIPS 180-4 SHA-256 implementation.
+pub fn sha256_digest(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    let k: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+        0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+        0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+        0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        let (word_chunks, _) = chunk.as_chunks::<4>();
+        for (slot, &bytes4) in w.iter_mut().take(16).zip(word_chunks) {
+            *slot = u32::from_be_bytes(bytes4);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut h_val = h[7];
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h_val
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h_val = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(h_val);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for val in h {
+        hex.push_str(&format!("{val:08x}"));
+    }
+    hex
+}
 
 const DIRECT_IO_WINDOW_BYTES: usize = 4 * 1024 * 1024; // 4 MiB page-aligned buffer
 
@@ -72,6 +168,16 @@ pub struct GgufArchMetadata {
     pub expert_count: usize,
     pub expert_used_count: usize,
     pub context_length: usize,
+    #[serde(default)]
+    pub attention_key_length: Option<usize>,
+    #[serde(default)]
+    pub attention_value_length: Option<usize>,
+    #[serde(default)]
+    pub rope_dimension_count: Option<usize>,
+    #[serde(default)]
+    pub expert_weights_norm: Option<bool>,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
 }
 
 /// Embedded tokenizer metadata extracted from GGUF KV headers.
@@ -86,6 +192,12 @@ pub struct GgufTokenizerMetadata {
     pub tokens: Vec<String>,
     pub merges: Vec<String>,
     pub scores: Vec<f32>,
+    #[serde(default)]
+    pub token_types: Vec<i32>,
+    #[serde(default)]
+    pub padding_token_id: Option<u32>,
+    #[serde(default)]
+    pub chat_template: Option<String>,
 }
 
 /// Persistent streaming manifest saved as `manifest.json`.
@@ -122,6 +234,8 @@ pub fn pad_to_4096_page_boundary(data: &mut Vec<u8>) {
 
 /// Converts a local Safetensors model directory or `.gguf` file into 4096-byte
 /// page-aligned `.tefq` expert packs + `manifest.json`.
+// The early `return` is needed when `research` is on (more code follows) but is the tail otherwise.
+#[allow(clippy::needless_return)]
 pub fn convert_model_to_tefq_shards<P: AsRef<Path>, Q: AsRef<Path>>(
     model_path: P,
     out_dir: Q,
@@ -141,8 +255,19 @@ pub fn convert_model_to_tefq_shards<P: AsRef<Path>, Q: AsRef<Path>>(
         return convert_gguf_to_tefq_shards(model_path, out_dir);
     }
 
-    println!("Loading source model from {}...", model_path.display());
-    let model = CausalMoEModel::load_from_dir(model_path)?;
+    #[cfg(not(any(test, feature = "research")))]
+    {
+        let _ = calibration_prompts;
+        return Err(
+            "Safetensors CausalMoEModel conversion requires the 'research' feature; pass a .gguf file"
+                .to_string(),
+        );
+    }
+
+    #[cfg(any(test, feature = "research"))]
+    {
+        println!("Loading source model from {}...", model_path.display());
+        let model = CausalMoEModel::load_from_dir(model_path)?;
 
     let num_layers = model.layers.len();
     let num_experts = model.config.num_local_experts;
@@ -272,12 +397,13 @@ pub fn convert_model_to_tefq_shards<P: AsRef<Path>, Q: AsRef<Path>>(
     };
 
     write_manifest(out_dir, &manifest)?;
-    println!(
-        "Successfully converted model to streaming TEFQ format at {}",
-        out_dir.display()
-    );
+        println!(
+            "Successfully converted model to streaming TEFQ format at {}",
+            out_dir.display()
+        );
 
-    Ok(manifest)
+        Ok(manifest)
+    }
 }
 
 fn write_manifest(out_dir: &Path, manifest: &StreamingManifest) -> Result<(), String> {
@@ -392,6 +518,7 @@ enum GgufKvValue {
     F64(f64),
     StrArray(Vec<String>),
     F32Array(Vec<f32>),
+    I32Array(Vec<i32>),
     OtherArray,
 }
 
@@ -550,6 +677,14 @@ fn read_gguf_kv_value<R: Read>(r: &mut R, val_type: u32) -> Result<GgufKvValue, 
                     }
                     Ok(GgufKvValue::F32Array(items))
                 }
+                5 => {
+                    let mut items = Vec::with_capacity(count.min(262_144));
+                    for _ in 0..count {
+                        r.read_exact(&mut b4).map_err(|e| e.to_string())?;
+                        items.push(i32::from_le_bytes(b4));
+                    }
+                    Ok(GgufKvValue::I32Array(items))
+                }
                 _ => {
                     for _ in 0..count {
                         skip_gguf_scalar(r, elem_type)?;
@@ -691,15 +826,23 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
         .get("general.alignment")
         .and_then(|v| v.as_usize())
         .unwrap_or(32)
-        .max(1);
-    let header_end = stream.position() as usize;
-    let data_offset = (header_end.div_ceil(alignment) * alignment) as u64;
+        .max(1) as u64;
+    let header_end: u64 = stream.position();
+    let data_offset: u64 = header_end.div_ceil(alignment) * alignment;
 
     let arch_name = kvs
         .get("general.architecture")
         .and_then(|v| v.as_str())
         .unwrap_or("olmoe")
         .to_string();
+
+    let has_output_weight = tensors.iter().any(|t| t.name == "output.weight");
+    let tie_word_embeddings = find_arch_kv(&kvs, &arch_name, "tie_word_embeddings")
+        .and_then(|v| match v {
+            GgufKvValue::Bool(b) => Some(*b),
+            _ => None,
+        })
+        .unwrap_or(!tensors.is_empty() && !has_output_weight);
 
     let arch = GgufArchMetadata {
         architecture: arch_name.clone(),
@@ -733,6 +876,18 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
         context_length: find_arch_kv(&kvs, &arch_name, "context_length")
             .and_then(|v| v.as_usize())
             .unwrap_or(4096),
+        attention_key_length: find_arch_kv(&kvs, &arch_name, "attention.key_length")
+            .and_then(|v| v.as_usize()),
+        attention_value_length: find_arch_kv(&kvs, &arch_name, "attention.value_length")
+            .and_then(|v| v.as_usize()),
+        rope_dimension_count: find_arch_kv(&kvs, &arch_name, "rope.dimension_count")
+            .and_then(|v| v.as_usize()),
+        expert_weights_norm: find_arch_kv(&kvs, &arch_name, "expert_weights_norm")
+            .and_then(|v| match v {
+                GgufKvValue::Bool(b) => Some(*b),
+                _ => None,
+            }),
+        tie_word_embeddings,
     };
 
     let tokenizer = GgufTokenizerMetadata {
@@ -769,6 +924,17 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
             Some(GgufKvValue::F32Array(v)) => v.clone(),
             _ => Vec::new(),
         },
+        token_types: match kvs.get("tokenizer.ggml.token_type") {
+            Some(GgufKvValue::I32Array(v)) => v.clone(),
+            _ => Vec::new(),
+        },
+        padding_token_id: kvs
+            .get("tokenizer.ggml.padding_token_id")
+            .and_then(|v| v.as_u32()),
+        chat_template: kvs
+            .get("tokenizer.chat_template")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string),
     };
 
     // Group stacked 3D expert tensors per layer: (gate, up, down)
@@ -877,15 +1043,15 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
             let w2_off = w1_expert_bytes + w3_expert_bytes;
 
             stream.read_exact_at(
-                data_offset + gate_t.rel_offset + (e * w1_expert_bytes) as u64,
+                data_offset + gate_t.rel_offset + (e as u64) * (w1_expert_bytes as u64),
                 &mut pack_buf[w1_off..w1_off + w1_expert_bytes],
             )?;
             stream.read_exact_at(
-                data_offset + up_t.rel_offset + (e * w3_expert_bytes) as u64,
+                data_offset + up_t.rel_offset + (e as u64) * (w3_expert_bytes as u64),
                 &mut pack_buf[w3_off..w3_off + w3_expert_bytes],
             )?;
             stream.read_exact_at(
-                data_offset + down_t.rel_offset + (e * w2_expert_bytes) as u64,
+                data_offset + down_t.rel_offset + (e as u64) * (w2_expert_bytes as u64),
                 &mut pack_buf[w2_off..w2_off + w2_expert_bytes],
             )?;
 
@@ -967,6 +1133,7 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
     Ok(manifest)
 }
 
+#[cfg(any(test, feature = "research"))]
 fn write_atomic_shard(dir: &Path, filename: &str, data: &[u8]) -> Result<String, String> {
     let tmp_path = dir.join(format!("{}.tmp", filename));
     let final_path = dir.join(filename);
@@ -981,6 +1148,7 @@ fn write_atomic_shard(dir: &Path, filename: &str, data: &[u8]) -> Result<String,
 }
 
 /// Profiles expert activations over calibration prompts and returns top-N experts per layer.
+#[cfg(any(test, feature = "research"))]
 pub fn profile_expert_usage(
     model: &CausalMoEModel,
     prompts: &[&str],
@@ -1032,6 +1200,136 @@ pub fn profile_expert_usage(
     }
 
     Ok(pinned)
+}
+
+/// Derive a [`ModelSpec`] from a persisted [`StreamingManifest`].
+pub fn spec_from_manifest(m: &StreamingManifest) -> ModelSpec {
+    let arch = m.gguf_arch.as_ref();
+    let head_dim = arch
+        .and_then(|a| a.attention_key_length)
+        .filter(|&d| d > 0)
+        .unwrap_or_else(|| {
+            let hc = arch.map(|a| a.head_count).filter(|&h| h > 0).unwrap_or(16);
+            (m.hidden_size / hc).max(1)
+        });
+    let norm_topk_prob = arch
+        .and_then(|a| a.expert_weights_norm)
+        .unwrap_or_else(|| m.model_type.to_ascii_lowercase().contains("qwen3"));
+
+    ModelSpec {
+        model_id: m.model_name.clone(),
+        num_layers: m.num_layers,
+        hidden_dim: m.hidden_size,
+        expert_ffn_dim: m.intermediate_size,
+        vocab_size: m
+            .tokenizer
+            .as_ref()
+            .map(|t| t.tokens.len())
+            .filter(|&n| n > 0)
+            .unwrap_or(32000),
+        native_context_len: arch
+            .map(|a| a.context_length)
+            .filter(|&n| n > 0)
+            .unwrap_or(4096),
+        prefill_encoder_layers: 0,
+        sparse_layer_mask: vec![true; m.num_layers],
+        num_routed_experts: m.num_experts,
+        top_k: m.top_k,
+        routing_func: RoutingFunc::SoftmaxTopK,
+        pre_rope_qk_norm: true,
+        swiglu_clamp: None,
+        rms_norm_eps: arch
+            .map(|a| a.rms_epsilon)
+            .filter(|&e| e > 0.0)
+            .unwrap_or(1e-5),
+        hyper_connection_streams: 1,
+        kv_strategy: KvStrategy::StandardGqa,
+        has_engram_ple: false,
+        head_dim,
+        norm_topk_prob,
+    }
+}
+
+/// HAL [`ModelAdapter`] implementation for GGUF-backed MoE models and TEFQ directories.
+pub struct GgufMoeAdapter;
+
+impl ModelAdapter for GgufMoeAdapter {
+    fn inspect_dir(&self, path: &Path) -> Result<ModelSpec, String> {
+        let manifest_path = path.join("manifest.json");
+        if manifest_path.is_file() {
+            let raw = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+            let manifest: StreamingManifest =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            return Ok(spec_from_manifest(&manifest));
+        }
+
+        let gguf_file = if path.is_file() {
+            path.to_path_buf()
+        } else {
+            fs::read_dir(path)
+                .map_err(|e| e.to_string())?
+                .filter_map(|e| e.ok().map(|ent| ent.path()))
+                .find(|p| {
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                })
+                .ok_or_else(|| format!("No manifest.json or .gguf found in {}", path.display()))?
+        };
+
+        let meta = crate::inspect::GgufInspector::inspect_model(&gguf_file)?;
+        let (num_routed_experts, top_k) = match meta.arch_family {
+            crate::inspect::ArchitectureFamily::MoE {
+                num_routed_experts,
+                top_k,
+                ..
+            } => (num_routed_experts, top_k),
+            _ => (0, 0),
+        };
+        let head_dim = meta.head_dim.unwrap_or_else(|| {
+            let hc = match meta.attention_type {
+                crate::inspect::AttentionType::MHA { num_heads } => num_heads,
+                crate::inspect::AttentionType::GQA { num_query_heads, .. } => num_query_heads,
+                crate::inspect::AttentionType::MQA { num_query_heads } => num_query_heads,
+                crate::inspect::AttentionType::MLA { .. } => 32,
+            };
+            (meta.hidden_dim / hc.max(1)).max(1)
+        });
+        let is_qwen3 = meta.architecture_name.to_ascii_lowercase().contains("qwen3");
+
+        Ok(ModelSpec {
+            model_id: meta.model_id,
+            num_layers: meta.num_layers,
+            hidden_dim: meta.hidden_dim,
+            expert_ffn_dim: meta.intermediate_dim,
+            vocab_size: meta.vocab_size,
+            native_context_len: meta.context_length,
+            prefill_encoder_layers: 0,
+            sparse_layer_mask: vec![true; meta.num_layers],
+            num_routed_experts,
+            top_k,
+            routing_func: RoutingFunc::SoftmaxTopK,
+            pre_rope_qk_norm: true,
+            swiglu_clamp: None,
+            rms_norm_eps: if is_qwen3 { 1e-6 } else { 1e-5 },
+            hyper_connection_streams: 1,
+            kv_strategy: KvStrategy::StandardGqa,
+            has_engram_ple: false,
+            head_dim,
+            norm_topk_prob: is_qwen3,
+        })
+    }
+
+    fn stream_convert_to_tefq(
+        &self,
+        src_path: &Path,
+        out_tefq_dir: &Path,
+        _storage: &dyn StorageBackend,
+        calib_prompts: &[&str],
+        _quant_policy: &[QuantKind],
+    ) -> Result<(), String> {
+        convert_model_to_tefq_shards(src_path, out_tefq_dir, calib_prompts).map(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -1186,6 +1484,50 @@ mod tests {
         assert_eq!(pack_bytes[off], 0x33);
         assert_eq!(pack_bytes[off + 288], 0x55);
         assert_eq!(pack_bytes[off + 576], 0x77);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_gguf_i32_array_token_type_parse() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&5u32.to_le_bytes()); // elem_type = INT32 (5)
+        buf.extend_from_slice(&4u64.to_le_bytes()); // count = 4
+        for val in [1i32, 3, 6, -1] {
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        let mut cursor = std::io::Cursor::new(buf);
+        let parsed = read_gguf_kv_value(&mut cursor, 9).unwrap();
+        match parsed {
+            GgufKvValue::I32Array(v) => assert_eq!(v, vec![1, 3, 6, -1]),
+            other => panic!("expected I32Array, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_u64_offset_roundtrip_above_4gib() {
+        use std::io::{Seek, SeekFrom};
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sri-u64-offset-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("sparse_5gib.bin");
+
+        let offset: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB > u32::MAX
+        let payload = [0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+        {
+            let mut f = File::create(&path).unwrap();
+            f.seek(SeekFrom::Start(offset)).unwrap();
+            f.write_all(&payload).unwrap();
+            f.flush().unwrap();
+        }
+
+        let mut reader = DirectIoStreamReader::open(&path).unwrap();
+        let mut read_back = [0u8; 8];
+        reader.read_exact_at(offset, &mut read_back).unwrap();
+        assert_eq!(read_back, payload);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

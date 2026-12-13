@@ -3,7 +3,7 @@
 //! `WindowsIoRingStorage` Streaming Runtime.
 
 use crate::convert::{GgufTokenizerMetadata, ShardDescriptor, StreamingManifest};
-use crate::cuda_sparse::{FusedSwigluOlmoeArgs, OlmoeGpuRuntime};
+use crate::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime as OlmoeGpuRuntime};
 use crate::model::LayerKvCache;
 use crate::sparse::{dequantize_q4_k_slice, matvec_q4_k_cpu, matvec_q6_k_cpu};
 use cudarc::driver::CudaSlice;
@@ -1234,8 +1234,8 @@ impl TefqOlmoeEngine {
                 let d_in = d_in.ok_or_else(|| "Missing persistent d_in scratch".to_string())?;
                 let d_out = d_out.ok_or_else(|| "Missing persistent d_out scratch".to_string())?;
                 match dtype {
-                    WeightDtype::Q4K => rt.matvec_q4_k_into(slice, d_in, d_out, *rows, *cols)?,
-                    WeightDtype::Q6K => rt.matvec_q6_k_into(slice, d_in, d_out, *rows, *cols)?,
+                    WeightDtype::Q4K => rt.matvec_q4_k_into(slice.as_view(), d_in, d_out, *rows, *cols)?,
+                    WeightDtype::Q6K => rt.matvec_q6_k_into(slice.as_view(), d_in, d_out, *rows, *cols)?,
                     WeightDtype::F32 => {
                         return Err("F32 GPU matrix matvec not supported; use Q4_K/Q6_K".into())
                     }
@@ -1277,11 +1277,11 @@ impl TefqOlmoeEngine {
                     .gpu_scratch
                     .as_mut()
                     .ok_or_else(|| "GPU expert cached without GPU scratch".to_string())?;
-                rt.fused_swiglu_olmoe_into(
-                    FusedSwigluOlmoeArgs {
-                        w1_weights: w1,
-                        w3_weights: w3,
-                        w2_weights: w2,
+                rt.fused_swiglu_into(
+                    FusedSwigluArgs {
+                        w1_weights: w1.as_view(),
+                        w3_weights: w3.as_view(),
+                        w2_weights: w2.as_view(),
                         input: &scratch.d_in_hidden,
                         hidden_dim: self.hidden_size,
                         inter_dim: self.intermediate_size,

@@ -14,6 +14,23 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+fn parse_shard_arg(raw_args: &[String]) -> Option<&str> {
+    for (idx, arg) in raw_args.iter().enumerate() {
+        if let Some(val) = arg.strip_prefix("--shard=") {
+            if !val.is_empty() {
+                return Some(val);
+            }
+        } else if arg == "--shard" {
+            if let Some(val) = raw_args.get(idx + 1) {
+                if !val.starts_with("--") {
+                    return Some(val.as_str());
+                }
+            }
+        }
+    }
+    raw_args.iter().find(|a| !a.starts_with("--")).map(|s| s.as_str())
+}
+
 struct App {
     config: RouterConfig,
     encoder: CpuEncoder,
@@ -754,14 +771,14 @@ fn run() -> Result<(), String> {
 
     if command == "doctor" {
         if raw_args.iter().any(|a| a == "--phase0") {
-            let shard = raw_args.iter().find(|a| !a.starts_with("--")).map(|s| s.as_str());
+            let shard = parse_shard_arg(&raw_args);
             return sri::doctor::run_phase0_cli(shard);
         }
         return sri::doctor::run_doctor_cli();
     }
 
     if command == "phase0" {
-        let shard = raw_args.iter().find(|a| !a.starts_with("--")).map(|s| s.as_str());
+        let shard = parse_shard_arg(&raw_args);
         return sri::doctor::run_phase0_cli(shard);
     }
 

@@ -413,6 +413,60 @@ pub struct ModelSpec {
     pub hyper_connection_streams: usize,
     pub kv_strategy: KvStrategy,
     pub has_engram_ple: bool,
+    pub head_dim: usize,
+    pub norm_topk_prob: bool,
+}
+
+impl ModelSpec {
+    /// Preset `ModelSpec` for `OLMoE-1B-7B-0924-Instruct` (16 layers, 64 experts, top-8).
+    pub fn olmoe_1b_7b() -> Self {
+        Self {
+            model_id: "olmoe-1b-7b".to_string(),
+            num_layers: 16,
+            hidden_dim: 2048,
+            expert_ffn_dim: 1024,
+            vocab_size: 50304,
+            native_context_len: 4096,
+            prefill_encoder_layers: 0,
+            sparse_layer_mask: vec![true; 16],
+            num_routed_experts: 64,
+            top_k: 8,
+            routing_func: RoutingFunc::SoftmaxTopK,
+            pre_rope_qk_norm: true,
+            swiglu_clamp: None,
+            rms_norm_eps: 1e-5,
+            hyper_connection_streams: 1,
+            kv_strategy: KvStrategy::StandardGqa,
+            has_engram_ple: false,
+            head_dim: 128,
+            norm_topk_prob: false,
+        }
+    }
+
+    /// Preset `ModelSpec` for `Qwen3-30B-A3B` (48 layers, 128 experts, top-8, GQA 32/4, head_dim=128).
+    pub fn qwen3_30b_a3b() -> Self {
+        Self {
+            model_id: "qwen3-30b-a3b".to_string(),
+            num_layers: 48,
+            hidden_dim: 2048,
+            expert_ffn_dim: 768,
+            vocab_size: 151936,
+            native_context_len: 262144,
+            prefill_encoder_layers: 0,
+            sparse_layer_mask: vec![true; 48],
+            num_routed_experts: 128,
+            top_k: 8,
+            routing_func: RoutingFunc::SoftmaxTopK,
+            pre_rope_qk_norm: true,
+            swiglu_clamp: None,
+            rms_norm_eps: 1e-6,
+            hyper_connection_streams: 1,
+            kv_strategy: KvStrategy::StandardGqa,
+            has_engram_ple: false,
+            head_dim: 128,
+            norm_topk_prob: true,
+        }
+    }
 }
 
 /// Owned RAII 4096-byte page-aligned heap buffer (normal struct alignment; heap backing aligned to 4096).
@@ -657,37 +711,6 @@ impl Drop for PinnedStagingBuffer {
             hook(self.buf.as_mut_ptr(), self.buf.len());
         }
     }
-}
-
-pub trait ComputeBackend: Send + Sync {
-    fn alloc_device(&self, bytes: usize) -> Result<DeviceBufHandle, String>;
-    fn alloc_pinned_host(&self, bytes: usize) -> Result<PinnedStagingBuffer, String>;
-    fn free_device(&self, handle: DeviceBufHandle);
-    fn copy_h2d_async(
-        &self,
-        dst: (DeviceBufHandle, usize),
-        src: &PinnedStagingBuffer,
-        src_offset: usize,
-        bytes: usize,
-        stream_id: u8,
-    ) -> Result<(), String>;
-    fn launch_indirect_swiglu_gemm(
-        &self,
-        desc_table: (DeviceBufHandle, usize),
-        active_indices: &[u32],
-        x: (DeviceBufHandle, usize),
-        out: (DeviceBufHandle, usize),
-        clamp: Option<f32>,
-        stream_id: u8,
-    ) -> Result<(), String>;
-    fn launch_schur_probe(
-        &self,
-        compass: (DeviceBufHandle, usize),
-        x: (DeviceBufHandle, usize),
-        out_scores: (DeviceBufHandle, usize),
-        stream_id: u8,
-    ) -> Result<(), String>;
-    fn sync_stream(&self, stream_id: u8) -> Result<(), String>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

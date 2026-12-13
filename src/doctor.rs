@@ -582,8 +582,9 @@ pub fn run_phase0_cli(shard_override: Option<&str>) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let default_shard = r"C:\onep\models\deepseek-v4.1-flash\IQ2_XXS\DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf";
-        let shard_path = Path::new(shard_override.unwrap_or(default_shard));
+        let shard_str = shard_override
+            .ok_or_else(|| "Missing required --shard <path> argument for phase0".to_string())?;
+        let shard_path = Path::new(shard_str);
         let prof = sri_hal::windows_hal::WindowsHardwareProbe.probe_live()?;
 
         println!("==============================================================================");

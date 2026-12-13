@@ -1,508 +1,191 @@
-# SRI Implementation Plan: Phase 0/1A Hardened Foundation, Phase 1.0 Live WDDM-Safe Caps, & Phase 1B–6 Execution Roadmap
+# SRI Implementation Plan: Phase 1 — One Engine (`TefqMoeEngine`) + `Qwen3-30B-A3B` + Exclusive Tiering
 
 > [!NOTE]
-> **Active Master Roadmap:** [`SRI_MASTER_ROADMAP.md`](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md) is the active master Phase 0–8 execution & verification roadmap for SRI. This document preserves all historical Phase 0/1A measurements, the `DeepSeek-V4.1-Flash` Pre-Gate 1B audit record, the pulled-forward **Phase 1.0 (`imro` step 1)** specification, and the Phase 1B `Qwen3-30B-A3B` specification.
+> **Active Master Roadmap:** [`SRI_MASTER_ROADMAP.md`](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md) is the authoritative Phase 0–8 execution & verification roadmap for SRI. This document preserves the completed Phase 0, Phase 1A, and Phase 1.0 baselines plus the `DeepSeek-V4.1-Flash` Pre-Gate 1B audit record, and specifies **Phase 1 (`TefqMoeEngine` + `Qwen3-30B-A3B` + Exclusive Tiering)** 1-to-1 with [`SRI_MASTER_ROADMAP.md` lines 615–686](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md#L615-L686).
 
-> **Current Milestone Status:** **Phase 0 & Phase 1A COMPLETE & VERIFIED | Pre-Gate 1B (`DeepSeek-V4.1-Flash`) FAILED → Pivoted to Option A (`Qwen3-30B-A3B`) | Phase 1.0 Pulled Forward**  
-> **Current Active Phase:** **Phase 1.0: Live WDDM-Safe Caps (`imro` step 1, pulled forward)** *(ahead of Phase 1B `Qwen3-30B-A3B`)*
-
----
-
-## Completed Baseline: Phase 0 & Phase 1A Summary
-
-The foundational HAL, storage, PTX, AVX2, budget planner, native `OLMoE-1B-7B` engine, and safety hardening cycle across [`crates/sri-hal`](file:///c:/onep/new/baseairouting/crates/sri-hal/Cargo.toml) and [`sri`](file:///c:/onep/new/baseairouting/Cargo.toml) passed all End Gate checks with zero deleted assertions and zero warnings:
-
-- **Static & Safety Audit Gates (Zero Violations)**:
-  - `cargo clippy --workspace --all-targets -- -D warnings` → **EXIT 0** (`0` warnings, `0` errors, `0` `#[allow(...)]` added).
-  - `cargo clippy --workspace --lib -- -D clippy::unwrap_used -D clippy::expect_used` & `--bin sri` → **EXIT 0** (`0` non-test `.unwrap()`/`.expect()` calls).
-  - `cargo test --workspace` → **EXIT 0** (**159 passed, 0 failed, 0 ignored** at Phase 1A close; **160** `#[test]` functions currently in tree across `sri`, `sri-hal`, and adversarial/parity integration test suites).
-- **Live Hardware & Gate 0 Measurements (RTX 5060 Laptop SM 12.0 + i7-14700HX + PCIe Gen5 x8 NVMe)**:
-  - [`sri doctor`](file:///c:/onep/new/baseairouting/src/doctor.rs): `7.93 GB` (`8,120 MiB`) total / `6.88 GB` (`~7,045 MiB`) free VRAM (legacy `768 MB` WDDM reserve → `6.13 GB` effective VRAM; updated in Phase 1.0 to probe-scaled WDDM reserves); `15.71 GB` (`16,087 MiB`) total RAM; `AP-01` (`>= 6 GiB` VRAM / `>= 4 GiB` RAM) and `AP-04` (`min(512 MiB, 0.08 * free_ram)`, `<= 256 MiB` when `free_ram <= 6 GiB`) enforced with zero hardcoded capacities.
-  - [`sri phase0`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/phase0_bench.rs):
-    - **Gate 0 GPU Kernel (`q4k_gemv_gate_up_fused_v4` + `q4k_gemv_batched_v4`, `ld.global.v4.u32` + `ld.global.nc.v4.f32`)**: **`0.143 ms` / layer** (`GU = 0.077 ms`, `Down = 0.071 ms`), **`198.5 GB/s`** effective GDDR BW, **`438.1 tok/s`** 16-layer MoE FFN ceiling (strictly under the `< 0.20 ms`/layer target).
-    - **Cold Win11 Registered IoRing (`FILE_FLAG_NO_BUFFERING`)**: up to **`55,780.3` 4K IOPS** (`QD = 48`) and **`2.59–3.83 GB/s`** cold random reads; chunked WDDM H2D reaches **`22.88–24.11 GB/s`** under concurrent NVMe load.
-    - **DDR5 (`> 64 MB` Rotating Pool) vs. L3-Cached AVX2 `SpinBarrier` & GPU Single-Expert Measured Compute (`OLMoE Q4_K`, `3.40 MiB` — closest in payload size to `Qwen3-30B-A3B` `~2.53–2.92 MiB` experts)**:
-      - `OLMoE Q4_K (3.40 MiB)`: **`0.080 ms`** DDR5 `16-SMT` (`0.108 ms` `8-Phys`; `0.040 ms` L3 `16-SMT`) vs `0.038 ms` GPU + `0.148 ms` H2D = `0.186 ms` (`Prefer CPU Cold Rescue (DDR5): true`).
-    - **Multi-Miss CPU Rescue Scheduling Formula (`sri_hal::PayloadBenchmark::evaluate_multi_miss_layer_latency`)**:
-      - Single-expert comparison evaluates isolated latency ($0.080\text{ ms}$ CPU vs $0.186\text{ ms}$ H2D+GPU). For multi-expert miss batches ($M \ge 3$), host CPU threads execute missed experts sequentially ($M \times T_{\text{CPU}}$), whereas PCIe Gen 5 x8 streams all $M$ experts concurrently at ~24 GB/s while overlapping DMA with GPU compute of resident experts: $T_{\text{layer}} = \max(T_{\text{GPU,hot}}, T_{\text{DMA,miss}}) + T_{\text{comp,miss}}$ vs $\max(T_{\text{GPU,hot}}, \sum_{m} T_{\text{CPU,miss}}(m))$.
-- **Phase 1A Verified Results (`olmoe-1b-7b-0924-instruct-q4_k_m.gguf`, `3.92 GiB`, `6.92 B` params)**:
-  - **Direct-I/O GGUF → `.tefq` Converter ([`src/convert.rs`](file:///c:/onep/new/baseairouting/src/convert.rs))**: Sequential 4 MiB `DirectIoReader` (`FILE_FLAG_NO_BUFFERING`) produces exact 4096-byte page-aligned `.tefq` packs preserving `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` verbatim with zero Win32 Error 87.
-  - **Exact GGML `Q4_K` & `Q6_K` Kernels ([`src/sparse.rs`](file:///c:/onep/new/baseairouting/src/sparse.rs), [`src/kernels.ptx`](file:///c:/onep/new/baseairouting/src/kernels.ptx), [`src/cuda_sparse.rs`](file:///c:/onep/new/baseairouting/src/cuda_sparse.rs))**: 32-lane warp-per-row kernels (`matvec_q4_k_ggml_warp`, `matvec_q6_k_ggml_warp`, `fused_swiglu_olmoe_p1_q4k_warp`, `axpy_f32_inplace`) verified bit-exact against GGML reference dequantization.
-  - **64B `IndirectDeviceDescriptor` Unification ([`crates/sri-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/lib.rs))**: Legacy 48-byte descriptor retired; unified onto `64`-byte `#[repr(C, align(16))]`.
-  - **Greedy & Logit Parity + Throughput ([`src/olmoe.rs`](file:///c:/onep/new/baseairouting/src/olmoe.rs))**:
-    - 3/3 exact greedy match on 24-token prompts and 100% exact character match on 96-token Code against `llama-completion.exe`.
-    - Direct GPU decode **`57.41–67.4 tok/s`** (matching `llama-bench.exe -ngl 4/5` at `57.69–60.86 tok/s`; full-CUDA-Graph `llama-bench.exe -ngl 99` at `276.76 tok/s`).
-    - Capped 4-Tier IoRing (`--vram-cap-mb 1536 --ram-cap-mb 1024`): Bit-identical output, **`9.71 tok/s`** decode across 1436 real cold IoRing reads (`5.48 GB` via `FILE_FLAG_NO_BUFFERING`), zero Error 87.
+> **Current Milestone Status:** **Phase 0, Phase 1A, & Phase 1.0 COMPLETE & VERIFIED (`c5eee30`) | Phase 1 Active**  
+> **Current Active Phase:** **Phase 1: One Engine (`TefqMoeEngine`) + `Qwen3-30B-A3B` + Exclusive Tiering + Pre-Gate 1B**
 
 ---
 
-## Pre-Gate 1B Forensic Audit & Architectural Pivot Record (`DeepSeek-V4.1-Flash` → Option A)
+## Completed Baseline Summary (Phase 0, Phase 1A, & Phase 1.0)
 
-> [!WARNING]
-> **Historical Pre-Gate 1B Failure (`DeepSeek-V4.1-Flash`, `2026-11-30`) — Recorded for Permanent Audit Traceability:**
-> 1. **Evaluated Checkpoint:** `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS` (`182.72 GB` across Shards 1–5 `72.12 GB` + Shard 6 Engram `110.60 GB`, `2.0625 bpw` `IQ2_XXS` + `50%` `GSQ-RCO` expert pruning `384 → 192` experts/layer). Byte lengths and SHA-256 checksums matched Hugging Face sources identically (download corruption ruled out).
-> 2. **Observed Greedy Collapse (`llama-cli.exe build b12806-a07831a00`, `-c 2048 -n 256 --temp 0.0 -ngl 4 --single-turn --no-warmup`):**
->    - **Task 1 (C++20 Lock-Free SPSC Ring Buffer, [`task1_concurrency.txt`](file:///c:/onep/new/baseairouting/tests/pre_gate_1b_outputs/task1_concurrency.txt)):** `0.9 t/s` prompt / `0.5 t/s` gen — collapsed inside `[Start thinking]` (`"alignas(64) cache-line padding likely alignas typo?"`), repeating `"std::atomic acquire/release memory ordering"` until 256-token exhaustion (**0 code emitted**).
->    - **Task 2 (Rust Dijkstra `BinaryHeap`, [`task2_algorithms.txt`](file:///c:/onep/new/baseairouting/tests/pre_gate_1b_outputs/task2_algorithms.txt)):** `0.9 t/s` / `0.9 t/s` — tautological loop (`'"Dijkstra''s" typo Dijkstra = Dijkstra?'`) until 256-token exhaustion (**0 code emitted**).
->    - **Task 3 (Python GGUF v3 Parser, [`task3_systems.txt`](file:///c:/onep/new/baseairouting/tests/pre_gate_1b_outputs/task3_systems.txt)):** `0.7 t/s` / `0.9 t/s` — circular loop (`'Could be "GGUF" = "GGUF" format from "gguf" in llama.cpp?'`) until 256-token exhaustion (**0 code emitted**).
-> 3. **Root Cause & Human Decision:** Extreme `2.0625 bpw` quantization combined with `50%` `GSQ-RCO` routed expert pruning collapsed reasoning coherence under strict greedy (`--temp 0.0`) decoding, while `182.72 GB` exceeded `15.71 GB` host RAM by `11.6×`. Zero Phase 1B Rust source files were edited. On `2026-11-30`, the human approved **Option A**: pivot Phase 1B to an **unpruned `Q4_K_M` Qwen3 MoE checkpoint (`~18–22 GB`)** that directly reuses Phase 1A `Q4_K`/`Q6_K` PTX/AVX2 kernels and pre-RoPE `q_norm`/`k_norm`.
-> 4. **Audit Record Preservation:** Historical incident reports [`FLAW_REPORT.md`](file:///c:/onep/new/baseairouting/FLAW_REPORT.md) and [`ESCALATION.md`](file:///c:/onep/new/baseairouting/ESCALATION.md) are scheduled to be archived into `docs/audits/` and removed from the workspace root under clean-state protocol before `@coder` starts implementation.
+- **Git Baseline (`c5eee30`):** Mechanical rebrand (`jev` → `sri`, `jev-hal` → `sri-hal`), `docs/STATUS.md` reality cleanup, and **Phase 1.0 Live WDDM-Safe Caps** (`ResolvedBudget`, `kv_bytes(...)`, probe-scaled `os_reserve_vram_bytes` / `os_reserve_ram_bytes`, `OnceLock<CudaContext>` `cuMemGetInfo` VRAM probe, and `tests/budget_resolve.rs`) are committed and verified.
+- **Verified Test Count:** **165 passing tests** across `sri` lib, `sri-hal` lib, `budget_and_ap_enforcement`, `budget_resolve`, `direct_io_adversarial`, `kernels_ptx_parity`, `concurrency_stress`, `ioring_adversarial`, and `ptx_parity`, with `0` warnings and `0` non-test `.unwrap()`/`.expect()` calls.
+- **Live Hardware & Gate 0 Baseline (RTX 5060 Laptop SM 12.0 + i7-14700HX + PCIe Gen5 x8 NVMe):**
+  - `sri doctor`: `8,120 MiB` VRAM (`~6,577 MiB` ceiling) / `16,087 MiB` RAM (`~11,583 MiB` ceiling).
+  - `OLMoE-1B-7B` (`olmoe_tefq`): **57.41–67.4 tok/s** (`DirectGPU`), **9.71 tok/s** (`Capped4TierIoRing` `--vram-cap-mb 1536 --ram-cap-mb 1024`), 3/3 greedy parity vs `llama-completion.exe`, zero Win32 Error 87.
+- **Pre-Gate 1B Historical Audit (`DeepSeek-V4.1-Flash` → `Qwen3-30B-A3B` Option A Pivot):**
+  - `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS` (`182.72 GB`, 50% pruned) failed Pre-Gate 1B on 3/3 greedy coding tasks (infinite thinking loops, 0 code emitted; logs preserved in [`tests/pre_gate_1b_outputs/`](file:///c:/onep/new/baseairouting/tests/pre_gate_1b_outputs/task1_concurrency.txt)).
+  - Human approved **Option A**: pivot Phase 1 to unpruned **`Qwen3-30B-A3B` (`qwen3moe`, `Q4_K_M`, `~18.6 GB`)** (`48` layers, `hidden_size = 2048`, `moe_intermediate_size = 768`, `128` experts, `top_k = 8`, `32` Q / `4` KV heads, `head_dim = 128`, per-head pre-RoPE `q_norm`/`k_norm`, `norm_topk_prob = true`, NeoX RoPE, `vocab_size = 151,936`).
 
 ---
 
-## Complete Forward Roadmap (`Phase 1.0 → Phase 6`)
+## Complete Forward Roadmap (`Phase 1 → Phase 8`)
 
 ```mermaid
 flowchart LR
-    P0["Phase 0 + Phase 1A + Rebrand\n(COMPLETE: 160 Tests, OLMoE Parity)"] --> P10["Phase 1.0 (ACTIVE):\nLive WDDM-Safe Caps (imro Step 1)\ncuMemGetInfo + ResolvedBudget + kv_bytes"]
-    P10 --> P1B["Phase 1B: Qwen3-30B-A3B MoE\n(Q4_K_M ~18.6 GB, ~3B Active, GQA + Pre-RoPE QK-Norm, 4-Tier IoRing)"]
-    P1B --> P2["Phase 2: Batch-Union MoE\nGrouped Mini-GEMM, N-Gram/DSpark & Mode-E/A Guard"]
-    P2 --> P3["Phase 3: Dual-Horizon Prefetch\nSchur/Hesitation + E-Core Markov/MLP + P-Core Rescue"]
-    P3 --> P4["Phase 4: KV Compression & Scaling\nKIVI Q4/Q2, γ Restorer, Radix/HNSW (4K & 16K+)"]
-    P4 --> P5["Phase 5: Triage, Stability & Voice\n8-16 Tok Deferral, Lyapunov, 32-Tok Keyframes & Lazy Audio"]
-    P5 --> P6["Phase 6: Governor, Sandbox & UI\nHardwareGovernor, ModelOrchestrator, Gate & <150MB UI"]
+    P10["Phase 0 + 1A + 1.0\n(COMPLETE: 165 Tests, ResolvedBudget)"] --> PG1B["Pre-Gate 1B\nDownload Qwen3-30B-A3B Q4_K_M\n3/3 Greedy Coherence + llama-bench"]
+    PG1B --> P1["Phase 1 (ACTIVE):\nTefqMoeEngine + Exclusive 4-Tier Store\nQwen3-30B-A3B + Q5_K/Attn PTX + research gate"]
+    P1 --> P2["Phase 2: Config, Governor & Orchestrator\n~/.sri/config.toml, ThresholdGovernor, SlotOrchestrator"]
+    P2 --> P3["Phase 3: Real Daemon & UI\nTefqMoeEngine on /v1/* + Mission Control UI"]
+    P3 --> P4["Phase 4: Prefetch, Rescue & Batch-Union\nLookahead + W-TinyLFU + P-Core AVX2 Rescue"]
+    P4 --> P5["Phase 5: Triage, Speculative & Guards\nTier-0/1A/1B + N-Gram/Drafter + Keyframes"]
+    P5 --> P6["Phase 6: Context, Prefix & Hybrid Arch\nPaged Radix KV, KIVI, MLA, DeltaNet"]
+    P6 --> P7["Phase 7: Sensory, Tools & Sandbox\nWhisper + UIA + PermissionGate + Job Object"]
+    P7 --> P8["Phase 8: Wake/Sleep Consolidation\nDomain Pins, Router MLP, Relayout"]
 ```
 
 ---
 
-## Current Active Phase — Phase 1.0: Live WDDM-Safe Caps (`imro` step 1, pulled forward)
+## Current Active Phase — Phase 1: One Engine (`TefqMoeEngine`) + `Qwen3-30B-A3B` + Exclusive Tiering
 
-**Goal:** Replace hardcoded VRAM/RAM/KV/runtime reserve literals (`768 MiB` WDDM reserve, `ram_free - 1 GiB`, `64 MiB` KV reserve, guessed `1–4 GiB` runtime RAM, and per-probe `nvidia-smi` spawns) with probe-derived, metadata-driven budgets (`ResolvedBudget` + `kv_bytes(...)`) and fast `cuMemGetInfo` VRAM probing in `sri-hal`, `doctor`, `budget`, and `TefqOlmoeEngine`.
+**Goal:** Consolidate SRI onto one clean, modular, cycle-free streaming engine (`TefqMoeEngine` in [`src/tefq_engine.rs`](file:///c:/onep/new/baseairouting/src/tefq_engine.rs) + [`src/tefq_store.rs`](file:///c:/onep/new/baseairouting/src/tefq_store.rs) + [`src/gpu_runtime.rs`](file:///c:/onep/new/baseairouting/src/gpu_runtime.rs) + [`src/quant.rs`](file:///c:/onep/new/baseairouting/src/quant.rs)), eliminate tiering coverage losses via **exclusive tiering with async D2H demotion** and $O(\log n)$ LRU, eliminate per-layer CPU-GPU attention/norm sync stalls via GPU PTX kernels, generalize GGUF conversion/inspection/inference to **`Qwen3-30B-A3B` (`qwen3moe`, `Q4_K_M`)** while preserving 100% `OLMoE-1B-7B` parity/throughput, and gate research/lab modules behind `--features research`.
 
-**Out of Scope (Deferred to Phase 1B / Phase 2+):** TOML config (`~/.sri/config.toml`), presets, `HardwareGovernor`, `ModelOrchestrator`, `Qwen3-30B-A3B` kernels/engine generalization, `DoctorEngine::validate` clamp loop, `BsmEngine` removal, and `--features research` gating.
+**Out of Scope (Deferred to Phase 2+):** Prefetch and lookahead (`P4`), CPU AVX2 rescue integration (`P4`), speculative decoding (`P5`), KIVI (`P6`), MLA (`P6`), DeltaNet (`P6`), HTTP/MCP daemon `TefqMoeEngine` wiring (`P3`), TOML config / `HardwareGovernor` / `ModelOrchestrator` (`P2`).
 
-### Architecture & Data Flow
+**Prerequisites:**
+1. Phase 0, Phase 1A, and Phase 1.0 complete (`c5eee30`, 165 tests green).
+2. **Pre-Gate 1B passes** before real `Qwen3-30B-A3B` parity/throughput testing: `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` `Q4_K_M` (`~18.6 GB`) downloaded into `C:\onep\models\qwen3-30b-a3b\` and verified coherent (`0` infinite loops on 3/3 greedy coding tasks with `llama-cli.exe` + `llama-bench.exe` baseline captured).
+   > **Parallel Preparation Note:** Rust refactoring, store, quant, PTX kernel, unit tests, `tests/tefq_store_tiering.rs`, and `OLMoE` regression parity (`Task 1.1`–`Task 1.5` + unit/PTX/tiering/OLMoE checks in `Task 1.6`) can be implemented and verified **alongside or ahead of** the `Qwen3-30B-A3B` GGUF download; real `Qwen3` parity (`tests/fixtures/qwen3_greedy_ref.json`, `SRI_REQUIRE_MODELS=1 cargo test --release --test tefq_engine_parity`, `sri convert` & `sri generate` on `qwen3_30b_tefq`) executes once Pre-Gate 1B passes.
+
+### Architecture & Module Dependency DAG (Zero Cycles)
 
 ```mermaid
 flowchart TD
-    HAL_WIN["crates/sri-hal/src/windows_hal.rs\nOnceLock<CudaContext> -> ctx.mem_get_info()\nOnceLock<(u8, u8)> -> nvidia-smi PCIe once at startup"] -->|"total/free VRAM + PCIe gen/lanes"| HAL_LIB["crates/sri-hal/src/lib.rs\nos_reserve_vram_bytes(total)\nos_reserve_ram_bytes(total)\nHardwareProfile::{vram_ceiling_bytes, effective_vram_bytes, ...}"]
-    HAL_LIB -->|"HardwareProfile + AP-01 / AP-04"| DOC["src/doctor.rs\nDoctorEngine::probe() + MemoryDiagnostics\n(zero WINDOWS_WDDM_RESERVE_BYTES)"]
-    DOC -->|"DoctorReport / HardwareInfo"| BUD["src/budget.rs\nkv_bytes(layers, kv_heads, head_dim, ctx, KvDtype)\nResolvedBudget + ConstraintStrategyPlanner"]
-    HAL_LIB -->|"live probe before GPU upload"| OLMOE["src/olmoe.rs\nTefqOlmoeEngine::load\nResolvedBudget + kv_bytes(..., ctx.clamp(1, 4096), F16)"]
-    BUD -->|"ResolvedBudget"| OLMOE
+    HAL["crates/sri-hal\nModelSpec{head_dim, norm_topk_prob}, ModelAdapter\n(ComputeBackend deleted)"]
+    QUANT["src/quant.rs [NEW]\nF16/BF16/Q4_0/Q4_K/Q5_K/Q6_K/Q8_0/IQ2/IQ3\n(pure move from sparse.rs + Q5_K + GGML Q8_0)"]
+    PTX["src/kernels.ptx + src/gpu_runtime.rs [NEW]\nTefqGpuRuntime (from cuda_sparse::OlmoeGpuRuntime)\n+ q5k_warp, q8_0_ggml_warp, rms_norm_warp, rope_neox, attn_decode_gqa"]
+    KVC["src/kv_cache.rs\nLayerKvCache (moved from model.rs)\n+ KiviBlock, MlaAttentionEngine"]
+    CONV["src/convert.rs + src/inspect.rs\nGgufKvValue::I32Array, qwen3moe fields, u64 offsets\nGgufMoeAdapter: ModelAdapter, sha256_digest"]
+    STORE["src/tefq_store.rs [NEW]\nColdIoRingReader, ExpertCatalogEntry, CachedExpert\nFourTierExpertStore (Exclusive + Async D2H + O(log n) LRU + shrink_to)"]
+    ENG["src/tefq_engine.rs [MOVED from olmoe.rs]\nTefqMoeEngine, apply_pre_rope_qk_norm\nnorm_topk_prob, Qwen2 BPE + token_types, GPU attn/norm"]
+    CLI["src/main.rs + Cargo.toml\n[features] research = []\ngenerate (--prompt-file, StoreStats, TEFQ MoE banner)\nsri lab * gated"]
+    LAB["Research/Oracle Modules\n#[cfg(any(test, feature = 'research'))]\nmodel, bsm::BsmEngine, import, sparse, cuda_sparse, bench, server, sweep"]
+
+    HAL --> CONV
+    HAL --> STORE
+    HAL --> ENG
+    QUANT --> CONV
+    QUANT --> KVC
+    QUANT --> ENG
+    PTX --> STORE
+    PTX --> ENG
+    KVC --> ENG
+    CONV --> STORE
+    CONV --> ENG
+    STORE --> ENG
+    ENG --> CLI
+    KVC --> LAB
+    QUANT --> LAB
+    HAL --> LAB
 ```
 
-### User Review Required (Start Gate — Phase 1.0 Edge Cases & Contract Decisions)
+---
+
+### User Review Required (Start Gate Decisions & Technical Calibrations)
 
 > [!IMPORTANT]
-> **1. `sri::doctor` `effective_vram` Formula & `AP-01` (`>= 6 GiB`) Consistency (`src/doctor.rs` & `crates/sri-hal/src/lib.rs`)**
-> Currently [`src/doctor.rs:104`](file:///c:/onep/new/baseairouting/src/doctor.rs#L104) and [`crates/sri-hal/src/lib.rs:90`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/lib.rs#L90) compute `effective_vram = free_vram.saturating_sub(os_vram_reserve)`. On the RTX 5060 Laptop (`total_vram = 8,120 MiB`, `free_vram ≈ 7,045 MiB` = `6.88 GiB` with Windows DWM + CUDA context already active), raising `os_reserve_vram` from `768 MiB` to `~1,536–1,543 MiB` produces three distinct candidates:
-> - **`free_vram - os_reserve_vram`:** `7,045 - 1,543 = 5,502 MiB` (`5.37 GiB`). This **double-counts** Windows DWM's ~1.05 GiB already missing from `free_vram`, **fails `AP-01 >= 6 GiB`** (`is_ready_for_moe = false` on the healthy reference laptop), and misses the `~6,584 MiB` ceiling target.
-> - **`total_vram - os_reserve_vram` unconditionally:** `8,120 - 1,543 = 6,577 MiB` (`6.42 GiB`), but ignores heavy third-party GPU usage if `free_vram < 6,577 MiB` and can violate `effective_vram_bytes <= free_vram_bytes` ([`src/doctor.rs:589`](file:///c:/onep/new/baseairouting/src/doctor.rs#L589)).
-> - **Recommended — Dual Field (`vram_ceiling = total_vram - os_reserve_vram`, `effective_vram = min(free_vram, vram_ceiling)`):**
->   - `vram_ceiling_bytes = total_vram - os_reserve_vram` (`~6,577 MiB` on `8,120 MiB`).
->   - `effective_vram_bytes = free_vram.min(vram_ceiling_bytes)` (`~6,577 MiB` = `6.42 GiB >= 6.00 GiB` on healthy RTX 5060 → **passes `AP-01`** and satisfies `effective_vram <= free_vram`, while still failing `AP-01` if third-party GPU apps push `free_vram < 6 GiB`!).
->   - Same dual invariant for host RAM: `ram_ceiling_bytes = total_ram - os_reserve_ram`, `effective_ram_bytes = free_ram.min(ram_ceiling_bytes)`.
->   - Requires updating `HardwareProfile::passes_minimum_floor()` (`crates/sri-hal/src/lib.rs:90`) to use `self.effective_vram_bytes()` and updating `sample_hw_profile` assertions in [`tests/budget_and_ap_enforcement.rs:62-85`](file:///c:/onep/new/baseairouting/tests/budget_and_ap_enforcement.rs#L62-L85) so both `ceiling < 6 GiB` and `free_vram < 6 GiB` trigger `AP-01` consistently with `DoctorEngine::probe()`.
+> **1. Pre-Gate 1B Checkpoint & Execution Sequencing (`unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` `Q4_K_M`)**
+> Real `Qwen3-30B-A3B` parity and streaming throughput testing are gated on downloading `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` (`Q4_K_M`, `~18.6 GB`) into `C:\onep\models\qwen3-30b-a3b\` and verifying 3/3 coherent greedy outputs (`--temp 0.0`) with `C:\onep\tools\llama\llama-cli.exe` plus `llama-bench.exe` baselines. Code tasks `1.1`–`1.5` and all unit / PTX / synthetic tiering / `OLMoE` regression gates have no dependency on the Qwen3 download and can proceed immediately.
 
 > [!IMPORTANT]
-> **2. Continuous `0.19 / 0.28` Formula vs. Rounded Reference Ceilings (`6,577 / 11,583 MiB` vs. `6,584 / 11,479 MiB`)**
-> Evaluating `clamp(0.19 * total_vram, 768 MiB, 2048 MiB)` and `clamp(0.28 * total_ram, 2048 MiB, 8192 MiB)` on the reference machine (`8,120 MiB` VRAM, `16,087 MiB` RAM):
-> - **Continuous exact formula (Recommended — matches `SRI_MASTER_ROADMAP.md` §3.6 `4504≈4608` and §3.9 `778 MiB` at 4 GiB):**
->   - `os_reserve_vram = 1,543 MiB` (`0.19 * 8120 = 1542.8`) → **`vram_ceiling = 6,577 MiB`** (vs `6,584 MiB` using `1.5 GiB = 1,536 MiB`, delta `7 MiB`).
->   - `os_reserve_ram = 4,504 MiB` (`0.28 * 16087 = 4504.36`) → **`ram_ceiling = 11,583 MiB`** (vs `11,479 MiB` using `4.5 GiB = 4,608 MiB`, delta `104 MiB`).
->   - On `4 GiB` (`4,096 MiB`): `778 MiB` reserve (`3,318 MiB` ceiling, exact §3.9 match); on `16/24 GiB`: `2,048 MiB` clamped reserve; on `32/64 GiB` RAM: `8,192 MiB` clamped reserve.
-> - **Alternative:** Stepping reserves to 512 MiB multiples would yield exact `1,536 / 4,608 MiB` on ref, but would distort 4 GiB VRAM (`1,024 MiB` instead of `778 MiB`). This plan specifies the continuous formula unless you direct otherwise.
+> **2. GGML `Q8_0` (`34` B/32) vs. Legacy `BlockQ8_0` (`36` B/32) in [`src/quant.rs`](file:///c:/onep/new/baseairouting/src/quant.rs) & [`src/kernels.ptx`](file:///c:/onep/new/baseairouting/src/kernels.ptx)**
+> Inspection of [`src/sparse.rs:324`](file:///c:/onep/new/baseairouting/src/sparse.rs#L324) and [`src/kernels.ptx:94`](file:///c:/onep/new/baseairouting/src/kernels.ptx#L94) confirms that the legacy `BlockQ8_0` struct and `matvec_q8_0` kernel use **`36` bytes per `32` weights** (`f32` scale + `32 x i8`) for `jev-q8-moe-v3`, whereas standard GGUF `Q8_0` (`convert.rs:586`) uses **`34` bytes per `32` weights** (`f16` scale + `32 x i8`). `Q4_K_M` GGUFs commonly use GGML `Q8_0`, `Q6_K`, or `Q5_K` on `token_embd.weight` / `attn_v.weight` / `output.weight`.
+> - **Plan Contract:** Keep legacy 36-byte `BlockQ8_0`/`MappedQ8Matrix`/`quantize_q8_0` intact for `research` compatibility, and add explicit 34-byte GGML `Q8_0` helpers (`dequantize_ggml_q8_0_slice`, `matvec_ggml_q8_0_cpu`, and PTX `matvec_q8_0_ggml_warp`) alongside exact GGML `Q5_K` (`176` B/256), `F16`, and `BF16` support in `TefqMoeEngine`.
 
 > [!IMPORTANT]
-> **3. `kv_bytes(...)` Context Cap (`DEFAULT_KV_CTX_CAP = 4096`) & `F16` Sizing in `TefqOlmoeEngine::load`**
-> - [`src/olmoe.rs:998`](file:///c:/onep/new/baseairouting/src/olmoe.rs#L998) currently hardcodes `kv_reserve = 64 MiB`. Calling `kv_bytes(layers, kv_heads, head_dim, ctx, KvDtype::F16)` from GGUF metadata without a context cap would reserve `24 GiB` on `256K`-context models (`Qwen3-30B-A3B`).
-> - Phase 1.0 clamps the default KV reservation window to **`ctx = arch.context_length.clamp(1, 4096)`** with `KvDtype::F16` (matching §3.6 `max_ctx_tokens = 4096`, `kv_dtype = "f16"`):
->   - `OLMoE-1B-7B` (`16L, 16 KV heads, head_dim=128, ctx=4096, F16`): **`kv_reserve = 512 MiB`**. Total `DirectGPU` footprint (`~237 MiB` base + `~3,560 MiB` experts + `512 MiB` KV + `384 MiB` ctx/scratch ≈ `4,693 MiB`) still fits cleanly under `~6,577 MiB` `effective_vram`, preserving `DirectGPU` mode and 100% Phase 0 greedy parity. Under `--vram-cap-mb 1536 --ram-cap-mb 1024`, `hot_budget ≈ 659 MiB` still streams cleanly with bit-identical greedy output.
->   - `Qwen3-30B-A3B` (`48L, 4 KV heads, head_dim=128, ctx=4096, F16`): **`kv_reserve = 384 MiB`** (exact match to §1.6 / §3.1 / §3.8).
-> - Note: `TefqOlmoeEngine::load` must probe `ResolvedBudget` **before** calling `OlmoeGpuRuntime::new()` and uploading `base_weights` ([`src/olmoe.rs:797-932`](file:///c:/onep/new/baseairouting/src/olmoe.rs#L797-L932)), eliminating the current ordering bug where `probe_live()` at line 969 reads `free_vram` *after* `resident_gpu_bytes` has already been allocated.
+> **3. Fixing `inspect.rs` GGUF Stream Desynchronization & Type ID Table**
+> Reading [`src/inspect.rs:289-475`](file:///c:/onep/new/baseairouting/src/inspect.rs#L289-L475) revealed three latent bugs that would silently break `sri inspect` on `Qwen3-30B-A3B` (`151,936`-token vocab):
+> 1. `read_gguf_value` (`L427`) truncates array reads to `.min(1024)` **without skipping the remaining array elements in the stream**, corrupting all subsequent KV keys and tensor headers whenever `tokenizer.ggml.tokens` exceeds `1024` entries.
+> 2. `gguf_type_to_string` (`L461, L472`) mis-maps ID `7` (`Q5_1`, not `Q8_0`), ID `8` (`Q8_0`, not `Q8_1`), omits ID `13` (`Q5_K`), and maps `28` instead of `30` to `BF16`.
+> 3. `classify_from_gguf` (`L798, L811`) hardcodes `vocab_size = 32000` and `estimate_memory` (`L909`) hardcodes `head_dim = hidden_dim / 32`.
+> - **Plan Contract:** Fix `inspect.rs` stream array skipping (recording array lengths / reading `tokens` cleanly), align `gguf_type_to_string` with `convert.rs:578-600`, add `#[serde(default)] pub head_dim: Option<usize>` on `ModelMetadata`, classify `qwen3moe`, and read `vocab_size` from `{arch}.vocab_size` or `tokenizer.ggml.tokens`.
 
-> [!NOTE]
-> **4. Explicit `--vram-cap-mb` / `--ram-cap-mb` Override Semantics**
-> When `--vram-cap-mb` or `--ram-cap-mb` is explicitly supplied on CLI (`sri generate`, `sri plan`, `sri can-run`, or `OlmoeLoadOptions`), OS reserve is **not** double-subtracted from the artificial test cap (`os_reserve = 0` inside the capped envelope), preserving [`test_cli_vram_and_ram_caps_e2e`](file:///c:/onep/new/baseairouting/tests/budget_and_ap_enforcement.rs#L221) and [`test_constraint_planner_no_128mb_floor_override_and_no_640mb_hardcode`](file:///c:/onep/new/baseairouting/tests/budget_and_ap_enforcement.rs#L131).
+> [!IMPORTANT]
+> **4. `--features research` Gating Boundaries & TinyMoE Compatibility**
+> Under `Cargo.toml` `[features] default = []`, `research = []`, gating `import`, `sparse`, `cuda_sparse`, `bench`, and `model` behind `#[cfg(any(test, feature = "research"))]` impacts downstream non-test callers unless handled cleanly:
+> - `src/convert.rs` currently imports `import::sha256_digest` and `model::CausalMoEModel`: moving `sha256_digest` to `convert.rs` (re-exported by `import.rs`) removes the `convert -> import` edge; gating `convert`'s Safetensors `CausalMoEModel` branch + `profile_expert_usage` behind `#[cfg(any(test, feature = "research"))]` breaks the `convert -> model` edge while preserving GGUF conversion in all builds.
+> - `src/server.rs`, `src/sweep.rs`, `src/bsm.rs::BsmEngine`, `src/triage.rs::run_triage_benchmark`, and `src/budget.rs::MemoryBudget::compute` reference `SparseModel`/`CudaSparseExecutor`/`CausalMoEModel`/`SparseManifest` until Phases 2–3 replace them; they are gated `#[cfg(any(test, feature = "research"))]` so default `cargo build` and `cargo test --workspace` compile with zero warnings, and **all 165 existing lib & integration tests remain active** under default `cargo test --workspace`.
+> - **TinyMoE `generate` Contract ([`SRI_MASTER_ROADMAP.md:635`](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md#L635)):** `sri generate` dispatches `.tefq` packs unconditionally via `TefqMoeEngine`, and dispatches Safetensors `TinyMoE` (`CausalMoEModel`) under `#[cfg(feature = "research")]` (returning an explicit message directing users to `--features research` if built without `research`).
+
+> [!IMPORTANT]
+> **5. `GpuKvCache` Sizing Inside `ResolvedBudget.kv_reserve_bytes`**
+> `attn_decode_gqa_f32` operates on `f32` device KV buffers. Pre-allocating full `4096` tokens in `F32` would occupy `768 MiB` for `Qwen3-30B-A3B` (`48L x 2 x 512 x 4096 x 4B`), exceeding `kv_bytes(..., F16) = 384 MiB`.
+> - **Plan Contract:** Per-layer `GpuKvCache` starts at `256`-token capacity (`~48 MiB` for `Qwen3-30B-A3B`, `~64 MiB` for `OLMoE`) and grows in `2x` increments via `dtod` copy up to `context_len`, keeping active VRAM strictly under `kv_reserve_bytes` at `<= 2048` context while supporting full `4096` when VRAM allows.
+
+---
 
 ### Open Questions
 
-- **Q1 (Rounding vs. Exact Reference Numbers):** Confirm continuous `clamp(0.19 * total_vram, 768 MiB, 2048 MiB)` & `clamp(0.28 * total_ram, 2048 MiB, 8192 MiB)` (`~6,577 / ~11,583 MiB` on `8,120 / 16,087 MiB` ref, vs. `~6,584 / ~11,479 MiB` in §3.1) is acceptable for the `sri doctor` exit gate.
-- **Q2 (`effective_vram` Definition):** Confirm `effective_vram = min(free_vram, total_vram - os_reserve_vram)` (with `vram_ceiling = total_vram - os_reserve_vram`) so healthy RTX 5060 laptops pass `AP-01 >= 6 GiB` instead of failing at `5.37 GiB` under `free_vram - os_reserve_vram`.
+- **Q1 (Pre-Gate 1B Download Source):** Confirm downloading **`unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` (`Q4_K_M`, `~18.6 GB`)** from Hugging Face into `C:\onep\models\qwen3-30b-a3b\` before executing Task 1.0 Pre-Gate 1B verification (no blocking code questions remain; Tasks 1.1–1.5 are fully specified).
+
+---
+
+### Global Constraints & Review Focus
+
+#### Global Constraints
+1. **Hardware Floor & Caps:** Preserve `ResolvedBudget` and `AP-01` / `AP-04` (`stage <= min(512 MiB, 0.08 * free_ram)`, `<= 256 MiB` if `free_ram <= 6 GiB`).
+2. **Page-Aligned `u64` Direct-I/O:** Every `.tefq` pack offset and `base_weights.bin` offset satisfies `offset % 4096 == 0`; all file offsets and byte multiplication use `u64` (`> 4 GiB` safe); zero Win32 Error 87.
+3. **Zero Alias Layer:** `TefqOlmoeEngine` → `TefqMoeEngine`, `OlmoeGpuRuntime` → `TefqGpuRuntime`, `ComputeBackend` deleted — no compatibility type aliases.
+4. **Safety & Lint Purity:** Zero non-test `.unwrap()` / `.expect()`, zero `#[allow(...)]` suppressions; `cargo clippy --workspace --all-targets -- -D warnings` and `--features research` must both exit `0`.
+5. **No Unapproved Scope:** No lookahead/prefetch, CPU rescue integration, speculative decoding, KIVI/MLA/DeltaNet, TOML config, or daemon rewrite in Phase 1.
+
+#### Review Focus (Top 5 Failure Modes Pinned by Tests)
+1. **`> 4 GiB` `u64` Offset Truncation / Unaligned Reads:** `experts.tefq` for `Qwen3-30B-A3B` is `~17.5 GB` (`> u32::MAX`). Pinned by a sparse-file `u64` offset round-trip test at `>= 5 GiB` in `src/convert.rs`.
+2. **Per-Head vs. Full-Vector Pre-RoPE QK-Norm & `head_dim` Derivation:** `hidden_size / num_heads = 64 != 128` on `Qwen3-30B-A3B`. Pinned by `apply_pre_rope_qk_norm` shape-dispatch + mismatch-`Err` unit tests (`src/tefq_engine.rs`) and `rms_norm_f32_warp` / `rope_neox_f32` / `attn_decode_gqa_f32` PTX parity tests (`tests/kernels_ptx_parity.rs`).
+3. **Top-K Softmax Renormalization & Mixed `Q4_K_M` Dtypes (`Q5_K` / `Q8_0` / `F16` / `BF16`):** Missing `norm_topk_prob` or wrong GGML `Q5_K`/`Q8_0` decoding silently diverges logits. Pinned by `norm_topk_prob` test, `Q5_K` CPU/PTX parity test, and mixed-dtype embedding lookup test.
+4. **Exclusive Tiering & Async D2H Fidelity Under Eviction Churn:** Inclusive or drop-on-evict caching causes redundant NVMe reads. Pinned by `tests/tefq_store_tiering.rs`: `0` redundant cold reads when `HOT + WARM >= working set`, demoted pack byte-equal to cold pack, $O(\log n)$ LRU order, and `shrink_to` lowest-priority eviction.
+5. **Qwen2 `\p{N}` Digit-Splitting Pre-Tokenizer & Control Token Registration:** Standard GPT-2 `ByteLevel` regex merges multi-digit runs (`\p{N}{1,3}`) instead of Qwen2 single-digit `\p{N}` and fragments `<|im_start|>`/`<|im_end|>`. Pinned by `I32Array` `token_type` parser test + `qwen2` pre-tokenizer vs `llama-tokenize` fixture test.
 
 ---
 
 ### Proposed Changes (Dependency-Ordered Tasks)
 
-#### Task 1.0.1: Shared Reserve Formulas & `HardwareProfile` Ceilings in `sri-hal`
+#### Task 1.0: Mandatory Pre-Gate 1B (`Qwen3-30B-A3B` `Q4_K_M`) & Golden Greedy Fixtures
+**Files:**
+- `[NEW]` [`tests/prompts/chat.txt`](file:///c:/onep/new/baseairouting/tests/prompts/chat.txt), [`tests/prompts/code.txt`](file:///c:/onep/new/baseairouting/tests/prompts/code.txt), [`tests/prompts/math.txt`](file:///c:/onep/new/baseairouting/tests/prompts/math.txt)
+- `[NEW]` [`tests/fixtures/olmoe_greedy_ref.json`](file:///c:/onep/new/baseairouting/tests/fixtures/olmoe_greedy_ref.json) *(can be generated immediately from `C:\onep\models\olmoe-1b-7b\olmoe-1b-7b-0924-instruct-q4_k_m.gguf` via `llama-completion.exe`)*
+- `[NEW]` [`tests/fixtures/qwen3_greedy_ref.json`](file:///c:/onep/new/baseairouting/tests/fixtures/qwen3_greedy_ref.json) *(generated after Pre-Gate 1B download)*
 
-##### `[MODIFY]` [`crates/sri-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/lib.rs)
-- Add shared constants and pure reserve functions (single source of truth for `windows_hal`, `doctor`, `budget`, and `olmoe`):
-```rust
-pub const MIB: u64 = 1024 * 1024;
-pub const GIB: u64 = 1024 * 1024 * 1024;
-
-pub fn os_reserve_vram_bytes(total_vram_bytes: u64) -> u64 {
-    const MIN_BYTES: u64 = 768 * MIB;
-    const MAX_BYTES: u64 = 2048 * MIB;
-    ((total_vram_bytes as f64) * 0.19)
-        .round()
-        .clamp(MIN_BYTES as f64, MAX_BYTES as f64) as u64
-}
-
-pub fn os_reserve_ram_bytes(total_ram_bytes: u64) -> u64 {
-    const MIN_BYTES: u64 = 2048 * MIB;
-    const MAX_BYTES: u64 = 8192 * MIB;
-    ((total_ram_bytes as f64) * 0.28)
-        .round()
-        .clamp(MIN_BYTES as f64, MAX_BYTES as f64) as u64
-}
-```
-- Extend `impl HardwareProfile` with pure ceiling/effective accessors and update `passes_minimum_floor(&self)` (`L89`) to enforce `AP-01` against `self.effective_vram_bytes()`:
-```rust
-impl HardwareProfile {
-    pub fn vram_ceiling_bytes(&self) -> u64 {
-        self.total_vram_bytes.saturating_sub(self.os_vram_reserve_bytes)
-    }
-    pub fn effective_vram_bytes(&self) -> u64 {
-        self.free_vram_bytes.min(self.vram_ceiling_bytes())
-    }
-    pub fn os_ram_reserve_bytes(&self) -> u64 {
-        os_reserve_ram_bytes(self.total_ram_bytes)
-    }
-    pub fn ram_ceiling_bytes(&self) -> u64 {
-        self.total_ram_bytes.saturating_sub(self.os_ram_reserve_bytes())
-    }
-    pub fn effective_ram_bytes(&self) -> u64 {
-        self.free_ram_bytes.min(self.ram_ceiling_bytes())
-    }
-}
-```
-- Update [`test_ap04_tightened_pinned_cap`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/lib.rs#L877) fixture (`os_vram_reserve_bytes: os_reserve_vram_bytes(8 * GIB)`) and add unit tests for `os_reserve_vram_bytes`, `os_reserve_ram_bytes`, and `HardwareProfile` ceiling/effective helpers across 4/8/16/24 GB VRAM and 16/32/64 GB RAM.
-
-##### `[MODIFY]` [`crates/sri-hal/src/windows_hal.rs`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/windows_hal.rs)
-- Replace per-call `CudaContext::new(0)` + `nvidia-smi` subprocess spawning ([`L398-450`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/windows_hal.rs#L398-L450)):
-  - Cache primary CUDA context once via `static CUDA_PROBE_CTX: OnceLock<Option<Arc<cudarc::driver::CudaContext>>> = OnceLock::new();` (`CudaContext::new(0).ok()`).
-  - Cache PCIe gen & link width once at startup via `static PCIE_LINK_INFO: OnceLock<(u8, u8)> = OnceLock::new();` calling `query_nvidia_smi_pcie().unwrap_or((0, 0))` (never called again on hot path).
-  - Add `pub fn try_query_live_cuda_vram_fast() -> Result<(u64, u64), String>` which obtains the cached `CudaContext` and calls `ctx.mem_get_info()` (which performs `ctx.bind_to_thread()?` + `cuMemGetInfo_v2` via `cudarc::driver::result::mem_get_info()`), returning `(total as u64, free as u64)`.
-  - Update `try_query_live_cuda_vram() -> Result<(u64, u64, u8, u8), String>` to call `try_query_live_cuda_vram_fast()?` + `*PCIE_LINK_INFO.get_or_init(...)`.
-  - **Delete `query_nvidia_smi_full()`** (`L433-450`) so `nvidia-smi` is never queried for `memory.total`/`memory.free` anywhere in `windows_hal.rs`.
-- In `WindowsHardwareProbe::probe_live` (`L501`), replace `os_vram_reserve_bytes: 768 * 1024 * 1024` with `os_vram_reserve_bytes: crate::os_reserve_vram_bytes(total_vram_bytes)`.
-- Add unit test in `windows_hal.rs` verifying `try_query_live_cuda_vram_fast()` succeeds across repeated calls (including from a spawned thread to verify `bind_to_thread()`), and `probe_live().os_vram_reserve_bytes == crate::os_reserve_vram_bytes(total_vram_bytes)`.
+**Steps:**
+- [ ] **Step 1:** Create canonical prompt files `tests/prompts/{chat,code,math}.txt` covering conversational explanation, coding (`binary_search` / algorithm), and arithmetic/math reasoning.
+- [ ] **Step 2:** Generate `tests/fixtures/olmoe_greedy_ref.json` using `C:\onep\tools\llama\llama-tokenize.exe` and `C:\onep\tools\llama\llama-completion.exe` (`--temp 0.0 -n 64 --no-display-prompt`) on `C:\onep\models\olmoe-1b-7b\olmoe-1b-7b-0924-instruct-q4_k_m.gguf` storing `{ prompt, prompt_token_ids, greedy_token_ids }` for all 3 prompts.
+- [ ] **Step 3:** Download `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` (`Q4_K_M`, `~18.6 GB`) to `C:\onep\models\qwen3-30b-a3b\`.
+- [ ] **Step 4:** Run Pre-Gate 1B with `C:\onep\tools\llama\llama-cli.exe` (`-c 2048 -n 256 --temp 0.0 -ngl 12 --single-turn --no-warmup`) across the 3 coding tasks (`tests/pre_gate_1b_qwen3_outputs/task{1..3}.txt`) and confirm 3/3 coherent non-looping output; run `C:\onep\tools\llama\llama-bench.exe -p 512 -n 128 -ngl 12` baseline.
+- [ ] **Step 5:** Generate `tests/fixtures/qwen3_greedy_ref.json` (`--temp 0.0 -n 32`) via `llama-completion.exe` and `llama-tokenize.exe` against the verified `Q4_K_M` GGUF.
 
 ---
 
-#### Task 1.0.2: Dynamic WDDM & RAM Reserves/Ceilings in `DoctorEngine`
-
-##### `[MODIFY]` [`src/doctor.rs`](file:///c:/onep/new/baseairouting/src/doctor.rs)
-- **Remove** `pub const WINDOWS_WDDM_RESERVE_BYTES: usize = 768 * 1024 * 1024;` (`L78`) and update `OsDriverModel::WindowsWddm` doc comment (`L17`). Ensure zero hits for `768 * 1024 * 1024` in `src/doctor.rs`.
-- Add helper associated functions on `DoctorEngine`:
-  - `pub fn os_reserve_vram_bytes(total_vram_bytes: usize) -> usize` → delegates to `sri_hal::os_reserve_vram_bytes`.
-  - `pub fn os_reserve_ram_bytes(total_ram_bytes: usize) -> usize` → delegates to `sri_hal::os_reserve_ram_bytes`.
-- Extend `MemoryDiagnostics` (`L41-48`) additively (preserving all existing field names for JSON compatibility with [`src/server.rs:2181`](file:///c:/onep/new/baseairouting/src/server.rs#L2181)):
-```rust
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MemoryDiagnostics {
-    pub total_ram_bytes: usize,
-    pub free_ram_bytes: usize,
-    pub os_ram_reserve_bytes: usize,
-    pub ram_ceiling_bytes: usize,
-    pub effective_ram_bytes: usize,
-    pub total_vram_bytes: usize,
-    pub free_vram_bytes: usize,
-    pub wddm_reserve_bytes: usize,
-    pub vram_ceiling_bytes: usize,
-    pub effective_vram_bytes: usize,
-}
-```
-- Update `DoctorEngine::probe()` (both the Windows `probe_live()` path at `L85-167` and the fallback path at `L169-253`) and `DoctorEngine::probe_memory(driver)` (`L317-338`):
-  - Compute `wddm_reserve_bytes` via `Self::os_reserve_vram_bytes(total_vram_bytes)` for `WindowsWddm` (keeping `LINUX_TCC_RESERVE_BYTES` for Linux TCC, `512 MiB` WSL2, `256 MiB` generic).
-  - Compute `vram_ceiling_bytes = total_vram_bytes.saturating_sub(wddm_reserve_bytes)` and `effective_vram_bytes = free_vram_bytes.min(vram_ceiling_bytes)`.
-  - Compute `os_ram_reserve_bytes = Self::os_reserve_ram_bytes(total_ram_bytes)`, `ram_ceiling_bytes = total_ram_bytes.saturating_sub(os_ram_reserve_bytes)`, and `effective_ram_bytes = free_ram_bytes.min(ram_ceiling_bytes)`.
-  - Enforce `min_wddm = Self::os_reserve_vram_bytes(memory.total_vram_bytes)` at `L194-197`.
-  - Populate `recommended_settings` with `"wddm_reserve_mb"`, `"vram_ceiling_mb"`, `"ram_reserve_mb"`, `"ram_ceiling_mb"`, and `"ap04_max_stage_mb"`.
-- Update `run_doctor_cli()` (`L456-513`) to print MiB reserves and SRI ceilings (`VRAM Ceiling: {} MiB ({:.2} GiB) | WDDM OS Reserve: {} MiB | Effective VRAM: {} MiB`, and `RAM Ceiling: {} MiB ({:.2} GiB) | OS Reserve: {} MiB | Effective RAM: {} MiB`).
-- Update `src/doctor.rs` tests (`L580-613`):
-  - `test_doctor_probe_succeeds`: assert `effective_vram_bytes <= vram_ceiling_bytes`, `effective_ram_bytes <= free_ram_bytes`, `effective_ram_bytes <= ram_ceiling_bytes`.
-  - `test_doctor_wddm_safety_margin_enforced`: assert `wddm_reserve_bytes >= DoctorEngine::os_reserve_vram_bytes(report.memory.total_vram_bytes)` and `wddm_reserve_bytes >= (768 * sri_hal::MIB as usize)`.
-
----
-
-#### Task 1.0.3: `ResolvedBudget`, `kv_bytes(...)`, and Literal Cleanup in `src/budget.rs`
-
-##### `[MODIFY]` [`src/budget.rs`](file:///c:/onep/new/baseairouting/src/budget.rs)
-- Add `KvDtype` & `kv_bytes` (aligned up to `4096` bytes when `> 0`, returning exact `384 MiB` for Qwen3-30B-A3B @ 4096 ctx F16 and exact `512 MiB` for OLMoE-1B-7B @ 4096 ctx F16):
-```rust
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum KvDtype {
-    F32,
-    F16,
-    Q8_0,
-    KiviQ4Q2,
-}
-
-pub fn kv_bytes(
-    layers: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    ctx: usize,
-    dtype: KvDtype,
-) -> usize
-```
-- Add `BudgetModelSpec` and `ResolvedBudget`:
-```rust
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BudgetModelSpec {
-    pub num_layers: usize,
-    pub num_kv_heads: usize,
-    pub head_dim: usize,
-    pub context_len: usize,
-    pub kv_dtype: KvDtype,
-    pub base_gpu_bytes: usize,
-    pub total_expert_bytes: usize,
-    pub host_embd_bytes: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolvedBudget {
-    pub total_vram_bytes: usize,
-    pub total_ram_bytes: usize,
-    pub free_vram_bytes: usize,
-    pub free_ram_bytes: usize,
-    pub os_reserve_vram_bytes: usize,
-    pub os_reserve_ram_bytes: usize,
-    pub vram_ceiling_bytes: usize,
-    pub ram_ceiling_bytes: usize,
-    pub effective_vram_bytes: usize,
-    pub effective_ram_bytes: usize,
-    pub kv_reserve_bytes: usize,
-    pub cuda_ctx_bytes: usize,
-    pub landing_bytes: usize,
-    pub scratch_bytes: usize,
-    pub runtime_vram_buffers_bytes: usize,
-    pub stage_bytes: usize,
-    pub host_base_bytes: usize,
-    pub host_kv_spill_bytes: usize,
-    pub ram_slack_bytes: usize,
-    pub hot_cap_bytes: usize,
-    pub warm_cap_bytes: usize,
-}
-```
-- Provide constructors on `ResolvedBudget`:
-  - `ResolvedBudget::resolve_envelope(total_vram_bytes, free_vram_bytes, total_ram_bytes, free_ram_bytes, is_wddm, spec: &BudgetModelSpec) -> Self`
-    - Computes `os_reserve_vram_bytes` (`sri_hal::os_reserve_vram_bytes` on WDDM, `128 MiB` otherwise) and `os_reserve_ram_bytes` (`sri_hal::os_reserve_ram_bytes`).
-    - Computes `vram_ceiling_bytes`, `ram_ceiling_bytes`, `effective_vram_bytes = free_vram_bytes.min(vram_ceiling_bytes)`, `effective_ram_bytes = free_ram_bytes.min(ram_ceiling_bytes)`.
-    - Computes `kv_reserve_bytes = kv_bytes(...)`, `stage_bytes = ap04_stage_cap_bytes(free_ram_bytes)` (clamped for small VRAM/RAM or `0` when all weights + KV + runtime buffers fit in `effective_vram_bytes` for `DirectGPU`).
-    - Computes runtime buffers following `SRI_MASTER_ROADMAP.md` §3.2 / §3.8 V3 (`cuda_ctx = 320 MiB` when GPU active else `0`, `landing = 128 MiB` when streaming else `0`, `scratch = 64 MiB`, scaled down proportionally only if `effective_vram_bytes` is an explicit sub-1 GiB synthetic cap) and `hot_cap_bytes = effective_vram_bytes.saturating_sub(spec.base_gpu_bytes + runtime_vram_buffers_bytes)`.
-    - Computes host RAM allocations following §3.3 / §3.8 V4 (`host_base_bytes = 192 MiB + spec.host_embd_bytes` scaled safely on tiny envelopes, `ram_slack_bytes = 512 MiB` scaled safely on sub-2 GiB envelopes, `warm_cap_bytes = effective_ram_bytes.saturating_sub(host_base_bytes + stage_bytes + host_kv_spill_bytes + ram_slack_bytes)`).
-  - `ResolvedBudget::resolve_with_caps(hw: &HardwareInfo, spec: &BudgetModelSpec, vram_cap_mb: Option<usize>, ram_cap_mb: Option<usize>) -> Self`:
-    - When `vram_cap_mb` is `Some(mb)`, caps VRAM strictly to `mb * MIB` with `os_reserve_vram_bytes = 0` and `cuda_ctx_bytes = 0` (artificial test cap).
-    - When `ram_cap_mb` is `Some(mb)`, caps RAM strictly to `mb * MIB` with `os_reserve_ram_bytes = 0` and zero extra slack subtraction so `--ram-cap-mb` equals exact WARM+host ceiling.
-    - When `None`, uses live `hw` fields + `resolve_envelope`.
-- Extend `HardwareInfo` (`L168-190`) additively with `#[serde(default)] pub os_ram_reserve_bytes: usize,` populated from `d.memory.os_ram_reserve_bytes` in `From<&DoctorReport>`.
-- Clean up every hardcoded literal in `ConstraintStrategyPlanner` (`L249-631`) and `resolve_cli_hw_and_meta` / `run_plan_cli` (`L755-865`):
-  - Add `infer_kv_geometry(meta: &ModelMetadata) -> (usize, usize)` (handling `MHA`, `GQA` including optional `attn_k.weight` tensor shape, `MQA`, `MLA`).
-  - Replace `available_ram = hw.ram_free_bytes.saturating_sub(1024 * 1024 * 1024)` (`L255`, `L602`, `L838`) with `ResolvedBudget::available_ram_bytes(hw)` (`hw.ram_free_bytes.min(hw.ram_total_bytes.saturating_sub(effective_ram_reserve))`, respecting `os_ram_reserve_bytes == 0` when `--ram-cap-mb` was passed).
-  - Replace guessed host runtime RAM constants (`2 * 1024 * 1024 * 1024` at `L290`, `1024 * 1024 * 1024` at `L329`, `4 * 1024 * 1024 * 1024` at `L536`) with `budget.host_runtime_ram_bytes()` (process base + `host_embd_bytes` + `kv_bytes`).
-  - Replace arbitrary `hot_cache_target` ceilings (`4 * 1024 * 1024 * 1024` at `L370`, `L492`; `3 * 1024 * 1024 * 1024` at `L442`) with `effective_vram.saturating_sub(vram_base).min(est.weight_bytes_*)` (keeping `vram_base` for `tefq_iq2_4tier` and `tefq_looped_moe_bsm` free of unexpected runtime padding so [`test_constraint_planner_no_128mb_floor_override_and_no_640mb_hardcode`](file:///c:/onep/new/baseairouting/tests/budget_and_ap_enforcement.rs#L131) stays 100% green).
-  - Replace hardcoded KV / warm literals (`L374-375`, `L444-445`, `L495` `1536 * 1024 * 1024`, `L498` `.min(6 * 1024 * 1024 * 1024)`) with `kv_bytes(meta.num_layers, kv_heads, head_dim, meta.context_length.clamp(1, 1024), KvDtype::F16)` and unclamped `available_ram.saturating_sub(min_kv_ram).min(est.weight_bytes_iq2)`.
-  - Update `resolve_cli_hw_and_meta` (`L779-783`): when `--ram-cap-mb` is supplied, set `hw.os_ram_reserve_bytes = 0` and cap `hw.ram_free_bytes` & `hw.ram_total_bytes` to `warm_cap_bytes` (eliminating `saturating_add(1024 * 1024 * 1024)` at `L781`).
-  - Update existing `src/budget.rs` unit tests (`L1028` fixture comment/values if needed so `os_ram_reserve_bytes: 0` is set on synthetic `--ram-cap-mb` test fixture).
-
----
-
-#### Task 1.0.4: Wire `ResolvedBudget` & `kv_bytes(...)` into `TefqOlmoeEngine::load`
-
-##### `[MODIFY]` [`src/olmoe.rs`](file:///c:/onep/new/baseairouting/src/olmoe.rs)
-- Compute `resident_gpu_bytes` estimate from `manifest.base_weights` (`output.weight` + `blk.{l}.attn_{q,k,v,output}.weight`) and `host_resident_bytes` (`token_embd.weight`) + `total_expert_bytes` + `max_expert_bytes` from `manifest.shards` **before** calling `OlmoeGpuRuntime::new()` and uploading matrices to GPU (`L794-932`), so `probe_live()` observes clean pre-allocation `free_vram_bytes`.
-- Replace `L966-1026`:
-  - Probe live hardware via `WindowsHardwareProbe.probe_live()` (Windows) or `DoctorEngine::probe()` (non-Windows / fallback), construct `HardwareInfo` + `BudgetModelSpec` (`num_layers`, `num_kv_heads`, `head_dim`, `context_len = arch.map_or(4096, |a| a.context_length.clamp(1, 4096))`, `kv_dtype = KvDtype::F16`, `base_gpu_bytes`, `total_expert_bytes`, `host_embd_bytes`), and call `ResolvedBudget::resolve_with_caps(&hw, &spec, opts.vram_cap_mb, opts.ram_cap_mb)`.
-  - Set `let kv_reserve = budget.kv_reserve_bytes;` (eliminating hardcoded `let kv_reserve = 64 * 1024 * 1024;` at `L998`).
-  - Eliminate duplicated `256 * 1024 * 1024` fallback stage caps (`L980`, `L990`) by deriving `ap04_cap` via `crate::budget::ap04_stage_cap_bytes(hw.ram_free_bytes)`.
-  - Check `is_direct_gpu` using `gpu.is_some() && opts.vram_cap_mb.is_none() && opts.ram_cap_mb.is_none() && budget.effective_vram_bytes >= resident_gpu_bytes + total_expert_bytes + kv_reserve + budget.cuda_ctx_bytes + budget.scratch_bytes`.
-  - When streaming (`!is_direct_gpu`), size `stage_bytes`, `hot_capacity`, and `warm_capacity` from `budget` (respecting explicit `--vram-cap-mb` / `--ram-cap-mb` when provided).
-- Ensure `Select-String -Path src\doctor.rs,src\olmoe.rs -Pattern "768 \* 1024 \* 1024|64 \* 1024 \* 1024"` returns **zero matches**.
-
----
-
-#### Task 1.0.5: Consistent `AP-01` & Envelope Table Verification Tests
-
-##### `[MODIFY]` [`tests/budget_and_ap_enforcement.rs`](file:///c:/onep/new/baseairouting/tests/budget_and_ap_enforcement.rs)
-- Update `test_ap01_hardware_floor_matrix_and_doctor_consistency` (`L61-95`) so `sample_hw_profile` tests both `AP-01` VRAM failure causes explicitly under `effective_vram = min(free_vram, total_vram - os_reserve_vram)`:
-  1. Hardware ceiling breach (`total_vram = 6 * GIB + os_reserve - 1`, `free_vram = total_vram`) → `AP-01` fails.
-  2. Live free VRAM breach (`total_vram = 8 * GIB`, `os_reserve = os_reserve_vram_bytes(8 * GIB)`, `free_vram = 6 * GIB - 1`) → `AP-01` fails.
-  3. Exact boundary pass (`total_vram = 6 * GIB + os_reserve`, `free_vram = 6 * GIB`, `free_ram = 4 * GIB`) → `AP-01` passes.
-  4. Free RAM `< 4 GiB` → `AP-01` fails.
-  5. `DoctorEngine::probe()` consistency check (`doc.is_ready_for_moe == ((doc.memory.effective_vram_bytes as u64) >= 6 * GIB && (doc.memory.free_ram_bytes as u64) >= 4 * GIB)`) remains strict and unchanged.
-- Keep `test_ap04_*`, `test_constraint_planner_*`, `test_no_640mb_hardcode_*`, and `test_cli_vram_and_ram_caps_e2e` completely intact with zero relaxed assertions.
-
-##### `[NEW]` [`tests/budget_resolve.rs`](file:///c:/onep/new/baseairouting/tests/budget_resolve.rs)
-- Add comprehensive table-driven tests verifying `ResolvedBudget` and `kv_bytes` across hardware matrices:
-  1. **4 / 8 / 16 / 24 GB GPU × 16 / 32 / 64 GB RAM matrix:** Verify `os_reserve_vram_bytes` clamps `[768 MiB, 2048 MiB]` (`778 MiB` at 4 GiB, `1,556 MiB` at 8 GiB, `2,048 MiB` at 16/24 GiB) and `os_reserve_ram_bytes` clamps `[2048 MiB, 8192 MiB]` (`4,588 MiB` at 16 GiB, `8,192 MiB` at 32/64 GiB), `vram_ceiling + os_reserve_vram == total_vram`, `ram_ceiling + os_reserve_ram == total_ram`, `hot_cap + base_gpu + runtime_buffers <= effective_vram`, and `warm_cap + host_base + stage + host_kv_spill + slack <= effective_ram`.
-  2. **Reference machine envelope (`8,120 MiB` VRAM, `7,045 MiB` free VRAM, `16,087 MiB` RAM, `12,000 MiB` free RAM):** Verify `vram_ceiling_bytes` (`~6,577 MiB`), `ram_ceiling_bytes` (`~11,583 MiB`), `effective_vram_bytes` passes `AP-01 >= 6 GiB`, `OLMoE-1B-7B` fits `DirectGPU`, and `Qwen3-30B-A3B` gets `~4.7 GB` `HOT` + `~6–9 GB` `WARM`.
-  3. **Constrained `free_vram` / `free_ram` clamping:** Verify `effective_vram <= free_vram` and `effective_ram <= free_ram` when third-party apps consume memory below the static ceiling.
-  4. **`kv_bytes(...)` metadata accuracy:** Verify `OLMoE` (`16L, 16 KV, 128, 4096, F16 = 512 MiB`), `Qwen3-30B-A3B` (`48L, 4 KV, 128, 4096, F16 = 384 MiB`), `Q8_0`, `KiviQ4Q2`, and `4096`-aligned non-zero behavior + `0` on zero inputs.
-  5. **Explicit cap overrides (`--vram-cap-mb 1536 --ram-cap-mb 1024`):** Verify OS reserve is not double-subtracted and `hot_cap` / `warm_cap` stay bounded within the requested caps.
-
----
-
-### Verification Plan (Phase 1.0 Exit Gate)
-
-#### 1. Static Safety, Lint, & Removed-Literals Checks
-```powershell
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --lib -- -D clippy::unwrap_used -D clippy::expect_used
-cargo clippy --bin sri -- -D clippy::unwrap_used -D clippy::expect_used
-Select-String -Path "src\doctor.rs","src\olmoe.rs" -Pattern "768 \* 1024 \* 1024|64 \* 1024 \* 1024"
-Select-String -Path "src\budget.rs" -Pattern "ram_free_bytes\.saturating_sub\(1024 \* 1024 \* 1024\)|1536 \* 1024 \* 1024"
-```
-- **Expected:** All `clippy` commands exit `0` with zero warnings; both `Select-String` checks return zero matches.
-
-#### 2. Unit & Integration Test Suite (`160+` Tests Passing)
-```powershell
-cargo test --workspace
-```
-- **Expected:** `160+` tests pass (`0` failed, `0` ignored), including `tests/budget_resolve.rs` and `tests/budget_and_ap_enforcement.rs`.
-
-#### 3. Live CLI Ceilings & OLMoE Parity Verification
-```powershell
-cargo build --workspace --release
-.\target\release\sri.exe doctor
-
-# OLMoE greedy output must remain token-identical to Phase 0 baseline in both direct and capped runs
-.\target\release\sri.exe generate --model "C:\onep\models\olmoe_tefq" --prompt "def binary_search(arr, target):" --max-tokens 24 --greedy
-.\target\release\sri.exe generate --model "C:\onep\models\olmoe_tefq" --vram-cap-mb 1536 --ram-cap-mb 1024 --prompt "def binary_search(arr, target):" --max-tokens 24 --greedy
-```
-- **Expected:**
-  - `sri doctor` prints dynamic MiB reserves & SRI ceilings (`~6,577 MiB` / `~11,583 MiB` continuous vs `6,584 / 11,479 MiB` ref target) and `Overall Status: READY FOR MoE INFERENCE`.
-  - Direct OLMoE run stays in `mode=DirectGPU` with token-identical greedy output; capped OLMoE run stays in `mode=Capped4TierIoRing` with token-identical greedy output and zero Error 87.
-  - Refresh knowledge graph after code edits: `C:\onep\graphify\.venv\Scripts\graphify.exe update .`.
-
----
-
-## Phase 1B: `Qwen3-30B-A3B` / `Qwen3.6-35B-A3B` Unpruned MoE Streaming Engine (`Q4_K_M`, `~18–22 GB`) *(Queued Next — Follows Phase 1.0)*
-
-### Start Gate Calibration & Critical Deltas
-
-> [!IMPORTANT]
-> **Critical Topology Distinction: `Qwen3-30B-A3B` (`qwen3moe`) vs. `Qwen3.6-35B-A3B` (`qwen35moe` / `qwen36moe`)**
-> Research verification against Hugging Face `config.json` and `llama.cpp` shows an essential architectural split between the two candidate names in Option A:
-> 1. **`Qwen3-30B-A3B` (Canonical Recommended Primary Target — e.g., `Qwen3-30B-A3B-Instruct-2507` or `Qwen3-Coder-30B-A3B-Instruct` in `Q4_K_M`, `~18.6 GB`):**
->    - **`qwen3moe` pure Standard GQA + MoE**: `48` layers, `hidden_size = 2048`, `moe_intermediate_size = 768`, `128` routed experts (`top_k = 8`, `0` shared, `norm_topk_prob = true`), `32` Q heads / `4` KV heads, **`head_dim = 128`** (`q_dim = 4096 != hidden_size`), **per-head pre-RoPE `q_norm`/`k_norm` (`[128]`)**, NeoX split-half RoPE, `vocab_size = 151,936`.
->    - **100% matches** every Option A contract: Standard GQA, pre-RoPE `q_norm`/`k_norm`, Top-K softmax routing, and zero new attention recurrence kernels beyond Phase 1A `Q4_K`/`Q6_K`.
-> 2. **`Qwen3.6-35B-A3B` (`qwen35moe` / `qwen36moe` in `Q4_K_M`, `~20.0–21.2 GB`):**
->    - Uses a **3:1 Hybrid Gated DeltaNet linear-attention + Gated Attention** architecture (`40` layers = `10 × (3 × Gated DeltaNet + 1 × Gated Attention)`, `256` routed experts + `1` shared expert, `248,320` vocab, vision encoder) — NOT pure Standard GQA.
->    - Selecting `Qwen3.6-35B-A3B` as the Phase 1B checkpoint would require implementing **Gated DeltaNet recurrent state kernels (`conv1d` + state-space recurrence)** in Rust/PTX before parity could pass.
->
-> **Start Gate Plan Locking:** This plan locks **`Qwen3-30B-A3B` (`qwen3moe`, `Q4_K_M`, `~18.6 GB`)** as the primary Phase 1B implementation target (`KvStrategy::StandardGqa`, `pre_rope_qk_norm = true`, `RoutingFunc::SoftmaxTopK`) so Phase 1A kernels are reused directly, while retaining `Qwen3.6-35B-A3B` (`HybridSSM`/DeltaNet) as a future extension if ever prioritized.
-
-> [!IMPORTANT]
-> **Critical Phase 1A → Phase 1B Numerical & Structural Deltas (Verified Against `src/olmoe.rs` & `src/convert.rs`)**
-> Inspecting [`src/olmoe.rs`](file:///c:/onep/new/baseairouting/src/olmoe.rs) revealed four silent bugs that **would break `Qwen3-30B-A3B` parity** if Phase 1A assumptions were reused unchanged:
-> 1. **`head_dim` Derivation (`src/olmoe.rs:761`):** `OLMoE` computed `head_dim = hidden_size / num_heads` (`2048 / 16 = 128`). For `Qwen3-30B-A3B` (`hidden_size = 2048`, `num_heads = 32`), `2048 / 32 = 64` is **wrong** — `Qwen3-30B-A3B` uses **`head_dim = 128`** (`qwen3moe.attention.key_length = 128`), making `q_dim = 4096 != hidden_size` (`attn_q` is `[4096, 2048]`, `attn_output` is `[2048, 4096]`).
-> 2. **Per-Head vs. Full-Vector Pre-RoPE `q_norm`/`k_norm` (`src/olmoe.rs:1344-1350`):** `OLMoE` `attn_q_norm.weight` has length `hidden_size` (`2048`). In `Qwen3-30B-A3B`, `attn_q_norm.weight` and `attn_k_norm.weight` have length **`head_dim` (`128`)** and normalize **each head slice `[head_dim]` independently** prior to RoPE!
-> 3. **Top-K Softmax Renormalization (`src/olmoe.rs:1439`):** `OLMoE` sets `norm_topk_prob = false` (no Top-8 renormalization). `Qwen3-30B-A3B` sets **`norm_topk_prob = true`** (`sum(top_8_probs) == 1.0`).
-> 4. **GGUF `Q4_K_M` Base Tensor Quantization & BPE Tokenizer (`token_type` + `qwen2` pre-tokenizer):** Official `Q4_K_M` GGUFs commonly quantize `token_embd.weight` / `attn_v.weight` / `output.weight` in `Q6_K`, `Q5_K`, or `Q8_0` (not strictly `Q4_K`), and mark ChatML control tokens (`<|im_start|>`, `<|im_end|>`) via `tokenizer.ggml.token_type` (`3 = CONTROL`, `4 = USER_DEFINED`) with `tokenizer.ggml.pre = "qwen2"`.
-
-> [!NOTE]
-> **Throughput Target Calibration on `6.58 GiB` VRAM Ceiling + `15.71 GB` RAM**
-> Because `Qwen3-30B-A3B` `Q4_K_M` (`~18.6 GB`) exceeds `~6.58 GiB` VRAM ceiling by `~2.8×`, **full-model Direct VRAM** residency only fits on `>= 24 GB` VRAM GPUs (or on `OLMoE-1B-7B` at `3.92 GiB`). On the RTX 5060 + `15.71 GB` RAM laptop target, Phase 1B distinguishes two verifiable regimes:
-> - **Direct / Hot-Working-Set Resident (`> 30–40 tok/s`):** All attention/norms/routers/LM-head (`~880 MiB`) + active expert working set (`~4.75 GB` `HOT` VRAM holding `~1,760` experts) execute without `WARM`/`COLD` misses (or full `DirectGPU` on `OLMoE-1B-7B` at `57–67 tok/s`), using GPU-side attention/QKV/LM-head PTX execution to eliminate per-layer CPU-GPU sync stalls across `48` layers.
-> - **Bounded 4-Tier Streaming (`> 12–18 tok/s`):** `~4.75 GB` `HOT` VRAM (`~28.6%` of `6,144` experts) + `~9.2–11.5 GB` `WARM` host RAM (`~55–65%` of experts with **exclusive tiering + async D2H demotion** per `SRI_MASTER_ROADMAP.md` §3.3) + `COLD` NVMe `WindowsIoRingStorage` (`FILE_FLAG_NO_BUFFERING`, `AP-04` `stage_sub_chunks`) + `PayloadBenchmark`-calibrated DDR5 P-core AVX2 cold rescue.
-
-### Phase 1B Open Question
-
-- **Checkpoint Selection for Pre-Gate 1B Download:** Recommend downloading **`unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` (`Q4_K_M`, `~18.6 GB`)** (or **`unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF` (`Q4_K_M`, `~18.6 GB`)**) into `C:\onep\models\qwen3-30b-a3b\` for Pre-Gate 1B, as both share the exact `qwen3moe` `Q4_K_M` layout (`48` layers, `128` experts, `top_k = 8`, `head_dim = 128`) and Coder-Instruct directly targets the 3 coding tasks. Confirm if a specific HF quantizer (`unsloth` vs `bartowski` vs `Qwen`) is preferred before executing the download.
-
----
-
-### Phase 1B Global Constraints & Review Focus
-
-#### Global Constraints
-- **Hardware Floor (`AP-01`):** `>= 6 GiB` effective VRAM (`~6.58 GiB` on RTX 5060 Laptop) and `>= 4 GiB` free host RAM (`15.71 GB` total RAM).
-- **Pinned Stage Cap (`AP-04`):** `stage_ring_bytes <= min(512 MiB, 0.08 * free_ram)` (clamped `<= 256 MiB` when `free_ram <= 6 GiB`), sub-chunked via `sri_hal::stage_sub_chunks`.
-- **Page-Aligned Zero-Loss Storage:** `DirectIoReader` (`4 MiB` `FILE_FLAG_NO_BUFFERING`) → `4096`-byte page-aligned `.tefq` (`u64` byte offsets throughout for `> 4 GiB` files); zero lossy re-quantization; zero Win32 Error 87.
-- **No Unapproved Dependency / Safety Regressions:** Zero non-test `.unwrap()` / `.expect()`, zero `#[allow(...)]` lint suppressions, `cargo clippy --workspace --all-targets -- -D warnings` clean.
-- **No Recurrent Looped Execution on Pretrained Checkpoints:** `is_looped` strictly rejected on `qwen3moe` and `olmoe`.
-- **Backward Compatibility:** All Phase 1A `OLMoE-1B-7B` (`olmoe`) behavior, CLI commands, and 160+ existing workspace tests remain 100% passing.
-
-#### Review Focus (Top 5 Failure Modes & Edge Cases)
-1. **Offset Overflow & Unaligned Reads Above `4 GiB` in `experts.tefq`:** An `18.6 GB` `experts.tefq` exceeds `u32::MAX` (`4.29 GB`). Any `u32` truncation in `DirectIoStreamReader`, `ColdIoRingReader`, or `ShardDescriptor.offset` would silently corrupt experts beyond `4 GiB` → pinned by unit tests with `> 4 GiB` synthetic/sparse offsets and strict `u64` `IoReadRequest::file_offset`.
-2. **`head_dim != hidden_size / num_heads` & Per-Head `q_norm`/`k_norm` Shape Mismatch:** `Qwen3-30B-A3B` (`hidden_size = 2048`, `num_heads = 32`, `head_dim = 128`) breaks `hidden_size / num_heads` (`64`). Norming full `q[4096]` with `attn_q_norm[128]` panics or corrupts logits → pinned by shape-dispatch unit tests for both `OLMoE` (full-dim `[2048]`) and `Qwen3` (per-head `[128]`).
-3. **Top-K Softmax Normalization (`norm_topk_prob = true` vs `false`):** Omitting Top-8 renormalization scales MoE FFN outputs by $\sum_{i=1}^8 p_i < 1$, causing immediate greedy divergence against `llama-cli.exe` → pinned by explicit unit parity test + live `llama-cli.exe` greedy comparison.
-4. **WARM Cache Eviction Thrashing on `6.58 GiB` VRAM + `15.71 GB` RAM:** Dropping evicted `HOT` experts instead of retaining/demoting them into `WARM` triggers repeated cold NVMe reads → pinned by **exclusive tiering with async D2H demotion** test (`SRI_MASTER_ROADMAP.md` §3.3 / line 631) confirming `0` redundant cold reads for experts within `HOT + WARM` capacity (`84.2%` unique coverage).
-5. **Non-`Q4_K` Base Tensor Dtypes (`Q5_K` / `Q8_0` / `F16` / `BF16`) & Qwen2 ChatML Control Tokens:** A `Q4_K_M` GGUF using `Q5_K` on `attn_v`/`token_embd` or `<|im_start|>`/`<|im_end|>` tokens must neither fail load nor split special tokens into byte fragments → pinned by `Q5_K` dequant/matvec GGML parity test and `qwen2` + `token_type` tokenizer ID test against `llama-tokenize.exe`/`llama-cli.exe`.
-
----
-
-### Phase 1B Architecture & Storage Design
-
-```mermaid
-flowchart TB
-    GGUF["Qwen3-30B-A3B Q4_K_M GGUF (~18.6 GB)\n(48L, 128E, Top-8, GQA 32Q/4KV head_dim=128)"] -->|"4 MiB DirectIoReader\n(FILE_FLAG_NO_BUFFERING)"| CONV["4096-Aligned .tefq Pack\nbase_weights.bin (~1.05 GB)\nexperts.tefq (~17.5 GB, 6144 packs)\nmanifest.json (u64 offsets, token_types)"]
-    CONV --> RES["4-Tier Adaptive Residency Manager"]
-    subgraph GPU ["HOT Tier: RTX 5060 VRAM (~6.58 GiB Ceiling)"]
-        BASE["Resident Base Weights (~880 MiB)\n48L Attn QKV/O + Norms + Routers + LM Head"]
-        KV["GQA KV Cache (384 MiB @ 4K F16)\n4 KV heads x 128 head_dim x 48L"]
-        STAGE["AP-04 STAGE Ring / Landing (128 MiB)\nsri_hal::stage_sub_chunks Ping-Pong"]
-        HOTEXP["HOT Experts (~4,752 MiB)\n~1,760 Experts (~28.6%)\nQ4_K / Q6_K PTX Warp Kernels"]
-    end
-    subgraph RAM ["WARM Tier: Host DDR5 RAM (~11.48 GiB Ceiling)"]
-        EMBD["Host token_embd.weight (~256 MiB)"]
-        WARMEXP["Exclusive WARM Cache (~9,216 MiB)\n~3,413 Experts (55.6%) via Async D2H"]
-        CPU_RESCUE["P-Core AVX2 SpinBarrier Rescue\n(PayloadBenchmark Latency Selector)"]
-    end
-    subgraph NVME ["COLD Tier: Gen5 x8 NVMe SSD"]
-        IORING["WindowsIoRingStorage (QD <= 48)\nFILE_FLAG_NO_BUFFERING, 4096-Aligned"]
-    end
-    RES --> GPU
-    RES --> RAM
-    RES --> NVME
-    NVME -->|"Cold Miss Batch -> stage_sub_chunks"| STAGE
-    STAGE -->|"WDDM H2D (~23 GB/s)"| HOTEXP
-    WARMEXP <-->|"Exclusive Promote / Async D2H Demote"| HOTEXP
-    WARMEXP -->|"Multi-Miss CPU Rescue"| CPU_RESCUE
-```
-
-#### 1. Model Topology (`Qwen3-30B-A3B` / `qwen3moe`)
-- **Scale & Sparsity:** `~30.5B` total parameters (`~18.6 GB` in `Q4_K_M`), **`~3.3B` active parameters per token** (`48` layers, `hidden_size = 2048`, `moe_intermediate_size = 768`, `128` routed experts/layer, `0` shared experts, `top_k = 8`).
-- **Attention & Pre-RoPE QK-Norm:** Standard GQA (`KvStrategy::StandardGqa`) with `32` query heads, `4` KV heads (`8:1` GQA), **`head_dim = 128`** (`q_dim = 4096`, `kv_dim = 512`), `rms_norm_eps = 1e-6`, NeoX split-half RoPE (`rope_theta = 1_000_000.0` / `10_000_000.0` parsed from GGUF KV), and **100% reused pre-RoPE `q_norm`/`k_norm`**, dynamically dispatched by tensor shape (`len == head_dim` per-head RMSNorm for `qwen3moe`; `len == q_dim`/`kv_dim` full-vector RMSNorm for `olmoe`).
-- **Routing:** `RoutingFunc::SoftmaxTopK` over `128` experts with **`norm_topk_prob = true`** (renormalizing Top-8 weights so $\sum_{i \in \text{Top-8}} w_i = 1.0$).
-
-#### 2. Quantization & Compute Kernels
-- **Clean Unpruned `Q4_K_M` / `Q4_K_S`:** Reuses Phase 1A verified GGML **`Q4_K` (`144 B / 256`)** and **`Q6_K` (`210 B / 256`)** 32-lane warp PTX GEMV kernels (`matvec_q4_k_ggml_warp`, `matvec_q6_k_ggml_warp`, `fused_swiglu_olmoe_p1_q4k_warp`, `axpy_f32_inplace`) and AVX2/CPU equivalents (`matvec_q4_k_cpu`, `matvec_q6_k_cpu`) **directly**. Zero `IQ1_M`, `IQ2_XXS`, `mHC`, `CSA2`, or `Engram` kernels are required.
-- **Mixed-Quant Base & Expert Support:** Generalize `ExpertCatalogEntry` and `MatrixWeight` to store per-tensor `WeightDtype` (`F32 | F16 | Q4_K | Q5_K | Q6_K | Q8_0`), adding exact GGML `block_q5_K` (`176 B / 256`) dequant/matvec + `Q8_0`/`F16`/`BF16` row embedding lookups so any upstream `Q4_K_M` / `Q4_K_S` tensor mix loads cleanly without re-quantization.
-- **48-Layer Direct / Resident Sync Elimination:** Keep `attn_q`, `attn_k`, `attn_v`, `attn_output`, `output.weight`, and `HOT` experts GPU-resident (`TefqGpuRuntime`), pipelining GPU RMSNorm/RoPE/attention PTX execution (`rms_norm_f32_warp`, `rope_neox_f32`, `attn_decode_gqa_f32`) to eliminate per-layer CPU-GPU sync stalls across `48` layers so `48`-layer execution meets `> 30–40 tok/s` when active experts are `HOT`-resident.
-
-#### 3. Storage & 4-Tier Streaming Residency (`~6.58 GiB` VRAM Ceiling + `~11.48 GiB` RAM Ceiling + NVMe)
-- **Offline Conversion:** 4 MiB sequential `DirectIoReader` (`FILE_FLAG_NO_BUFFERING`) streams `Q4_K_M` GGUF into 4096-byte page-aligned `base_weights.bin` + `experts.tefq` + `manifest.json` using strict `u64` byte offsets (`> 4 GiB` safe). Each `Qwen3-30B-A3B` `[W1, W3, W2]` expert blob is `2.53 MiB` (all `Q4_K`) to `2.92 MiB` (`Q4_K + Q6_K`), naturally aligned to `4096` bytes.
-- **4-Tier Residency Budgeting:**
-  - **`HOT` (VRAM, `~6,584 MiB` ceiling):** `base_weights.bin` attention/norms/routers/LM-head (`~880 MiB`, keeping `token_embd.weight` in host RAM) + `kv_bytes(48, 4, 128, 4096, F16)` (`384 MiB`) + `cuda_ctx` (`320 MiB`) + `landing` (`128 MiB`) + `scratch` (`64 MiB`) → leaves **`~4,752 MiB`** VRAM for **`~1,760` `HOT` experts (`~28.6%` of `6,144`)**.
-  - **`WARM` (Host RAM, `~11,479 MiB` ceiling):** Holds **`~3,413` experts (`55.6%`)** in **`~9,216 MiB`** with **exclusive tiering and async D2H demotion** (`HOT + WARM = 84.2%` unique expert coverage) plus `PayloadBenchmark::evaluate_multi_miss_layer_latency`-driven P-core AVX2 `SpinBarrier` cold rescue.
-  - **`COLD` (NVMe SSD `.tefq`):** Registered `WindowsIoRingStorage` (`FILE_FLAG_NO_BUFFERING`, `QD <= 48`) batched via `sri_hal::stage_sub_chunks` into the `AP-04` double-buffered `STAGE` ring.
-
----
-
-### Phase 1B Proposed Changes (Dependency-Bounded Tasks)
-
-#### Task 1B.0: Mandatory Pre-Gate 1B Verification (`llama-cli.exe` & `llama-bench.exe` Baseline)
-> **Hard Gate:** Must pass **3 / 3** coding tasks with **0 infinite repetition loops** under strict greedy `--temp 0.0` **before** `@coder` modifies any Phase 1B Rust model code.
-
-- **Artifact Acquisition:** Download `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` (`Q4_K_M`, `~18.6 GB`) or `unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF` (`Q4_K_M`, `~18.6 GB`) to `C:\onep\models\qwen3-30b-a3b\`.
-- **Pre-Gate 1B Harness (`C:\onep\tools\llama\llama-cli.exe`):**
-  - Run the exact 3 coding prompts (C++20 Lock-Free SPSC Ring Buffer, Rust Dijkstra with `BinaryHeap`, Python GGUF v3 binary parser) with `-c 2048 -n 256 --temp 0.0 -ngl <safe_vram_layers> --single-turn --no-warmup` (using bounded OS mmap / safe `-ngl` within `~6.58 GiB` VRAM ceiling).
-  - Save outputs under `tests/pre_gate_1b_qwen3_outputs/task{1_concurrency,2_algorithms,3_systems}.txt` and capture `llama-bench.exe` (`pp512`, `tg128`) baselines across bounded `-ngl` sweeps.
-
----
-
-#### Task 1B.1: Model Inspection, `ModelSpec`, & `> 4 GiB` Direct-I/O GGUF → `.tefq` Contracts
+#### Task 1.1: HAL `ModelSpec` / `ModelAdapter`, `inspect.rs`, `convert.rs`, & `doctor.rs`
 **Files:**
 - `[MODIFY]` [`crates/sri-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/lib.rs)
 - `[MODIFY]` [`src/inspect.rs`](file:///c:/onep/new/baseairouting/src/inspect.rs)
 - `[MODIFY]` [`src/convert.rs`](file:///c:/onep/new/baseairouting/src/convert.rs)
 - `[MODIFY]` [`src/doctor.rs`](file:///c:/onep/new/baseairouting/src/doctor.rs)
+- `[MODIFY]` [`src/budget.rs`](file:///c:/onep/new/baseairouting/src/budget.rs), [`tests/budget_and_ap_enforcement.rs`](file:///c:/onep/new/baseairouting/tests/budget_and_ap_enforcement.rs), [`src/server.rs`](file:///c:/onep/new/baseairouting/src/server.rs) *(minor updates for `ModelMetadata.head_dim: Option<usize>` and `infer_kv_geometry`)*
 
-**Interfaces & Changes:**
+**Interfaces & Specifications:**
 1. **`crates/sri-hal/src/lib.rs`:**
-   - Extend `ModelSpec` with `head_dim: usize` and `norm_topk_prob: bool`, plus factory constructors `ModelSpec::olmoe_1b_7b()` and `ModelSpec::qwen3_30b_a3b()` (`48` layers, `hidden_dim = 2048`, `expert_ffn_dim = 768`, `vocab_size = 151936`, `native_context_len = 262144`, `num_routed_experts = 128`, `top_k = 8`, `head_dim = 128`, `norm_topk_prob = true`, `pre_rope_qk_norm = true`, `kv_strategy = KvStrategy::StandardGqa`, `routing_func = RoutingFunc::SoftmaxTopK`). Delete `ComputeBackend` trait (`SRI_MASTER_ROADMAP.md` line 638).
+   - **Delete** `pub trait ComputeBackend` (`L662-691`).
+   - Extend `pub struct ModelSpec`:
+     ```rust
+     pub head_dim: usize,
+     pub norm_topk_prob: bool,
+     ```
+   - Add convenience constructors `ModelSpec::olmoe_1b_7b()` and `ModelSpec::qwen3_30b_a3b()` (`head_dim: 128`, `norm_topk_prob: false` / `true`, `pre_rope_qk_norm: true`, `kv_strategy: KvStrategy::StandardGqa`, `routing_func: RoutingFunc::SoftmaxTopK`).
 2. **`src/inspect.rs`:**
-   - Update `gguf_type_to_string` to cover `Q5_K` (`13`), `Q8_K` (`15`), `IQ1_M` (`29`), `BF16` (`30`), and extend `GgufInspector::inspect_file` KV/tensor bounds (`kv_count.min(8192)`, `tensor_count.min(16384)`).
-   - Update `ArchitectureRegistry::classify_from_gguf` to read `{arch}.attention.key_length` (`head_dim`, fixing `inspect.rs:909`), `{arch}.vocab_size` / token array length (`151936` instead of hardcoded `32000`), and `{arch}.expert_weights_norm`.
-   - Add `HfRemoteProbe::build_preset_qwen3_moe(repo_id: &str)` matching `"qwen3"` + (`"30b"` / `"a3b"` / `"moe"`): `48` layers, `hidden_dim = 2048`, `intermediate_dim = 768`, `vocab_size = 151936`, `num_routed_experts = 128`, `top_k = 8`, `GQA(32, 4)`, `context_length = 262144`.
+   - Fix `read_gguf_value` (`L421-435`): when array length `raw_len > 262_144`, skip remaining elements cleanly using a `skip_gguf_value(reader, elem_type)` helper so stream position never desynchronizes; retain full `tokenizer.ggml.tokens` (up to `262_144`) or store `tokens_len`.
+   - Extend `GgufInspector::inspect_file` limits (`kv_count.min(8192)`, `tensor_count.min(16384)`).
+   - Fix `gguf_type_to_string` (`L455-476`): align IDs with GGML (`6 => Q5_0`, `7 => Q5_1`, `8 => Q8_0`, `9 => Q8_1`, `13 => Q5_K`, `14 => Q6_K`, `15 => Q8_K`, `29 => IQ1_M`, `30 => BF16`) and compute block-accurate tensor byte size in `inspect_file` (`ggml_tensor_bytes` logic).
+   - Add `#[serde(default)] pub head_dim: Option<usize>` to `ModelMetadata` (update literals in `inspect.rs`, `tests/budget_and_ap_enforcement.rs:35`, `src/server.rs:1434`).
+   - Update `classify_from_gguf`: classify `qwen3moe` / `olmoe` / MoE / Dense, extract `head_dim = get_u64("attention.key_length").map(|n| n as usize)`, derive `vocab_size` from `get_u64("vocab_size")` or `tokenizer.ggml.tokens` array length (fallback `32000`), and detect `is_tied_embeddings`.
+   - Remove `let head_dim = meta.hidden_dim / 32;` (`inspect.rs:909`); use `meta.head_dim.unwrap_or_else(|| ...)` (`hidden_dim / num_query_heads`, or `attn_k.weight` dim / `kv_heads`), and update `src/budget.rs::infer_kv_geometry` to prioritize `meta.head_dim` when `Some(d) if d > 0`.
+   - Add `HfRemoteProbe::build_preset_qwen3_moe` (`48` layers, `hidden_dim = 2048`, `intermediate_dim = 768`, `vocab_size = 151936`, `128` experts, `top_k = 8`, `GQA(32, 4)`, `head_dim = Some(128)`, `context_length = 262144`).
 3. **`src/convert.rs`:**
-   - Add `GgufKvValue::I32Array(Vec<i32>)` in `read_gguf_kv_value` (`elem_type == 5`) to parse `tokenizer.ggml.token_type`.
-   - Extend `GgufArchMetadata` (all new fields `#[serde(default)]` for backwards compatibility with Phase 1A `olmoe_tefq/manifest.json`):
+   - Move `pub fn sha256_digest(data: &[u8]) -> String` into `src/convert.rs` (removing `use crate::import::sha256_digest;`).
+   - Add `GgufKvValue::I32Array(Vec<i32>)` in `read_gguf_kv_value` (`val_type == 9, elem_type == 5`) for `tokenizer.ggml.token_type`.
+   - Extend `GgufArchMetadata` (`#[serde(default)]` for backwards compatibility with `olmoe_tefq/manifest.json`):
      ```rust
      #[serde(default)] pub attention_key_length: Option<usize>,
      #[serde(default)] pub attention_value_length: Option<usize>,
@@ -516,87 +199,237 @@ flowchart TB
      #[serde(default)] pub padding_token_id: Option<u32>,
      #[serde(default)] pub chat_template: Option<String>,
      ```
-   - Verify `DirectIoStreamReader::read_exact_at` and stacked expert slicing `(e as u64) * (w_bytes as u64)` use explicit `u64` arithmetic everywhere (preventing `usize` multiplication wrap on `> 4 GiB` offsets) and verify `qwen3moe` stacked expert tensors (`blk.{l}.ffn_{gate,up,down}_exps.weight`) convert with exact `4096`-byte alignment.
-4. **`src/doctor.rs`:**
-   - Remove hardcoded `DeepSeek-V4.1-Flash` default fallback path in `run_phase0_cli` (`line 524`); require `--shard <path>` explicitly (`SRI_MASTER_ROADMAP.md` line 639).
+   - Enforce strict `u64` offset arithmetic throughout `convert_gguf_to_tefq_shards` (`header_end: u64 = stream.position()`, `data_offset = header_end.div_ceil(alignment as u64) * (alignment as u64)`, `(e as u64) * (w*_expert_bytes as u64)`).
+   - Implement `sri_hal::ModelAdapter` on `pub struct GgufMoeAdapter;` (`inspect_dir` + `stream_convert_to_tefq`, plus `pub fn spec_from_manifest(m: &StreamingManifest) -> ModelSpec`).
+   - Gate `CausalMoEModel` Safetensors branch in `convert_model_to_tefq_shards` and `profile_expert_usage` behind `#[cfg(any(test, feature = "research"))]`; update quant imports to `crate::quant`.
+   - Add unit tests in `src/convert.rs`: `test_gguf_i32_array_token_type_parse` and `test_u64_offset_roundtrip_above_4gib` (using a sparse file at offset `5 * 1024^3` via `DirectIoStreamReader`).
+4. **`src/doctor.rs` & `src/main.rs` (`phase0`):**
+   - Remove hardcoded `default_shard` (`C:\onep\models\deepseek-v4.1-flash\...`) in `run_phase0_cli` (`src/doctor.rs:585`). Return `Err("Missing required --shard <path> argument for phase0".into())` when `shard_override` is `None`. Update `src/main.rs:756-766` to parse `--shard <path>` / `--shard=<path>`.
 
 ---
 
-#### Task 1B.2: Quantization & GPU Kernel Generalization (`Q4_K`/`Q6_K` Reuse + `Q5_K`/`Q8_0`/`F16` Base Support)
+#### Task 1.2: Quantization Module (`src/quant.rs`) & PTX/GPU Runtime (`src/kernels.ptx`, `src/gpu_runtime.rs`)
 **Files:**
-- `[MODIFY]` [`src/sparse.rs`](file:///c:/onep/new/baseairouting/src/sparse.rs) → move pure quant helpers to `[NEW]` `src/quant.rs`
+- `[NEW]` [`src/quant.rs`](file:///c:/onep/new/baseairouting/src/quant.rs)
+- `[MODIFY]` [`src/sparse.rs`](file:///c:/onep/new/baseairouting/src/sparse.rs) *(remove moved pure quant types/functions and pure quant tests; import them from `crate::quant`)*
 - `[MODIFY]` [`src/kernels.ptx`](file:///c:/onep/new/baseairouting/src/kernels.ptx)
-- `[MODIFY]` [`src/cuda_sparse.rs`](file:///c:/onep/new/baseairouting/src/cuda_sparse.rs) → extract `TefqGpuRuntime` into `[NEW]` `src/gpu_runtime.rs`
+- `[NEW]` [`src/gpu_runtime.rs`](file:///c:/onep/new/baseairouting/src/gpu_runtime.rs)
+- `[MODIFY]` [`src/cuda_sparse.rs`](file:///c:/onep/new/baseairouting/src/cuda_sparse.rs) *(remove `OlmoeGpuRuntime` lines 1315-1508; retain `CudaSparseExecutor` + `FusedSwigluOlmoeArgs`? Wait: move `FusedSwigluOlmoeArgs` -> `FusedSwigluArgs` in `gpu_runtime.rs`)*
+- `[MODIFY]` [`src/speculative.rs`](file:///c:/onep/new/baseairouting/src/speculative.rs) *(import quant helpers from `crate::quant` instead of `crate::sparse`)*
 
-**Interfaces & Changes:**
-1. **`src/quant.rs` (moved from `src/sparse.rs`):**
-   - Add exact GGML `block_q5_K` (`176` bytes / `256` weights) CPU reference functions matching `llama.cpp` bit-for-bit:
+**Interfaces & Specifications:**
+1. **`src/quant.rs` (Pure Move + GGML `Q5_K` + GGML `Q8_0` + `F16`/`BF16`):**
+   - Pure move from `src/sparse.rs`: `Q8_BLOCK_SIZE`, `Q4_BLOCK_SIZE`, `QK_K`, `K_SCALE_SIZE`, `Q6_K_BLOCK_SIZE`, `IQ2_XXS_BLOCK_SIZE`, `IQ3_S_BLOCK_SIZE`, `f32_to_f16`, `f16_to_f32`, `butterfly_reduce_32`, `BlockQ8_0` (`36 B/32`), `MappedMatrix`, `MappedQ8Matrix`, `quantize_q8_0`, `BlockQ4_0`, `MappedQ4Matrix`, `dequantize_q4_0_slice`, `quantize_q4_0`, `pack_q4k_scales`, `unpack_q4k_scales`, `BlockQ4_K`, `MappedQ4KMatrix`, `quantize_q4_k_slice`, `dequantize_q4_k_slice`, `matvec_q4_k_cpu`, `get_iq2_codebook`, `BlockIQ2_XXS`, `MappedIQ2Matrix`, `quantize_iq2_xxs_slice`, `dequantize_iq2_xxs_slice`, `BlockIQ3_S`, `MappedIQ3Matrix`, `quantize_iq3_s_slice`, `dequantize_iq3_s_slice`, `BlockQ6_K`, `quantize_q6_k_slice`, `dequantize_q6_k_slice`, `matvec_q6_k_cpu`, `write_matrix`, `write_q8_matrix`, `write_q4_matrix`, plus the 8 pure quant tests (`L3957-4040`, `L4197-4286`).
+   - Add exact GGML `block_q5_K` (`176 B / 256` weights: `d: f16`, `dmin: f16`, `scales[12]`, `qh[32]`, `qs[128]`):
      ```rust
+     pub const Q5_K_BLOCK_BYTES: usize = 176;
      pub fn dequantize_q5_k_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
      pub fn matvec_q5_k_cpu(bytes: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32>
-     pub fn dequantize_q8_0_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
+     pub fn quantize_q5_k_slice(values: &[f32], rows: usize, cols: usize) -> Vec<u8> // for parity tests
      ```
-2. **`src/kernels.ptx` & `src/gpu_runtime.rs`:**
-   - Extract `OlmoeGpuRuntime` → `TefqGpuRuntime`.
-   - Reuse Phase 1A verified warp kernels (`matvec_q4_k_ggml_warp`, `matvec_q6_k_ggml_warp`, `fused_swiglu_olmoe_p1_q4k_warp`, `axpy_f32_inplace`, `matvec_q8_0`) directly for `Qwen3-30B-A3B`.
-   - Add `matvec_q5_k_ggml_warp`, `rms_norm_f32_warp`, `rope_neox_f32`, and `attn_decode_gqa_f32` PTX kernels to cut per-layer host-device syncs across `48` layers.
+     (Using `unpack_q4k_scales(&scales)` and high-bit masks `u1 = 1 << (2*chunk)`, `u2 = 2 << (2*chunk)` per `qh[l]` matching GGML `dequantize_row_q5_K` bit-for-bit.)
+   - Add exact GGML `Q8_0` (`34 B / 32`: `f16` scale + `32 x i8`), `F16`, and `BF16` slice/matvec helpers:
+     ```rust
+     pub fn dequantize_ggml_q8_0_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
+     pub fn matvec_ggml_q8_0_cpu(bytes: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32>
+     pub fn dequantize_f16_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
+     pub fn matvec_f16_cpu(bytes: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32>
+     pub fn dequantize_bf16_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
+     pub fn matvec_bf16_cpu(bytes: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32>
+     ```
+2. **`src/kernels.ptx` (5 New Entries):**
+   - `matvec_q5_k_ggml_warp(out_ptr, weights_ptr, input_ptr, rows, cols)`: 32-lane warp per row (`8` warps / 256-thread CTA), reading `176`-byte `block_q5_K` (`d` at `+0`, `dmin` at `+2`, `scales` at `+4`, `qh` at `+16`, `qs` at `+48`), 5-stage `shfl.sync.down` reduction.
+   - `matvec_q8_0_ggml_warp(out_ptr, weights_ptr, input_ptr, rows, cols)`: 32-lane warp per row (`8` warps / 256-thread CTA), reading `34`-byte GGML `block_q8_0` (`f16` `d` at `+0`, `32 x i8` at `+2`), 5-stage `shfl.sync.down` reduction.
+   - `rms_norm_f32_warp(out_ptr, x_ptr, weight_ptr, num_vecs, vec_dim, eps)`: 1 warp (32 lanes) per vector (`(1, hidden_dim)` for full-vector or `(num_heads, head_dim)` for per-head QK-norm); in-place safe (`out_ptr == x_ptr`); uses `sqrt.rn.f32` + `div.rn.f32` for `< 1e-6` accuracy.
+   - `rope_neox_f32(vec_ptr, num_heads, head_dim, pos, rope_theta)`: NeoX split-half RoPE `(i, i + head_dim/2)` in-place across all `num_heads` (`(pos * rope_theta^(-2*i/head_dim))` via `lg2`/`ex2` and `sin`/`cos`).
+   - `attn_decode_gqa_f32(out_ptr, q_ptr, k_cache_ptr, v_cache_ptr, num_heads, num_kv_heads, head_dim, seq_len, stride_tokens, scale)`: **one warp (32 lanes) per Q head** (`block_dim = (32, 1, 1)`, `grid_dim = (num_heads, 1, 1)`, `shared_mem_bytes = head_dim * 4`), single-pass online Flash-Decoding softmax over `t = 0..seq_len` mapping `kv_head = head / (num_heads / num_kv_heads)` with zero `seq_len` buffer limit.
+   - *(Optional small helper if an expert uses mixed `Q5_K`/`Q6_K` gate/up)*: `silu_mul_f32_inplace(gate_ptr, up_ptr, len)` (`gate[i] = silu(gate[i]) * up[i]`) and `copy_f32_at_row(dst_table_ptr, row_idx, src_vec_ptr, row_elems)` for zero-CPU-bounce KV cache append!
+3. **`src/gpu_runtime.rs` (`TefqGpuRuntime`):**
+   - Pure move of `OlmoeGpuRuntime` -> `TefqGpuRuntime` and `FusedSwigluOlmoeArgs` -> `FusedSwigluArgs` (supporting `CudaView<u8>` slices inside a single contiguous `pack_gpu: CudaSlice<u8>` as well as standalone `CudaSlice<u8>`!).
+   - Add cached `CudaFunction` handles and safe launch methods: `matvec_q5_k_into`, `matvec_q8_0_ggml_into`, `matvec_f32_into` (using existing `matvec` entry with `relu = 0`), `rms_norm_f32_into`, `rope_neox_f32_inplace`, `attn_decode_gqa_f32_into`, `silu_mul_f32_inplace`, `copy_f32_row_at`, plus **single contiguous H2D upload** (`upload_u8`) and **async D2H helper** (`download_u8_async_into_vec` using a bounded pinned bounce buffer + CUDA stream event sync on `transfer` stream, zero `compute` stall).
 
 ---
 
-#### Task 1B.3: Generalized `TefqMoeEngine`, Exclusive 4-Tier Store, & CLI Integration
+#### Task 1.3: Break `model <-> olmoe` Cycle (`src/kv_cache.rs`, `src/model.rs`) & Exclusive 4-Tier Store (`src/tefq_store.rs`)
 **Files:**
-- `[NEW]` [`src/tefq_store.rs`](file:///c:/onep/new/baseairouting/src/tefq_store.rs) *(extracted 4-tier `HOT`/`STAGE`/`WARM`/`COLD` residency store + `ColdIoRingReader` + exclusive tiering with async D2H demotion + O(log n) LRU + `PayloadBenchmark` CPU rescue)*
-- `[MOVE + RENAME]` [`src/olmoe.rs`](file:///c:/onep/new/baseairouting/src/olmoe.rs) → `src/tefq_engine.rs` (`TefqMoeEngine`)
-- `[MODIFY]` [`src/model.rs`](file:///c:/onep/new/baseairouting/src/model.rs) *(break `model.rs <-> olmoe.rs` import cycle; move `LayerKvCache` to `src/kv_cache.rs`)*
-- `[MODIFY]` [`src/main.rs`](file:///c:/onep/new/baseairouting/src/main.rs) & `[MODIFY]` `Cargo.toml` (`[features] research = []`)
+- `[MODIFY]` [`src/kv_cache.rs`](file:///c:/onep/new/baseairouting/src/kv_cache.rs)
+- `[MODIFY]` [`src/model.rs`](file:///c:/onep/new/baseairouting/src/model.rs)
+- `[NEW]` [`src/tefq_store.rs`](file:///c:/onep/new/baseairouting/src/tefq_store.rs)
 
-**Interfaces & Changes:**
-1. **`src/tefq_store.rs`:**
-   - Extract `ColdIoRingReader`, `ExpertCatalogEntry` (per-matrix `WeightDtype`), `CachedExpert`, and `FourTierExpertStore`.
-   - Implement **exclusive tiering with async D2H demotion** (`SRI_MASTER_ROADMAP.md` §3.3 & line 631), single contiguous H2D pack upload per expert, and $O(\log n)$ LRU (`BTreeMap<tick, key>` + `HashMap<key, tick>`).
-   - Add multi-miss DDR5 P-core AVX2 cold rescue dispatch (`PayloadBenchmark::evaluate_multi_miss_layer_latency` / `SpinBarrier` worker path).
-2. **`src/tefq_engine.rs` (`TefqMoeEngine`):**
-   - **Tokenizer (`build_tokenizer_from_gguf_metadata`):** Qwen2 GPT-2 `Split` pre-tokenizer regex + `ByteLevel` + `token_types[id] == 3 | 4` `AddedToken` registration.
-   - **Architecture & Dimensions:** `head_dim = arch.attention_key_length.filter(|&d| d > 0).unwrap_or(hidden_size / num_heads)` (`128` for `Qwen3-30B-A3B`); `norm_topk_prob = arch.expert_weights_norm.unwrap_or(arch.architecture == "qwen3moe")`; `tie_word_embeddings` support.
-   - **Shape-Dispatched Pre-RoPE `q_norm`/`k_norm`:** `apply_pre_rope_qk_norm(vec, weight, head_dim, eps)` dispatching full-vector (`OLMoE`) vs. per-head (`Qwen3`) RMSNorm.
-   - **Top-K Softmax Renormalization & Mixed-Dtype Embedding Lookup.**
-3. **`src/main.rs`:**
-   - Update CLI banner (`TEFQ MoE ({manifest.model_type})`), add `--prompt-file`, and print `StoreStats`.
-
----
-
-### Forward Roadmap Updates (`Phase 2 → Phase 6`)
-
-- **Phase 2 (`Batch-Union MoE` + TOML Config / `DoctorEngine::validate`):** Add `~/.sri/config.toml` schema (§3.6), presets (§3.7), and `DoctorEngine::validate` clamp loop (§3.8); protect sensitive attention/norm/router and mixed layers via `layer_lock_mode_e` and verify batch-union speedup on both `OLMoE-1B-7B` and `Qwen3-30B-A3B` (`Q4_K_M`).
-- **Phase 3 (`Dual-Horizon Prefetch`):** Calibrate micro-horizon (`Δg < 0.08`) and E-core Markov/MLP macro-prefetcher (`< 15%` waste cap) on `48`-layer `128`-expert `Qwen3-30B-A3B` trajectories alongside `OLMoE-1B-7B`.
-- **Phase 4 (`KV Compression & Long-Context`):** Verify `KIVI Q4/Q2`, Pythagorean $\gamma$ restorer, and `Paged RadixAttention` + SSD HNSW `PrefixKvStore` at `4,096` tokens on `OLMoE-1B-7B` and `16K+` tokens on `Qwen3-30B-A3B` (`4` KV heads × `128` `head_dim` GQA makes `16K` KV highly compact!).
-- **Phase 5 (`Triage & Guardrails`):** Pair `Qwen3-1.7B` / small System-1 (`8–16` tok logit-entropy deferral) with `Qwen3-30B-A3B` System-2 MoE + `32`-tok Mode-E keyframes + `6`-gram repetition breaker.
-- **Phase 6 (`HardwareGovernor`, `ModelOrchestrator`, `<150 MB` Desktop UI):** Keep static UI overhead `< 150 MB` so host RAM stays dedicated to `WARM` `Qwen3-30B-A3B` expert residency (`~9.2–11.5 GiB`).
+**Interfaces & Specifications:**
+1. **`src/kv_cache.rs` & `src/model.rs`:**
+   - Move `pub struct LayerKvCache { pub keys: Vec<Vec<f32>>, pub values: Vec<Vec<f32>> }` (`model.rs:407-412`) into `src/kv_cache.rs` (and switch `src/kv_cache.rs:2` from `crate::sparse::*` to `crate::quant::*`).
+   - In `src/model.rs`:
+     - **Delete** `pub use crate::olmoe::{ ... };` (`model.rs:15-18`).
+     - Import `pub use crate::kv_cache::LayerKvCache;` (or `use crate::kv_cache::LayerKvCache;`), and update `src/bsm.rs` to import `LayerKvCache` from `crate::kv_cache`.
+     - Move the 3 TEFQ/OLMoE tests (`test_gguf_bpe_tokenizer_round_trip`, `test_olmoe_non_looped_guard`, `test_olmoe_synthetic_tefq_4tier_capped_streaming`, `L1406-1842`) into `src/tefq_engine.rs` (`model.rs` no longer touches `tefq_engine` or `convert` or `sparse`).
+     - Gate `pub mod model;` in `src/lib.rs` with `#[cfg(any(test, feature = "research"))]`.
+2. **`src/tefq_store.rs`:**
+   - Extract and upgrade `ColdIoRingReader`, `WeightDtype` (`F32 | F16 | BF16 | Q4K | Q5K | Q6K | Q8_0`), `ExpertCatalogEntry` (per-matrix `w1_dtype`, `w3_dtype`, `w2_dtype` + offsets/bytes), `CachedExpert` (`Gpu { pack: CudaSlice<u8>, size_bytes: usize }` — single contiguous allocation! — or `CpuPack(Vec<u8>)`), `Tier { Hot, Warm, Cold }`, `TierCaps { pub hot_bytes: u64, pub warm_bytes: u64, pub stage_bytes: u64 }`, `StoreStats { pub hot_hits: u64, pub warm_hits: u64, pub cold_reads: u64, pub cold_bytes: u64, pub h2d_bytes: u64, pub d2h_demotions: u64 }`, and `FourTierExpertStore`.
+   - **Exclusive Tiering & Async D2H Demotion Invariant:**
+     - An expert `(l, e)` resides in **at most ONE** of `HOT` or `WARM` (never both).
+     - `HOT` hit: increment `hot_hits`, `touch` in `hot_lru` (`O(log n)` `BTreeMap<u64, (usize, usize)>` + `HashMap<(usize, usize), u64>`), return `Ok(Tier::Hot)`.
+     - `WARM` hit (or in `pending_d2h` queue -> drain/complete pending D2H first): remove from `warm_cache` & `warm_lru`, increment `warm_hits`, promote to `HOT` (single contiguous `upload_u8` if `gpu.is_some()`, `h2d_bytes += pack.len() as u64`), return `Ok(Tier::Warm)`.
+     - `COLD` miss: read via `ColdIoRingReader` / `fallback_file` (`cold_reads += 1`, `cold_bytes += pack.len() as u64`), promote **directly into `HOT`** (**never** insert into `WARM` on cold miss!), return `Ok(Tier::Cold)`.
+     - `HOT` eviction (both on promotion overflow and during `shrink_to`): pop oldest tick from `hot_lru`; if `warm_cap_bytes > 0`, demote to `WARM`:
+       - `CpuPack(vec)` -> `insert_warm(key, vec)`, `d2h_demotions += 1`.
+       - `Gpu { pack, size_bytes }` -> async D2H via `TefqGpuRuntime` into ordinary committed `Vec<u8>`, insert into `warm_cache`, `d2h_demotions += 1`.
+     - `shrink_to(&mut self, caps: TierCaps)`: updates `hot_cap_bytes`, `warm_cap_bytes`, `stage_cap_bytes`, demotes lowest-priority (LRU) `HOT` entries while `hot_used_bytes > hot_cap_bytes`, then evicts lowest-priority (LRU) `WARM` entries while `warm_used_bytes > warm_cap_bytes`.
+     - Expose `pub fn stats(&self) -> &StoreStats`.
 
 ---
 
-## Verification Plan (Phase 1B Gates — Following Phase 1.0)
+#### Task 1.4: Generalized `TefqMoeEngine` (`src/olmoe.rs` → `src/tefq_engine.rs`)
+**Files:**
+- `[DELETE]` [`src/olmoe.rs`](file:///c:/onep/new/baseairouting/src/olmoe.rs)
+- `[NEW]` [`src/tefq_engine.rs`](file:///c:/onep/new/baseairouting/src/tefq_engine.rs)
 
-### 1. Pre-Gate 1B (Mandatory Before Phase 1B Rust Coding)
+**Interfaces & Specifications:**
+1. **Types & Signatures (Zero Alias Layer):**
+   - `TefqMoeEngine`, `TefqLoadOptions`, `TefqGenerateConfig`, `TefqTelemetry { .., pub store: StoreStats }`, `TefqGenerateResult`.
+   - `TefqMoeEngine { spec: sri_hal::ModelSpec, store: FourTierExpertStore, gpu: Option<TefqGpuRuntime>, .. }`.
+2. **Tokenizer (`build_tokenizer_from_gguf_metadata`):**
+   - If `meta.pre.as_deref()` is `"qwen2"` / `"qwen3"` / `"qwen2.5"` OR `!meta.token_types.is_empty()` with non-olmo pre:
+     - Configure `"pre_tokenizer": { "type": "Sequence", "pretokenizers": [ { "type": "Split", "pattern": { "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, "behavior": "Isolated", "invert": false }, { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false } ] }` (`"decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }`).
+     - Register all tokens with `token_types[id] == 3` (`CONTROL`) as `AddedToken::from(tok, true)` via `add_special_tokens`, and `token_types[id] == 4` (`USER_DEFINED`) as `AddedToken::from(tok, false)` via `add_tokens` (plus `bos`/`eos`/`padding` if not already registered).
+   - Preserve exact `OLMoE` `ByteLevel(use_regex: true)` + multi-space/`|||...|||` path when `pre == Some("olmo")` (or `token_types` empty), keeping OLMoE tokenization 100% unchanged.
+3. **Architecture & Numerical Generalizations:**
+   - `head_dim = arch.attention_key_length.filter(|&d| d > 0).unwrap_or_else(|| hidden_size / num_heads.max(1))` (`128` for `Qwen3-30B-A3B` and `OLMoE-1B-7B`).
+   - `norm_topk_prob = arch.expert_weights_norm.unwrap_or_else(|| arch.architecture.eq_ignore_ascii_case("qwen3moe") || manifest.model_type.eq_ignore_ascii_case("qwen3moe"))`.
+   - `tie_word_embeddings`: if `output.weight` is absent in `base_weights` and `arch.tie_word_embeddings == true`, reuse `token_embd.weight` bytes/GPU weights as `output_weight`.
+   - **Pre-RoPE QK-Norm:**
+     ```rust
+     pub fn apply_pre_rope_qk_norm(
+         v: &mut [f32],
+         w: &[f32],
+         head_dim: usize,
+         eps: f32,
+     ) -> Result<(), String>
+     ```
+     - `w.len() == v.len()` -> full-vector RMSNorm (`OLMoE`).
+     - `head_dim > 0 && v.len().is_multiple_of(head_dim) && w.len() == head_dim` -> per-head RMSNorm across `v.chunks_exact_mut(head_dim)` (`Qwen3`).
+     - Else -> `Err(...)` (never truncate).
+   - **Top-K Softmax Renormalization:** When `self.spec.norm_topk_prob` is `true`, normalize the selected `top_k` routing probabilities by `sum_topk.max(1e-12)`.
+   - **Mixed-Dtype Embeddings & Base Projections:** Support `F32 | F16 | BF16 | Q4K | Q5K | Q6K | Q8_0` for `token_embd.weight`, `attn_{q,k,v,output}`, `output_weight`, and per-matrix expert weights (`w1, w3, w2`).
+   - **GPU Attention / Norm / RoPE Pipeline:** When `self.gpu` is `Some`, run layer norms (`rms_norm_f32_warp`), Q/K/V, QK-norm, `rope_neox_f32`, chunked-capacity `GpuKvCache` append, `attn_decode_gqa_f32`, `attn_output`, residual `axpy_f32_inplace`, and `ffn_gate_inp` (`matvec` `F32`) on GPU — eliminating intermediate CPU downloads across all `48` layers (keeping CPU fallback path intact for `force_cpu: true` / `CpuCapped4TierIoRing`!).
+   - Account for GPU norms + `ffn_gate_inp` (`~60 MiB` on Qwen3, `~5 MiB` on OLMoE) inside `est_base_gpu_bytes` before `ResolvedBudget::resolve_with_caps`, and pass `TierCaps` (`hot_bytes`, `warm_bytes`, `stage_bytes`) to `FourTierExpertStore`.
+
+---
+
+#### Task 1.5: Feature Gating (`Cargo.toml`, `src/lib.rs`, `src/main.rs`, Research Modules)
+**Files:**
+- `[MODIFY]` [`Cargo.toml`](file:///c:/onep/new/baseairouting/Cargo.toml)
+- `[MODIFY]` [`src/lib.rs`](file:///c:/onep/new/baseairouting/src/lib.rs)
+- `[MODIFY]` [`src/main.rs`](file:///c:/onep/new/baseairouting/src/main.rs)
+- `[MODIFY]` [`src/import.rs`](file:///c:/onep/new/baseairouting/src/import.rs), [`src/bsm.rs`](file:///c:/onep/new/baseairouting/src/bsm.rs), [`src/sweep.rs`](file:///c:/onep/new/baseairouting/src/sweep.rs), [`src/triage.rs`](file:///c:/onep/new/baseairouting/src/triage.rs), [`src/server.rs`](file:///c:/onep/new/baseairouting/src/server.rs), [`src/budget.rs`](file:///c:/onep/new/baseairouting/src/budget.rs), [`src/bench.rs`](file:///c:/onep/new/baseairouting/src/bench.rs)
+
+**Changes:**
+1. **`Cargo.toml`:** Add `[features] default = []` and `research = []`.
+2. **`src/lib.rs`:**
+   - Replace `pub mod olmoe;` with `pub mod quant;`, `pub mod gpu_runtime;`, `pub mod tefq_store;`, `pub mod tefq_engine;`.
+   - Gate `import`, `sparse` (EFPE/`SparseModel`), `cuda_sparse` (`CudaSparseExecutor`), `bench`, `model`, `sweep`, `server` behind `#[cfg(any(test, feature = "research"))]`.
+3. **Downstream Gating Cleanup (Zero Compile Breaks Under Default Features):**
+   - `src/import.rs`: `pub use crate::convert::sha256_digest;`, import pure quant items from `crate::quant`.
+   - `src/bsm.rs`: gate `BsmEngine` (and `use crate::model::{CausalMoEModel, BlockScratch}`) behind `#[cfg(any(test, feature = "research"))]`, using `crate::kv_cache::LayerKvCache`. `RunConfig` and `BsmCacheManager` remain always available.
+   - `src/triage.rs`: gate `run_triage_benchmark` behind `#[cfg(any(test, feature = "research"))]`; `TriageClassifier` remains always available.
+   - `src/budget.rs`: gate `use crate::sparse::SparseManifest;` and `MemoryBudget::compute` (plus `test_budget_compute_mixtral_dimensions`) behind `#[cfg(any(test, feature = "research"))]`; `ResolvedBudget`, `kv_bytes`, `ConstraintStrategyPlanner`, `LyapunovPrecisionController` remain always available.
+4. **`src/main.rs`:**
+   - Update `sri generate`:
+     - Add `--prompt-file <path>` flag.
+     - Dispatch `.tefq` packs to `sri::tefq_engine::TefqMoeEngine`, printing banner **`TEFQ MoE (<model_type>)`** and printing full `StoreStats` (`hot_hits`, `warm_hits`, `cold_reads`, `cold_bytes`, `h2d_bytes`, `d2h_demotions`) + tier hit-rate percentages.
+     - Keep `TinyMoE` Safetensors `CausalMoEModel` fallback under `#[cfg(feature = "research")]` (returning an actionable message directing to `--features research` when disabled).
+   - Update `sri bench`: support `.tefq` pack dirs unconditionally via `TefqMoeEngine`, gate `SparseModel`/`create_demo_schur` demo paths behind `#[cfg(feature = "research")]`.
+   - Update `sri spec-bench` (`L1461`) to use `sri::quant::quantize_q4_0` (works without `research`).
+   - Group research/lab commands under **`sri lab <cmd>`** (`#[cfg(feature = "research")]`): `schur-demo`, `schur-run`, `efpe-demo`, `efpe-run`, `sparse-demo`, `sparse-demo-q8`, `sparse-demo-ncm`, `sparse-run`, `build-schur`, `decompose-layer`, `compress-svd`, `import-mixtral`, `validate-compass`, `audit`, `bench-sparse`, `bench-colibri`, `bench-looped`, `eval-ppl`, `sweep`, `bench-triage`, `chat`, `budget`, `serve`, `mcp` (with helpful `"Use 'cargo run --features research -- lab <cmd>'"` error when built without `research`).
+
+---
+
+#### Task 1.6: Phase 1 Parity, Tiering, & Kernel Test Suites
+**Files:**
+- `[NEW]` [`tests/tefq_store_tiering.rs`](file:///c:/onep/new/baseairouting/tests/tefq_store_tiering.rs)
+- `[NEW]` [`tests/tefq_engine_parity.rs`](file:///c:/onep/new/baseairouting/tests/tefq_engine_parity.rs)
+- `[MODIFY]` [`tests/kernels_ptx_parity.rs`](file:///c:/onep/new/baseairouting/tests/kernels_ptx_parity.rs)
+
+**Coverage (14+ New Tests):**
+1. **`tests/tefq_store_tiering.rs` (CPU-only synthetic catalog + optional GPU D2H check):**
+   - `test_exclusive_tiering_zero_redundant_cold_reads`: capacity `HOT + WARM >= working set` across a 512-step trace -> **`cold_reads == unique_experts_touched` (`0` redundant cold re-reads)**, and `hot_cache` + `warm_cache` keys are strictly disjoint at every step.
+   - `test_demoted_pack_byte_equal_to_cold_pack`: evict expert from `HOT` -> verify `WARM` bytes equal original cold pack byte-for-byte (`d2h_demotions >= 1`); also test GPU path when CUDA is available.
+   - `test_ologn_lru_eviction_order`: verify touch/promote updates $O(\log n)$ `BTreeMap` tick order so oldest-untouched expert is always evicted first.
+   - `test_shrink_to_evicts_lowest_priority_first`: call `store.shrink_to(smaller_caps)` and verify `hot_bytes <= caps.hot_bytes`, `warm_bytes <= caps.warm_bytes`, and lowest-priority (LRU) entries are demoted/evicted first.
+2. **`tests/kernels_ptx_parity.rs` (Update imports to `sri::quant` & `sri::gpu_runtime::TefqGpuRuntime`, add 4 new kernel tests):**
+   - `test_matvec_q5_k_ggml_warp_parity`: CPU `matvec_q5_k_cpu` vs PTX `matvec_q5_k_ggml_warp` (`<= 1e-4`).
+   - `test_matvec_q8_0_ggml_warp_parity`: CPU `matvec_ggml_q8_0_cpu` vs PTX `matvec_q8_0_ggml_warp` (`<= 1e-4`).
+   - `test_rms_norm_and_rope_neox_ptx_parity`: full-vector + per-head `rms_norm_f32_warp` and `rope_neox_f32` (`rope_theta = 10_000.0` & `1_000_000.0`, `pos = 0, 17, 1024, 4095`) vs CPU (`<= 1e-4`).
+   - `test_attn_decode_gqa_f32_ptx_parity`: GQA 8:1 (`32` Q heads, `4` KV heads, `head_dim = 128`, `seq_len = 1, 33, 129`) PTX vs CPU (`<= 1e-4`).
+3. **`src/tefq_engine.rs` & `src/convert.rs` Unit Tests (7+ New Tests):**
+   - `test_apply_pre_rope_qk_norm_full_per_head_and_mismatch_err`
+   - `test_norm_topk_prob_renormalization`
+   - `test_qwen2_pretokenizer_and_token_types_control_tokens`
+   - `test_mixed_dtype_q4km_embedding_lookup` (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `F32`)
+   - `test_gguf_i32_array_token_type_parse` (`src/convert.rs`)
+   - `test_u64_offset_roundtrip_above_4gib` (`src/convert.rs`)
+   - `test_q5k_cpu_dequant_and_matvec_ggml_parity` (`src/quant.rs`)
+4. **`tests/tefq_engine_parity.rs`:**
+   - Hard-fails if `SRI_REQUIRE_MODELS=1` and `C:\onep\models\olmoe_tefq`, `C:\onep\models\qwen3_30b_tefq`, or `tests/fixtures/{olmoe,qwen3}_greedy_ref.json` are missing (skips gracefully when `SRI_REQUIRE_MODELS` is unset and model files are absent).
+   - Verifies **OLMoE** 64-token greedy token-ID exact match on `3/3` prompts (`chat`, `code`, `math`) in both `DirectGPU` and capped (`1536/1024`) streaming.
+   - Verifies **Qwen3-30B-A3B** 32-token greedy token-ID exact match on `3/3` prompts (`chat`, `code`, `math`) vs `tests/fixtures/qwen3_greedy_ref.json`.
+
+---
+
+### Test Compatibility Matrix (Default Features vs `--features research`)
+
+| Test Module / Target | Default `cargo test --workspace` | `--features research` | Compatibility Note |
+|---|---|---|---|
+| `src/bsm.rs` (4 tests) | Runs (`cfg(test)` enables `BsmEngine` + `model`) | Runs | `BsmEngine` gated `#[cfg(any(test, feature = "research"))]`; `RunConfig` & `BsmCacheManager` always active (`budget_and_ap_enforcement` unaffected). |
+| `src/model.rs` (4 tests) | Runs (`cfg(test)` enables `model`) | Runs | 3 TEFQ/OLMoE tests moved to `src/tefq_engine.rs`; `model.rs` no longer imports `olmoe`/`tefq_engine`. |
+| `src/import.rs` (14 tests) | Runs (`cfg(test)` enables `import`) | Runs | Quant helpers imported from `crate::quant`; `sha256_digest` re-exported from `crate::convert`. |
+| `src/sparse.rs` + `src/quant.rs` (17 + new Q5_K) | Runs (`quant` always active; `sparse` active via `cfg(test)`) | Runs | Pure quant tests moved to `src/quant.rs`; `SparseModel`/EFPE tests stay in `src/sparse.rs`. |
+| `src/cuda_sparse.rs` (1 test) + `src/gpu_runtime.rs` | Runs (`gpu_runtime` always active; `cuda_sparse` active via `cfg(test)`) | Runs | `OlmoeGpuRuntime` test moves/updates to `TefqGpuRuntime` in `src/gpu_runtime.rs` / `tests/kernels_ptx_parity.rs`. |
+| `tests/kernels_ptx_parity.rs` (6 + 4 new tests) | Runs | Runs | Integration tests build without `cfg(test)` on `sri`, so importing from `sri::quant` and `sri::gpu_runtime` (not `sparse`/`cuda_sparse`) keeps all 10 tests working under default features! |
+| `tests/tefq_store_tiering.rs` & `tests/tefq_engine_parity.rs` | Runs | Runs | Imports only `sri::tefq_store`, `sri::tefq_engine`, `sri::gpu_runtime`, `sri_hal`. |
+
+---
+
+## Verification Plan (Phase 1 Exit Gate)
+
+### 1. Pre-Gate 1B (Mandatory Before Real Qwen3 Parity & Throughput Runs)
 ```powershell
-& "C:\onep\tools\llama\llama-cli.exe" -m "C:\onep\models\qwen3-30b-a3b\<qwen3-30b-a3b-q4_k_m>.gguf" -c 2048 -n 256 --temp 0.0 -ngl 12 --single-turn --no-warmup -p "<task1_prompt>"
-& "C:\onep\tools\llama\llama-bench.exe" -m "C:\onep\models\qwen3-30b-a3b\<qwen3-30b-a3b-q4_k_m>.gguf" -p 512 -n 128 -ngl 12
+& "C:\onep\tools\llama\llama-cli.exe" -m "C:\onep\models\qwen3-30b-a3b\<q4_k_m>.gguf" -c 2048 -n 256 --temp 0.0 -ngl 12 --single-turn --no-warmup -p "<task_1_prompt>"
+& "C:\onep\tools\llama\llama-bench.exe" -m "C:\onep\models\qwen3-30b-a3b\<q4_k_m>.gguf" -p 512 -n 128 -ngl 12
 ```
+- **Pass Criterion:** 3/3 coherent coding outputs with zero repetition loops; baseline throughput recorded.
 
-### 2. Static Safety, Unit, & Regression Suite (Automated Tests)
+### 2. Static Safety, Dual-Feature Lint, & Unit/Integration Suite (`>= 179` Tests)
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features research -- -D warnings
 cargo clippy --workspace --lib -- -D clippy::unwrap_used -D clippy::expect_used
 cargo clippy --bin sri -- -D clippy::unwrap_used -D clippy::expect_used
 cargo test --workspace
+cargo test --workspace --features research
 ```
+- **Pass Criterion:** All `clippy` commands exit `0` with zero warnings; `cargo test --workspace` passes `>= 165 + 14` tests (`0` failed, `0` ignored).
 
-### 3. End-to-End Conversion, Parity, & Throughput Gates (Real `Qwen3-30B-A3B` `Q4_K_M`)
+### 3. Real Model Conversion, Parity, & Throughput Gates
 ```powershell
-cargo build --release --bin sri
-.\target\release\sri.exe inspect "C:\onep\models\qwen3-30b-a3b\<qwen3-30b-a3b-q4_k_m>.gguf"
-.\target\release\sri.exe convert --model "C:\onep\models\qwen3-30b-a3b\<qwen3-30b-a3b-q4_k_m>.gguf" --out "C:\onep\models\qwen3_30b_tefq"
-.\target\release\sri.exe generate --model "C:\onep\models\qwen3_30b_tefq" --prompt "def binary_search(arr, target):" --max-tokens 32 --greedy
-.\target\release\sri.exe generate --model "C:\onep\models\qwen3_30b_tefq" --vram-cap-mb 5600 --ram-cap-mb 9216 --prompt "Write a Rust function implementing Dijkstra's shortest path algorithm using BinaryHeap." --max-tokens 128 --greedy
+cargo build --workspace --release
+.\target\release\sri.exe inspect "C:\onep\models\qwen3-30b-a3b\<q4_k_m>.gguf"
+.\target\release\sri.exe convert --model "C:\onep\models\qwen3-30b-a3b\<q4_k_m>.gguf" --out "C:\onep\models\qwen3_30b_tefq"
+
+$env:SRI_REQUIRE_MODELS = "1"
+cargo test --release --test tefq_engine_parity
+
+# OLMoE regression check (Direct + Capped)
+.\target\release\sri.exe generate --model "C:\onep\models\olmoe_tefq" --prompt-file "tests\prompts\code.txt" --max-tokens 64 --greedy
+.\target\release\sri.exe generate --model "C:\onep\models\olmoe_tefq" --vram-cap-mb 1536 --ram-cap-mb 1024 --prompt-file "tests\prompts\code.txt" --max-tokens 64 --greedy
+
+# Qwen3-30B-A3B bounded 4-tier streaming check
+.\target\release\sri.exe generate --model "C:\onep\models\qwen3_30b_tefq" --prompt-file "tests\prompts\code.txt" --max-tokens 128 --greedy --vram-cap-mb 5632 --ram-cap-mb 9216
 ```
-- **Exact Passing Criteria:** Zero Error 87, `4096`-aligned shards, greedy token-for-token parity against `llama-completion.exe`/`llama-cli.exe`, `> 30–40 tok/s` (`Direct` / `HOT`-resident; `OLMoE` `57–67 tok/s`), and `> 12–18 tok/s` (`4-Tier Streaming`).
+- **Exact Exit Gate Criteria ([`SRI_MASTER_ROADMAP.md:678-684`](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md#L678-L684)):**
+  - **Conversion:** Every shard has `offset % 4096 == 0`; zero Win32 Error 87; `manifest.json` has `attention_key_length = 128` and `expert_weights_norm = true`.
+  - **Parity:** Qwen3 token-ID exact vs `llama-completion.exe` (`3/3` prompts, `32` tokens); OLMoE token-ID exact (`3/3` prompts, `64` tokens).
+  - **OLMoE Regression:** Direct `>= 57 tok/s`; Capped (`1536/1024`) `>= 9.7 tok/s` (`+-10%`).
+  - **Qwen3 Streaming:** `>= 12 tok/s` decode (median of 5); peak working set `<= 11,479 MiB`; peak VRAM `<= 6,584 MiB`; hard faults `< 200/s` steady; banner prints `TEFQ MoE (qwen3moe)` and reports `StoreStats` (`HOT`/`WARM`/`COLD` hit rates).
+  - **Tiering:** Unique coverage `>= 80%` of experts at reference caps (exclusive); `0` redundant cold re-reads in 512-token trace replay.
+  - **Knowledge Graph:** `C:\onep\graphify\.venv\Scripts\graphify.exe update .` regenerated cleanly after implementation.
