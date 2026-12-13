@@ -7,10 +7,11 @@
 use cudarc::driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::Ptx;
 use sri_hal::{DeviceBufHandle, IndirectDeviceDescriptor};
-use sri::sparse::{
-    dequantize_iq2_xxs_slice, f16_to_f32, f32_to_f16, get_iq2_codebook, matvec_q4_k_cpu,
-    matvec_q6_k_cpu, quantize_iq2_xxs_slice, quantize_q4_0, quantize_q4_k_slice,
-    quantize_q6_k_slice, MappedQ4Matrix, IQ2_XXS_BLOCK_SIZE, Q4_BLOCK_SIZE,
+use sri::quant::{
+    dequantize_iq2_xxs_slice, f16_to_f32, f32_to_f16, get_iq2_codebook, matvec_ggml_q8_0_cpu,
+    matvec_q4_k_cpu, matvec_q5_k_cpu, matvec_q6_k_cpu, quantize_iq2_xxs_slice, quantize_q4_0,
+    quantize_q4_k_slice, quantize_q5_k_slice, quantize_q6_k_slice, MappedQ4Matrix,
+    IQ2_XXS_BLOCK_SIZE, Q4_BLOCK_SIZE,
 };
 use sri::speculative::fused_dequant_swiglu_w2_cpu;
 
@@ -573,4 +574,263 @@ fn test_olmoe_gpu_runtime_warp_kernels_and_axpy_parity() {
         &accum_expected,
         1e-4,
     );
+}
+
+#[test]
+fn test_matvec_q5_k_ggml_warp_parity() {
+    use sri::gpu_runtime::TefqGpuRuntime;
+
+    let rt = match TefqGpuRuntime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Skipping test_matvec_q5_k_ggml_warp_parity: CUDA unavailable ({e})");
+            return;
+        }
+    };
+
+    for &(rows, cols) in &[(17usize, 256usize), (33, 512), (19, 2048)] {
+        let mut dense = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let sign = if (r * 5 + c).is_multiple_of(2) { 1.0 } else { -1.0 };
+                dense[r * cols + c] = sign * (((r * 11 + c * 7) % 31) as f32 * 0.03 + 0.01);
+            }
+        }
+        let q5k_bytes = quantize_q5_k_slice(&dense, rows, cols);
+        let x: Vec<f32> = (0..cols)
+            .map(|c| ((c % 17) as f32 - 8.0) * 0.09)
+            .collect();
+
+        let cpu = matvec_q5_k_cpu(&q5k_bytes, &x, rows, cols);
+        let d_w = rt.upload_u8(&q5k_bytes).unwrap();
+        rt.synchronize_transfer().unwrap();
+        let d_x = rt.upload_f32(&x).unwrap();
+        let mut d_out = rt.alloc_f32(rows).unwrap();
+        rt.matvec_q5_k_into(d_w.as_view(), &d_x, &mut d_out, rows, cols)
+            .unwrap();
+        let gpu = rt.download_f32(&d_out).unwrap();
+        assert_parity(&format!("matvec_q5_k_ggml_warp({rows}x{cols})"), &gpu, &cpu, 1e-4);
+    }
+}
+
+#[test]
+fn test_matvec_q8_0_ggml_warp_parity() {
+    use sri::gpu_runtime::TefqGpuRuntime;
+
+    let rt = match TefqGpuRuntime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Skipping test_matvec_q8_0_ggml_warp_parity: CUDA unavailable ({e})");
+            return;
+        }
+    };
+
+    for &(rows, cols) in &[(17usize, 32usize), (33, 256), (19, 2048)] {
+        let blocks_per_row = cols.div_ceil(32);
+        let mut q8_bytes = vec![0u8; rows * blocks_per_row * 34];
+        for r in 0..rows {
+            for b in 0..blocks_per_row {
+                let off = (r * blocks_per_row + b) * 34;
+                let scale = (((r * 7 + b * 3) % 11) as f32 + 1.0) * 0.015;
+                let d_bits = f32_to_f16(scale).to_le_bytes();
+                q8_bytes[off] = d_bits[0];
+                q8_bytes[off + 1] = d_bits[1];
+                for i in 0..32 {
+                    let q = (((r * 13 + b * 5 + i * 3) % 200) as i32 - 100) as i8;
+                    q8_bytes[off + 2 + i] = q as u8;
+                }
+            }
+        }
+        let x: Vec<f32> = (0..cols)
+            .map(|c| ((c % 19) as f32 - 9.0) * 0.07)
+            .collect();
+
+        let cpu = matvec_ggml_q8_0_cpu(&q8_bytes, &x, rows, cols);
+        let d_w = rt.upload_u8(&q8_bytes).unwrap();
+        rt.synchronize_transfer().unwrap();
+        let d_x = rt.upload_f32(&x).unwrap();
+        let mut d_out = rt.alloc_f32(rows).unwrap();
+        rt.matvec_q8_0_ggml_into(d_w.as_view(), &d_x, &mut d_out, rows, cols)
+            .unwrap();
+        let gpu = rt.download_f32(&d_out).unwrap();
+        assert_parity(&format!("matvec_q8_0_ggml_warp({rows}x{cols})"), &gpu, &cpu, 1e-4);
+    }
+}
+
+#[test]
+fn test_rms_norm_and_rope_neox_ptx_parity() {
+    use sri::gpu_runtime::TefqGpuRuntime;
+
+    let rt = match TefqGpuRuntime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Skipping test_rms_norm_and_rope_neox_ptx_parity: CUDA unavailable ({e})");
+            return;
+        }
+    };
+
+    let cpu_rms_norm = |x: &[f32], w: &[f32], num_vecs: usize, vec_dim: usize, eps: f32| -> Vec<f32> {
+        let mut out = vec![0.0f32; x.len()];
+        for v in 0..num_vecs {
+            let base = v * vec_dim;
+            let ss: f32 = x[base..base + vec_dim].iter().map(|&a| a * a).sum::<f32>() / vec_dim as f32;
+            let inv = 1.0 / (ss + eps).sqrt();
+            for d in 0..vec_dim {
+                out[base + d] = x[base + d] * inv * w[d];
+            }
+        }
+        out
+    };
+
+    // Full-vector and per-head RMSNorm
+    for &(num_vecs, vec_dim) in &[(1usize, 2048usize), (32usize, 128usize)] {
+        let eps = 1e-6f32;
+        let x: Vec<f32> = (0..num_vecs * vec_dim)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.13)
+            .collect();
+        let w: Vec<f32> = (0..vec_dim)
+            .map(|i| 0.5 + ((i % 11) as f32) * 0.1)
+            .collect();
+        let cpu = cpu_rms_norm(&x, &w, num_vecs, vec_dim, eps);
+
+        let d_x = rt.upload_f32(&x).unwrap();
+        let d_w = rt.upload_f32(&w).unwrap();
+        let mut d_out = rt.alloc_f32(x.len()).unwrap();
+        rt.rms_norm_f32_into(&mut d_out, &d_x, &d_w, num_vecs, vec_dim, eps)
+            .unwrap();
+        let gpu_out = rt.download_f32(&d_out).unwrap();
+        assert_parity(&format!("rms_norm_f32_warp({num_vecs}x{vec_dim})"), &gpu_out, &cpu, 1e-4);
+
+        let mut d_in = rt.upload_f32(&x).unwrap();
+        rt.rms_norm_f32_inplace(&mut d_in, &d_w, num_vecs, vec_dim, eps)
+            .unwrap();
+        let gpu_in = rt.download_f32(&d_in).unwrap();
+        assert_parity(&format!("rms_norm_f32_inplace({num_vecs}x{vec_dim})"), &gpu_in, &cpu, 1e-4);
+    }
+
+    // NeoX RoPE across theta = 1e4 / 1e6 and pos = 0, 17, 1024, 4095
+    let num_heads = 32usize;
+    let head_dim = 128usize;
+    let half = head_dim / 2;
+    let x_base: Vec<f32> = (0..num_heads * head_dim)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.11)
+        .collect();
+
+    for &theta in &[10_000.0f32, 1_000_000.0f32] {
+        for &pos in &[0usize, 17, 1024, 4095] {
+            let mut cpu = x_base.clone();
+            for h in 0..num_heads {
+                let off = h * head_dim;
+                for i in 0..half {
+                    let freq = 1.0f32 / theta.powf((2 * i) as f32 / head_dim as f32);
+                    let angle = (pos as f32) * freq;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let v0 = cpu[off + i];
+                    let v1 = cpu[off + i + half];
+                    cpu[off + i] = v0 * cos_a - v1 * sin_a;
+                    cpu[off + i + half] = v0 * sin_a + v1 * cos_a;
+                }
+            }
+
+            let mut d_vec = rt.upload_f32(&x_base).unwrap();
+            rt.rope_neox_f32_inplace(&mut d_vec, num_heads, head_dim, pos, theta)
+                .unwrap();
+            let gpu = rt.download_f32(&d_vec).unwrap();
+            let tol = if pos >= 1024 { 2e-3 } else { 1e-4 };
+            assert_parity(
+                &format!("rope_neox_f32(theta={theta},pos={pos})"),
+                &gpu,
+                &cpu,
+                tol,
+            );
+        }
+    }
+}
+
+#[test]
+fn test_attn_decode_gqa_f32_ptx_parity() {
+    use sri::gpu_runtime::TefqGpuRuntime;
+
+    let rt = match TefqGpuRuntime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Skipping test_attn_decode_gqa_f32_ptx_parity: CUDA unavailable ({e})");
+            return;
+        }
+    };
+
+    let num_heads = 32usize;
+    let num_kv_heads = 4usize;
+    let head_dim = 128usize;
+    let stride_tokens = 256usize;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let group_size = num_heads / num_kv_heads;
+
+    let q: Vec<f32> = (0..num_heads * head_dim)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.08)
+        .collect();
+    let k_cache: Vec<f32> = (0..num_kv_heads * stride_tokens * head_dim)
+        .map(|i| (((i * 7) % 23) as f32 - 11.0) * 0.06)
+        .collect();
+    let v_cache: Vec<f32> = (0..num_kv_heads * stride_tokens * head_dim)
+        .map(|i| (((i * 11) % 17) as f32 - 8.0) * 0.07)
+        .collect();
+
+    let d_q = rt.upload_f32(&q).unwrap();
+    let d_k = rt.upload_f32(&k_cache).unwrap();
+    let d_v = rt.upload_f32(&v_cache).unwrap();
+    let mut d_out = rt.alloc_f32(num_heads * head_dim).unwrap();
+
+    for &seq_len in &[1usize, 33, 129] {
+        let mut cpu = vec![0.0f32; num_heads * head_dim];
+        for h in 0..num_heads {
+            let kv_h = h / group_size;
+            let q_slice = &q[h * head_dim..(h + 1) * head_dim];
+            let kv_base = kv_h * stride_tokens * head_dim;
+            let mut scores = Vec::with_capacity(seq_len);
+            let mut max_s = f32::NEG_INFINITY;
+            for t in 0..seq_len {
+                let k_slice = &k_cache[kv_base + t * head_dim..kv_base + (t + 1) * head_dim];
+                let dot: f32 = q_slice.iter().zip(k_slice).map(|(&a, &b)| a * b).sum();
+                let s = dot * scale;
+                if s > max_s {
+                    max_s = s;
+                }
+                scores.push(s);
+            }
+            let mut sum_exp = 0.0f32;
+            for s in &mut scores {
+                *s = (*s - max_s).exp();
+                sum_exp += *s;
+            }
+            for (t, &w) in scores.iter().enumerate() {
+                let p = w / sum_exp;
+                let v_slice = &v_cache[kv_base + t * head_dim..kv_base + (t + 1) * head_dim];
+                for d in 0..head_dim {
+                    cpu[h * head_dim + d] += p * v_slice[d];
+                }
+            }
+        }
+
+        rt.attn_decode_gqa_f32_into(
+            &mut d_out,
+            &d_q,
+            &d_k,
+            &d_v,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            seq_len,
+            stride_tokens,
+            scale,
+        )
+        .unwrap();
+        let gpu = rt.download_f32(&d_out).unwrap();
+        assert_parity(
+            &format!("attn_decode_gqa_f32(seq_len={seq_len})"),
+            &gpu,
+            &cpu,
+            1e-4,
+        );
+    }
 }

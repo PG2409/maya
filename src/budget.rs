@@ -6,6 +6,7 @@
 
 use crate::doctor::{DoctorEngine, DoctorReport};
 use crate::inspect::{GgufInspector, HfRemoteProbe, ModelEstimator, ModelMetadata, SafetensorsInspector};
+#[cfg(any(test, feature = "research"))]
 use crate::sparse::SparseManifest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ pub struct MemoryBudget {
     pub single_expert_bytes: usize,
 }
 
+#[cfg(any(test, feature = "research"))]
 impl MemoryBudget {
     /// Compute memory partition given hardware constraints and sparse model manifest.
     pub fn compute(

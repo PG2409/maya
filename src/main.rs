@@ -1,9 +1,12 @@
 use sri::adaptive::{select_cascade_pair, KompactRouter};
+#[cfg(feature = "research")]
 use sri::cuda_sparse::CudaSparseExecutor;
+#[cfg(feature = "research")]
 use sri::import::{
     build_schur_layer, compress_svd_layer, create_demo_schur, decompose_layer, import_mixtral_layer,
 };
 use sri::semantic::{elapsed_us, CpuEncoder, Encoding, LearnedGate, MemoryIndex};
+#[cfg(feature = "research")]
 use sri::sparse::{create_demo, create_demo_ncm, create_demo_q8, NcmHierarchy, SparseModel};
 use sri::{
     cascade, gpu_state, hybrid_solve, installed_models, load_config, resident_models, solve, GpuState, SriInput,
@@ -327,6 +330,7 @@ impl App {
     }
 }
 
+#[cfg(feature = "research")]
 fn bench_sparse(manifest_path: PathBuf, threshold: f32) -> Result<String, String> {
     let model = SparseModel::load(&manifest_path)?;
     let input: Vec<f32> = (0..model.manifest.dim)
@@ -385,6 +389,7 @@ fn bench_sparse(manifest_path: PathBuf, threshold: f32) -> Result<String, String
     .to_string())
 }
 
+#[cfg(feature = "research")]
 fn run_sparse(
     manifest: PathBuf,
     input: &[f32],
@@ -422,6 +427,7 @@ fn run_sparse(
     .to_string())
 }
 
+#[cfg(feature = "research")]
 fn run_sparse_ncm(manifest: PathBuf) -> Result<String, String> {
     let model = SparseModel::load(&manifest)?;
     let hierarchy = NcmHierarchy::default_4level(model.manifest.dim);
@@ -471,6 +477,7 @@ fn run_sparse_ncm(manifest: PathBuf) -> Result<String, String> {
     .to_string())
 }
 
+#[cfg(feature = "research")]
 fn run_schur_demo(manifest: PathBuf) -> Result<String, String> {
     let model = SparseModel::load(&manifest)?;
     let input = vec![1.0, 0.5, -0.25, 0.75];
@@ -603,11 +610,69 @@ fn parse_byte_size(s: &str) -> Result<usize, String> {
 
 fn run() -> Result<(), String> {
     let mut raw_args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(feature = "research")]
+    let mut command = if raw_args.is_empty() {
+        "interactive".to_string()
+    } else {
+        raw_args.remove(0)
+    };
+    #[cfg(not(feature = "research"))]
     let command = if raw_args.is_empty() {
         "interactive".to_string()
     } else {
         raw_args.remove(0)
     };
+
+    const LAB_COMMANDS: &[&str] = &[
+        "schur-demo",
+        "schur-run",
+        "build-schur",
+        "efpe-demo",
+        "efpe-run",
+        "sparse-demo",
+        "sparse-demo-q8",
+        "sparse-demo-ncm",
+        "sparse-run",
+        "compress-svd",
+        "decompose-layer",
+        "import-mixtral",
+        "validate-compass",
+        "bench-sparse",
+        "bench-colibri",
+        "bench-looped",
+        "eval-ppl",
+        "sweep",
+        "audit",
+        "bench-triage",
+        "chat",
+        "budget",
+        "serve",
+        "mcp",
+    ];
+
+    if command == "lab" {
+        if raw_args.is_empty() {
+            return Err("Usage: sri lab <cmd> [args...] (requires --features research)".into());
+        }
+        #[cfg(not(feature = "research"))]
+        {
+            let sub = &raw_args[0];
+            return Err(format!(
+                "Command 'sri lab {sub}' requires '--features research'. Use 'cargo run --features research -- lab {sub}'"
+            ));
+        }
+        #[cfg(feature = "research")]
+        {
+            command = raw_args.remove(0);
+        }
+    } else if LAB_COMMANDS.contains(&command.as_str()) {
+        #[cfg(not(feature = "research"))]
+        {
+            return Err(format!(
+                "Research command '{command}' is grouped under 'sri lab {command}' and requires '--features research'. Use 'cargo run --features research -- lab {command}'"
+            ));
+        }
+    }
 
     if command == "edme-simulate" || command == "edme" {
         let prompt = raw_args
@@ -911,21 +976,30 @@ fn run() -> Result<(), String> {
             }
         }
 
-        let manifest = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
-            workspace_path(path_str)?
-        } else {
-            let demo_dir = workspace_path("demo-moe-schur")?;
-            create_demo_schur(&demo_dir)?
-        };
+        #[cfg(not(feature = "research"))]
+        {
+            let _ = (draft_ks, num_tokens, seed);
+            return Err("Research sparse bench requires '--features research'; pass a .tefq pack directory via '--model <dir>' or rebuild with --features research".into());
+        }
+        #[cfg(feature = "research")]
+        {
+            let manifest = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
+                workspace_path(path_str)?
+            } else {
+                let demo_dir = workspace_path("demo-moe-schur")?;
+                create_demo_schur(&demo_dir)?
+            };
 
-        let bench_result = sri::bench::run_bench(&manifest, &draft_ks, num_tokens, seed)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&bench_result).map_err(|e| e.to_string())?
-        );
-        return Ok(());
+            let bench_result = sri::bench::run_bench(&manifest, &draft_ks, num_tokens, seed)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&bench_result).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
     }
 
+    #[cfg(feature = "research")]
     if command == "budget" {
         let manifest_path = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
             workspace_path(path_str)?
@@ -970,6 +1044,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "validate-compass" {
         let manifest_path = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
             workspace_path(path_str)?
@@ -1012,6 +1087,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "efpe-demo" {
         let demo_dir = workspace_path("demo-moe-schur")?;
         let manifest_path = create_demo_schur(&demo_dir)?;
@@ -1027,6 +1103,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "efpe-run" {
         if raw_args.is_empty() {
             return Err("Usage: sri efpe-run <manifest> [vector_comma_separated_or_file] [tau]".into());
@@ -1475,7 +1552,7 @@ fn run() -> Result<(), String> {
         let w2_floats: Vec<f32> = (0..dim * hidden_dim)
             .map(|i| (i as f32 * 0.01).sin() * 0.2)
             .collect();
-        let w2_q4 = sri::sparse::quantize_q4_0(&w2_floats, dim, hidden_dim);
+        let w2_q4 = sri::quant::quantize_q4_0(&w2_floats, dim, hidden_dim);
 
         let fused_start = Instant::now();
         let fused_out = sri::speculative::fused_dequant_swiglu_w2_cpu(&gate, &up, &w2_q4, dim, hidden_dim)?;
@@ -1512,6 +1589,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "audit" {
         let mut tokens = 2048;
         let mut dim = 4096;
@@ -1601,6 +1679,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "bench-sparse" {
         let manifest = if let Some(path_str) = raw_args.first().filter(|s| !s.starts_with("--")) {
             workspace_path(path_str)?
@@ -1617,6 +1696,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "compress-svd" {
         if raw_args.is_empty() {
             return Err("Usage: sri compress-svd <layer-dir> [rank]".into());
@@ -1642,6 +1722,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "decompose-layer" {
         if raw_args.is_empty() {
             return Err("Usage: sri decompose-layer <model_dir> [layer_idx] [num_sub_experts]".into());
@@ -1665,6 +1746,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "import-mixtral" {
         if raw_args.is_empty() {
             return Err("Usage: sri import-mixtral <source-dir> [layer] [--quant q8_0]".into());
@@ -1692,6 +1774,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "sparse-demo" {
         let dir = workspace_path(&raw_args.first().cloned().unwrap_or_else(|| "demo-moe".into()))?;
         let manifest = create_demo(&dir)?;
@@ -1702,6 +1785,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "sparse-demo-q8" {
         let dir = workspace_path(
             &raw_args
@@ -1715,6 +1799,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "sparse-demo-ncm" {
         let dir = workspace_path(&raw_args.first().cloned().unwrap_or_else(|| "demo-moe-ncm".into()))?;
         let manifest = create_demo_ncm(&dir)?;
@@ -1722,6 +1807,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "sparse-run" {
         if raw_args.len() < 3 {
             return Err("Usage: sri sparse-run <manifest> <comma-input> <auto|id:weight,...>".into());
@@ -1753,6 +1839,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "build-schur" {
         if raw_args.is_empty() {
             return Err(
@@ -1783,6 +1870,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "schur-demo" {
         let destination = workspace_path(
             &raw_args
@@ -1795,6 +1883,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "serve" {
         let mut port = 8080u16;
         let mut manifest_opt = None;
@@ -1831,6 +1920,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "mcp" {
         let mut manifest_opt = None;
         let mut i = 0;
@@ -1861,6 +1951,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "bench-colibri" {
         let mut manifest_path_str: Option<String> = None;
         let mut tokens = 256usize;
@@ -1916,6 +2007,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(feature = "research")]
     if command == "schur-run" {
         if raw_args.is_empty() {
             return Err("Usage: sri schur-run <manifest> [comma-vector] [tau_stop]".into());
@@ -1957,6 +2049,11 @@ fn run() -> Result<(), String> {
                 i += 2;
             } else if (raw_args[i] == "--prompt" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
                 prompt = raw_args[i + 1].clone();
+                i += 2;
+            } else if raw_args[i] == "--prompt-file" && i + 1 < raw_args.len() {
+                let path = &raw_args[i + 1];
+                prompt = std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read --prompt-file '{}': {e}", path))?;
                 i += 2;
             } else if (raw_args[i] == "--max-tokens" || raw_args[i] == "-n") && i + 1 < raw_args.len() {
                 if let Ok(n) = raw_args[i + 1].parse::<usize>() {
@@ -2022,11 +2119,10 @@ fn run() -> Result<(), String> {
         }
 
         if prompt.is_empty() {
-            return Err("Usage: sri generate --model <dir> --prompt \"<text>\" [--max-tokens N] [--vram-cap-mb MB] [--ram-cap-mb MB] [--greedy | --temp F] [--looped]".into());
+            return Err("Usage: sri generate --model <dir> (--prompt \"<text>\" | --prompt-file <path>) [--max-tokens N] [--vram-cap-mb MB] [--ram-cap-mb MB] [--greedy | --temp F] [--looped]".into());
         }
 
         if sri::tefq_engine::TefqMoeEngine::is_tefq_pack_dir(&model_path) {
-            println!("Loading native .tefq MoE engine from {}...", model_path);
             let mut engine = sri::tefq_engine::TefqMoeEngine::load(
                 &model_path,
                 sri::tefq_engine::TefqLoadOptions {
@@ -2036,6 +2132,7 @@ fn run() -> Result<(), String> {
                     force_cpu: false,
                 },
             )?;
+            println!("TEFQ MoE ({})", engine.manifest.model_type);
             let gen_cfg = sri::tefq_engine::TefqGenerateConfig {
                 max_tokens,
                 greedy,
@@ -2048,12 +2145,22 @@ fn run() -> Result<(), String> {
                 res.generated_count, res.telemetry.mode
             );
             println!("{}", res.text);
+            let s = &res.telemetry.store;
+            let total_lookups = (s.hot_hits + s.warm_hits + s.cold_reads).max(1) as f64;
+            let hot_pct = (s.hot_hits as f64 / total_lookups) * 100.0;
+            let warm_pct = (s.warm_hits as f64 / total_lookups) * 100.0;
+            let cold_pct = (s.cold_reads as f64 / total_lookups) * 100.0;
             println!(
-                "\n[TEFQ Telemetry: hot_hits={} | warm_hits={} | cold_ioring_reads={} | cold_nvme_bytes_read={} | prefill_tok_per_sec={:.2} | decode_tok_per_sec={:.2} | hot_cap={} | warm_cap={}]",
-                res.telemetry.store.hot_hits,
-                res.telemetry.store.warm_hits,
-                res.telemetry.store.cold_reads,
-                res.telemetry.store.cold_bytes,
+                "\n[TEFQ Telemetry: hot_hits={} ({:.1}%) | warm_hits={} ({:.1}%) | cold_reads={} ({:.1}%) | cold_bytes={} | h2d_bytes={} | d2h_demotions={} | prefill_tok_per_sec={:.2} | decode_tok_per_sec={:.2} | hot_cap={} | warm_cap={}]",
+                s.hot_hits,
+                hot_pct,
+                s.warm_hits,
+                warm_pct,
+                s.cold_reads,
+                cold_pct,
+                s.cold_bytes,
+                s.h2d_bytes,
+                s.d2h_demotions,
                 res.telemetry.prefill_tok_per_sec,
                 res.telemetry.decode_tok_per_sec,
                 res.telemetry.hot_capacity_experts,
@@ -2109,6 +2216,11 @@ fn run() -> Result<(), String> {
                 i += 2;
             } else if (raw_args[i] == "--prompt" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
                 prompt = raw_args[i + 1].clone();
+                i += 2;
+            } else if raw_args[i] == "--prompt-file" && i + 1 < raw_args.len() {
+                let path = &raw_args[i + 1];
+                prompt = std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read --prompt-file '{}': {e}", path))?;
                 i += 2;
             } else if (raw_args[i] == "--max-tokens" || raw_args[i] == "-n") && i + 1 < raw_args.len() {
                 if let Ok(n) = raw_args[i + 1].parse::<usize>() {
@@ -2230,6 +2342,11 @@ fn run() -> Result<(), String> {
                 i += 2;
             } else if (raw_args[i] == "--prompt" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
                 prompt = raw_args[i + 1].clone();
+                i += 2;
+            } else if raw_args[i] == "--prompt-file" && i + 1 < raw_args.len() {
+                let path = &raw_args[i + 1];
+                prompt = std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read --prompt-file '{}': {e}", path))?;
                 i += 2;
             } else if (raw_args[i] == "--max-tokens" || raw_args[i] == "-n") && i + 1 < raw_args.len() {
                 if let Ok(n) = raw_args[i + 1].parse::<usize>() {

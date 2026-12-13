@@ -8,20 +8,33 @@
 //! 2. GET /v1/telemetry/live (60 Hz Real-Time SSE Telemetry Stream)
 //! 3. stdio JSON-RPC 2.0 MCP Server (sri_prefix_lookup, sri_efpe_infer, sri_guardrail_audit)
 
+#[cfg(any(test, feature = "research"))]
 use crate::budget::{LyapunovPrecisionController, MemoryBudget};
+#[cfg(any(test, feature = "research"))]
 use crate::cuda_sparse::{CudaSparseExecutor, TierHitStats};
+#[cfg(any(test, feature = "research"))]
 use crate::guardrail::{SymbolGuardrail, SymbolTable};
+#[cfg(any(test, feature = "research"))]
 use crate::prefix_kv::PrefixKvStore;
+#[cfg(any(test, feature = "research"))]
 use crate::sparse::{EfpeMode, SparseModel};
+#[cfg(any(test, feature = "research"))]
 use crate::stability::KeyframeAnchorPolicy;
 
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "research"))]
 use serde_json::{json, Value};
+#[cfg(any(test, feature = "research"))]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(any(test, feature = "research"))]
 use std::net::TcpListener;
+#[cfg(any(test, feature = "research"))]
 use std::path::Path;
+#[cfg(any(test, feature = "research"))]
 use std::sync::{Arc, Mutex};
+#[cfg(any(test, feature = "research"))]
 use std::thread;
+#[cfg(any(test, feature = "research"))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Precision policy mapping inference effort (1..=100) to base lossy threshold tau.
@@ -142,6 +155,7 @@ pub struct TokenSpectralFrame {
 }
 
 /// Complete JSON response for non-streaming inference requests.
+#[cfg(any(test, feature = "research"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InferResponse {
     pub id: String,
@@ -160,6 +174,7 @@ pub struct ChatChoice {
     pub finish_reason: String,
 }
 
+#[cfg(any(test, feature = "research"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpectralTelemetrySummary {
     pub effort: u32,
@@ -175,6 +190,7 @@ pub struct SpectralTelemetrySummary {
 }
 
 /// Thread-safe persistent daemon state holding all warm memory tiers.
+#[cfg(any(test, feature = "research"))]
 pub struct SriDaemonState {
     pub model: SparseModel,
     pub budget: MemoryBudget,
@@ -193,6 +209,7 @@ pub struct SriDaemonState {
     pub bytes_streamed_cpu: u64,
 }
 
+#[cfg(any(test, feature = "research"))]
 impl SriDaemonState {
     /// Initializes warm daemon state across 3 memory tiers.
     pub fn new(manifest_path: &Path, prefix_dir: &Path) -> Result<Self, String> {
@@ -1279,6 +1296,7 @@ pub const INDEX_HTML: &str = r##"<!DOCTYPE html>
 "##;
 
 /// Dispatches a single HTTP/1.1 connection for REST and streaming SSE endpoints.
+#[cfg(any(test, feature = "research"))]
 pub fn handle_http_connection<R: Read, W: Write>(
     state: Arc<Mutex<SriDaemonState>>,
     reader: R,
@@ -1566,6 +1584,7 @@ pub fn handle_http_connection<R: Read, W: Write>(
 }
 
 /// Starts the lightweight persistent HTTP daemon listening on `127.0.0.1:port`.
+#[cfg(any(test, feature = "research"))]
 pub fn serve_daemon(state: Arc<Mutex<SriDaemonState>>, port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).map_err(|e| e.to_string())?;
     println!("sri warm daemon online: http://127.0.0.1:{port}");
@@ -1594,6 +1613,7 @@ pub fn serve_daemon(state: Arc<Mutex<SriDaemonState>>, port: u16) -> Result<(), 
 }
 
 /// Handles a line-delimited JSON-RPC 2.0 MCP session over arbitrary streams.
+#[cfg(any(test, feature = "research"))]
 pub fn handle_mcp_session<R: BufRead, W: Write>(
     state: Arc<Mutex<SriDaemonState>>,
     mut reader: R,
@@ -1878,6 +1898,7 @@ pub fn handle_mcp_session<R: BufRead, W: Write>(
 }
 
 /// Runs the standard line-delimited JSON-RPC 2.0 MCP server loop over stdin/stdout.
+#[cfg(any(test, feature = "research"))]
 pub fn run_mcp_server(state: Arc<Mutex<SriDaemonState>>) -> Result<(), String> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

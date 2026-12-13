@@ -11,15 +11,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub mod adaptive;
+#[cfg(any(test, feature = "research"))]
 pub mod bench;
 pub mod bsm;
 pub mod budget;
 pub mod convert;
+#[cfg(any(test, feature = "research"))]
 pub mod cuda_sparse;
 pub mod doctor;
 pub mod edme;
 pub mod gpu_runtime;
 pub mod guardrail;
+#[cfg(any(test, feature = "research"))]
 pub mod import;
 pub mod inspect;
 pub mod kv_cache;
@@ -30,9 +33,11 @@ pub mod os_prefetch;
 pub mod prefix_kv;
 pub mod quant;
 pub mod semantic;
+#[cfg(any(test, feature = "research"))]
 pub mod sparse;
 pub mod speculative;
 pub mod stability;
+#[cfg(any(test, feature = "research"))]
 pub mod sweep;
 pub mod tefq_engine;
 pub mod tefq_store;

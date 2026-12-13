@@ -1,0 +1,1 @@
+Write a clean, well-typed Rust function `binary_search(nums: &[i32], target: i32) -> Option<usize>` without recursion.
