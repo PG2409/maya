@@ -1,0 +1,2585 @@
+//! Generalized TEFQ Sparse MoE Inference Engine (`OLMoE`, `Qwen3-30B-A3B`, etc.),
+//! Embedded GGUF BPE Tokenizer (`olmo` + `qwen2`/`qwen3`), Pre-RoPE `q_norm`/`k_norm`,
+//! and Dual Direct-GPU / Capped 4-Tier `WindowsIoRingStorage` Streaming Runtime.
+
+use crate::convert::{
+    spec_from_manifest, GgufTokenizerMetadata, ShardDescriptor, StreamingManifest,
+};
+use crate::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime};
+use crate::kv_cache::LayerKvCache;
+use crate::quant::{
+    dequantize_bf16_slice, dequantize_f16_slice, dequantize_ggml_q8_0_slice,
+    dequantize_q4_k_slice, dequantize_q5_k_slice, dequantize_q6_k_slice, f16_to_f32, f32_to_f16,
+    matvec_bf16_cpu, matvec_f16_cpu, matvec_ggml_q8_0_cpu, matvec_q4_k_cpu, matvec_q5_k_cpu,
+    matvec_q6_k_cpu,
+};
+use crate::tefq_store::{
+    CachedExpert, ColdIoRingReader, ExpertCatalogEntry, FourTierExpertStore, StoreStats, TierCaps,
+    WeightDtype,
+};
+use cudarc::driver::{CudaSlice, CudaView};
+use serde::{Deserialize, Serialize};
+use sri_hal::{ModelSpec, STORAGE_PAGE_ALIGN};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::Instant;
+use tokenizers::{AddedToken, Tokenizer};
+
+const INITIAL_GPU_KV_TOKENS: usize = 256;
+
+/// Build a `tokenizers::Tokenizer` directly from GGUF KV tokenizer metadata.
+///
+/// Dispatches between the `qwen2`/`qwen3` regex `Split` + `ByteLevel(use_regex=false)`
+/// pipeline (with `CONTROL`/`USER_DEFINED` token_types) and the legacy `olmo`
+/// `ByteLevel(use_regex=true)` pipeline.
+pub fn build_tokenizer_from_gguf_metadata(meta: &GgufTokenizerMetadata) -> Result<Tokenizer, String> {
+    if meta.tokens.is_empty() {
+        return Err("GGUF tokenizer metadata has empty token vocabulary".into());
+    }
+
+    let mut vocab_map = serde_json::Map::with_capacity(meta.tokens.len());
+    for (idx, tok) in meta.tokens.iter().enumerate() {
+        vocab_map.insert(tok.clone(), serde_json::Value::from(idx as u64));
+    }
+
+    let merges_list: Vec<serde_json::Value> = meta
+        .merges
+        .iter()
+        .filter(|m| m.contains(' '))
+        .map(|m| serde_json::Value::from(m.as_str()))
+        .collect();
+
+    let pre_lower = meta
+        .pre
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_qwen_style = matches!(pre_lower.as_str(), "qwen2" | "qwen3" | "qwen2.5")
+        || (!meta.token_types.is_empty() && pre_lower != "olmo");
+
+    let (pre_tokenizer_json, decoder_json) = if is_qwen_style {
+        (
+            serde_json::json!({
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": {
+                            "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+                        },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": false,
+                        "use_regex": false
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false
+            }),
+        )
+    } else {
+        (
+            serde_json::json!({
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            }),
+            serde_json::json!({
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            }),
+        )
+    };
+
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "truncation": serde_json::Value::Null,
+        "padding": serde_json::Value::Null,
+        "added_tokens": [],
+        "normalizer": { "type": "NFC" },
+        "pre_tokenizer": pre_tokenizer_json,
+        "post_processor": serde_json::Value::Null,
+        "decoder": decoder_json,
+        "model": {
+            "type": "BPE",
+            "dropout": serde_json::Value::Null,
+            "unk_token": serde_json::Value::Null,
+            "continuing_subword_prefix": serde_json::Value::Null,
+            "end_of_word_suffix": serde_json::Value::Null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": vocab_map,
+            "merges": merges_list
+        }
+    });
+
+    let bytes = serde_json::to_vec(&tok_json)
+        .map_err(|e| format!("Failed to serialize GGUF tokenizer JSON: {e}"))?;
+    let mut tokenizer = Tokenizer::from_bytes(&bytes)
+        .map_err(|e| format!("Failed to build GGUF BPE tokenizer: {e}"))?;
+
+    if is_qwen_style {
+        let mut seen_special = HashSet::new();
+        let mut special_tokens = Vec::new();
+        let mut user_defined_tokens = Vec::new();
+
+        for (idx, &tt) in meta.token_types.iter().enumerate() {
+            if let Some(tok) = meta.tokens.get(idx) {
+                if tok.is_empty() {
+                    continue;
+                }
+                if tt == 3 && seen_special.insert(tok.clone()) {
+                    special_tokens.push(AddedToken::from(tok.clone(), true));
+                } else if tt == 4 && !seen_special.contains(tok) {
+                    user_defined_tokens.push(AddedToken::from(tok.clone(), false));
+                }
+            }
+        }
+
+        for id in [meta.bos_token_id, meta.eos_token_id, meta.padding_token_id]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(tok) = meta.tokens.get(id as usize) {
+                if !tok.is_empty() && seen_special.insert(tok.clone()) {
+                    special_tokens.push(AddedToken::from(tok.clone(), true));
+                }
+            }
+        }
+
+        if !special_tokens.is_empty() {
+            tokenizer.add_special_tokens(&special_tokens);
+        }
+        if !user_defined_tokens.is_empty() {
+            tokenizer.add_tokens(&user_defined_tokens);
+        }
+    } else {
+        let mut special_tokens = Vec::new();
+        for id in [meta.bos_token_id, meta.eos_token_id].into_iter().flatten() {
+            if let Some(tok) = meta.tokens.get(id as usize) {
+                special_tokens.push(AddedToken::from(tok.clone(), true));
+            }
+        }
+        if !special_tokens.is_empty() {
+            tokenizer.add_special_tokens(&special_tokens);
+        }
+
+        // Register multi-space indentation tokens and PII placeholders as non-special added tokens
+        // to match OLMoE's HuggingFace `tokenizer.json` `added_tokens` pre-matching behavior.
+        let added_normal: Vec<AddedToken> = meta
+            .tokens
+            .iter()
+            .filter(|tok| {
+                (tok.len() >= 2 && tok.bytes().all(|b| b == b' '))
+                    || (tok.starts_with("|||") && tok.ends_with("|||"))
+            })
+            .map(|tok| AddedToken::from(tok.clone(), false).normalized(true))
+            .collect();
+        if !added_normal.is_empty() {
+            tokenizer.add_tokens(&added_normal);
+        }
+    }
+
+    Ok(tokenizer)
+}
+
+/// Applies Pre-RoPE QK-norm in-place, supporting both full-vector (`OLMoE`) and
+/// per-head (`Qwen3`) RMSNorm weight shapes. Returns `Err` on incompatible shapes.
+pub fn apply_pre_rope_qk_norm(
+    v: &mut [f32],
+    w: &[f32],
+    head_dim: usize,
+    eps: f32,
+) -> Result<(), String> {
+    if w.len() == v.len() {
+        rms_norm_inplace(v, w, eps);
+        Ok(())
+    } else if head_dim > 0 && v.len().is_multiple_of(head_dim) && w.len() == head_dim {
+        for chunk in v.chunks_exact_mut(head_dim) {
+            rms_norm_inplace(chunk, w, eps);
+        }
+        Ok(())
+    } else {
+        Err(format!(
+            "Pre-RoPE QK-norm weight length {} incompatible with vector length {} and head_dim {}",
+            w.len(),
+            v.len(),
+            head_dim
+        ))
+    }
+}
+
+/// Renormalizes selected `top_k` routing probabilities when `norm_topk_prob` is enabled.
+pub fn renormalize_topk_probs(ranked: &mut [(usize, f32)], norm_topk_prob: bool) {
+    if !norm_topk_prob || ranked.is_empty() {
+        return;
+    }
+    let sum_topk: f32 = ranked.iter().map(|&(_, p)| p).sum();
+    let denom = sum_topk.max(1e-12);
+    for (_, p) in ranked.iter_mut() {
+        *p /= denom;
+    }
+}
+
+/// Dequantizes a single embedding row of `hidden_size` elements in any supported `WeightDtype`.
+pub fn dequantize_embedding_row(
+    bytes: &[u8],
+    dtype: WeightDtype,
+    hidden_size: usize,
+) -> Result<Vec<f32>, String> {
+    match dtype {
+        WeightDtype::F32 => bytes_to_f32_vec(bytes),
+        WeightDtype::F16 => Ok(dequantize_f16_slice(bytes, 1, hidden_size)),
+        WeightDtype::BF16 => Ok(dequantize_bf16_slice(bytes, 1, hidden_size)),
+        WeightDtype::Q4K => Ok(dequantize_q4_k_slice(bytes, 1, hidden_size)),
+        WeightDtype::Q5K => Ok(dequantize_q5_k_slice(bytes, 1, hidden_size)),
+        WeightDtype::Q6K => Ok(dequantize_q6_k_slice(bytes, 1, hidden_size)),
+        WeightDtype::Q8_0 => Ok(dequantize_ggml_q8_0_slice(bytes, 1, hidden_size)),
+    }
+}
+
+/// Options controlling `TefqMoeEngine` loading, caps, and execution mode.
+#[derive(Clone, Debug, Default)]
+pub struct TefqLoadOptions {
+    pub vram_cap_mb: Option<usize>,
+    pub ram_cap_mb: Option<usize>,
+    pub is_looped: bool,
+    pub force_cpu: bool,
+}
+
+/// Sampling and generation parameters for `TefqMoeEngine`.
+#[derive(Clone, Copy, Debug)]
+pub struct TefqGenerateConfig {
+    pub max_tokens: usize,
+    pub greedy: bool,
+    pub temperature: f32,
+    pub seed: u64,
+}
+
+impl Default for TefqGenerateConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 64,
+            greedy: true,
+            temperature: 0.0,
+            seed: 42,
+        }
+    }
+}
+
+/// Execution telemetry emitted by `TefqMoeEngine::generate`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TefqTelemetry {
+    pub mode: String,
+    pub store: StoreStats,
+    pub hot_capacity_experts: usize,
+    pub warm_capacity_experts: usize,
+    pub prefill_tokens: usize,
+    pub prefill_tok_per_sec: f64,
+    pub decode_tokens: usize,
+    pub decode_tok_per_sec: f64,
+}
+
+/// Result returned by `TefqMoeEngine::generate`.
+#[derive(Clone, Debug)]
+pub struct TefqGenerateResult {
+    pub text: String,
+    pub tokens: Vec<u32>,
+    pub generated_count: usize,
+    pub telemetry: TefqTelemetry,
+}
+
+enum MatrixWeight {
+    Cpu {
+        bytes: Vec<u8>,
+        dtype: WeightDtype,
+        rows: usize,
+        cols: usize,
+    },
+    GpuBytes {
+        slice: CudaSlice<u8>,
+        dtype: WeightDtype,
+        rows: usize,
+        cols: usize,
+    },
+    GpuF32 {
+        slice: CudaSlice<f32>,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+impl MatrixWeight {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Cpu { bytes, .. } => bytes.len(),
+            Self::GpuBytes { slice, .. } => slice.len(),
+            Self::GpuF32 { slice, .. } => slice.len() * std::mem::size_of::<f32>(),
+        }
+    }
+}
+
+struct TefqLayerWeights {
+    attn_norm_cpu: Vec<f32>,
+    attn_norm_gpu: Option<CudaSlice<f32>>,
+    attn_q: MatrixWeight,
+    attn_k: MatrixWeight,
+    attn_v: MatrixWeight,
+    attn_output: MatrixWeight,
+    attn_q_norm_cpu: Option<Vec<f32>>,
+    attn_q_norm_gpu: Option<CudaSlice<f32>>,
+    attn_q_norm_per_head: bool,
+    attn_k_norm_cpu: Option<Vec<f32>>,
+    attn_k_norm_gpu: Option<CudaSlice<f32>>,
+    attn_k_norm_per_head: bool,
+    ffn_norm_cpu: Vec<f32>,
+    ffn_norm_gpu: Option<CudaSlice<f32>>,
+    ffn_gate_inp_cpu: Vec<f32>,
+    ffn_gate_inp_gpu: Option<CudaSlice<f32>>,
+}
+
+struct TefqGpuScratch {
+    d_h: CudaSlice<f32>,
+    d_in_hidden: CudaSlice<f32>,
+    d_attn_out: CudaSlice<f32>,
+    d_q: CudaSlice<f32>,
+    d_k: CudaSlice<f32>,
+    d_v: CudaSlice<f32>,
+    d_o: CudaSlice<f32>,
+    d_inter: CudaSlice<f32>,
+    d_inter_up: CudaSlice<f32>,
+    d_exp_out: CudaSlice<f32>,
+    d_ffn_accum: CudaSlice<f32>,
+    d_router_logits: CudaSlice<f32>,
+    d_logits_vocab: CudaSlice<f32>,
+}
+
+impl TefqGpuScratch {
+    fn new(
+        rt: &TefqGpuRuntime,
+        hidden_size: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        intermediate_size: usize,
+        num_experts: usize,
+        vocab_size: usize,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            d_h: rt.alloc_f32(hidden_size)?,
+            d_in_hidden: rt.alloc_f32(hidden_size)?,
+            d_attn_out: rt.alloc_f32(q_dim)?,
+            d_q: rt.alloc_f32(q_dim)?,
+            d_k: rt.alloc_f32(kv_dim)?,
+            d_v: rt.alloc_f32(kv_dim)?,
+            d_o: rt.alloc_f32(hidden_size)?,
+            d_inter: rt.alloc_f32(intermediate_size)?,
+            d_inter_up: rt.alloc_f32(intermediate_size)?,
+            d_exp_out: rt.alloc_f32(hidden_size)?,
+            d_ffn_accum: rt.alloc_f32(hidden_size)?,
+            d_router_logits: rt.alloc_f32(num_experts.max(1))?,
+            d_logits_vocab: rt.alloc_f32(vocab_size)?,
+        })
+    }
+}
+
+/// Per-layer GPU KV cache with `[num_kv_heads, stride_tokens, head_dim]` layout
+/// matching `attn_decode_gqa_f32` and chunked 2x capacity growth.
+struct GpuKvCache {
+    k: CudaSlice<f32>,
+    v: CudaSlice<f32>,
+    len: usize,
+    cap: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    max_context_len: usize,
+}
+
+impl GpuKvCache {
+    fn new(
+        rt: &TefqGpuRuntime,
+        num_kv_heads: usize,
+        head_dim: usize,
+        max_context_len: usize,
+    ) -> Result<Self, String> {
+        let cap = INITIAL_GPU_KV_TOKENS.min(max_context_len.max(1)).max(1);
+        let elems = num_kv_heads * cap * head_dim;
+        Ok(Self {
+            k: rt.alloc_f32(elems)?,
+            v: rt.alloc_f32(elems)?,
+            len: 0,
+            cap,
+            num_kv_heads,
+            head_dim,
+            max_context_len: max_context_len.max(1),
+        })
+    }
+
+    fn append(
+        &mut self,
+        rt: &TefqGpuRuntime,
+        d_k: &CudaSlice<f32>,
+        d_v: &CudaSlice<f32>,
+    ) -> Result<(), String> {
+        if self.len >= self.cap {
+            let new_cap = (self.cap * 2).min(self.max_context_len).max(self.len + 1);
+            let new_elems = self.num_kv_heads * new_cap * self.head_dim;
+            let mut new_k = rt.alloc_f32(new_elems)?;
+            let mut new_v = rt.alloc_f32(new_elems)?;
+            let copy_len = self.len * self.head_dim;
+            if copy_len > 0 {
+                let stream = rt.compute_stream();
+                for h in 0..self.num_kv_heads {
+                    let old_off = h * self.cap * self.head_dim;
+                    let new_off = h * new_cap * self.head_dim;
+                    stream
+                        .memcpy_dtod(
+                            &self.k.slice(old_off..old_off + copy_len),
+                            &mut new_k.slice_mut(new_off..new_off + copy_len),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    stream
+                        .memcpy_dtod(
+                            &self.v.slice(old_off..old_off + copy_len),
+                            &mut new_v.slice_mut(new_off..new_off + copy_len),
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            self.k = new_k;
+            self.v = new_v;
+            self.cap = new_cap;
+        }
+
+        let t = self.len;
+        let stream = rt.compute_stream();
+        for h in 0..self.num_kv_heads {
+            let src_off = h * self.head_dim;
+            let dst_off = (h * self.cap + t) * self.head_dim;
+            stream
+                .memcpy_dtod(
+                    &d_k.slice(src_off..src_off + self.head_dim),
+                    &mut self.k.slice_mut(dst_off..dst_off + self.head_dim),
+                )
+                .map_err(|e| e.to_string())?;
+            stream
+                .memcpy_dtod(
+                    &d_v.slice(src_off..src_off + self.head_dim),
+                    &mut self.v.slice_mut(dst_off..dst_off + self.head_dim),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.len += 1;
+        Ok(())
+    }
+}
+
+/// Native TEFQ MoE execution engine supporting Direct GPU residency and
+/// bounded exclusive 4-tier `WindowsIoRingStorage` NVMe streaming.
+pub struct TefqMoeEngine {
+    pub spec: ModelSpec,
+    pub manifest: StreamingManifest,
+    pub tokenizer: Tokenizer,
+    bos_token_id: Option<u32>,
+    eos_token_id: Option<u32>,
+    add_bos_token: bool,
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_layers: usize,
+    num_experts: usize,
+    top_k: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    context_len: usize,
+    rope_theta: f32,
+    rms_eps: f32,
+    vocab_size: usize,
+    token_embd_bytes: Vec<u8>,
+    token_embd_dtype: WeightDtype,
+    token_embd_row_bytes: usize,
+    output_norm_cpu: Vec<f32>,
+    output_norm_gpu: Option<CudaSlice<f32>>,
+    output_weight: MatrixWeight,
+    layers: Vec<TefqLayerWeights>,
+    store: FourTierExpertStore,
+    gpu: Option<TefqGpuRuntime>,
+    gpu_scratch: Option<TefqGpuScratch>,
+    mode_name: String,
+}
+
+fn read_bytes_at(file: &mut File, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; size];
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+fn bytes_to_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(format!("F32 tensor byte length {} not divisible by 4", bytes.len()));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect())
+}
+
+fn f32_tensor_to_vec(bytes: &[u8], dtype: WeightDtype, expected_len: usize) -> Result<Vec<f32>, String> {
+    match dtype {
+        WeightDtype::F32 => bytes_to_f32_vec(bytes),
+        WeightDtype::F16 => Ok(dequantize_f16_slice(bytes, 1, expected_len)),
+        WeightDtype::BF16 => Ok(dequantize_bf16_slice(bytes, 1, expected_len)),
+        other => Err(format!("Expected F32/F16/BF16 norm/router tensor, got {other:?}")),
+    }
+}
+
+fn rms_norm_slice(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let mut sum_sq = 0.0f32;
+    for &v in x {
+        sum_sq += v * v;
+    }
+    let inv_rms = 1.0f32 / (sum_sq / (x.len() as f32) + eps).sqrt();
+    for i in 0..x.len() {
+        out[i] = (x[i] * inv_rms) * weight[i];
+    }
+}
+
+fn rms_norm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
+    let mut sum_sq = 0.0f32;
+    for &v in x.iter() {
+        sum_sq += v * v;
+    }
+    let inv_rms = 1.0f32 / (sum_sq / (x.len() as f32) + eps).sqrt();
+    for i in 0..x.len() {
+        x[i] = (x[i] * inv_rms) * weight[i];
+    }
+}
+
+fn apply_neox_rope(
+    q: &mut [f32],
+    k: &mut [f32],
+    pos: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+) {
+    let half_dim = head_dim / 2;
+    let mut cos = vec![0.0f32; half_dim];
+    let mut sin = vec![0.0f32; half_dim];
+    for i in 0..half_dim {
+        let freq = 1.0f32 / rope_theta.powf((2 * i) as f32 / head_dim as f32);
+        let angle = (pos as f32) * freq;
+        cos[i] = angle.cos();
+        sin[i] = angle.sin();
+    }
+
+    for h in 0..num_heads {
+        let base = h * head_dim;
+        for i in 0..half_dim {
+            let x0 = q[base + i];
+            let x1 = q[base + i + half_dim];
+            q[base + i] = x0 * cos[i] - x1 * sin[i];
+            q[base + i + half_dim] = x0 * sin[i] + x1 * cos[i];
+        }
+    }
+
+    for h in 0..num_kv_heads {
+        let base = h * head_dim;
+        for i in 0..half_dim {
+            let x0 = k[base + i];
+            let x1 = k[base + i + half_dim];
+            k[base + i] = x0 * cos[i] - x1 * sin[i];
+            k[base + i + half_dim] = x0 * sin[i] + x1 * cos[i];
+        }
+    }
+}
+
+fn matvec_f32_cpu(weights: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut [f32]) {
+    for (r, slot) in out.iter_mut().take(rows).enumerate() {
+        let row = &weights[r * cols..(r + 1) * cols];
+        let mut acc = 0.0f32;
+        for (&w, &xi) in row.iter().zip(x.iter()) {
+            acc += w * xi;
+        }
+        *slot = acc;
+    }
+}
+
+fn matvec_cpu_by_dtype(
+    bytes: &[u8],
+    dtype: WeightDtype,
+    input: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, String> {
+    match dtype {
+        WeightDtype::Q4K => Ok(matvec_q4_k_cpu(bytes, input, rows, cols)),
+        WeightDtype::Q5K => Ok(matvec_q5_k_cpu(bytes, input, rows, cols)),
+        WeightDtype::Q6K => Ok(matvec_q6_k_cpu(bytes, input, rows, cols)),
+        WeightDtype::Q8_0 => Ok(matvec_ggml_q8_0_cpu(bytes, input, rows, cols)),
+        WeightDtype::F16 => Ok(matvec_f16_cpu(bytes, input, rows, cols)),
+        WeightDtype::BF16 => Ok(matvec_bf16_cpu(bytes, input, rows, cols)),
+        WeightDtype::F32 => {
+            let f = bytes_to_f32_vec(bytes)?;
+            let mut out = vec![0.0f32; rows];
+            matvec_f32_cpu(&f, input, rows, cols, &mut out);
+            Ok(out)
+        }
+    }
+}
+
+fn matvec_gpu_view_into(
+    rt: &TefqGpuRuntime,
+    weights: CudaView<'_, u8>,
+    dtype: WeightDtype,
+    d_in: &CudaSlice<f32>,
+    d_out: &mut CudaSlice<f32>,
+    rows: usize,
+    cols: usize,
+) -> Result<(), String> {
+    match dtype {
+        WeightDtype::Q4K => rt.matvec_q4_k_into(weights, d_in, d_out, rows, cols),
+        WeightDtype::Q5K => rt.matvec_q5_k_into(weights, d_in, d_out, rows, cols),
+        WeightDtype::Q6K => rt.matvec_q6_k_into(weights, d_in, d_out, rows, cols),
+        WeightDtype::Q8_0 => rt.matvec_q8_0_ggml_into(weights, d_in, d_out, rows, cols),
+        other => Err(format!("Unsupported packed GPU expert dtype {other:?}")),
+    }
+}
+
+fn sample_next_token(logits: &[f32], cfg: &TefqGenerateConfig, rng_state: &mut u64) -> u32 {
+    if cfg.greedy || cfg.temperature <= 0.0 {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        return best_idx as u32;
+    }
+
+    let inv_t = 1.0f32 / cfg.temperature.max(1e-5);
+    let mut max_l = f32::NEG_INFINITY;
+    for &l in logits {
+        let scaled = l * inv_t;
+        if scaled > max_l {
+            max_l = scaled;
+        }
+    }
+    let mut probs = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f64;
+    for &l in logits {
+        let p = ((l * inv_t - max_l) as f64).exp();
+        probs.push(p);
+        sum += p;
+    }
+    *rng_state ^= *rng_state << 13;
+    *rng_state ^= *rng_state >> 7;
+    *rng_state ^= *rng_state << 17;
+    let u = ((*rng_state as f64) / (u64::MAX as f64)) * sum;
+    let mut cdf = 0.0f64;
+    for (i, &p) in probs.iter().enumerate() {
+        cdf += p;
+        if cdf >= u {
+            return i as u32;
+        }
+    }
+    (logits.len().saturating_sub(1)) as u32
+}
+
+impl TefqMoeEngine {
+    /// Returns `true` if `dir` contains a `.tefq` GGUF-converted manifest (`base_weights.bin`).
+    pub fn is_tefq_pack_dir<P: AsRef<Path>>(dir: P) -> bool {
+        let dir = dir.as_ref();
+        let manifest_path = dir.join("manifest.json");
+        if !manifest_path.exists() {
+            return false;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(m) = serde_json::from_str::<StreamingManifest>(&raw) {
+                return m.base_weights_file.is_some() && !m.base_weights.is_empty();
+            }
+        }
+        false
+    }
+
+    pub fn load<P: AsRef<Path>>(dir: P, opts: TefqLoadOptions) -> Result<Self, String> {
+        let dir = dir.as_ref();
+        let manifest_raw = std::fs::read_to_string(dir.join("manifest.json"))
+            .map_err(|e| format!("Failed to read manifest.json: {e}"))?;
+        let manifest: StreamingManifest = serde_json::from_str(&manifest_raw)
+            .map_err(|e| format!("Failed to parse manifest.json: {e}"))?;
+
+        if opts.is_looped {
+            return Err(format!(
+                "Looped Recurrent-Depth (--looped) is disallowed on '{}' (only permitted on tinymoe / weight-tied checkpoints)",
+                manifest.model_type
+            ));
+        }
+
+        let spec = spec_from_manifest(&manifest);
+
+        let tok_meta = manifest
+            .tokenizer
+            .as_ref()
+            .ok_or_else(|| "manifest.json is missing embedded GGUF tokenizer metadata".to_string())?;
+        let tokenizer = build_tokenizer_from_gguf_metadata(tok_meta)?;
+        let bos_token_id = tok_meta.bos_token_id;
+        let eos_token_id = tok_meta.eos_token_id;
+        let add_bos_token = tok_meta.add_bos_token.unwrap_or(false);
+
+        let arch = manifest.gguf_arch.as_ref();
+        let hidden_size = manifest.hidden_size;
+        let intermediate_size = manifest.intermediate_size;
+        let num_layers = manifest.num_layers;
+        let num_experts = manifest.num_experts;
+        let top_k = manifest.top_k;
+        let num_heads = arch.map_or(16, |a| a.head_count.max(1));
+        let num_kv_heads = arch.map_or(num_heads, |a| a.head_count_kv.max(1));
+        let head_dim = arch
+            .and_then(|a| a.attention_key_length)
+            .filter(|&d| d > 0)
+            .unwrap_or_else(|| hidden_size / num_heads.max(1));
+        let context_len = arch.map_or(4096, |a| a.context_length.clamp(1, 4096));
+        let rope_theta = arch.map_or(10000.0, |a| a.rope_freq_base);
+        let rms_eps = arch.map_or(1e-5, |a| a.rms_epsilon);
+
+        let base_filename = manifest
+            .base_weights_file
+            .as_deref()
+            .ok_or_else(|| "manifest.json missing base_weights_file".to_string())?;
+        let mut base_file = File::open(dir.join(base_filename))
+            .map_err(|e| format!("Failed to open {base_filename}: {e}"))?;
+
+        let base_map: HashMap<&str, &crate::convert::BaseWeightDescriptor> = manifest
+            .base_weights
+            .iter()
+            .map(|b| (b.name.as_str(), b))
+            .collect();
+
+        let embd_desc = base_map
+            .get("token_embd.weight")
+            .ok_or_else(|| "Missing token_embd.weight in base_weights".to_string())?;
+        let token_embd_dtype = WeightDtype::parse(&embd_desc.dtype)?;
+        let vocab_size = embd_desc
+            .shape
+            .get(1)
+            .copied()
+            .unwrap_or(tok_meta.tokens.len().max(1));
+        let token_embd_bytes = read_bytes_at(&mut base_file, embd_desc.offset, embd_desc.size_bytes)?;
+        let token_embd_row_bytes = token_embd_bytes.len() / vocab_size.max(1);
+
+        let out_norm_desc = base_map
+            .get("output_norm.weight")
+            .ok_or_else(|| "Missing output_norm.weight in base_weights".to_string())?;
+        let out_norm_dtype = WeightDtype::parse(&out_norm_desc.dtype)?;
+        let output_norm_cpu = f32_tensor_to_vec(
+            &read_bytes_at(&mut base_file, out_norm_desc.offset, out_norm_desc.size_bytes)?,
+            out_norm_dtype,
+            hidden_size,
+        )?;
+
+        let has_explicit_output = base_map.contains_key("output.weight");
+        let tie_word_embeddings = arch.is_some_and(|a| a.tie_word_embeddings);
+        if !has_explicit_output && !tie_word_embeddings {
+            return Err("Missing output.weight in base_weights and tie_word_embeddings is false".into());
+        }
+
+        let est_total_expert_bytes: usize = manifest.shards.iter().map(|s| s.size_bytes).sum();
+        let est_base_gpu_bytes: usize = if opts.force_cpu {
+            0
+        } else {
+            let mut sum = base_map
+                .get("output.weight")
+                .map_or_else(|| embd_desc.size_bytes, |d| d.size_bytes);
+            sum = sum.saturating_add(out_norm_desc.size_bytes);
+            for l in 0..num_layers {
+                for suffix in [
+                    "attn_norm",
+                    "attn_q",
+                    "attn_k",
+                    "attn_v",
+                    "attn_output",
+                    "attn_q_norm",
+                    "attn_k_norm",
+                    "ffn_norm",
+                    "ffn_gate_inp",
+                ] {
+                    let key = format!("blk.{l}.{suffix}.weight");
+                    if let Some(d) = base_map.get(key.as_str()) {
+                        sum = sum.saturating_add(d.size_bytes);
+                    }
+                }
+            }
+            sum
+        };
+
+        #[cfg(target_os = "windows")]
+        let hw_info = {
+            use sri_hal::HardwareProbe;
+            if let Ok(hw) = sri_hal::windows_hal::WindowsHardwareProbe.probe_live() {
+                crate::budget::HardwareInfo {
+                    vram_total_bytes: hw.total_vram_bytes as usize,
+                    vram_free_bytes: hw.free_vram_bytes as usize,
+                    ram_total_bytes: hw.total_ram_bytes as usize,
+                    ram_free_bytes: hw.free_ram_bytes as usize,
+                    wddm_reserve_bytes: hw.os_vram_reserve_bytes as usize,
+                    os_ram_reserve_bytes: hw.os_ram_reserve_bytes() as usize,
+                    pcie_bandwidth_gbps: match hw.topology {
+                        sri_hal::MemoryTopology::DiscretePcie { gen, lanes } => {
+                            let per_lane = match gen {
+                                5 => 3.938 * 0.80,
+                                4 => 1.969 * 0.80,
+                                _ => 0.985 * 0.80,
+                            };
+                            per_lane * (lanes.max(1) as f32)
+                        }
+                        sri_hal::MemoryTopology::Unified { .. } => 24.0,
+                    },
+                    is_wddm: true,
+                }
+            } else {
+                crate::budget::HardwareInfo::from(&crate::doctor::DoctorEngine::probe())
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let hw_info = crate::budget::HardwareInfo::from(&crate::doctor::DoctorEngine::probe());
+
+        let budget_spec = crate::budget::BudgetModelSpec {
+            num_layers,
+            num_kv_heads,
+            head_dim,
+            context_len,
+            kv_dtype: crate::budget::KvDtype::F16,
+            base_gpu_bytes: est_base_gpu_bytes,
+            total_expert_bytes: est_total_expert_bytes,
+            host_embd_bytes: token_embd_bytes.len(),
+        };
+        let budget = crate::budget::ResolvedBudget::resolve_with_caps(
+            &hw_info,
+            &budget_spec,
+            opts.vram_cap_mb,
+            opts.ram_cap_mb,
+        );
+
+        let gpu = if opts.force_cpu {
+            None
+        } else {
+            TefqGpuRuntime::new().ok()
+        };
+
+        let upload_matrix_bytes = |bytes: Vec<u8>,
+                                   dtype: WeightDtype,
+                                   rows: usize,
+                                   cols: usize,
+                                   gpu_rt: Option<&TefqGpuRuntime>|
+         -> Result<MatrixWeight, String> {
+            if let Some(rt) = gpu_rt {
+                match dtype {
+                    WeightDtype::Q4K | WeightDtype::Q5K | WeightDtype::Q6K | WeightDtype::Q8_0 => {
+                        let slice = rt.upload_u8(&bytes)?;
+                        rt.synchronize_transfer()?;
+                        Ok(MatrixWeight::GpuBytes {
+                            slice,
+                            dtype,
+                            rows,
+                            cols,
+                        })
+                    }
+                    WeightDtype::F32 | WeightDtype::F16 | WeightDtype::BF16 => {
+                        let f32_vals = f32_tensor_to_vec(&bytes, dtype, rows * cols)?;
+                        let slice = rt.upload_f32(&f32_vals)?;
+                        Ok(MatrixWeight::GpuF32 { slice, rows, cols })
+                    }
+                }
+            } else {
+                Ok(MatrixWeight::Cpu {
+                    bytes,
+                    dtype,
+                    rows,
+                    cols,
+                })
+            }
+        };
+
+        let load_matrix = |file: &mut File,
+                           name: &str,
+                           rows: usize,
+                           cols: usize,
+                           gpu_rt: Option<&TefqGpuRuntime>|
+         -> Result<MatrixWeight, String> {
+            let desc = base_map
+                .get(name)
+                .ok_or_else(|| format!("Missing {name} in base_weights"))?;
+            let dtype = WeightDtype::parse(&desc.dtype)?;
+            let bytes = read_bytes_at(file, desc.offset, desc.size_bytes)?;
+            upload_matrix_bytes(bytes, dtype, rows, cols, gpu_rt)
+        };
+
+        let output_weight = if has_explicit_output {
+            load_matrix(
+                &mut base_file,
+                "output.weight",
+                vocab_size,
+                hidden_size,
+                gpu.as_ref(),
+            )?
+        } else {
+            upload_matrix_bytes(
+                token_embd_bytes.clone(),
+                token_embd_dtype,
+                vocab_size,
+                hidden_size,
+                gpu.as_ref(),
+            )?
+        };
+
+        let output_norm_gpu = match gpu.as_ref() {
+            Some(rt) => Some(rt.upload_f32(&output_norm_cpu)?),
+            None => None,
+        };
+
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let mut layers = Vec::with_capacity(num_layers);
+        let mut resident_gpu_bytes = output_weight.byte_len()
+            + output_norm_gpu
+                .as_ref()
+                .map_or(0, |s| s.len() * std::mem::size_of::<f32>());
+
+        for l in 0..num_layers {
+            let attn_norm_desc = base_map
+                .get(format!("blk.{l}.attn_norm.weight").as_str())
+                .ok_or_else(|| format!("Missing blk.{l}.attn_norm.weight"))?;
+            let attn_norm_dtype = WeightDtype::parse(&attn_norm_desc.dtype)?;
+            let attn_norm_cpu = f32_tensor_to_vec(
+                &read_bytes_at(
+                    &mut base_file,
+                    attn_norm_desc.offset,
+                    attn_norm_desc.size_bytes,
+                )?,
+                attn_norm_dtype,
+                hidden_size,
+            )?;
+            let attn_norm_gpu = match gpu.as_ref() {
+                Some(rt) => Some(rt.upload_f32(&attn_norm_cpu)?),
+                None => None,
+            };
+
+            let attn_q = load_matrix(
+                &mut base_file,
+                &format!("blk.{l}.attn_q.weight"),
+                q_dim,
+                hidden_size,
+                gpu.as_ref(),
+            )?;
+            let attn_k = load_matrix(
+                &mut base_file,
+                &format!("blk.{l}.attn_k.weight"),
+                kv_dim,
+                hidden_size,
+                gpu.as_ref(),
+            )?;
+            let attn_v = load_matrix(
+                &mut base_file,
+                &format!("blk.{l}.attn_v.weight"),
+                kv_dim,
+                hidden_size,
+                gpu.as_ref(),
+            )?;
+            let attn_output = load_matrix(
+                &mut base_file,
+                &format!("blk.{l}.attn_output.weight"),
+                hidden_size,
+                q_dim,
+                gpu.as_ref(),
+            )?;
+
+            let attn_q_norm_cpu = match base_map.get(format!("blk.{l}.attn_q_norm.weight").as_str()) {
+                Some(d) => {
+                    let dt = WeightDtype::parse(&d.dtype)?;
+                    let raw = read_bytes_at(&mut base_file, d.offset, d.size_bytes)?;
+                    let v = f32_tensor_to_vec(&raw, dt, d.shape.iter().product::<usize>().max(head_dim))?;
+                    if v.len() != q_dim && v.len() != head_dim {
+                        return Err(format!(
+                            "blk.{l}.attn_q_norm.weight length {} matches neither q_dim ({q_dim}) nor head_dim ({head_dim})",
+                            v.len()
+                        ));
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            let attn_q_norm_per_head = attn_q_norm_cpu
+                .as_ref()
+                .is_some_and(|v| v.len() == head_dim && v.len() != q_dim);
+            let attn_q_norm_gpu = match (gpu.as_ref(), attn_q_norm_cpu.as_ref()) {
+                (Some(rt), Some(v)) => Some(rt.upload_f32(v)?),
+                _ => None,
+            };
+
+            let attn_k_norm_cpu = match base_map.get(format!("blk.{l}.attn_k_norm.weight").as_str()) {
+                Some(d) => {
+                    let dt = WeightDtype::parse(&d.dtype)?;
+                    let raw = read_bytes_at(&mut base_file, d.offset, d.size_bytes)?;
+                    let v = f32_tensor_to_vec(&raw, dt, d.shape.iter().product::<usize>().max(head_dim))?;
+                    if v.len() != kv_dim && v.len() != head_dim {
+                        return Err(format!(
+                            "blk.{l}.attn_k_norm.weight length {} matches neither kv_dim ({kv_dim}) nor head_dim ({head_dim})",
+                            v.len()
+                        ));
+                    }
+                    Some(v)
+                }
+                None => None,
+            };
+            let attn_k_norm_per_head = attn_k_norm_cpu
+                .as_ref()
+                .is_some_and(|v| v.len() == head_dim && v.len() != kv_dim);
+            let attn_k_norm_gpu = match (gpu.as_ref(), attn_k_norm_cpu.as_ref()) {
+                (Some(rt), Some(v)) => Some(rt.upload_f32(v)?),
+                _ => None,
+            };
+
+            let ffn_norm_desc = base_map
+                .get(format!("blk.{l}.ffn_norm.weight").as_str())
+                .ok_or_else(|| format!("Missing blk.{l}.ffn_norm.weight"))?;
+            let ffn_norm_dtype = WeightDtype::parse(&ffn_norm_desc.dtype)?;
+            let ffn_norm_cpu = f32_tensor_to_vec(
+                &read_bytes_at(
+                    &mut base_file,
+                    ffn_norm_desc.offset,
+                    ffn_norm_desc.size_bytes,
+                )?,
+                ffn_norm_dtype,
+                hidden_size,
+            )?;
+            let ffn_norm_gpu = match gpu.as_ref() {
+                Some(rt) => Some(rt.upload_f32(&ffn_norm_cpu)?),
+                None => None,
+            };
+
+            let gate_desc = base_map
+                .get(format!("blk.{l}.ffn_gate_inp.weight").as_str())
+                .ok_or_else(|| format!("Missing blk.{l}.ffn_gate_inp.weight"))?;
+            let gate_dtype = WeightDtype::parse(&gate_desc.dtype)?;
+            let ffn_gate_inp_cpu = f32_tensor_to_vec(
+                &read_bytes_at(&mut base_file, gate_desc.offset, gate_desc.size_bytes)?,
+                gate_dtype,
+                num_experts * hidden_size,
+            )?;
+            let ffn_gate_inp_gpu = match gpu.as_ref() {
+                Some(rt) => Some(rt.upload_f32(&ffn_gate_inp_cpu)?),
+                None => None,
+            };
+
+            resident_gpu_bytes += attn_q.byte_len()
+                + attn_k.byte_len()
+                + attn_v.byte_len()
+                + attn_output.byte_len()
+                + attn_norm_gpu
+                    .as_ref()
+                    .map_or(0, |s| s.len() * std::mem::size_of::<f32>())
+                + attn_q_norm_gpu
+                    .as_ref()
+                    .map_or(0, |s| s.len() * std::mem::size_of::<f32>())
+                + attn_k_norm_gpu
+                    .as_ref()
+                    .map_or(0, |s| s.len() * std::mem::size_of::<f32>())
+                + ffn_norm_gpu
+                    .as_ref()
+                    .map_or(0, |s| s.len() * std::mem::size_of::<f32>())
+                + ffn_gate_inp_gpu
+                    .as_ref()
+                    .map_or(0, |s| s.len() * std::mem::size_of::<f32>());
+
+            layers.push(TefqLayerWeights {
+                attn_norm_cpu,
+                attn_norm_gpu,
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_output,
+                attn_q_norm_cpu,
+                attn_q_norm_gpu,
+                attn_q_norm_per_head,
+                attn_k_norm_cpu,
+                attn_k_norm_gpu,
+                attn_k_norm_per_head,
+                ffn_norm_cpu,
+                ffn_norm_gpu,
+                ffn_gate_inp_cpu,
+                ffn_gate_inp_gpu,
+            });
+        }
+
+        // Build [layer][expert] catalog from manifest.shards
+        let mut catalog: Vec<Vec<Option<ExpertCatalogEntry>>> =
+            vec![vec![None; num_experts]; num_layers];
+        let mut total_expert_bytes = 0usize;
+        let mut max_expert_bytes = 0usize;
+
+        for s in &manifest.shards {
+            let entry = Self::shard_to_catalog_entry(s)?;
+            total_expert_bytes += entry.size_bytes;
+            max_expert_bytes = max_expert_bytes.max(entry.size_bytes);
+            if s.layer < num_layers && s.expert < num_experts {
+                catalog[s.layer][s.expert] = Some(entry);
+            }
+        }
+
+        let catalog: Vec<Vec<ExpertCatalogEntry>> = catalog
+            .into_iter()
+            .enumerate()
+            .map(|(l, row)| {
+                row.into_iter()
+                    .enumerate()
+                    .map(|(e, opt)| {
+                        opt.ok_or_else(|| format!("Missing expert shard ({l}, {e}) in manifest"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let total_experts = num_layers * num_experts;
+        let avg_expert_bytes = (total_expert_bytes / total_experts.max(1)).max(1);
+        let tefq_path = dir.join("experts.tefq");
+
+        let kv_reserve = budget.kv_reserve_bytes;
+        let host_resident_bytes = token_embd_bytes.len();
+        let ap04_cap = crate::budget::ap04_stage_cap_bytes(hw_info.ram_free_bytes);
+
+        let is_direct_gpu = gpu.is_some()
+            && opts.vram_cap_mb.is_none()
+            && opts.ram_cap_mb.is_none()
+            && budget.effective_vram_bytes
+                >= resident_gpu_bytes
+                    + total_expert_bytes
+                    + kv_reserve
+                    + budget.cuda_ctx_bytes
+                    + budget.scratch_bytes;
+
+        let (hot_capacity, warm_capacity, mode_name, stage_bytes) = if is_direct_gpu {
+            (total_experts, 0usize, "DirectGPU".to_string(), 0usize)
+        } else {
+            let base_stage = if budget.stage_bytes > 0 {
+                budget.stage_bytes
+            } else {
+                ap04_cap
+            };
+            let stage_bytes = base_stage
+                .min((budget.effective_vram_bytes / 8).max(STORAGE_PAGE_ALIGN * 2))
+                .min((budget.effective_ram_bytes / 8).max(STORAGE_PAGE_ALIGN * 2))
+                .max(max_expert_bytes * 2);
+
+            let hot_budget = budget.effective_vram_bytes.saturating_sub(
+                resident_gpu_bytes
+                    + stage_bytes
+                    + kv_reserve
+                    + budget.cuda_ctx_bytes
+                    + budget.scratch_bytes,
+            );
+            let hot_cap = (hot_budget / avg_expert_bytes).clamp(1, total_experts);
+
+            let warm_budget = if opts.ram_cap_mb.is_some() {
+                budget
+                    .warm_cap_bytes
+                    .saturating_sub(host_resident_bytes + stage_bytes)
+            } else {
+                budget.warm_cap_bytes
+            };
+            let warm_cap = warm_budget / avg_expert_bytes;
+
+            let mode = if gpu.is_some() {
+                "Capped4TierIoRing".to_string()
+            } else {
+                "CpuCapped4TierIoRing".to_string()
+            };
+            (hot_cap, warm_cap, mode, stage_bytes)
+        };
+
+        let ioring = if is_direct_gpu {
+            None
+        } else {
+            let stage_ring = stage_bytes
+                .min(max_expert_bytes * (top_k.max(1) * 2).max(2))
+                .max(max_expert_bytes * 2)
+                .max(STORAGE_PAGE_ALIGN * 2);
+            ColdIoRingReader::open(&tefq_path, stage_ring).ok()
+        };
+        let caps = TierCaps {
+            hot_bytes: (hot_capacity * max_expert_bytes) as u64,
+            warm_bytes: (warm_capacity * max_expert_bytes) as u64,
+            stage_bytes: stage_bytes as u64,
+        };
+        let fallback_file = if is_direct_gpu || ioring.is_none() {
+            Some(File::open(&tefq_path).map_err(|e| format!("Failed to open experts.tefq: {e}"))?)
+        } else {
+            None
+        };
+        let mut store = FourTierExpertStore::from_reader(catalog, caps, ioring, fallback_file);
+
+        if is_direct_gpu {
+            for l in 0..num_layers {
+                for e in 0..num_experts {
+                    store.ensure_expert_hot(l, e, gpu.as_ref())?;
+                }
+            }
+        }
+
+        let gpu_scratch = match gpu.as_ref() {
+            Some(rt) => Some(TefqGpuScratch::new(
+                rt,
+                hidden_size,
+                q_dim,
+                kv_dim,
+                intermediate_size,
+                num_experts,
+                vocab_size,
+            )?),
+            None => None,
+        };
+
+        Ok(Self {
+            spec,
+            manifest,
+            tokenizer,
+            bos_token_id,
+            eos_token_id,
+            add_bos_token,
+            hidden_size,
+            intermediate_size,
+            num_layers,
+            num_experts,
+            top_k,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            context_len,
+            rope_theta,
+            rms_eps,
+            vocab_size,
+            token_embd_bytes,
+            token_embd_dtype,
+            token_embd_row_bytes,
+            output_norm_cpu,
+            output_norm_gpu,
+            output_weight,
+            layers,
+            store,
+            gpu,
+            gpu_scratch,
+            mode_name,
+        })
+    }
+
+    pub fn store(&self) -> &FourTierExpertStore {
+        &self.store
+    }
+
+    fn shard_to_catalog_entry(s: &ShardDescriptor) -> Result<ExpertCatalogEntry, String> {
+        let w1_offset = s.w1_offset.unwrap_or(0);
+        let w1_bytes = s
+            .w1_bytes
+            .ok_or_else(|| format!("Shard ({}, {}) missing w1_bytes", s.layer, s.expert))?;
+        let w3_offset = s.w3_offset.unwrap_or(w1_offset + w1_bytes);
+        let w3_bytes = s
+            .w3_bytes
+            .ok_or_else(|| format!("Shard ({}, {}) missing w3_bytes", s.layer, s.expert))?;
+        let w2_offset = s.w2_offset.unwrap_or(w3_offset + w3_bytes);
+        let w2_bytes = s
+            .w2_bytes
+            .ok_or_else(|| format!("Shard ({}, {}) missing w2_bytes", s.layer, s.expert))?;
+        let w1_dtype = s
+            .w1_dtype
+            .as_deref()
+            .map(WeightDtype::parse)
+            .transpose()?
+            .unwrap_or(WeightDtype::Q4K);
+        let w3_dtype = s
+            .w3_dtype
+            .as_deref()
+            .map(WeightDtype::parse)
+            .transpose()?
+            .unwrap_or(WeightDtype::Q4K);
+        let w2_dtype = s
+            .w2_dtype
+            .as_deref()
+            .map(WeightDtype::parse)
+            .transpose()?
+            .unwrap_or(WeightDtype::Q4K);
+        Ok(ExpertCatalogEntry {
+            offset: s.offset,
+            size_bytes: s.size_bytes,
+            w1_offset,
+            w1_bytes,
+            w1_dtype,
+            w3_offset,
+            w3_bytes,
+            w3_dtype,
+            w2_offset,
+            w2_bytes,
+            w2_dtype,
+        })
+    }
+
+    fn run_matvec_cpu(w: &MatrixWeight, input_host: &[f32], out_host: &mut [f32]) -> Result<(), String> {
+        match w {
+            MatrixWeight::Cpu {
+                bytes,
+                dtype,
+                rows,
+                cols,
+            } => {
+                let res = matvec_cpu_by_dtype(bytes, *dtype, input_host, *rows, *cols)?;
+                out_host[..*rows].copy_from_slice(&res[..*rows]);
+                Ok(())
+            }
+            MatrixWeight::GpuBytes { .. } | MatrixWeight::GpuF32 { .. } => {
+                Err("CPU matvec called on GPU-resident MatrixWeight".into())
+            }
+        }
+    }
+
+    fn run_matvec_gpu(
+        rt: &TefqGpuRuntime,
+        w: &MatrixWeight,
+        d_in: &CudaSlice<f32>,
+        d_out: &mut CudaSlice<f32>,
+    ) -> Result<(), String> {
+        match w {
+            MatrixWeight::GpuBytes {
+                slice,
+                dtype,
+                rows,
+                cols,
+            } => matvec_gpu_view_into(rt, slice.as_view(), *dtype, d_in, d_out, *rows, *cols),
+            MatrixWeight::GpuF32 { slice, rows, cols } => {
+                rt.matvec_f32_into(slice, d_in, d_out, *rows, *cols)
+            }
+            MatrixWeight::Cpu { .. } => Err("GPU matvec called on CPU-resident MatrixWeight".into()),
+        }
+    }
+
+    fn run_expert_accum(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        prob: f32,
+        input_host: Option<&[f32]>,
+        ffn_cpu_accum: &mut [f32],
+    ) -> Result<bool, String> {
+        self.store
+            .ensure_expert_hot(layer, expert, self.gpu.as_ref())?;
+        let entry = self
+            .store
+            .catalog_entry(layer, expert)
+            .ok_or_else(|| format!("Expert ({layer}, {expert}) missing from catalog"))?
+            .clone();
+        let cached = self
+            .store
+            .hot_expert(layer, expert)
+            .ok_or_else(|| format!("Expert ({layer}, {expert}) missing from HOT cache"))?;
+
+        match cached {
+            CachedExpert::Gpu { pack, .. } => {
+                let rt = self
+                    .gpu
+                    .as_ref()
+                    .ok_or_else(|| "GPU expert cached without GPU runtime".to_string())?;
+                let scratch = self
+                    .gpu_scratch
+                    .as_mut()
+                    .ok_or_else(|| "GPU expert cached without GPU scratch".to_string())?;
+                let w1_view = pack.slice(entry.w1_offset..entry.w1_offset + entry.w1_bytes);
+                let w3_view = pack.slice(entry.w3_offset..entry.w3_offset + entry.w3_bytes);
+                let w2_view = pack.slice(entry.w2_offset..entry.w2_offset + entry.w2_bytes);
+
+                if entry.w1_dtype == WeightDtype::Q4K
+                    && entry.w3_dtype == WeightDtype::Q4K
+                    && (entry.w2_dtype == WeightDtype::Q4K || entry.w2_dtype == WeightDtype::Q6K)
+                {
+                    rt.fused_swiglu_into(
+                        FusedSwigluArgs {
+                            w1_weights: w1_view,
+                            w3_weights: w3_view,
+                            w2_weights: w2_view,
+                            input: &scratch.d_in_hidden,
+                            hidden_dim: self.hidden_size,
+                            inter_dim: self.intermediate_size,
+                            w2_is_q6k: entry.w2_dtype == WeightDtype::Q6K,
+                        },
+                        &mut scratch.d_exp_out,
+                        &mut scratch.d_inter,
+                    )?;
+                } else {
+                    matvec_gpu_view_into(
+                        rt,
+                        w1_view,
+                        entry.w1_dtype,
+                        &scratch.d_in_hidden,
+                        &mut scratch.d_inter,
+                        self.intermediate_size,
+                        self.hidden_size,
+                    )?;
+                    matvec_gpu_view_into(
+                        rt,
+                        w3_view,
+                        entry.w3_dtype,
+                        &scratch.d_in_hidden,
+                        &mut scratch.d_inter_up,
+                        self.intermediate_size,
+                        self.hidden_size,
+                    )?;
+                    rt.silu_mul_f32_inplace(
+                        &mut scratch.d_inter,
+                        &scratch.d_inter_up,
+                        self.intermediate_size,
+                    )?;
+                    matvec_gpu_view_into(
+                        rt,
+                        w2_view,
+                        entry.w2_dtype,
+                        &scratch.d_inter,
+                        &mut scratch.d_exp_out,
+                        self.hidden_size,
+                        self.intermediate_size,
+                    )?;
+                }
+                rt.axpy_f32_inplace(
+                    &mut scratch.d_ffn_accum,
+                    &scratch.d_exp_out,
+                    prob,
+                    self.hidden_size,
+                )?;
+                Ok(true)
+            }
+            CachedExpert::CpuPack(pack) => {
+                let host_in = match input_host {
+                    Some(slice) => slice,
+                    None => {
+                        return Err("CPU expert pack encountered without host input slice".into());
+                    }
+                };
+                let w1_slice = &pack[entry.w1_offset..entry.w1_offset + entry.w1_bytes];
+                let w3_slice = &pack[entry.w3_offset..entry.w3_offset + entry.w3_bytes];
+                let w2_slice = &pack[entry.w2_offset..entry.w2_offset + entry.w2_bytes];
+                let mut gate = matvec_cpu_by_dtype(
+                    w1_slice,
+                    entry.w1_dtype,
+                    host_in,
+                    self.intermediate_size,
+                    self.hidden_size,
+                )?;
+                let up = matvec_cpu_by_dtype(
+                    w3_slice,
+                    entry.w3_dtype,
+                    host_in,
+                    self.intermediate_size,
+                    self.hidden_size,
+                )?;
+                for (g, u) in gate.iter_mut().zip(up.iter()) {
+                    let silu = *g / (1.0f32 + (-*g).exp());
+                    *g = silu * *u;
+                }
+                let exp_out = matvec_cpu_by_dtype(
+                    w2_slice,
+                    entry.w2_dtype,
+                    &gate,
+                    self.hidden_size,
+                    self.intermediate_size,
+                )?;
+                for d in 0..self.hidden_size {
+                    ffn_cpu_accum[d] += prob * exp_out[d];
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn embed_token(&self, token_id: u32) -> Result<Vec<f32>, String> {
+        let tok_idx = token_id as usize;
+        if tok_idx >= self.vocab_size {
+            return Err(format!("Token ID {tok_idx} out of vocab range {}", self.vocab_size));
+        }
+        let embd_start = tok_idx * self.token_embd_row_bytes;
+        let embd_end = embd_start + self.token_embd_row_bytes;
+        dequantize_embedding_row(
+            &self.token_embd_bytes[embd_start..embd_end],
+            self.token_embd_dtype,
+            self.hidden_size,
+        )
+    }
+
+    fn select_top_k(&self, router_logits: &[f32]) -> Vec<(usize, f32)> {
+        let mut max_r = f32::NEG_INFINITY;
+        for &r in router_logits {
+            if r > max_r {
+                max_r = r;
+            }
+        }
+        let mut sum_r = 0.0f32;
+        let mut probs = vec![0.0f32; self.num_experts];
+        for (p, &r) in probs.iter_mut().zip(router_logits.iter()) {
+            let e = (r - max_r).exp();
+            *p = e;
+            sum_r += e;
+        }
+        let denom = sum_r.max(1e-9);
+        for p in &mut probs {
+            *p /= denom;
+        }
+
+        let mut ranked: Vec<(usize, f32)> = probs.into_iter().enumerate().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(self.top_k);
+        renormalize_topk_probs(&mut ranked, self.spec.norm_topk_prob);
+        ranked
+    }
+
+    fn forward_step_gpu(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        kv_caches: &mut [GpuKvCache],
+        logits_out: &mut [f32],
+    ) -> Result<(), String> {
+        let h_init = self.embed_token(token_id)?;
+        let q_dim = self.num_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let mut router_logits = vec![0.0f32; self.num_experts];
+        let mut ffn_cpu_unused = Vec::new();
+
+        {
+            let rt = self
+                .gpu
+                .as_ref()
+                .ok_or_else(|| "forward_step_gpu called without GPU runtime".to_string())?;
+            let scratch = self
+                .gpu_scratch
+                .as_mut()
+                .ok_or_else(|| "forward_step_gpu called without GPU scratch".to_string())?;
+            rt.upload_f32_into(&h_init, &mut scratch.d_h)?;
+        }
+
+        for (l, kv_cache) in kv_caches.iter_mut().enumerate().take(self.num_layers) {
+            {
+                let rt = self
+                    .gpu
+                    .as_ref()
+                    .ok_or_else(|| "GPU runtime missing".to_string())?;
+                let scratch = self
+                    .gpu_scratch
+                    .as_mut()
+                    .ok_or_else(|| "GPU scratch missing".to_string())?;
+                let layer = &self.layers[l];
+                let d_attn_norm = layer
+                    .attn_norm_gpu
+                    .as_ref()
+                    .ok_or_else(|| format!("Layer {l} missing GPU attn_norm"))?;
+                let d_ffn_norm = layer
+                    .ffn_norm_gpu
+                    .as_ref()
+                    .ok_or_else(|| format!("Layer {l} missing GPU ffn_norm"))?;
+                let d_gate_inp = layer
+                    .ffn_gate_inp_gpu
+                    .as_ref()
+                    .ok_or_else(|| format!("Layer {l} missing GPU ffn_gate_inp"))?;
+
+                rt.rms_norm_f32_into(
+                    &mut scratch.d_in_hidden,
+                    &scratch.d_h,
+                    d_attn_norm,
+                    1,
+                    self.hidden_size,
+                    self.rms_eps,
+                )?;
+                Self::run_matvec_gpu(rt, &layer.attn_q, &scratch.d_in_hidden, &mut scratch.d_q)?;
+                Self::run_matvec_gpu(rt, &layer.attn_k, &scratch.d_in_hidden, &mut scratch.d_k)?;
+                Self::run_matvec_gpu(rt, &layer.attn_v, &scratch.d_in_hidden, &mut scratch.d_v)?;
+
+                if let Some(d_qn) = layer.attn_q_norm_gpu.as_ref() {
+                    let (n_vecs, v_dim) = if layer.attn_q_norm_per_head {
+                        (self.num_heads, self.head_dim)
+                    } else {
+                        (1, q_dim)
+                    };
+                    rt.rms_norm_f32_inplace(&mut scratch.d_q, d_qn, n_vecs, v_dim, self.rms_eps)?;
+                }
+                if let Some(d_kn) = layer.attn_k_norm_gpu.as_ref() {
+                    let (n_vecs, v_dim) = if layer.attn_k_norm_per_head {
+                        (self.num_kv_heads, self.head_dim)
+                    } else {
+                        (1, kv_dim)
+                    };
+                    rt.rms_norm_f32_inplace(&mut scratch.d_k, d_kn, n_vecs, v_dim, self.rms_eps)?;
+                }
+
+                rt.rope_neox_f32_inplace(
+                    &mut scratch.d_q,
+                    self.num_heads,
+                    self.head_dim,
+                    pos,
+                    self.rope_theta,
+                )?;
+                rt.rope_neox_f32_inplace(
+                    &mut scratch.d_k,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    pos,
+                    self.rope_theta,
+                )?;
+
+                kv_cache.append(rt, &scratch.d_k, &scratch.d_v)?;
+                rt.attn_decode_gqa_f32_into(
+                    &mut scratch.d_attn_out,
+                    &scratch.d_q,
+                    &kv_cache.k,
+                    &kv_cache.v,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    kv_cache.len,
+                    kv_cache.cap,
+                    scale,
+                )?;
+
+                Self::run_matvec_gpu(
+                    rt,
+                    &layer.attn_output,
+                    &scratch.d_attn_out,
+                    &mut scratch.d_o,
+                )?;
+                rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, 1.0, self.hidden_size)?;
+
+                rt.rms_norm_f32_into(
+                    &mut scratch.d_in_hidden,
+                    &scratch.d_h,
+                    d_ffn_norm,
+                    1,
+                    self.hidden_size,
+                    self.rms_eps,
+                )?;
+                rt.matvec_f32_into(
+                    d_gate_inp,
+                    &scratch.d_in_hidden,
+                    &mut scratch.d_router_logits,
+                    self.num_experts,
+                    self.hidden_size,
+                )?;
+                rt.download_f32_into(&scratch.d_router_logits, &mut router_logits)?;
+                rt.zero_f32(&mut scratch.d_ffn_accum)?;
+            }
+
+            let ranked = self.select_top_k(&router_logits);
+            let cold_ids: Vec<u32> = ranked
+                .iter()
+                .filter(|&&(eid, _)| {
+                    !self.store.contains_hot(l, eid) && !self.store.contains_warm(l, eid)
+                })
+                .map(|&(eid, _)| eid as u32)
+                .collect();
+            self.store
+                .stage_cold_experts_batch(l, &cold_ids, self.gpu.as_ref())?;
+
+            for &(eid, prob) in &ranked {
+                self.run_expert_accum(l, eid, prob, None, &mut ffn_cpu_unused)?;
+            }
+
+            let rt = self
+                .gpu
+                .as_ref()
+                .ok_or_else(|| "GPU runtime missing".to_string())?;
+            let scratch = self
+                .gpu_scratch
+                .as_mut()
+                .ok_or_else(|| "GPU scratch missing".to_string())?;
+            rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_ffn_accum, 1.0, self.hidden_size)?;
+        }
+
+        let rt = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| "GPU runtime missing".to_string())?;
+        let scratch = self
+            .gpu_scratch
+            .as_mut()
+            .ok_or_else(|| "GPU scratch missing".to_string())?;
+        let d_out_norm = self
+            .output_norm_gpu
+            .as_ref()
+            .ok_or_else(|| "Missing GPU output_norm".to_string())?;
+        rt.rms_norm_f32_into(
+            &mut scratch.d_in_hidden,
+            &scratch.d_h,
+            d_out_norm,
+            1,
+            self.hidden_size,
+            self.rms_eps,
+        )?;
+        Self::run_matvec_gpu(
+            rt,
+            &self.output_weight,
+            &scratch.d_in_hidden,
+            &mut scratch.d_logits_vocab,
+        )?;
+        rt.download_f32_into(&scratch.d_logits_vocab, &mut logits_out[..self.vocab_size])
+    }
+
+    fn forward_step_cpu(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        kv_caches: &mut [LayerKvCache],
+        logits_out: &mut [f32],
+    ) -> Result<(), String> {
+        let mut h = self.embed_token(token_id)?;
+        let q_dim = self.num_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let mut h_norm = vec![0.0f32; self.hidden_size];
+        let mut router_logits = vec![0.0f32; self.num_experts];
+        let mut q = vec![0.0f32; q_dim];
+        let mut k = vec![0.0f32; kv_dim];
+        let mut v = vec![0.0f32; kv_dim];
+        let mut attn_out = vec![0.0f32; q_dim];
+        let mut o_proj = vec![0.0f32; self.hidden_size];
+        let mut ffn_out = vec![0.0f32; self.hidden_size];
+        let mut scores = Vec::new();
+        let q_heads_per_kv = self.num_heads / self.num_kv_heads.max(1);
+        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+
+        for (l, kv_cache) in kv_caches.iter_mut().enumerate().take(self.num_layers) {
+            rms_norm_slice(&h, &self.layers[l].attn_norm_cpu, self.rms_eps, &mut h_norm);
+
+            Self::run_matvec_cpu(&self.layers[l].attn_q, &h_norm, &mut q)?;
+            Self::run_matvec_cpu(&self.layers[l].attn_k, &h_norm, &mut k)?;
+            Self::run_matvec_cpu(&self.layers[l].attn_v, &h_norm, &mut v)?;
+
+            if let Some(qn) = &self.layers[l].attn_q_norm_cpu {
+                apply_pre_rope_qk_norm(&mut q, qn, self.head_dim, self.rms_eps)?;
+            }
+            if let Some(kn) = &self.layers[l].attn_k_norm_cpu {
+                apply_pre_rope_qk_norm(&mut k, kn, self.head_dim, self.rms_eps)?;
+            }
+
+            apply_neox_rope(
+                &mut q,
+                &mut k,
+                pos,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rope_theta,
+            );
+
+            kv_cache.keys.push(k.clone());
+            kv_cache.values.push(v.clone());
+
+            let seq_len = kv_cache.keys.len();
+            attn_out.fill(0.0);
+            scores.resize(seq_len, 0.0);
+
+            for head in 0..self.num_heads {
+                let kv_head = head / q_heads_per_kv;
+                let q_head = &q[head * self.head_dim..(head + 1) * self.head_dim];
+                let mut max_score = f32::NEG_INFINITY;
+                for (t, cached_k) in kv_cache.keys.iter().enumerate() {
+                    let k_head = &cached_k[kv_head * self.head_dim..(kv_head + 1) * self.head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..self.head_dim {
+                        dot += q_head[d] * k_head[d];
+                    }
+                    let s = dot * scale;
+                    scores[t] = s;
+                    if s > max_score {
+                        max_score = s;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for s in &mut scores {
+                    let e = (*s - max_score).exp();
+                    *s = e;
+                    sum_exp += e;
+                }
+                let inv_sum = 1.0f32 / sum_exp.max(1e-9);
+                let out_head = &mut attn_out[head * self.head_dim..(head + 1) * self.head_dim];
+                for (t, &w_t) in scores.iter().enumerate() {
+                    let w = w_t * inv_sum;
+                    let v_head =
+                        &kv_cache.values[t][kv_head * self.head_dim..(kv_head + 1) * self.head_dim];
+                    for d in 0..self.head_dim {
+                        out_head[d] += w * v_head[d];
+                    }
+                }
+            }
+
+            Self::run_matvec_cpu(&self.layers[l].attn_output, &attn_out, &mut o_proj)?;
+            for i in 0..self.hidden_size {
+                h[i] += o_proj[i];
+            }
+
+            rms_norm_slice(&h, &self.layers[l].ffn_norm_cpu, self.rms_eps, &mut h_norm);
+            matvec_f32_cpu(
+                &self.layers[l].ffn_gate_inp_cpu,
+                &h_norm,
+                self.num_experts,
+                self.hidden_size,
+                &mut router_logits,
+            );
+
+            let ranked = self.select_top_k(&router_logits);
+            let cold_ids: Vec<u32> = ranked
+                .iter()
+                .filter(|&&(eid, _)| {
+                    !self.store.contains_hot(l, eid) && !self.store.contains_warm(l, eid)
+                })
+                .map(|&(eid, _)| eid as u32)
+                .collect();
+            self.store.stage_cold_experts_batch(l, &cold_ids, None)?;
+
+            ffn_out.fill(0.0);
+            for &(eid, prob) in &ranked {
+                self.run_expert_accum(l, eid, prob, Some(&h_norm), &mut ffn_out)?;
+            }
+            for d in 0..self.hidden_size {
+                h[d] += ffn_out[d];
+            }
+        }
+
+        rms_norm_slice(&h, &self.output_norm_cpu, self.rms_eps, &mut h_norm);
+        Self::run_matvec_cpu(&self.output_weight, &h_norm, &mut logits_out[..self.vocab_size])
+    }
+
+    pub fn generate(
+        &mut self,
+        prompt: &str,
+        cfg: &TefqGenerateConfig,
+    ) -> Result<TefqGenerateResult, String> {
+        let enc = self
+            .tokenizer
+            .encode(prompt, false)
+            .map_err(|e| format!("Tokenization failed: {e}"))?;
+        let mut prompt_tokens = enc.get_ids().to_vec();
+        if self.add_bos_token {
+            if let Some(bos) = self.bos_token_id {
+                if prompt_tokens.first().copied() != Some(bos) {
+                    prompt_tokens.insert(0, bos);
+                }
+            }
+        }
+        if prompt_tokens.is_empty() {
+            return Err("Empty prompt produced zero tokens".into());
+        }
+
+        self.store.reset_stats();
+        let mut logits = vec![0.0f32; self.vocab_size];
+        let mut pos = 0usize;
+        let mut rng_state = cfg.seed.max(1);
+        let mut generated = Vec::new();
+        let (prefill_secs, decode_secs);
+
+        if let Some(rt) = self.gpu.as_ref() {
+            let mut gpu_kv = (0..self.num_layers)
+                .map(|_| GpuKvCache::new(rt, self.num_kv_heads, self.head_dim, self.context_len))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let prefill_start = Instant::now();
+            for &tok in &prompt_tokens {
+                self.forward_step_gpu(tok, pos, &mut gpu_kv, &mut logits)?;
+                pos += 1;
+            }
+            prefill_secs = prefill_start.elapsed().as_secs_f64().max(1e-6);
+
+            let decode_start = Instant::now();
+            for _ in 0..cfg.max_tokens {
+                let next_tok = sample_next_token(&logits, cfg, &mut rng_state);
+                generated.push(next_tok);
+                if Some(next_tok) == self.eos_token_id {
+                    break;
+                }
+                self.forward_step_gpu(next_tok, pos, &mut gpu_kv, &mut logits)?;
+                pos += 1;
+            }
+            decode_secs = decode_start.elapsed().as_secs_f64().max(1e-6);
+        } else {
+            let mut kv_caches = vec![LayerKvCache::default(); self.num_layers];
+
+            let prefill_start = Instant::now();
+            for &tok in &prompt_tokens {
+                self.forward_step_cpu(tok, pos, &mut kv_caches, &mut logits)?;
+                pos += 1;
+            }
+            prefill_secs = prefill_start.elapsed().as_secs_f64().max(1e-6);
+
+            let decode_start = Instant::now();
+            for _ in 0..cfg.max_tokens {
+                let next_tok = sample_next_token(&logits, cfg, &mut rng_state);
+                generated.push(next_tok);
+                if Some(next_tok) == self.eos_token_id {
+                    break;
+                }
+                self.forward_step_cpu(next_tok, pos, &mut kv_caches, &mut logits)?;
+                pos += 1;
+            }
+            decode_secs = decode_start.elapsed().as_secs_f64().max(1e-6);
+        }
+
+        let mut all_tokens = prompt_tokens.clone();
+        all_tokens.extend_from_slice(&generated);
+        let text = self
+            .tokenizer
+            .decode(&generated, true)
+            .map_err(|e| format!("Detokenization failed: {e}"))?;
+
+        let avg_exp_bytes = self
+            .store
+            .catalog_entry(0, 0)
+            .map(|e| e.size_bytes.max(1))
+            .unwrap_or(1);
+        let stats = self.store.stats().clone();
+        let caps = self.store.caps();
+        let telemetry = TefqTelemetry {
+            mode: self.mode_name.clone(),
+            store: stats,
+            hot_capacity_experts: (caps.hot_bytes as usize) / avg_exp_bytes,
+            warm_capacity_experts: (caps.warm_bytes as usize) / avg_exp_bytes,
+            prefill_tokens: prompt_tokens.len(),
+            prefill_tok_per_sec: prompt_tokens.len() as f64 / prefill_secs,
+            decode_tokens: generated.len(),
+            decode_tok_per_sec: generated.len() as f64 / decode_secs,
+        };
+
+        Ok(TefqGenerateResult {
+            text,
+            tokens: all_tokens,
+            generated_count: generated.len(),
+            telemetry,
+        })
+    }
+}
+
+/// Converts `f32` slice into little-endian `F16` bytes (used by tests and mixed-dtype helpers).
+pub fn f32_slice_to_f16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+    }
+    out
+}
+
+/// Converts `f32` slice into little-endian `BF16` bytes (used by tests and mixed-dtype helpers).
+pub fn f32_slice_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        let bits = (v.to_bits() >> 16) as u16;
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out
+}
+
+/// Converts `f32` slice into GGML `Q8_0` (`34` B/32: `f16` scale + `32 x i8`) bytes.
+pub fn f32_slice_to_ggml_q8_0_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((vals.len() / 32) * 34);
+    for chunk in vals.as_chunks::<32>().0 {
+        let max_abs = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let d = max_abs / 127.0;
+        let d_f16 = f32_to_f16(d);
+        let scale = f16_to_f32(d_f16);
+        out.extend_from_slice(&d_f16.to_le_bytes());
+        for &v in chunk {
+            let q = if scale == 0.0 {
+                0i8
+            } else {
+                (v / scale).round().clamp(-127.0, 127.0) as i8
+            };
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::convert::{
+        pad_to_4096_page_boundary, BaseWeightDescriptor, GgufArchMetadata, GgufTokenizerMetadata,
+        ShardDescriptor, StreamingManifest,
+    };
+    use crate::quant::{quantize_q4_k_slice, quantize_q5_k_slice, quantize_q6_k_slice};
+    use std::io::Write;
+
+    #[test]
+    fn test_apply_pre_rope_qk_norm_full_per_head_and_mismatch_err() {
+        // 1. Full-vector mode (OLMoE: w.len() == v.len())
+        let mut q_full = vec![1.0, 2.0, 3.0, 4.0, -1.0, -2.0, -3.0, -4.0];
+        let w_full = vec![0.5; 8];
+        apply_pre_rope_qk_norm(&mut q_full, &w_full, 4, 1e-5).expect("full-vector norm");
+        let expected_rms = (30.0f32 / 4.0 + 1e-5).sqrt();
+        assert!((q_full[0] - (1.0 / expected_rms) * 0.5).abs() < 1e-5);
+
+        // 2. Per-head mode (Qwen3: w.len() == head_dim, v.len() == num_heads * head_dim)
+        let mut q_heads = vec![1.0, 2.0, 3.0, 4.0, 2.0, 4.0, 6.0, 8.0];
+        let w_head = vec![1.0, 2.0, 1.0, 2.0];
+        apply_pre_rope_qk_norm(&mut q_heads, &w_head, 4, 1e-5).expect("per-head norm");
+        let rms0 = (30.0f32 / 4.0 + 1e-5).sqrt();
+        let rms1 = (120.0f32 / 4.0 + 1e-5).sqrt();
+        assert!((q_heads[0] - 1.0 / rms0).abs() < 1e-5);
+        assert!((q_heads[1] - (2.0 / rms0) * 2.0).abs() < 1e-5);
+        assert!((q_heads[4] - 2.0 / rms1).abs() < 1e-5);
+        assert!((q_heads[5] - (4.0 / rms1) * 2.0).abs() < 1e-5);
+
+        // 3. Mismatch mode -> must return Err, never truncate
+        let mut bad_vec = vec![1.0; 8];
+        let bad_w = vec![1.0; 3];
+        let err = apply_pre_rope_qk_norm(&mut bad_vec, &bad_w, 4, 1e-5)
+            .expect_err("incompatible QK-norm shape must return Err");
+        assert!(err.contains("incompatible"));
+    }
+
+    #[test]
+    fn test_norm_topk_prob_renormalization() {
+        let mut ranked = vec![(3, 0.25), (7, 0.15), (1, 0.10)];
+        let orig = ranked.clone();
+
+        // Disabled -> unchanged
+        renormalize_topk_probs(&mut ranked, false);
+        assert_eq!(ranked, orig);
+
+        // Enabled -> sums to 1.0 preserving ratios
+        renormalize_topk_probs(&mut ranked, true);
+        let sum: f32 = ranked.iter().map(|&(_, p)| p).sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!((ranked[0].1 - 0.5).abs() < 1e-6);
+        assert!((ranked[1].1 - 0.3).abs() < 1e-6);
+        assert!((ranked[2].1 - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_qwen2_pretokenizer_and_token_types_control_tokens() {
+        let tokens = vec![
+            "1".into(),
+            "2".into(),
+            "3".into(),
+            "12".into(),
+            "123".into(),
+            "h".into(),
+            "e".into(),
+            "l".into(),
+            "o".into(),
+            "he".into(),
+            "ll".into(),
+            "hell".into(),
+            "hello".into(),
+            "<|im_start|>".into(),
+            "<|im_end|>".into(),
+            "<|custom_user|>".into(),
+        ];
+        // token_types: 1=NORMAL, 3=CONTROL (special), 4=USER_DEFINED (added non-special)
+        let mut token_types = vec![1i32; tokens.len()];
+        token_types[13] = 3;
+        token_types[14] = 3;
+        token_types[15] = 4;
+
+        let meta = GgufTokenizerMetadata {
+            model: "gpt2".into(),
+            pre: Some("qwen2".into()),
+            bos_token_id: Some(13),
+            eos_token_id: Some(14),
+            add_bos_token: Some(false),
+            tokens,
+            merges: vec!["h e".into(), "l l".into(), "he ll".into(), "hell o".into()],
+            scores: Vec::new(),
+            token_types,
+            padding_token_id: None,
+            chat_template: None,
+        };
+
+        let tok = build_tokenizer_from_gguf_metadata(&meta).expect("build qwen2 tokenizer");
+
+        // 1. Control tokens (<|im_start|>, <|im_end|>) must not be fragmented
+        let enc_ctrl = tok
+            .encode("<|im_start|>hello<|im_end|>", false)
+            .expect("encode control");
+        assert_eq!(enc_ctrl.get_ids(), &[13, 12, 14]);
+
+        // 2. Qwen2 single-digit \p{N} regex must split "123" into ["1", "2", "3"], NOT ["123"]
+        let enc_digits = tok.encode("123", false).expect("encode digits");
+        assert_eq!(enc_digits.get_ids(), &[0, 1, 2]);
+
+        // 3. USER_DEFINED token_type == 4 must be matched as single token
+        let enc_user = tok.encode("<|custom_user|>", false).expect("encode user_defined");
+        assert_eq!(enc_user.get_ids(), &[15]);
+    }
+
+    #[test]
+    fn test_mixed_dtype_q4km_embedding_lookup() {
+        let hidden = 256usize;
+        let row: Vec<f32> = (0..hidden).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+
+        let cases: Vec<(WeightDtype, Vec<u8>, f32)> = vec![
+            (
+                WeightDtype::F32,
+                row.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                1e-6,
+            ),
+            (WeightDtype::F16, f32_slice_to_f16_bytes(&row), 2e-3),
+            (WeightDtype::BF16, f32_slice_to_bf16_bytes(&row), 5e-3),
+            (
+                WeightDtype::Q4K,
+                quantize_q4_k_slice(&row, 1, hidden),
+                0.08,
+            ),
+            (
+                WeightDtype::Q5K,
+                quantize_q5_k_slice(&row, 1, hidden),
+                0.04,
+            ),
+            (
+                WeightDtype::Q6K,
+                quantize_q6_k_slice(&row, 1, hidden),
+                0.03,
+            ),
+            (
+                WeightDtype::Q8_0,
+                f32_slice_to_ggml_q8_0_bytes(&row),
+                0.02,
+            ),
+        ];
+
+        for (dtype, bytes, tol) in cases {
+            let decoded = dequantize_embedding_row(&bytes, dtype, hidden)
+                .unwrap_or_else(|e| panic!("dequantize {dtype:?} failed: {e}"));
+            assert_eq!(decoded.len(), hidden);
+            let max_err = decoded
+                .iter()
+                .zip(row.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= tol,
+                "{dtype:?} embedding lookup max_err {max_err} exceeded tol {tol}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_gguf_bpe_tokenizer_round_trip() {
+        let meta = GgufTokenizerMetadata {
+            model: "gpt2".to_string(),
+            pre: Some("olmo".to_string()),
+            bos_token_id: Some(9),
+            eos_token_id: Some(9),
+            add_bos_token: Some(false),
+            tokens: vec![
+                "h".into(),
+                "e".into(),
+                "l".into(),
+                "o".into(),
+                "\u{0120}".into(),
+                "w".into(),
+                "\u{0120}w".into(),
+                "r".into(),
+                "d".into(),
+                "<|endoftext|>".into(),
+                "he".into(),
+                "ll".into(),
+                "hell".into(),
+                "hello".into(),
+                "\u{0120}wo".into(),
+                "\u{0120}wor".into(),
+                "\u{0120}worl".into(),
+                "\u{0120}world".into(),
+            ],
+            merges: vec![
+                "h e".into(),
+                "l l".into(),
+                "he ll".into(),
+                "hell o".into(),
+                "\u{0120} w".into(),
+                "\u{0120}w o".into(),
+                "\u{0120}wo r".into(),
+                "\u{0120}wor l".into(),
+                "\u{0120}worl d".into(),
+            ],
+            scores: Vec::new(),
+            ..Default::default()
+        };
+        let tok = build_tokenizer_from_gguf_metadata(&meta).expect("build GGUF tokenizer");
+        let enc = tok.encode("hello world", false).expect("encode");
+        assert!(!enc.get_ids().is_empty());
+        let dec = tok.decode(enc.get_ids(), true).expect("decode");
+        assert_eq!(dec, "hello world");
+
+        // Exact parity check against C:\onep\models\olmoe-1b-7b\tokenizer.json if present
+        let ref_path = Path::new(r"C:\onep\models\olmoe-1b-7b\tokenizer.json");
+        if ref_path.exists() {
+            let ref_tok = Tokenizer::from_file(ref_path).expect("load reference tokenizer.json");
+            let raw: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(ref_path).unwrap()).unwrap();
+            let vocab_obj = raw["model"]["vocab"].as_object().unwrap();
+            let added_arr = raw["added_tokens"].as_array().unwrap();
+            let mut max_id = vocab_obj
+                .values()
+                .filter_map(|v| v.as_u64())
+                .max()
+                .unwrap_or(0) as usize;
+            for item in added_arr {
+                if let Some(id) = item["id"].as_u64() {
+                    max_id = max_id.max(id as usize);
+                }
+            }
+            let mut tokens = vec![String::new(); max_id + 1];
+            for (k, v) in vocab_obj {
+                let id = v.as_u64().unwrap() as usize;
+                tokens[id] = k.clone();
+            }
+            for item in added_arr {
+                if let (Some(id), Some(content)) = (item["id"].as_u64(), item["content"].as_str()) {
+                    tokens[id as usize] = content.to_string();
+                }
+            }
+            let merges: Vec<String> = raw["model"]["merges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m.as_str().map(ToString::to_string))
+                .collect();
+            let full_meta = GgufTokenizerMetadata {
+                model: "gpt2".into(),
+                pre: Some("olmo".into()),
+                bos_token_id: Some(50279),
+                eos_token_id: Some(50279),
+                add_bos_token: Some(false),
+                tokens,
+                merges,
+                scores: Vec::new(),
+                ..Default::default()
+            };
+            let gguf_tok =
+                build_tokenizer_from_gguf_metadata(&full_meta).expect("build full GGUF tok");
+            for prompt in [
+                "def fibonacci(n):\n    if n <= 1:\n        return n",
+                "What is 17 * 23 + 9?",
+                "Explain Mixture of Experts routing.",
+            ] {
+                let a = ref_tok.encode(prompt, false).unwrap();
+                let b = gguf_tok.encode(prompt, false).unwrap();
+                assert_eq!(a.get_ids(), b.get_ids(), "Token ID mismatch for '{prompt}'");
+            }
+        }
+    }
+
+    #[test]
+    fn test_olmoe_non_looped_guard() {
+        let dir = std::env::temp_dir().join("sri_olmoe_loop_guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = StreamingManifest {
+            model_name: "synthetic_olmoe".into(),
+            model_type: "olmoe".into(),
+            hidden_size: 256,
+            intermediate_size: 256,
+            num_layers: 1,
+            num_experts: 2,
+            top_k: 1,
+            page_alignment_bytes: 4096,
+            shards: Vec::new(),
+            learned_pinned_experts: Vec::new(),
+            gguf_arch: None,
+            tokenizer: None,
+            base_weights_file: Some("base_weights.bin".into()),
+            base_weights: Vec::new(),
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = TefqMoeEngine::load(
+            &dir,
+            TefqLoadOptions {
+                is_looped: true,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("OLMoE must reject --looped");
+        assert!(err.contains("disallowed") || err.contains("Looped"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_olmoe_synthetic_tefq_4tier_capped_streaming() {
+        let dir = std::env::temp_dir().join("sri_olmoe_synth_tefq");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let hidden = 256usize;
+        let inter = 256usize;
+        let num_layers = 2usize;
+        let num_experts = 4usize;
+        let top_k = 2usize;
+        let vocab_size = 16usize;
+
+        let mut base_bytes = Vec::new();
+        let mut base_descs = Vec::new();
+        let mut push_base = |name: &str, dtype: &str, shape: Vec<usize>, data: Vec<u8>| {
+            let offset = base_bytes.len() as u64;
+            let size_bytes = data.len();
+            base_bytes.extend_from_slice(&data);
+            pad_to_4096_page_boundary(&mut base_bytes);
+            base_descs.push(BaseWeightDescriptor {
+                name: name.to_string(),
+                dtype: dtype.to_string(),
+                shape,
+                offset,
+                size_bytes,
+            });
+        };
+
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        let embd_f32: Vec<f32> = (0..vocab_size * hidden)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.02)
+            .collect();
+        push_base(
+            "token_embd.weight",
+            "Q4_K",
+            vec![hidden, vocab_size],
+            quantize_q4_k_slice(&embd_f32, vocab_size, hidden),
+        );
+        push_base(
+            "output_norm.weight",
+            "F32",
+            vec![hidden],
+            f32_bytes(&vec![1.0f32; hidden]),
+        );
+        let out_f32: Vec<f32> = (0..vocab_size * hidden)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+            .collect();
+        push_base(
+            "output.weight",
+            "Q6_K",
+            vec![hidden, vocab_size],
+            quantize_q6_k_slice(&out_f32, vocab_size, hidden),
+        );
+
+        let eye_q4k = {
+            let mut m = vec![0.0f32; hidden * hidden];
+            for i in 0..hidden {
+                m[i * hidden + i] = 0.25;
+            }
+            quantize_q4_k_slice(&m, hidden, hidden)
+        };
+        let eye_q6k = {
+            let mut m = vec![0.0f32; hidden * hidden];
+            for i in 0..hidden {
+                m[i * hidden + i] = 0.25;
+            }
+            quantize_q6_k_slice(&m, hidden, hidden)
+        };
+
+        for l in 0..num_layers {
+            push_base(
+                &format!("blk.{l}.attn_norm.weight"),
+                "F32",
+                vec![hidden],
+                f32_bytes(&vec![1.0f32; hidden]),
+            );
+            push_base(
+                &format!("blk.{l}.attn_q.weight"),
+                "Q4_K",
+                vec![hidden, hidden],
+                eye_q4k.clone(),
+            );
+            push_base(
+                &format!("blk.{l}.attn_k.weight"),
+                "Q4_K",
+                vec![hidden, hidden],
+                eye_q4k.clone(),
+            );
+            push_base(
+                &format!("blk.{l}.attn_v.weight"),
+                "Q6_K",
+                vec![hidden, hidden],
+                eye_q6k.clone(),
+            );
+            push_base(
+                &format!("blk.{l}.attn_output.weight"),
+                "Q4_K",
+                vec![hidden, hidden],
+                eye_q4k.clone(),
+            );
+            push_base(
+                &format!("blk.{l}.attn_q_norm.weight"),
+                "F32",
+                vec![hidden],
+                f32_bytes(&vec![1.0f32; hidden]),
+            );
+            push_base(
+                &format!("blk.{l}.attn_k_norm.weight"),
+                "F32",
+                vec![hidden],
+                f32_bytes(&vec![1.0f32; hidden]),
+            );
+            push_base(
+                &format!("blk.{l}.ffn_norm.weight"),
+                "F32",
+                vec![hidden],
+                f32_bytes(&vec![1.0f32; hidden]),
+            );
+            let gate_inp: Vec<f32> = (0..num_experts * hidden)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
+                .collect();
+            push_base(
+                &format!("blk.{l}.ffn_gate_inp.weight"),
+                "F32",
+                vec![hidden, num_experts],
+                f32_bytes(&gate_inp),
+            );
+        }
+        std::fs::write(dir.join("base_weights.bin"), &base_bytes).unwrap();
+
+        let w1_bytes_vec = quantize_q4_k_slice(&vec![0.05f32; inter * hidden], inter, hidden);
+        let w3_bytes_vec = quantize_q4_k_slice(&vec![0.05f32; inter * hidden], inter, hidden);
+        let w2_bytes_vec = quantize_q6_k_slice(&vec![0.05f32; hidden * inter], hidden, inter);
+
+        let mut tefq_file = std::fs::File::create(dir.join("experts.tefq")).unwrap();
+        let mut shards = Vec::new();
+        let mut cursor = 0u64;
+        for l in 0..num_layers {
+            for e in 0..num_experts {
+                let mut pack = Vec::new();
+                let w1_off = 0usize;
+                pack.extend_from_slice(&w1_bytes_vec);
+                let w3_off = pack.len();
+                pack.extend_from_slice(&w3_bytes_vec);
+                let w2_off = pack.len();
+                pack.extend_from_slice(&w2_bytes_vec);
+                pad_to_4096_page_boundary(&mut pack);
+                tefq_file.write_all(&pack).unwrap();
+                shards.push(ShardDescriptor {
+                    layer: l,
+                    expert: e,
+                    tensor_name: "pack_w1_w3_w2".into(),
+                    filename: "experts.tefq".into(),
+                    format: "Q4_K+Q4_K+Q6_K".into(),
+                    offset: cursor,
+                    size_bytes: pack.len(),
+                    sha256: "synthetic".into(),
+                    w1_dtype: Some("Q4_K".into()),
+                    w1_offset: Some(w1_off),
+                    w1_bytes: Some(w1_bytes_vec.len()),
+                    w3_dtype: Some("Q4_K".into()),
+                    w3_offset: Some(w3_off),
+                    w3_bytes: Some(w3_bytes_vec.len()),
+                    w2_dtype: Some("Q6_K".into()),
+                    w2_offset: Some(w2_off),
+                    w2_bytes: Some(w2_bytes_vec.len()),
+                });
+                cursor += pack.len() as u64;
+            }
+        }
+        tefq_file.flush().unwrap();
+
+        let tokens: Vec<String> = (0..vocab_size)
+            .map(|i| if i == 0 { "a".into() } else { format!("t{i}") })
+            .collect();
+        let manifest = StreamingManifest {
+            model_name: "synthetic_olmoe".into(),
+            model_type: "olmoe".into(),
+            hidden_size: hidden,
+            intermediate_size: inter,
+            num_layers,
+            num_experts,
+            top_k,
+            page_alignment_bytes: 4096,
+            shards,
+            learned_pinned_experts: Vec::new(),
+            gguf_arch: Some(GgufArchMetadata {
+                architecture: "olmoe".into(),
+                block_count: num_layers,
+                embedding_length: hidden,
+                feed_forward_length: inter,
+                head_count: 4,
+                head_count_kv: 4,
+                rope_freq_base: 10000.0,
+                rms_epsilon: 1e-5,
+                expert_count: num_experts,
+                expert_used_count: top_k,
+                context_length: 128,
+                ..Default::default()
+            }),
+            tokenizer: Some(GgufTokenizerMetadata {
+                model: "gpt2".into(),
+                pre: Some("olmo".into()),
+                bos_token_id: Some(15),
+                eos_token_id: Some(15),
+                add_bos_token: Some(false),
+                tokens,
+                merges: Vec::new(),
+                scores: Vec::new(),
+                ..Default::default()
+            }),
+            base_weights_file: Some("base_weights.bin".into()),
+            base_weights: base_descs,
+        };
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut engine = TefqMoeEngine::load(
+            &dir,
+            TefqLoadOptions {
+                vram_cap_mb: Some(1),
+                ram_cap_mb: Some(1),
+                is_looped: false,
+                force_cpu: true,
+            },
+        )
+        .expect("load synthetic .tefq");
+
+        let res = engine
+            .generate(
+                "a",
+                &TefqGenerateConfig {
+                    max_tokens: 3,
+                    greedy: true,
+                    temperature: 0.0,
+                    seed: 42,
+                },
+            )
+            .expect("generate synthetic .tefq");
+
+        assert_eq!(res.generated_count, 3);
+        assert!(res.telemetry.store.cold_reads > 0, "Expected cold reads");
+        assert!(res.telemetry.store.cold_bytes > 0, "Expected cold bytes read");
+        assert!(res.telemetry.prefill_tok_per_sec > 0.0);
+        assert!(res.telemetry.decode_tok_per_sec > 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -7,6 +7,7 @@
 
 use crate::gpu_runtime::TefqGpuRuntime;
 use cudarc::driver::CudaSlice;
+use serde::{Deserialize, Serialize};
 use sri_hal::{
     stage_sub_chunks, AlignedPageBuffer, IoReadRequest, PinnedBufferSlice, RegisteredBufferId,
     RegisteredFileHandle, StorageBackend, STORAGE_PAGE_ALIGN,
@@ -95,7 +96,7 @@ pub struct TierCaps {
 }
 
 /// Cumulative hit/miss/transfer counters for `FourTierExpertStore`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreStats {
     pub hot_hits: u64,
     pub warm_hits: u64,

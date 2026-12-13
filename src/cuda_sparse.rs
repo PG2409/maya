@@ -9,7 +9,7 @@ use cudarc::nvrtc::Ptx;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-pub use crate::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime, TefqGpuRuntime as OlmoeGpuRuntime};
+pub use crate::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime};
 use std::time::Instant;
 
 struct SvdGpuWeights {

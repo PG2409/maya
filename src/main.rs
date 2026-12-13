@@ -884,10 +884,10 @@ fn run() -> Result<(), String> {
             .as_deref()
             .or_else(|| raw_args.first().filter(|s| !s.starts_with("--")).map(String::as_str));
         if let Some(dir) = candidate_dir {
-            if sri::olmoe::TefqOlmoeEngine::is_tefq_pack_dir(dir) {
-                let mut engine = sri::olmoe::TefqOlmoeEngine::load(
+            if sri::tefq_engine::TefqMoeEngine::is_tefq_pack_dir(dir) {
+                let mut engine = sri::tefq_engine::TefqMoeEngine::load(
                     dir,
-                    sri::olmoe::OlmoeLoadOptions {
+                    sri::tefq_engine::TefqLoadOptions {
                         vram_cap_mb,
                         ram_cap_mb,
                         is_looped: false,
@@ -896,7 +896,7 @@ fn run() -> Result<(), String> {
                 )?;
                 let res = engine.generate(
                     "def fibonacci(n):",
-                    &sri::olmoe::OlmoeGenerateConfig {
+                    &sri::tefq_engine::TefqGenerateConfig {
                         max_tokens: num_tokens,
                         greedy: true,
                         temperature: 0.0,
@@ -2025,18 +2025,18 @@ fn run() -> Result<(), String> {
             return Err("Usage: sri generate --model <dir> --prompt \"<text>\" [--max-tokens N] [--vram-cap-mb MB] [--ram-cap-mb MB] [--greedy | --temp F] [--looped]".into());
         }
 
-        if sri::olmoe::TefqOlmoeEngine::is_tefq_pack_dir(&model_path) {
-            println!("Loading native .tefq OLMoE engine from {}...", model_path);
-            let mut engine = sri::olmoe::TefqOlmoeEngine::load(
+        if sri::tefq_engine::TefqMoeEngine::is_tefq_pack_dir(&model_path) {
+            println!("Loading native .tefq MoE engine from {}...", model_path);
+            let mut engine = sri::tefq_engine::TefqMoeEngine::load(
                 &model_path,
-                sri::olmoe::OlmoeLoadOptions {
+                sri::tefq_engine::TefqLoadOptions {
                     vram_cap_mb,
                     ram_cap_mb,
                     is_looped,
                     force_cpu: false,
                 },
             )?;
-            let gen_cfg = sri::olmoe::OlmoeGenerateConfig {
+            let gen_cfg = sri::tefq_engine::TefqGenerateConfig {
                 max_tokens,
                 greedy,
                 temperature,
@@ -2049,11 +2049,11 @@ fn run() -> Result<(), String> {
             );
             println!("{}", res.text);
             println!(
-                "\n[OLMoE Telemetry: hot_hits={} | warm_hits={} | cold_ioring_reads={} | cold_nvme_bytes_read={} | prefill_tok_per_sec={:.2} | decode_tok_per_sec={:.2} | hot_cap={} | warm_cap={}]",
-                res.telemetry.hot_hits,
-                res.telemetry.warm_hits,
-                res.telemetry.cold_ioring_reads,
-                res.telemetry.cold_nvme_bytes_read,
+                "\n[TEFQ Telemetry: hot_hits={} | warm_hits={} | cold_ioring_reads={} | cold_nvme_bytes_read={} | prefill_tok_per_sec={:.2} | decode_tok_per_sec={:.2} | hot_cap={} | warm_cap={}]",
+                res.telemetry.store.hot_hits,
+                res.telemetry.store.warm_hits,
+                res.telemetry.store.cold_reads,
+                res.telemetry.store.cold_bytes,
                 res.telemetry.prefill_tok_per_sec,
                 res.telemetry.decode_tok_per_sec,
                 res.telemetry.hot_capacity_experts,

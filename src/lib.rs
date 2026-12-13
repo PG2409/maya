@@ -26,7 +26,6 @@ pub mod kv_cache;
 #[cfg(any(test, feature = "research"))]
 pub mod model;
 pub mod ngram_memory;
-pub mod olmoe;
 pub mod os_prefetch;
 pub mod prefix_kv;
 pub mod quant;
@@ -35,6 +34,7 @@ pub mod sparse;
 pub mod speculative;
 pub mod stability;
 pub mod sweep;
+pub mod tefq_engine;
 pub mod tefq_store;
 pub mod triage;
 pub mod server;

@@ -455,12 +455,12 @@ fn test_kernels_ptx_fused_swiglu_olmoe_q4k_q6k_parity() {
 
 #[test]
 fn test_olmoe_gpu_runtime_warp_kernels_and_axpy_parity() {
-    use sri::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime as OlmoeGpuRuntime};
+    use sri::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime};
 
-    let rt = match OlmoeGpuRuntime::new() {
+    let rt = match TefqGpuRuntime::new() {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Skipping OlmoeGpuRuntime warp parity test: CUDA unavailable ({e})");
+            eprintln!("Skipping TefqGpuRuntime warp parity test: CUDA unavailable ({e})");
             return;
         }
     };
