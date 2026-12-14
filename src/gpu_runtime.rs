@@ -171,13 +171,29 @@ impl TefqGpuRuntime {
         src: &CudaSlice<u8>,
         dst: &mut Vec<u8>,
     ) -> Result<(), String> {
-        let total = src.len();
-        dst.resize(total, 0);
-        if total == 0 {
+        self.download_u8_len_async_into_vec(src, src.len(), dst)
+    }
+
+    pub(crate) fn download_u8_len_async_into_vec(
+        &self,
+        src: &CudaSlice<u8>,
+        len: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if len > src.len() {
+            return Err(format!(
+                "download_u8_len_async_into_vec len {} > src len {}",
+                len,
+                src.len()
+            ));
+        }
+        dst.resize(len, 0);
+        if len == 0 {
             return Ok(());
         }
+        let view = src.slice(0..len);
         self.transfer
-            .memcpy_dtoh(src, dst.as_mut_slice())
+            .memcpy_dtoh(&view, dst.as_mut_slice())
             .map_err(|e| e.to_string())?;
         self.transfer.synchronize().map_err(|e| e.to_string())?;
         Ok(())

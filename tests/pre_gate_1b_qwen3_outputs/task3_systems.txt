@@ -1,0 +1,58 @@
+﻿
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b12806-a07831a00
+model      : C:\onep\models\qwen3-30b-a3b\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+ftype      : Q4_K - Medium
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Write a Python parser that reads a binary GGUF v3 header (struct.unpack) and prints tensor names, shapes, and byte sizes.
+Here's a Python parser for GGUF v3 binary files that reads the header and extracts tensor information:
+
+```python
+import struct
+import sys
+from typing import Tuple, List, Dict, Any
+
+def read_string(buffer: bytes, offset: int) -> Tuple[str, int]:
+    """Read a null-terminated string from buffer"""
+    start = offset
+    while offset < len(buffer) and buffer[offset] != 0:
+        offset += 1
+    return buffer[start:offset].decode('utf-8'), offset + 1
+
+def read_uint32(buffer: bytes, offset: int) -> Tuple[int, int]:
+    """Read a 32-bit unsigned integer"""
+    value = struct.unpack('<I', buffer[offset:offset+4])[0]
+    return value, offset + 4
+
+def read_uint64(buffer: bytes, offset: int) -> Tuple[int, int]:
+    """Read a 64-bit unsigned integer"""
+    value = struct.unpack('<Q', buffer[offset:offset+8])[0]
+    return value, offset + 8
+
+def read_tensor_info(buffer: bytes, offset: int, tensor_count: int) -> List[Dict[str, Any]]:
+    """Read tensor information from
+
+[ Prompt: 2.4 t/s | Generation: 6.5 t/s ]
+
+
+Exiting...

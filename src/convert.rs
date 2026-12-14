@@ -1102,6 +1102,18 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
         }
     }
 
+    let expert_ffn_len = find_arch_kv(&kvs, &arch_name, "expert_feed_forward_length")
+        .and_then(|v| v.as_usize())
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            expert_layers
+                .values()
+                .next()
+                .and_then(|(gate_opt, _, _)| gate_opt.and_then(|t| t.shape.get(1).copied()))
+                .filter(|&n| n > 0)
+        })
+        .unwrap_or(arch.feed_forward_length);
+
     let manifest = StreamingManifest {
         model_name: gguf_path
             .file_stem()
@@ -1110,7 +1122,7 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
             .to_string(),
         model_type: arch.architecture.clone(),
         hidden_size: arch.embedding_length,
-        intermediate_size: arch.feed_forward_length,
+        intermediate_size: expert_ffn_len,
         num_layers,
         num_experts: arch.expert_count,
         top_k: arch.expert_used_count,
@@ -1202,6 +1214,79 @@ pub fn profile_expert_usage(
     Ok(pinned)
 }
 
+fn dtype_block_layout(dtype: &str) -> Option<(usize, usize)> {
+    match dtype.to_ascii_uppercase().as_str() {
+        "F32" => Some((1, 4)),
+        "F16" | "BF16" => Some((1, 2)),
+        "Q4_K" | "Q4K" => Some((256, 144)),
+        "Q5_K" | "Q5K" => Some((256, 176)),
+        "Q6_K" | "Q6K" => Some((256, 210)),
+        "Q8_0" | "Q8" => Some((32, 34)),
+        _ => None,
+    }
+}
+
+fn matrix_bytes_for_layout(
+    rows: usize,
+    cols: usize,
+    block_elems: usize,
+    block_bytes: usize,
+) -> Option<usize> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let row_bytes = cols.div_ceil(block_elems).checked_mul(block_bytes)?;
+    rows.checked_mul(row_bytes)
+}
+
+/// Resolves the true expert FFN intermediate dimension from manifest shard byte sizes
+/// when GGUF `feed_forward_length` reflects a dense layer dimension (e.g. `qwen3moe`
+/// `5472` vs `expert_feed_forward_length` `768`).
+pub(crate) fn resolve_expert_intermediate_size(m: &StreamingManifest) -> usize {
+    let hidden = m.hidden_size;
+    let declared = m.intermediate_size;
+    if m.base_weights_file.is_none() || hidden == 0 {
+        return declared;
+    }
+    let Some(s0) = m.shards.first() else {
+        return declared;
+    };
+    let (Some(w1_bytes), Some(w3_bytes), Some(w2_bytes)) =
+        (s0.w1_bytes, s0.w3_bytes, s0.w2_bytes)
+    else {
+        return declared;
+    };
+    let w1_dt = s0.w1_dtype.as_deref().unwrap_or("Q4_K");
+    let w3_dt = s0.w3_dtype.as_deref().unwrap_or("Q4_K");
+    let w2_dt = s0.w2_dtype.as_deref().unwrap_or("Q4_K");
+    let (Some((b1_e, b1_b)), Some((b3_e, b3_b)), Some((b2_e, b2_b))) = (
+        dtype_block_layout(w1_dt),
+        dtype_block_layout(w3_dt),
+        dtype_block_layout(w2_dt),
+    ) else {
+        return declared;
+    };
+    if matrix_bytes_for_layout(declared, hidden, b1_e, b1_b) == Some(w1_bytes)
+        && matrix_bytes_for_layout(declared, hidden, b3_e, b3_b) == Some(w3_bytes)
+        && matrix_bytes_for_layout(hidden, declared, b2_e, b2_b) == Some(w2_bytes)
+    {
+        return declared;
+    }
+    let Some(w1_row_bytes) = matrix_bytes_for_layout(1, hidden, b1_e, b1_b) else {
+        return declared;
+    };
+    if w1_row_bytes > 0 && w1_bytes.is_multiple_of(w1_row_bytes) {
+        let inferred = w1_bytes / w1_row_bytes;
+        if inferred > 0
+            && matrix_bytes_for_layout(inferred, hidden, b3_e, b3_b) == Some(w3_bytes)
+            && matrix_bytes_for_layout(hidden, inferred, b2_e, b2_b) == Some(w2_bytes)
+        {
+            return inferred;
+        }
+    }
+    declared
+}
+
 /// Derive a [`ModelSpec`] from a persisted [`StreamingManifest`].
 pub fn spec_from_manifest(m: &StreamingManifest) -> ModelSpec {
     let arch = m.gguf_arch.as_ref();
@@ -1220,7 +1305,7 @@ pub fn spec_from_manifest(m: &StreamingManifest) -> ModelSpec {
         model_id: m.model_name.clone(),
         num_layers: m.num_layers,
         hidden_dim: m.hidden_size,
-        expert_ffn_dim: m.intermediate_size,
+        expert_ffn_dim: resolve_expert_intermediate_size(m),
         vocab_size: m
             .tokenizer
             .as_ref()
@@ -1528,6 +1613,82 @@ mod tests {
         let mut read_back = [0u8; 8];
         reader.read_exact_at(offset, &mut read_back).unwrap();
         assert_eq!(read_back, payload);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_gguf_qwen3_expert_feed_forward_length_and_legacy_manifest_resolution() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sri-qwen3-inter-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let gguf_path = tmp_dir.join("synth_qwen3.gguf");
+        let out_dir = tmp_dir.join("out_tefq");
+
+        let mut buf = Vec::<u8>::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&4u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&8u64.to_le_bytes()); // kv_count
+
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let write_kv_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+            write_str(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            write_str(b, v);
+        };
+        let write_kv_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+            write_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+
+        write_kv_str(&mut buf, "general.architecture", "qwen3moe");
+        write_kv_u32(&mut buf, "qwen3moe.block_count", 1);
+        write_kv_u32(&mut buf, "qwen3moe.embedding_length", 256);
+        write_kv_u32(&mut buf, "qwen3moe.feed_forward_length", 5472);
+        write_kv_u32(&mut buf, "qwen3moe.expert_feed_forward_length", 256);
+        write_kv_u32(&mut buf, "qwen3moe.expert_count", 2);
+        write_kv_u32(&mut buf, "qwen3moe.expert_used_count", 1);
+        write_kv_str(&mut buf, "tokenizer.ggml.model", "gpt2");
+
+        let write_tinfo = |b: &mut Vec<u8>, name: &str, dims: &[u64], ttype: u32, off: u64| {
+            write_str(b, name);
+            b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                b.extend_from_slice(&d.to_le_bytes());
+            }
+            b.extend_from_slice(&ttype.to_le_bytes());
+            b.extend_from_slice(&off.to_le_bytes());
+        };
+
+        // gate/up: [256, 256, 2] Q4_K -> 256*144 = 36864/exp (73728 total)
+        // down: [256, 256, 2] Q6_K -> 256*210 = 53760/exp (107520 total)
+        write_tinfo(&mut buf, "output_norm.weight", &[256], 0, 0);
+        write_tinfo(&mut buf, "blk.0.ffn_gate_exps.weight", &[256, 256, 2], 12, 1024);
+        write_tinfo(&mut buf, "blk.0.ffn_up_exps.weight", &[256, 256, 2], 12, 1024 + 73728);
+        write_tinfo(&mut buf, "blk.0.ffn_down_exps.weight", &[256, 256, 2], 14, 1024 + 147456);
+
+        while !buf.len().is_multiple_of(32) {
+            buf.push(0);
+        }
+        buf.extend(vec![0u8; 1024 + 73728 + 73728 + 107520]);
+        fs::write(&gguf_path, &buf).unwrap();
+
+        let mut manifest = convert_model_to_tefq_shards(&gguf_path, &out_dir, &[]).unwrap();
+        assert_eq!(manifest.intermediate_size, 256);
+        assert_eq!(spec_from_manifest(&manifest).expert_ffn_dim, 256);
+
+        // Simulate legacy manifest written with dense feed_forward_length=5472
+        manifest.intermediate_size = 5472;
+        assert_eq!(resolve_expert_intermediate_size(&manifest), 256);
+        assert_eq!(spec_from_manifest(&manifest).expert_ffn_dim, 256);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

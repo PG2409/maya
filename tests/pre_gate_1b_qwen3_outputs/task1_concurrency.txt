@@ -1,0 +1,62 @@
+﻿
+
+Loading model... 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b12806-a07831a00
+model      : C:\onep\models\qwen3-30b-a3b\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf
+ftype      : Q4_K - Medium
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> Write a lock-free SPSC ring buffer in C++20 with std::atomic acquire/release memory ordering and alignas(64) cache-line padding.
+Here's a lock-free SPSC (Single Producer Single Consumer) ring buffer implementation in C++20 using `std::atomic` with acquire/release memory ordering and 64-byte cache-line alignment:
+
+```cpp
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+template<typename T, size_t BufferSize>
+class LockFreeSPSCRingBuffer {
+    static_assert(BufferSize > 0, "Buffer size must be greater than 0");
+    static_assert((BufferSize & (BufferSize - 1)) == 0, "Buffer size must be a power of 2");
+
+public:
+    static constexpr size_t SIZE = BufferSize;
+    static constexpr size_t MASK = SIZE - 1;
+
+    LockFreeSPSCRingBuffer() noexcept {
+        // Initialize indices
+        head.store(0, std::memory_order_relaxed);
+        tail.store(0, std::memory_order_relaxed);
+    }
+
+    // Non-copyable
+    LockFreeSPSCRingBuffer(const LockFreeSPSCRingBuffer&) = delete;
+    LockFreeSPSCRingBuffer& operator=(const LockFreeSPSCRingBuffer&) = delete;
+
+    // Non-movable
+    LockFreeSPSCRingBuffer(Lock
+
+[ Prompt: 2.6 t/s | Generation: 8.9 t/s ]
+
+
+Exiting...

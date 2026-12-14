@@ -3,7 +3,8 @@
 //! and Dual Direct-GPU / Capped 4-Tier `WindowsIoRingStorage` Streaming Runtime.
 
 use crate::convert::{
-    spec_from_manifest, GgufTokenizerMetadata, ShardDescriptor, StreamingManifest,
+    resolve_expert_intermediate_size, spec_from_manifest, GgufTokenizerMetadata,
+    ShardDescriptor, StreamingManifest,
 };
 use crate::gpu_runtime::{FusedSwigluArgs, TefqGpuRuntime};
 use crate::kv_cache::LayerKvCache;
@@ -645,6 +646,23 @@ fn matvec_cpu_by_dtype(
     }
 }
 
+fn expected_matrix_bytes(rows: usize, cols: usize, dtype: WeightDtype) -> Result<usize, String> {
+    let (block_elems, block_bytes) = match dtype {
+        WeightDtype::F32 => (1usize, 4usize),
+        WeightDtype::F16 | WeightDtype::BF16 => (1usize, 2usize),
+        WeightDtype::Q4K => (256usize, 144usize),
+        WeightDtype::Q5K => (256usize, 176usize),
+        WeightDtype::Q6K => (256usize, 210usize),
+        WeightDtype::Q8_0 => (32usize, 34usize),
+    };
+    let row_bytes = cols
+        .div_ceil(block_elems)
+        .checked_mul(block_bytes)
+        .ok_or_else(|| format!("Matrix row byte size overflow for cols={cols}, dtype={dtype:?}"))?;
+    rows.checked_mul(row_bytes)
+        .ok_or_else(|| format!("Matrix total byte size overflow for rows={rows}, cols={cols}, dtype={dtype:?}"))
+}
+
 fn matvec_gpu_view_into(
     rt: &TefqGpuRuntime,
     weights: CudaView<'_, u8>,
@@ -748,7 +766,7 @@ impl TefqMoeEngine {
 
         let arch = manifest.gguf_arch.as_ref();
         let hidden_size = manifest.hidden_size;
-        let intermediate_size = manifest.intermediate_size;
+        let intermediate_size = resolve_expert_intermediate_size(&manifest);
         let num_layers = manifest.num_layers;
         let num_experts = manifest.num_experts;
         let top_k = manifest.top_k;
@@ -785,6 +803,13 @@ impl TefqMoeEngine {
             .copied()
             .unwrap_or(tok_meta.tokens.len().max(1));
         let token_embd_bytes = read_bytes_at(&mut base_file, embd_desc.offset, embd_desc.size_bytes)?;
+        let min_embd_bytes = expected_matrix_bytes(vocab_size, hidden_size, token_embd_dtype)?;
+        if token_embd_bytes.len() < min_embd_bytes {
+            return Err(format!(
+                "token_embd.weight byte size {} is smaller than expected {min_embd_bytes} for [{vocab_size}, {hidden_size}] {token_embd_dtype:?}",
+                token_embd_bytes.len()
+            ));
+        }
         let token_embd_row_bytes = token_embd_bytes.len() / vocab_size.max(1);
 
         let out_norm_desc = base_map
@@ -930,6 +955,13 @@ impl TefqMoeEngine {
                 .get(name)
                 .ok_or_else(|| format!("Missing {name} in base_weights"))?;
             let dtype = WeightDtype::parse(&desc.dtype)?;
+            let min_bytes = expected_matrix_bytes(rows, cols, dtype)?;
+            if desc.size_bytes < min_bytes {
+                return Err(format!(
+                    "Tensor {name} byte size {} is smaller than expected {min_bytes} for [{rows}, {cols}] {dtype:?}",
+                    desc.size_bytes
+                ));
+            }
             let bytes = read_bytes_at(file, desc.offset, desc.size_bytes)?;
             upload_matrix_bytes(bytes, dtype, rows, cols, gpu_rt)
         };
@@ -1081,6 +1113,13 @@ impl TefqMoeEngine {
                 .get(format!("blk.{l}.ffn_gate_inp.weight").as_str())
                 .ok_or_else(|| format!("Missing blk.{l}.ffn_gate_inp.weight"))?;
             let gate_dtype = WeightDtype::parse(&gate_desc.dtype)?;
+            let min_gate_bytes = expected_matrix_bytes(num_experts, hidden_size, gate_dtype)?;
+            if gate_desc.size_bytes < min_gate_bytes {
+                return Err(format!(
+                    "blk.{l}.ffn_gate_inp.weight byte size {} is smaller than expected {min_gate_bytes} for [{num_experts}, {hidden_size}] {gate_dtype:?}",
+                    gate_desc.size_bytes
+                ));
+            }
             let ffn_gate_inp_cpu = f32_tensor_to_vec(
                 &read_bytes_at(&mut base_file, gate_desc.offset, gate_desc.size_bytes)?,
                 gate_dtype,
@@ -1139,6 +1178,24 @@ impl TefqMoeEngine {
 
         for s in &manifest.shards {
             let entry = Self::shard_to_catalog_entry(s)?;
+            if entry.w1_offset.checked_add(entry.w1_bytes).is_none_or(|end| end > entry.size_bytes)
+                || entry.w3_offset.checked_add(entry.w3_bytes).is_none_or(|end| end > entry.size_bytes)
+                || entry.w2_offset.checked_add(entry.w2_bytes).is_none_or(|end| end > entry.size_bytes)
+            {
+                return Err(format!(
+                    "Expert ({}, {}) slice offsets exceed pack size_bytes {}",
+                    s.layer, s.expert, entry.size_bytes
+                ));
+            }
+            let min_w1 = expected_matrix_bytes(intermediate_size, hidden_size, entry.w1_dtype)?;
+            let min_w3 = expected_matrix_bytes(intermediate_size, hidden_size, entry.w3_dtype)?;
+            let min_w2 = expected_matrix_bytes(hidden_size, intermediate_size, entry.w2_dtype)?;
+            if entry.w1_bytes < min_w1 || entry.w3_bytes < min_w3 || entry.w2_bytes < min_w2 {
+                return Err(format!(
+                    "Expert ({}, {}) matrix byte sizes (w1={}, w3={}, w2={}) smaller than expected ({min_w1}, {min_w3}, {min_w2}) for hidden={hidden_size}, inter={intermediate_size}",
+                    s.layer, s.expert, entry.w1_bytes, entry.w3_bytes, entry.w2_bytes
+                ));
+            }
             total_expert_bytes += entry.size_bytes;
             max_expert_bytes = max_expert_bytes.max(entry.size_bytes);
             if s.layer < num_layers && s.expert < num_experts {
@@ -2607,6 +2664,166 @@ mod tests {
         assert!(res.telemetry.store.cold_bytes > 0, "Expected cold bytes read");
         assert!(res.telemetry.prefill_tok_per_sec > 0.0);
         assert!(res.telemetry.decode_tok_per_sec > 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tefq_load_recovers_expert_inter_dim_and_rejects_truncated_shard() {
+        let dir = std::env::temp_dir().join(format!(
+            "sri_qwen3_inter_recover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let hidden = 256usize;
+        let inter = 256usize;
+        let vocab_size = 16usize;
+        let mut base_bytes = Vec::new();
+        let mut base_descs = Vec::new();
+        let mut push_base = |name: &str, dtype: &str, shape: Vec<usize>, data: Vec<u8>| {
+            let offset = base_bytes.len() as u64;
+            let size_bytes = data.len();
+            base_bytes.extend_from_slice(&data);
+            pad_to_4096_page_boundary(&mut base_bytes);
+            base_descs.push(BaseWeightDescriptor {
+                name: name.to_string(),
+                dtype: dtype.to_string(),
+                shape,
+                offset,
+                size_bytes,
+            });
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        push_base(
+            "token_embd.weight",
+            "Q4_K",
+            vec![hidden, vocab_size],
+            quantize_q4_k_slice(&vec![0.02f32; vocab_size * hidden], vocab_size, hidden),
+        );
+        push_base("output_norm.weight", "F32", vec![hidden], f32_bytes(&vec![1.0; hidden]));
+        push_base(
+            "output.weight",
+            "Q6_K",
+            vec![hidden, vocab_size],
+            quantize_q6_k_slice(&vec![0.02f32; vocab_size * hidden], vocab_size, hidden),
+        );
+        let q4_eye = quantize_q4_k_slice(&vec![0.05f32; hidden * hidden], hidden, hidden);
+        let q6_eye = quantize_q6_k_slice(&vec![0.05f32; hidden * hidden], hidden, hidden);
+        push_base("blk.0.attn_norm.weight", "F32", vec![hidden], f32_bytes(&vec![1.0; hidden]));
+        push_base("blk.0.attn_q.weight", "Q4_K", vec![hidden, hidden], q4_eye.clone());
+        push_base("blk.0.attn_k.weight", "Q4_K", vec![hidden, hidden], q4_eye.clone());
+        push_base("blk.0.attn_v.weight", "Q6_K", vec![hidden, hidden], q6_eye);
+        push_base("blk.0.attn_output.weight", "Q4_K", vec![hidden, hidden], q4_eye);
+        push_base("blk.0.ffn_norm.weight", "F32", vec![hidden], f32_bytes(&vec![1.0; hidden]));
+        push_base(
+            "blk.0.ffn_gate_inp.weight",
+            "F32",
+            vec![hidden, 1],
+            f32_bytes(&vec![0.1; hidden]),
+        );
+        std::fs::write(dir.join("base_weights.bin"), &base_bytes).unwrap();
+
+        let w1 = quantize_q4_k_slice(&vec![0.05f32; inter * hidden], inter, hidden);
+        let w3 = quantize_q4_k_slice(&vec![0.05f32; inter * hidden], inter, hidden);
+        let w2 = quantize_q6_k_slice(&vec![0.05f32; hidden * inter], hidden, inter);
+        let mut pack = Vec::new();
+        pack.extend_from_slice(&w1);
+        pack.extend_from_slice(&w3);
+        pack.extend_from_slice(&w2);
+        pad_to_4096_page_boundary(&mut pack);
+        std::fs::write(dir.join("experts.tefq"), &pack).unwrap();
+
+        let tokens: Vec<String> = (0..vocab_size).map(|i| format!("t{i}")).collect();
+        let mut manifest = StreamingManifest {
+            model_name: "synthetic_qwen3".into(),
+            model_type: "qwen3moe".into(),
+            hidden_size: hidden,
+            intermediate_size: 5472, // simulate dense feed_forward_length leak
+            num_layers: 1,
+            num_experts: 1,
+            top_k: 1,
+            page_alignment_bytes: 4096,
+            shards: vec![ShardDescriptor {
+                layer: 0,
+                expert: 0,
+                tensor_name: "pack_w1_w3_w2".into(),
+                filename: "experts.tefq".into(),
+                format: "Q4_K+Q4_K+Q6_K".into(),
+                offset: 0,
+                size_bytes: pack.len(),
+                sha256: "synthetic".into(),
+                w1_dtype: Some("Q4_K".into()),
+                w1_offset: Some(0),
+                w1_bytes: Some(w1.len()),
+                w3_dtype: Some("Q4_K".into()),
+                w3_offset: Some(w1.len()),
+                w3_bytes: Some(w3.len()),
+                w2_dtype: Some("Q6_K".into()),
+                w2_offset: Some(w1.len() + w3.len()),
+                w2_bytes: Some(w2.len()),
+            }],
+            learned_pinned_experts: Vec::new(),
+            gguf_arch: Some(GgufArchMetadata {
+                architecture: "qwen3moe".into(),
+                block_count: 1,
+                embedding_length: hidden,
+                feed_forward_length: 5472,
+                head_count: 4,
+                head_count_kv: 4,
+                rope_freq_base: 10000.0,
+                rms_epsilon: 1e-6,
+                expert_count: 1,
+                expert_used_count: 1,
+                context_length: 128,
+                ..Default::default()
+            }),
+            tokenizer: Some(GgufTokenizerMetadata {
+                model: "gpt2".into(),
+                pre: Some("qwen2".into()),
+                bos_token_id: Some(0),
+                eos_token_id: Some(15),
+                add_bos_token: Some(false),
+                tokens,
+                merges: Vec::new(),
+                scores: Vec::new(),
+                ..Default::default()
+            }),
+            base_weights_file: Some("base_weights.bin".into()),
+            base_weights: base_descs,
+        };
+        std::fs::write(dir.join("manifest.json"), serde_json::to_string(&manifest).unwrap())
+            .unwrap();
+
+        let engine = TefqMoeEngine::load(
+            &dir,
+            TefqLoadOptions {
+                force_cpu: true,
+                ..Default::default()
+            },
+        )
+        .expect("load must recover intermediate_size=256 from shard dimensions");
+        assert_eq!(engine.intermediate_size, 256);
+        assert_eq!(engine.spec.expert_ffn_dim, 256);
+
+        // Truncated w1_bytes must fail validation at load time rather than running OOB
+        manifest.shards[0].w1_bytes = Some(144);
+        std::fs::write(dir.join("manifest.json"), serde_json::to_string(&manifest).unwrap())
+            .unwrap();
+        let err = TefqMoeEngine::load(
+            &dir,
+            TefqLoadOptions {
+                force_cpu: true,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("truncated shard must be rejected");
+        assert!(err.contains("smaller than expected"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

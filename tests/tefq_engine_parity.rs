@@ -2,6 +2,14 @@ use serde::Deserialize;
 use sri::tefq_engine::{TefqGenerateConfig, TefqLoadOptions, TefqMoeEngine};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+fn gpu_parity_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Deserialize)]
 struct GreedyFixtureEntry {
@@ -44,6 +52,7 @@ fn test_olmoe_tefq_3x64_direct_and_capped_parity() {
     let Some(fixture) = load_fixture(fixture_path) else {
         return;
     };
+    let _gpu_guard = gpu_parity_lock();
 
     let gen_cfg = TefqGenerateConfig {
         max_tokens: 64,
@@ -102,6 +111,7 @@ fn test_olmoe_tefq_3x64_direct_and_capped_parity() {
     }
 
     // 2. Capped 4-tier streaming parity (1536 MiB VRAM / 1024 MiB RAM)
+    drop(direct_engine);
     let mut capped_engine = TefqMoeEngine::load(
         model_dir,
         TefqLoadOptions {
@@ -157,6 +167,7 @@ fn test_qwen3_tefq_3x32_parity() {
     let Some(fixture) = load_fixture(fixture_path) else {
         return;
     };
+    let _gpu_guard = gpu_parity_lock();
 
     let mut engine = TefqMoeEngine::load(
         model_dir,

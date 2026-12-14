@@ -855,12 +855,19 @@ impl ArchitectureRegistry {
 
         let num_layers = get_u64("block_count").unwrap_or(32) as usize;
         let hidden_dim = get_u64("embedding_length").unwrap_or(4096) as usize;
-        let intermediate_dim = get_u64("feed_forward_length").unwrap_or((hidden_dim * 4) as u64) as usize;
         let context_length = get_u64("context_length").unwrap_or(4096) as usize;
 
         let num_routed_experts = get_u64("expert_count").map(|n| n as usize).unwrap_or(0);
         let num_shared_experts = get_u64("expert_shared_count").map(|n| n as usize).unwrap_or(0);
         let top_k = get_u64("expert_used_count").map(|n| n as usize).unwrap_or(2);
+        let intermediate_dim = if num_routed_experts > 0 {
+            get_u64("expert_feed_forward_length")
+                .filter(|&n| n > 0)
+                .or_else(|| get_u64("feed_forward_length"))
+                .unwrap_or((hidden_dim * 4) as u64) as usize
+        } else {
+            get_u64("feed_forward_length").unwrap_or((hidden_dim * 4) as u64) as usize
+        };
 
         let num_q_heads = get_u64("attention.head_count").unwrap_or(32) as usize;
         let num_kv_heads = get_u64("attention.head_count_kv").map(|n| n as usize).unwrap_or(num_q_heads);
@@ -1530,5 +1537,25 @@ mod tests {
         let est = ModelEstimator::estimate_memory(&meta, 512);
         assert!(est.total_parameters > 600_000_000_000); // 671B
         assert!(est.active_parameters < 45_000_000_000); // ~37B active
+    }
+
+    #[test]
+    fn test_classify_from_gguf_prefers_expert_feed_forward_length() {
+        let mut kv = HashMap::new();
+        kv.insert("general.architecture".into(), serde_json::json!("qwen3moe"));
+        kv.insert("qwen3moe.block_count".into(), serde_json::json!(48));
+        kv.insert("qwen3moe.embedding_length".into(), serde_json::json!(2048));
+        kv.insert("qwen3moe.feed_forward_length".into(), serde_json::json!(5472));
+        kv.insert("qwen3moe.expert_feed_forward_length".into(), serde_json::json!(768));
+        kv.insert("qwen3moe.expert_count".into(), serde_json::json!(128));
+        kv.insert("qwen3moe.expert_used_count".into(), serde_json::json!(8));
+        kv.insert("qwen3moe.attention.head_count".into(), serde_json::json!(32));
+        kv.insert("qwen3moe.attention.head_count_kv".into(), serde_json::json!(4));
+        kv.insert("qwen3moe.attention.key_length".into(), serde_json::json!(128));
+
+        let meta = ArchitectureRegistry::classify_from_gguf("qwen3_test".into(), kv, Vec::new())
+            .expect("classify qwen3moe");
+        assert_eq!(meta.intermediate_dim, 768);
+        assert_eq!(meta.head_dim, Some(128));
     }
 }

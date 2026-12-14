@@ -241,3 +241,93 @@ fn test_shrink_to_evicts_lowest_priority_first() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn test_mixed_size_gpu_pool_reuse_preserves_demoted_size() {
+    let Ok(rt) = TefqGpuRuntime::new() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join("sri_tefq_store_tiering_tests");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join(format!("mixed_gpu_pool_{}.tefq", std::process::id()));
+
+    let big_len = 8192usize;
+    let small_len = 4096usize;
+    let big_pack: Vec<u8> = (0..big_len).map(|i| ((i * 11 + 3) & 0xFF) as u8).collect();
+    let small_pack: Vec<u8> = (0..small_len).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect();
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create mixed tefq");
+        f.write_all(&big_pack).expect("write big");
+        f.write_all(&small_pack).expect("write small");
+        f.flush().expect("flush");
+    }
+
+    let catalog = vec![vec![
+        ExpertCatalogEntry {
+            offset: 0,
+            size_bytes: big_len,
+            w1_offset: 0,
+            w1_bytes: 2048,
+            w1_dtype: WeightDtype::Q4K,
+            w3_offset: 2048,
+            w3_bytes: 2048,
+            w3_dtype: WeightDtype::Q4K,
+            w2_offset: 4096,
+            w2_bytes: 4096,
+            w2_dtype: WeightDtype::Q6K,
+        },
+        ExpertCatalogEntry {
+            offset: big_len as u64,
+            size_bytes: small_len,
+            w1_offset: 0,
+            w1_bytes: 1024,
+            w1_dtype: WeightDtype::Q4K,
+            w3_offset: 1024,
+            w3_bytes: 1024,
+            w3_dtype: WeightDtype::Q4K,
+            w2_offset: 2048,
+            w2_bytes: 2048,
+            w2_dtype: WeightDtype::Q4K,
+        },
+        ExpertCatalogEntry {
+            offset: 0,
+            size_bytes: big_len,
+            w1_offset: 0,
+            w1_bytes: 2048,
+            w1_dtype: WeightDtype::Q4K,
+            w3_offset: 2048,
+            w3_bytes: 2048,
+            w3_dtype: WeightDtype::Q4K,
+            w2_offset: 4096,
+            w2_bytes: 4096,
+            w2_dtype: WeightDtype::Q6K,
+        },
+    ]];
+    let caps = TierCaps {
+        hot_bytes: big_len as u64,
+        warm_bytes: (big_len * 2) as u64,
+        stage_bytes: 65536,
+    };
+    let file = File::open(&path).expect("open mixed tefq");
+    let mut store = FourTierExpertStore::from_reader(catalog, caps, None, Some(file));
+
+    // Load big (0) -> evict big (0) into gpu_free_pool when loading small (1)
+    store.ensure_expert_hot(0, 0, Some(&rt)).unwrap();
+    store.ensure_expert_hot(0, 1, Some(&rt)).unwrap();
+    assert_eq!(store.hot_used_bytes(), small_len as u64);
+
+    // Load (2) -> evicts small (1) which had reused the big_len CudaSlice;
+    // demoted WARM pack must retain exact small_len, not big_len!
+    store.ensure_expert_hot(0, 2, Some(&rt)).unwrap();
+    let demoted = store.warm_pack(0, 1).expect("small pack demoted to WARM");
+    assert_eq!(demoted.len(), small_len);
+    assert_eq!(demoted, small_pack.as_slice());
+    assert_eq!(store.warm_used_bytes(), (big_len + small_len) as u64);
+
+    let _ = std::fs::remove_file(&path);
+}

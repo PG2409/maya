@@ -601,7 +601,7 @@ impl FourTierExpertStore {
                         .cpu_free_pool
                         .pop()
                         .unwrap_or_else(|| Vec::with_capacity(size_bytes));
-                    rt.download_u8_async_into_vec(&pack, &mut host_vec)?;
+                    rt.download_u8_len_async_into_vec(&pack, size_bytes, &mut host_vec)?;
                     Some(host_vec)
                 } else {
                     None
