@@ -21,21 +21,19 @@ use crate::sparse::{EfpeMode, SparseModel};
 #[cfg(any(test, feature = "research"))]
 use crate::stability::KeyframeAnchorPolicy;
 
+use crate::tefq_engine::{TefqGenerateConfig, TefqLoadOptions, TefqMoeEngine};
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, feature = "research"))]
 use serde_json::{json, Value};
-#[cfg(any(test, feature = "research"))]
 use std::io::{BufRead, BufReader, Read, Write};
-#[cfg(any(test, feature = "research"))]
 use std::net::TcpListener;
 #[cfg(any(test, feature = "research"))]
 use std::path::Path;
-#[cfg(any(test, feature = "research"))]
 use std::sync::{Arc, Mutex};
 #[cfg(any(test, feature = "research"))]
 use std::thread;
 #[cfg(any(test, feature = "research"))]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Precision policy mapping inference effort (1..=100) to base lossy threshold tau.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -2216,5 +2214,437 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}
+
+pub const TEFQ_MAX_BODY_BYTES: usize = 1024 * 1024;
+pub const TEFQ_MAX_TOKENS_CAP: usize = 4096;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct OpenAiChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OpenAiChatRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub messages: Vec<OpenAiChatMessage>,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+}
+
+/// Formats OpenAI chat messages into a prompt using ChatML markers.
+// shortcut: ChatML only, upgrade to a template engine in P3
+pub fn format_chat_prompt(messages: &[OpenAiChatMessage], _chat_template: Option<&str>) -> String {
+    let mut out = String::new();
+    for msg in messages {
+        let role = msg.role.trim();
+        out.push_str("<|im_start|>");
+        out.push_str(role);
+        out.push('\n');
+        out.push_str(&msg.content);
+        out.push_str("<|im_end|>\n");
+    }
+    out.push_str("<|im_start|>assistant\n");
+    out
+}
+
+pub struct TefqServerState {
+    pub engine: TefqMoeEngine,
+    pub model_id: String,
+    pub chat_template: Option<String>,
+}
+
+impl TefqServerState {
+    pub fn load(model_dir: &std::path::Path, opts: TefqLoadOptions) -> Result<Self, String> {
+        let manifest_path = model_dir.join("manifest.json");
+        let chat_template = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("chat_template").and_then(|t| t.as_str()).map(str::to_string));
+        let engine = TefqMoeEngine::load(model_dir, opts)?;
+        let model_id = model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&engine.spec.model_id)
+            .to_string();
+        Ok(Self {
+            engine,
+            model_id,
+            chat_template,
+        })
+    }
+}
+
+fn write_http_json<W: Write>(writer: &mut W, status: &str, body: &str) -> Result<(), String> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    writer.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
+    writer.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())
+}
+
+pub fn validate_tefq_request_limits(
+    content_length: usize,
+    max_tokens: Option<usize>,
+) -> Result<(), (&'static str, &'static str)> {
+    if content_length > TEFQ_MAX_BODY_BYTES {
+        return Err((
+            "413 Payload Too Large",
+            r#"{"error":"Request body exceeds 1 MiB limit"}"#,
+        ));
+    }
+    if let Some(mt) = max_tokens {
+        if mt == 0 || mt > TEFQ_MAX_TOKENS_CAP {
+            return Err((
+                "400 Bad Request",
+                r#"{"error":"max_tokens must be in 1..=4096"}"#,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Handles one HTTP/1.1 connection for the default-build `TefqMoeEngine` OpenAI server.
+pub fn handle_tefq_http_connection<R: Read, W: Write>(
+    state: Arc<Mutex<TefqServerState>>,
+    reader: R,
+    mut writer: W,
+) -> Result<(), String> {
+    let mut buf_reader = BufReader::new(reader);
+    let mut req_line = String::new();
+    if buf_reader.read_line(&mut req_line).map_err(|e| e.to_string())? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return write_http_json(&mut writer, "400 Bad Request", r#"{"error":"Malformed request line"}"#);
+    }
+    let method = parts[0];
+    let uri = parts[1];
+
+    let mut content_length = 0usize;
+    loop {
+        let mut header_line = String::new();
+        if buf_reader.read_line(&mut header_line).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let line = header_line.trim();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().unwrap_or(usize::MAX);
+            }
+        }
+    }
+
+    if let Err((status, err_json)) = validate_tefq_request_limits(content_length, None) {
+        return write_http_json(&mut writer, status, err_json);
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        buf_reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    }
+
+    if method == "GET" && uri.starts_with("/health") {
+        let model_id = {
+            let guard = state.lock().map_err(|e| e.to_string())?;
+            guard.model_id.clone()
+        };
+        let payload = json!({ "status": "ok", "model": model_id }).to_string();
+        return write_http_json(&mut writer, "200 OK", &payload);
+    }
+
+    if method == "GET" && uri.starts_with("/v1/models") {
+        let model_id = {
+            let guard = state.lock().map_err(|e| e.to_string())?;
+            guard.model_id.clone()
+        };
+        let payload = json!({
+            "object": "list",
+            "data": [{ "id": model_id, "object": "model", "owned_by": "sri" }]
+        })
+        .to_string();
+        return write_http_json(&mut writer, "200 OK", &payload);
+    }
+
+    if method == "POST" && uri.starts_with("/v1/chat/completions") {
+        let req: OpenAiChatRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_json = json!({ "error": format!("Invalid JSON: {e}") }).to_string();
+                return write_http_json(&mut writer, "400 Bad Request", &err_json);
+            }
+        };
+        if req.messages.is_empty() {
+            return write_http_json(
+                &mut writer,
+                "400 Bad Request",
+                r#"{"error":"messages must not be empty"}"#,
+            );
+        }
+        let max_tokens = req.max_tokens.unwrap_or(256);
+        if let Err((status, err_json)) = validate_tefq_request_limits(0, Some(max_tokens)) {
+            return write_http_json(&mut writer, status, err_json);
+        }
+        let temperature = req.temperature.unwrap_or(0.0).max(0.0);
+        let greedy = temperature <= 1e-6;
+        let stream = req.stream.unwrap_or(false);
+
+        let (res, model_id) = {
+            let mut guard = state.lock().map_err(|e| e.to_string())?;
+            let prompt = format_chat_prompt(&req.messages, guard.chat_template.as_deref());
+            let cfg = TefqGenerateConfig {
+                max_tokens,
+                greedy,
+                temperature,
+                seed: 42,
+            };
+            let gen_res = guard.engine.generate(&prompt, &cfg)?;
+            let mid = req.model.unwrap_or_else(|| guard.model_id.clone());
+            (gen_res, mid)
+        };
+
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let total_accesses =
+            (res.telemetry.store.hot_hits + res.telemetry.store.warm_hits + res.telemetry.store.cold_reads)
+                .max(1) as f64;
+        let hit_rate = (res.telemetry.store.hot_hits + res.telemetry.store.warm_hits) as f64
+            / total_accesses;
+        let completion_tokens = res.generated_count;
+        let prompt_tokens = res.tokens.len().saturating_sub(completion_tokens);
+        let finish_reason = if completion_tokens >= max_tokens {
+            "length"
+        } else {
+            "stop"
+        };
+        let x_sri = json!({
+            "mode": res.telemetry.mode,
+            "decode_tok_per_sec": res.telemetry.decode_tok_per_sec,
+            "prefill_tok_per_sec": res.telemetry.prefill_tok_per_sec,
+            "hot_warm_hit_rate": hit_rate,
+            "hot_hits": res.telemetry.store.hot_hits,
+            "warm_hits": res.telemetry.store.warm_hits,
+            "cold_reads": res.telemetry.store.cold_reads,
+            "d2h_demotions": res.telemetry.store.d2h_demotions,
+        });
+
+        if stream {
+            writer
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+                .map_err(|e| e.to_string())?;
+            let chunk1 = json!({
+                "id": format!("chatcmpl-sri-{created}"),
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "content": res.text },
+                    "finish_reason": Value::Null,
+                }],
+            });
+            let chunk2 = json!({
+                "id": format!("chatcmpl-sri-{created}"),
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": finish_reason,
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+                "x_sri": x_sri,
+            });
+            writer
+                .write_all(format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n").as_bytes())
+                .map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+
+        let resp_json = json!({
+            "id": format!("chatcmpl-sri-{created}"),
+            "object": "chat.completion",
+            "created": created,
+            "model": model_id,
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": res.text },
+                "finish_reason": finish_reason,
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            "x_sri": x_sri,
+        })
+        .to_string();
+        return write_http_json(&mut writer, "200 OK", &resp_json);
+    }
+
+    write_http_json(&mut writer, "404 Not Found", r#"{"error":"Not Found"}"#)
+}
+
+/// Starts the default-build OpenAI-compatible HTTP server bound to `127.0.0.1:port`.
+pub fn serve_tefq(state: Arc<Mutex<TefqServerState>>, port: u16) -> Result<(), String> {
+    let listener = TcpListener::bind(format!("127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+    let model_id = state
+        .lock()
+        .map_err(|e| e.to_string())?
+        .model_id
+        .clone();
+    println!("sri server listening on http://127.0.0.1:{port} (model={model_id})");
+    println!("  - POST /v1/chat/completions");
+    println!("  - GET  /v1/models");
+    println!("  - GET  /health");
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let state_clone = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    if let Ok(reader_clone) = stream.try_clone() {
+                        let _ = handle_tefq_http_connection(state_clone, reader_clone, stream);
+                    }
+                });
+            }
+            Err(e) => eprintln!("Server accept error: {e}"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tefq_server_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_tefq_request_parse_and_chatml_format() {
+        let raw = r#"{"messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Hi"}],"max_tokens":32,"temperature":0.0,"stream":false}"#;
+        let req: OpenAiChatRequest = serde_json::from_str(raw).expect("parse request");
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.max_tokens, Some(32));
+        let formatted = format_chat_prompt(&req.messages, None);
+        assert_eq!(
+            formatted,
+            "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn test_tefq_oversize_and_max_tokens_rejection() {
+        assert_eq!(
+            validate_tefq_request_limits(TEFQ_MAX_BODY_BYTES + 1, Some(32)),
+            Err((
+                "413 Payload Too Large",
+                r#"{"error":"Request body exceeds 1 MiB limit"}"#,
+            ))
+        );
+        assert_eq!(
+            validate_tefq_request_limits(128, Some(TEFQ_MAX_TOKENS_CAP + 1)),
+            Err((
+                "400 Bad Request",
+                r#"{"error":"max_tokens must be in 1..=4096"}"#,
+            ))
+        );
+        assert!(validate_tefq_request_limits(1024, Some(256)).is_ok());
+    }
+
+    #[test]
+    fn test_tefq_server_live_smoke_olmoe() {
+        let model_dir = std::path::Path::new(r"C:\onep\models\olmoe_tefq");
+        let require = std::env::var("SRI_REQUIRE_MODELS").as_deref() == Ok("1");
+        if !model_dir.exists() || !TefqMoeEngine::is_tefq_pack_dir(model_dir) {
+            if require {
+                panic!("SRI_REQUIRE_MODELS=1 set, but OLMoE TEFQ pack missing");
+            }
+            return;
+        }
+        let state = Arc::new(Mutex::new(
+            TefqServerState::load(model_dir, TefqLoadOptions::default())
+                .expect("load olmoe_tefq for server smoke"),
+        ));
+
+        // 1. /health
+        let mut out = Vec::new();
+        handle_tefq_http_connection(
+            Arc::clone(&state),
+            Cursor::new(b"GET /health HTTP/1.1\r\n\r\n".as_slice()),
+            &mut out,
+        )
+        .expect("health");
+        assert!(String::from_utf8_lossy(&out).contains("200 OK"));
+
+        // 2. Oversize Content-Length -> 413
+        let mut out_413 = Vec::new();
+        let req_413 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            TEFQ_MAX_BODY_BYTES + 1
+        );
+        handle_tefq_http_connection(
+            Arc::clone(&state),
+            Cursor::new(req_413.as_bytes()),
+            &mut out_413,
+        )
+        .expect("oversize");
+        assert!(String::from_utf8_lossy(&out_413).contains("413 Payload Too Large"));
+
+        // 3. max_tokens > 4096 -> 400
+        let body_400 = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":5000}"#;
+        let req_400 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            body_400.len(),
+            body_400
+        );
+        let mut out_400 = Vec::new();
+        handle_tefq_http_connection(
+            Arc::clone(&state),
+            Cursor::new(req_400.as_bytes()),
+            &mut out_400,
+        )
+        .expect("bad max_tokens");
+        assert!(String::from_utf8_lossy(&out_400).contains("400 Bad Request"));
+
+        // 4. Valid 8-token completion
+        let body_ok = r#"{"messages":[{"role":"user","content":"Say hello."}],"max_tokens":8,"temperature":0.0}"#;
+        let req_ok = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            body_ok.len(),
+            body_ok
+        );
+        let mut out_ok = Vec::new();
+        handle_tefq_http_connection(
+            Arc::clone(&state),
+            Cursor::new(req_ok.as_bytes()),
+            &mut out_ok,
+        )
+        .expect("chat completion");
+        let resp_str = String::from_utf8_lossy(&out_ok);
+        assert!(resp_str.contains("200 OK"));
+        assert!(resp_str.contains("x_sri"));
+        assert!(resp_str.contains("completion_tokens"));
     }
 }

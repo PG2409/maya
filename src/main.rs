@@ -646,7 +646,6 @@ fn run() -> Result<(), String> {
         "bench-triage",
         "chat",
         "budget",
-        "serve",
         "mcp",
     ];
 
@@ -1883,10 +1882,13 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    #[cfg(feature = "research")]
     if command == "serve" {
-        let mut port = 8080u16;
-        let mut manifest_opt = None;
+        let mut port = 11435u16;
+        let mut model_opt: Option<std::path::PathBuf> = None;
+        let mut vram_cap_mb: Option<usize> = None;
+        let mut ram_cap_mb: Option<usize> = None;
+        let mut force_cpu = false;
+        let mut manifest_opt: Option<std::path::PathBuf> = None;
         let mut i = 0;
         while i < raw_args.len() {
             if (raw_args[i] == "--port" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
@@ -1894,30 +1896,62 @@ fn run() -> Result<(), String> {
                     port = p;
                 }
                 i += 2;
+            } else if raw_args[i] == "--model" && i + 1 < raw_args.len() {
+                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
+                vram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
+                i += 2;
+            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
+                ram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
+                i += 2;
+            } else if raw_args[i] == "--cpu" {
+                force_cpu = true;
+                i += 1;
             } else if raw_args[i] == "--manifest" && i + 1 < raw_args.len() {
                 manifest_opt = Some(workspace_path(&raw_args[i + 1])?);
                 i += 2;
-            } else if !raw_args[i].starts_with("--") {
-                manifest_opt = Some(workspace_path(&raw_args[i])?);
-                i += 1;
             } else {
                 i += 1;
             }
         }
 
-        let manifest = if let Some(m) = manifest_opt {
-            m
-        } else {
-            let demo_dir = workspace_path("demo-moe-schur")?;
-            create_demo_schur(&demo_dir)?
-        };
+        if let Some(model_dir) = model_opt {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(
+                sri::server::TefqServerState::load(
+                    &model_dir,
+                    sri::tefq_engine::TefqLoadOptions {
+                        vram_cap_mb,
+                        ram_cap_mb,
+                        is_looped: false,
+                        force_cpu,
+                    },
+                )?,
+            ));
+            sri::server::serve_tefq(state, port)?;
+            return Ok(());
+        }
 
-        let prefix_dir = workspace_path("sri-prefix-storage")?;
-        let state = std::sync::Arc::new(std::sync::Mutex::new(
-            sri::server::SriDaemonState::new(&manifest, &prefix_dir)?
-        ));
-        sri::server::serve_daemon(state, port)?;
-        return Ok(());
+        #[cfg(feature = "research")]
+        {
+            let manifest = if let Some(m) = manifest_opt {
+                m
+            } else {
+                let demo_dir = workspace_path("demo-moe-schur")?;
+                create_demo_schur(&demo_dir)?
+            };
+            let prefix_dir = workspace_path("sri-prefix-storage")?;
+            let state = std::sync::Arc::new(std::sync::Mutex::new(
+                sri::server::SriDaemonState::new(&manifest, &prefix_dir)?,
+            ));
+            sri::server::serve_daemon(state, port)?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "research"))]
+        {
+            let _ = manifest_opt;
+            return Err("Usage: sri serve --model <dir> [--port 11435] [--vram-cap-mb N] [--ram-cap-mb N]".into());
+        }
     }
 
     #[cfg(feature = "research")]
