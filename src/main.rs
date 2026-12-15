@@ -1882,6 +1882,83 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "graph1" {
+        let mut model_opt: Option<std::path::PathBuf> = None;
+        let mut task_opt: Option<String> = None;
+        let mut emotion_on = true;
+        let mut approve = false;
+        let mut vram_cap_mb: Option<usize> = None;
+        let mut ram_cap_mb: Option<usize> = None;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
+                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--task" && i + 1 < raw_args.len() {
+                task_opt = Some(raw_args[i + 1].clone());
+                i += 2;
+            } else if raw_args[i] == "--no-emotion" {
+                emotion_on = false;
+                i += 1;
+            } else if raw_args[i] == "--approve" {
+                approve = true;
+                i += 1;
+            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
+                vram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
+                i += 2;
+            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
+                ram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let model_dir = model_opt.ok_or_else(|| {
+            "Usage: sri graph1 --model <dir> --task \"<text>\" [--no-emotion] [--approve]"
+                .to_string()
+        })?;
+        let task = task_opt.ok_or_else(|| {
+            "Usage: sri graph1 --model <dir> --task \"<text>\" [--no-emotion] [--approve]"
+                .to_string()
+        })?;
+        let mut engine = sri::tefq_engine::TefqMoeEngine::load(
+            &model_dir,
+            sri::tefq_engine::TefqLoadOptions {
+                vram_cap_mb,
+                ram_cap_mb,
+                is_looped: false,
+                force_cpu: false,
+            },
+        )?;
+        let mut bhav = sri::maya::bhav::BhavState::active(
+            sri::maya::bhav::AffectVector::neutral(),
+            0.5,
+            1.0,
+        );
+        bhav.observe_text(&task);
+        let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.0);
+        let res = sri::maya::graph1::run::run_graph1(
+            &mut agent,
+            &task,
+            &bhav,
+            &sri::maya::graph1::run::Graph1RunOptions {
+                emotion_on,
+                approve_irreversible: approve,
+                simulate_lease_expiry_first_node: false,
+            },
+        )?;
+        println!("```mermaid\n{}```", res.mermaid);
+        println!("\n--- Trace ({} nodes, emotion={}) ---", res.node_count, emotion_on);
+        for line in &res.trace_lines {
+            println!("{line}");
+        }
+        if let Some(lp) = &res.log_path {
+            println!("[LOG] {}", lp.display());
+        }
+        println!("\n--- Final Answer ---\n{}", res.final_answer);
+        return Ok(());
+    }
+
     if command == "serve" {
         let mut port = 11435u16;
         let mut model_opt: Option<std::path::PathBuf> = None;
