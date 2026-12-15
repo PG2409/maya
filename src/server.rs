@@ -21,6 +21,8 @@ use crate::sparse::{EfpeMode, SparseModel};
 #[cfg(any(test, feature = "research"))]
 use crate::stability::KeyframeAnchorPolicy;
 
+use crate::maya::bhav::{AffectVector, BhavState};
+use crate::maya::profile::{runtime_profile, Router};
 use crate::tefq_engine::{TefqGenerateConfig, TefqLoadOptions, TefqMoeEngine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2259,6 +2261,7 @@ pub struct TefqServerState {
     pub engine: TefqMoeEngine,
     pub model_id: String,
     pub chat_template: Option<String>,
+    pub bhav: BhavState,
 }
 
 impl TefqServerState {
@@ -2279,6 +2282,7 @@ impl TefqServerState {
             engine,
             model_id,
             chat_template,
+            bhav: BhavState::active(AffectVector::neutral(), 0.5, 1.0),
         })
     }
 }
@@ -2333,6 +2337,7 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
     let uri = parts[1];
 
     let mut content_length = 0usize;
+    let mut router = Router::default();
     loop {
         let mut header_line = String::new();
         if buf_reader.read_line(&mut header_line).map_err(|e| e.to_string())? == 0 {
@@ -2343,8 +2348,11 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse::<usize>().unwrap_or(usize::MAX);
+            } else if key.eq_ignore_ascii_case("x-maya-router") {
+                router = Router::parse(v);
             }
         }
     }
@@ -2405,11 +2413,22 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
 
         let (res, model_id) = {
             let mut guard = state.lock().map_err(|e| e.to_string())?;
-            let prompt = format_chat_prompt(&req.messages, guard.chat_template.as_deref());
+            if let Some(last_user) = req.messages.iter().rev().find(|m| m.role == "user") {
+                guard.bhav.observe_text(&last_user.content);
+            }
+            let profile = runtime_profile(&guard.bhav, router);
+            let mut effective_msgs = Vec::with_capacity(req.messages.len() + 1);
+            effective_msgs.push(OpenAiChatMessage {
+                role: "system".to_string(),
+                content: profile.system_preamble,
+            });
+            effective_msgs.extend(req.messages.iter().cloned());
+            let prompt = format_chat_prompt(&effective_msgs, guard.chat_template.as_deref());
+            let eff_temp = req.temperature.unwrap_or(profile.temperature).max(0.0);
             let cfg = TefqGenerateConfig {
                 max_tokens,
-                greedy,
-                temperature,
+                greedy: greedy && req.temperature.is_some(),
+                temperature: eff_temp,
                 seed: 42,
             };
             let gen_res = guard.engine.generate(&prompt, &cfg)?;
@@ -2444,6 +2463,8 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
             "d2h_demotions": res.telemetry.store.d2h_demotions,
         });
 
+        let router_tag = router.as_str();
+
         if stream {
             writer
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
@@ -2475,6 +2496,7 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
                     "total_tokens": prompt_tokens + completion_tokens,
                 },
                 "x_sri": x_sri,
+                "router": router_tag,
             });
             writer
                 .write_all(format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n").as_bytes())
@@ -2499,6 +2521,7 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
                 "total_tokens": prompt_tokens + completion_tokens,
             },
             "x_sri": x_sri,
+            "router": router_tag,
         })
         .to_string();
         return write_http_json(&mut writer, "200 OK", &resp_json);
@@ -2646,5 +2669,24 @@ mod tefq_server_tests {
         assert!(resp_str.contains("200 OK"));
         assert!(resp_str.contains("x_sri"));
         assert!(resp_str.contains("completion_tokens"));
+        assert!(resp_str.contains(r#""router": "varuna""#) || resp_str.contains(r#""router":"varuna""#));
+        assert!(!resp_str.contains("plutchik"));
+        assert!(!resp_str.contains("bhav"));
+        assert!(!resp_str.contains("vad"));
+    }
+
+    #[test]
+    fn test_no_bhav_in_response_payload_unit() {
+        let router = Router::parse("indra");
+        let resp = json!({
+            "id": "chatcmpl-sri-0",
+            "object": "chat.completion",
+            "router": router.as_str(),
+        })
+        .to_string();
+        assert_eq!(router.as_str(), "indra");
+        assert!(!resp.contains("plutchik"));
+        assert!(!resp.contains("bhav"));
+        assert!(!resp.contains("vad"));
     }
 }

@@ -43,6 +43,7 @@ pub mod tefq_engine;
 pub mod tefq_store;
 pub mod triage;
 pub mod server;
+pub mod maya;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
