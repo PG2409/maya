@@ -1882,6 +1882,65 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "graph1-bench" {
+        let mut model_opt: Option<std::path::PathBuf> = None;
+        let mut n_per_cell = 20usize;
+        let mut out_md = std::path::PathBuf::from("docs/graph1_bench.md");
+        let mut vram_cap_mb: Option<usize> = None;
+        let mut ram_cap_mb: Option<usize> = None;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
+                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--n" && i + 1 < raw_args.len() {
+                if let Ok(n) = raw_args[i + 1].parse::<usize>() {
+                    n_per_cell = n.max(1);
+                }
+                i += 2;
+            } else if raw_args[i] == "--out" && i + 1 < raw_args.len() {
+                out_md = std::path::PathBuf::from(&raw_args[i + 1]);
+                i += 2;
+            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
+                vram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
+                i += 2;
+            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
+                ram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let model_dir = model_opt.ok_or_else(|| {
+            "Usage: sri graph1-bench --model <dir> [--n 20] [--out docs/graph1_bench.md]".to_string()
+        })?;
+        let mut engine = sri::tefq_engine::TefqMoeEngine::load(
+            &model_dir,
+            sri::tefq_engine::TefqLoadOptions {
+                vram_cap_mb,
+                ram_cap_mb,
+                is_looped: false,
+                force_cpu: false,
+            },
+        )?;
+        let model_label = model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tefq-model")
+            .to_string();
+        let jsonl_path = sri::maya::graph1::bench::default_bench_jsonl_path();
+        let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.2);
+        let md = sri::maya::graph1::bench::run_graph1_bench(
+            &mut agent,
+            &model_label,
+            n_per_cell,
+            &jsonl_path,
+            &out_md,
+        )?;
+        println!("{md}");
+        return Ok(());
+    }
+
     if command == "graph1" {
         let mut model_opt: Option<std::path::PathBuf> = None;
         let mut task_opt: Option<String> = None;
