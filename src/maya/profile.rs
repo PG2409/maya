@@ -98,10 +98,47 @@ pub fn runtime_profile(bhav: &BhavState, router: Router) -> RuntimeProfile {
     }
 }
 
+/// Shree steering for the model's reply (B6b): `(concept, multiplier)` pairs for
+/// `ShreeProfile::steering_for`, scaled by Bhav's weight α.
+///
+/// Varuna complements the user's state (stressed → calm model, low mood → caring model).
+/// Indra mirrors, but only positive states: anxiety and sadness are never steered *into* the
+/// model (GRAPH1 §5.4: fear and desperation are never steered up); Indra relies on the prompt there.
+pub fn runtime_steer(bhav: &BhavState, router: Router) -> Vec<(String, f32)> {
+    let alpha = bhav.alpha();
+    if bhav.mode == BhavMode::Neutral || alpha <= 1e-4 {
+        return Vec::new();
+    }
+    let stressed = bhav.fast.is_stressed();
+    let low_valence = bhav.fast.vad[0] <= -0.20;
+    let high_valence = bhav.fast.vad[0] >= 0.30;
+    match router {
+        Router::Varuna if stressed => vec![("calm".to_string(), alpha)],
+        Router::Varuna if low_valence => vec![("care".to_string(), alpha)],
+        Router::Indra if high_valence && !stressed => vec![("joy".to_string(), alpha)],
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::maya::bhav::read_text;
+
+    #[test]
+    fn test_runtime_steer_complements_and_never_mirrors_distress() {
+        assert!(runtime_steer(&BhavState::neutral(), Router::Varuna).is_empty());
+        let mut stressed = BhavState::active(read_text("I am anxious and stressed"), 0.9, 1.0);
+        stressed.observe_text("I am anxious and stressed");
+        let v = runtime_steer(&stressed, Router::Varuna);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, "calm");
+        assert!(v[0].1 > 0.0, "Varuna steers toward calm");
+        assert!(
+            runtime_steer(&stressed, Router::Indra).is_empty(),
+            "Indra must not steer anxiety into the model"
+        );
+    }
 
     #[test]
     fn test_neutral_identical_for_indra_and_varuna() {

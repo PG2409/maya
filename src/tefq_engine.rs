@@ -536,6 +536,27 @@ pub struct TefqMoeEngine {
     gpu: Option<TefqGpuRuntime>,
     gpu_scratch: Option<TefqGpuScratch>,
     mode_name: String,
+    /// Shree steering: `delta` (= alpha * unit vector) is added to the residual stream after `layer`.
+    steering: Vec<SteeringDelta>,
+    /// When set, each forward step adds the post-layer residual of every layer here (`[layer][dim]`).
+    capture: Option<Vec<Vec<f32>>>,
+}
+
+/// One activation-steering term: added to the residual stream at the output of decoder layer `layer`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SteeringDelta {
+    pub layer: usize,
+    pub delta: Vec<f32>,
+}
+
+/// Result of [`TefqMoeEngine::analyze_text`]: what the model represents while reading a text.
+#[derive(Clone, Debug)]
+pub struct TextAnalysis {
+    /// Mean post-layer residual per layer, `[num_layers][hidden_size]`, averaged over the text's tokens.
+    pub mean_hidden: Vec<Vec<f32>>,
+    /// Mean next-token negative log-likelihood over the text (lower = the model finds it more natural).
+    pub mean_nll: f32,
+    pub tokens: usize,
 }
 
 fn read_bytes_at(file: &mut File, offset: u64, size: usize) -> Result<Vec<u8>, String> {
@@ -1376,11 +1397,114 @@ impl TefqMoeEngine {
             gpu,
             gpu_scratch,
             mode_name,
+            steering: Vec::new(),
+            capture: None,
         })
     }
 
     pub fn store(&self) -> &FourTierExpertStore {
         &self.store
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    /// Sets the activation-steering terms used by every following forward pass (empty = off).
+    pub fn set_steering(&mut self, steering: Vec<SteeringDelta>) -> Result<(), String> {
+        for s in &steering {
+            if s.layer >= self.num_layers || s.delta.len() != self.hidden_size {
+                return Err(format!(
+                    "steering term for layer {} has dim {}; model has {} layers × {} dims",
+                    s.layer,
+                    s.delta.len(),
+                    self.num_layers,
+                    self.hidden_size
+                ));
+            }
+            if s.delta.iter().any(|x| !x.is_finite()) {
+                return Err("steering vector contains non-finite values".into());
+            }
+        }
+        self.steering = steering;
+        Ok(())
+    }
+
+    pub fn steering(&self) -> &[SteeringDelta] {
+        &self.steering
+    }
+
+    /// Reads `text` with teacher forcing (no generation): returns the mean residual per layer and the
+    /// mean next-token NLL. Shree uses the first to extract/read emotion vectors and the second as the
+    /// capability-damage meter. Current steering applies, so steered NLL can be compared with unsteered.
+    pub fn analyze_text(&mut self, text: &str) -> Result<TextAnalysis, String> {
+        let enc = self
+            .tokenizer
+            .encode(text, false)
+            .map_err(|e| format!("Tokenization failed: {e}"))?;
+        let mut tokens = enc.get_ids().to_vec();
+        if self.add_bos_token {
+            if let Some(bos) = self.bos_token_id {
+                if tokens.first().copied() != Some(bos) {
+                    tokens.insert(0, bos);
+                }
+            }
+        }
+        if tokens.is_empty() {
+            return Err("Text produced zero tokens".into());
+        }
+        self.capture = Some(vec![vec![0.0f32; self.hidden_size]; self.num_layers]);
+        let result = self.analyze_tokens(&tokens);
+        let sums = self.capture.take().unwrap_or_default();
+        let nll = result?;
+        let n = tokens.len() as f32;
+        Ok(TextAnalysis {
+            mean_hidden: sums
+                .into_iter()
+                .map(|layer| layer.into_iter().map(|x| x / n).collect())
+                .collect(),
+            mean_nll: nll,
+            tokens: tokens.len(),
+        })
+    }
+
+    fn analyze_tokens(&mut self, tokens: &[u32]) -> Result<f32, String> {
+        let mut logits = vec![0.0f32; self.vocab_size];
+        let mut nll_sum = 0.0f64;
+        let mut nll_n = 0usize;
+        let mut score_next = |logits: &[f32], next: u32| {
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lse = max + logits.iter().map(|&x| (x - max).exp()).sum::<f32>().ln();
+            let Some(&target) = logits.get(next as usize) else {
+                return;
+            };
+            nll_sum += f64::from(lse - target);
+            nll_n += 1;
+        };
+        if let Some(rt) = self.gpu.as_ref() {
+            let mut kv = (0..self.num_layers)
+                .map(|_| GpuKvCache::new(rt, self.num_kv_heads, self.head_dim, self.context_len))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (pos, &tok) in tokens.iter().enumerate() {
+                self.forward_step_gpu_prof(tok, pos, &mut kv, &mut logits, None)?;
+                if let Some(&next) = tokens.get(pos + 1) {
+                    score_next(&logits, next);
+                }
+            }
+        } else {
+            let mut kv = vec![LayerKvCache::default(); self.num_layers];
+            for (pos, &tok) in tokens.iter().enumerate() {
+                self.forward_step_cpu(tok, pos, &mut kv, &mut logits)?;
+                if let Some(&next) = tokens.get(pos + 1) {
+                    score_next(&logits, next);
+                }
+            }
+        }
+        Ok(if nll_n == 0 { 0.0 } else { (nll_sum / nll_n as f64) as f32 })
     }
 
     fn shard_to_catalog_entry(s: &ShardDescriptor) -> Result<ExpertCatalogEntry, String> {
@@ -2024,6 +2148,18 @@ impl TefqMoeEngine {
                 .as_mut()
                 .ok_or_else(|| "GPU scratch missing".to_string())?;
             rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_ffn_accum, 1.0, self.hidden_size)?;
+            // Shree steering: d_o is free again here (attention output was already added).
+            for s in self.steering.iter().filter(|s| s.layer == l) {
+                rt.upload_f32_into(&s.delta, &mut scratch.d_o)?;
+                rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, 1.0, self.hidden_size)?;
+            }
+            if let Some(capture) = self.capture.as_mut() {
+                let mut h_host = vec![0.0f32; self.hidden_size];
+                rt.download_f32_into(&scratch.d_h, &mut h_host)?;
+                for (acc, x) in capture[l].iter_mut().zip(&h_host) {
+                    *acc += x;
+                }
+            }
             if let Some(ref mut p) = prof {
                 *p.3 += t_e.elapsed().as_nanos() as u64;
             }
@@ -2180,6 +2316,16 @@ impl TefqMoeEngine {
             }
             for d in 0..self.hidden_size {
                 h[d] += ffn_out[d];
+            }
+            for s in self.steering.iter().filter(|s| s.layer == l) {
+                for (x, d) in h.iter_mut().zip(&s.delta) {
+                    *x += d;
+                }
+            }
+            if let Some(capture) = self.capture.as_mut() {
+                for (acc, x) in capture[l].iter_mut().zip(&h) {
+                    *acc += x;
+                }
             }
         }
 

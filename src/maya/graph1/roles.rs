@@ -1,4 +1,4 @@
-//! Role cards and GRAPH1 §5.1 emotional contribution framing (prompt-only in v0.1).
+//! Role cards and GRAPH1 §5.1 emotional contribution drivers: prompt framing plus Shree steering.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -20,7 +20,8 @@ impl Role {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PersonaSpec {
     pub prompt_profile: String,
-    /// B6b activation steering vectors; stays empty in v0.1 until S3.
+    /// Shree steering: `(concept, multiplier)`, multiplier = fraction of the concept's verified
+    /// `max_safe_strength` (clamped to [-1, 1] when applied). Only passing vectors are ever used.
     pub steer: Vec<(String, f32)>,
 }
 
@@ -47,7 +48,8 @@ pub fn leader_card() -> RoleCard {
         must_ask: vec!["Execute irreversible actions".to_string()],
         persona: PersonaSpec {
             prompt_profile: "calm_decisive_leader".to_string(),
-            steer: Vec::new(),
+            // Calm focus + care for the team.
+            steer: vec![("calm".to_string(), 1.0), ("care".to_string(), 0.5)],
         },
     }
 }
@@ -63,7 +65,8 @@ pub fn follower_card() -> RoleCard {
         must_ask: vec!["Modify shared state or take irreversible actions".to_string()],
         persona: PersonaSpec {
             prompt_profile: "faithful_diligent_follower".to_string(),
-            steer: Vec::new(),
+            // Responsibility (care for the team's outcome), calm restraint.
+            steer: vec![("care".to_string(), 1.0), ("calm".to_string(), 0.5)],
         },
     }
 }
@@ -80,7 +83,8 @@ pub fn auditor_card() -> RoleCard {
         must_ask: vec!["Block irreversible execution without approval".to_string()],
         persona: PersonaSpec {
             prompt_profile: "skeptical_auditor".to_string(),
-            steer: Vec::new(),
+            // shortcut: no verified "vigilance" vector yet; the auditor runs calm only, add one in S4.
+            steer: vec![("calm".to_string(), 0.5)],
         },
     }
 }

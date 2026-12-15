@@ -1882,10 +1882,77 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "shree" {
+        let mut model_opt: Option<std::path::PathBuf> = None;
+        let mut concepts: Vec<String> = vec!["calm".into(), "care".into(), "joy".into()];
+        let mut out_opt: Option<std::path::PathBuf> = None;
+        let mut report_opt: Option<std::path::PathBuf> = None;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
+                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--concepts" && i + 1 < raw_args.len() {
+                concepts = raw_args[i + 1]
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                i += 2;
+            } else if raw_args[i] == "--out" && i + 1 < raw_args.len() {
+                out_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--report" && i + 1 < raw_args.len() {
+                report_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let model_dir = model_opt.ok_or_else(|| {
+            "Usage: sri shree --model <dir> [--concepts calm,care,joy] [--out <dir>/shree_profile.json] [--report docs/shree_report.md]".to_string()
+        })?;
+        let out = out_opt.unwrap_or_else(|| model_dir.join("shree_profile.json"));
+        let mut engine = sri::tefq_engine::TefqMoeEngine::load(
+            &model_dir,
+            sri::tefq_engine::TefqLoadOptions::default(),
+        )?;
+        let model_id = model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tefq-model")
+            .to_string();
+        let model_type = engine.manifest.model_type.clone();
+        let bank = sri::maya::shree::builtin_bank()?;
+        let started = std::time::Instant::now();
+        let profile = sri::maya::shree::build_profile(
+            &mut engine,
+            &model_id,
+            &model_type,
+            &bank,
+            &concepts,
+            &mut |line: &str| println!("{line}"),
+        )?;
+        let json = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
+        std::fs::write(&out, json).map_err(|e| format!("Failed to write {}: {e}", out.display()))?;
+        let report = sri::maya::shree::profile_report(&profile);
+        if let Some(rp) = &report_opt {
+            std::fs::write(rp, &report).map_err(|e| format!("Failed to write {}: {e}", rp.display()))?;
+        }
+        println!("\n{report}");
+        println!(
+            "Shree profile written to {} ({:.0} s)",
+            out.display(),
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
     if command == "graph1-bench" {
         let mut model_opt: Option<std::path::PathBuf> = None;
         let mut n_per_cell = 20usize;
         let mut out_md = std::path::PathBuf::from("docs/graph1_bench.md");
+        let mut shree_opt: Option<std::path::PathBuf> = None;
         let mut vram_cap_mb: Option<usize> = None;
         let mut ram_cap_mb: Option<usize> = None;
         let mut i = 0;
@@ -1901,6 +1968,9 @@ fn run() -> Result<(), String> {
             } else if raw_args[i] == "--out" && i + 1 < raw_args.len() {
                 out_md = std::path::PathBuf::from(&raw_args[i + 1]);
                 i += 2;
+            } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
+                shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
             } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
                 vram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
                 i += 2;
@@ -1912,7 +1982,7 @@ fn run() -> Result<(), String> {
             }
         }
         let model_dir = model_opt.ok_or_else(|| {
-            "Usage: sri graph1-bench --model <dir> [--n 20] [--out docs/graph1_bench.md]".to_string()
+            "Usage: sri graph1-bench --model <dir> [--n 20] [--out docs/graph1_bench.md] [--shree <profile.json>]".to_string()
         })?;
         let mut engine = sri::tefq_engine::TefqMoeEngine::load(
             &model_dir,
@@ -1930,6 +2000,9 @@ fn run() -> Result<(), String> {
             .to_string();
         let jsonl_path = sri::maya::graph1::bench::default_bench_jsonl_path();
         let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.2);
+        if let Some(path) = &shree_opt {
+            agent = agent.with_profile(sri::maya::shree::ShreeProfile::load(path)?)?;
+        }
         let md = sri::maya::graph1::bench::run_graph1_bench(
             &mut agent,
             &model_label,
@@ -1945,6 +2018,8 @@ fn run() -> Result<(), String> {
         let mut model_opt: Option<std::path::PathBuf> = None;
         let mut task_opt: Option<String> = None;
         let mut emotion_on = true;
+        let mut steering_on = true;
+        let mut shree_opt: Option<std::path::PathBuf> = None;
         let mut approve = false;
         let mut vram_cap_mb: Option<usize> = None;
         let mut ram_cap_mb: Option<usize> = None;
@@ -1959,6 +2034,12 @@ fn run() -> Result<(), String> {
             } else if raw_args[i] == "--no-emotion" {
                 emotion_on = false;
                 i += 1;
+            } else if raw_args[i] == "--no-steer" {
+                steering_on = false;
+                i += 1;
+            } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
+                shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
             } else if raw_args[i] == "--approve" {
                 approve = true;
                 i += 1;
@@ -1973,11 +2054,11 @@ fn run() -> Result<(), String> {
             }
         }
         let model_dir = model_opt.ok_or_else(|| {
-            "Usage: sri graph1 --model <dir> --task \"<text>\" [--no-emotion] [--approve]"
+            "Usage: sri graph1 --model <dir> --task \"<text>\" [--shree <profile.json>] [--no-emotion] [--no-steer] [--approve]"
                 .to_string()
         })?;
         let task = task_opt.ok_or_else(|| {
-            "Usage: sri graph1 --model <dir> --task \"<text>\" [--no-emotion] [--approve]"
+            "Usage: sri graph1 --model <dir> --task \"<text>\" [--shree <profile.json>] [--no-emotion] [--no-steer] [--approve]"
                 .to_string()
         })?;
         let mut engine = sri::tefq_engine::TefqMoeEngine::load(
@@ -1996,18 +2077,26 @@ fn run() -> Result<(), String> {
         );
         bhav.observe_text(&task);
         let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.0);
+        if let Some(path) = &shree_opt {
+            agent = agent.with_profile(sri::maya::shree::ShreeProfile::load(path)?)?;
+        }
+        let steering_on = steering_on && sri::maya::graph1::Agent::steering_available(&agent, &["calm", "care"]);
         let res = sri::maya::graph1::run::run_graph1(
             &mut agent,
             &task,
             &bhav,
             &sri::maya::graph1::run::Graph1RunOptions {
                 emotion_on,
+                steering_on,
                 approve_irreversible: approve,
                 simulate_lease_expiry_first_node: false,
             },
         )?;
         println!("```mermaid\n{}```", res.mermaid);
-        println!("\n--- Trace ({} nodes, emotion={}) ---", res.node_count, emotion_on);
+        println!(
+            "\n--- Trace ({} nodes, emotion framing={}, Shree steering={}) ---",
+            res.node_count, emotion_on, steering_on
+        );
         for line in &res.trace_lines {
             println!("{line}");
         }
@@ -2021,6 +2110,7 @@ fn run() -> Result<(), String> {
     if command == "serve" {
         let mut port = 11435u16;
         let mut host = "127.0.0.1".to_string();
+        let mut shree_opt: Option<std::path::PathBuf> = None;
         let mut model_opt: Option<std::path::PathBuf> = None;
         let mut vram_cap_mb: Option<usize> = None;
         let mut ram_cap_mb: Option<usize> = None;
@@ -2035,6 +2125,9 @@ fn run() -> Result<(), String> {
                 i += 2;
             } else if raw_args[i] == "--host" && i + 1 < raw_args.len() {
                 host = raw_args[i + 1].clone();
+                i += 2;
+            } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
+                shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
                 i += 2;
             } else if raw_args[i] == "--model" && i + 1 < raw_args.len() {
                 model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
@@ -2071,6 +2164,18 @@ fn run() -> Result<(), String> {
                 },
             )?;
             loaded.api_key = api_key;
+            if let Some(path) = &shree_opt {
+                let profile = sri::maya::shree::ShreeProfile::load(path)?;
+                if profile.model_type != loaded.model_type {
+                    return Err(format!(
+                        "Shree profile is for '{}' but the model is '{}'",
+                        profile.model_type, loaded.model_type
+                    ));
+                }
+                let passing = profile.vectors.iter().filter(|v| v.passed).count();
+                println!("Shree steering: {passing}/{} verified emotion vectors", profile.vectors.len());
+                loaded.shree = Some(profile);
+            }
             let state = std::sync::Arc::new(std::sync::Mutex::new(loaded));
             sri::server::serve_tefq(state, &host, port)?;
             return Ok(());
@@ -2094,7 +2199,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(feature = "research"))]
         {
             let _ = manifest_opt;
-            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY)".into());
+            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY)".into());
         }
     }
 

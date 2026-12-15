@@ -22,7 +22,8 @@ use crate::sparse::{EfpeMode, SparseModel};
 use crate::stability::KeyframeAnchorPolicy;
 
 use crate::maya::bhav::{AffectVector, BhavState};
-use crate::maya::profile::{runtime_profile, Router};
+use crate::maya::profile::{runtime_profile, runtime_steer, Router};
+use crate::maya::shree::ShreeProfile;
 use crate::tefq_engine::{TefqGenerateConfig, TefqLoadOptions, TefqMoeEngine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2286,6 +2287,8 @@ pub struct TefqServerState {
     pub bhav: BhavState,
     /// When set, every endpoint except `/health` requires `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
+    /// Verified Shree emotion vectors: when set, Varuna/Indra also steer the model's activations (B6b).
+    pub shree: Option<ShreeProfile>,
 }
 
 impl TefqServerState {
@@ -2304,6 +2307,7 @@ impl TefqServerState {
             model_type,
             bhav: BhavState::active(AffectVector::neutral(), 0.5, 1.0),
             api_key: None,
+            shree: None,
         })
     }
 }
@@ -2482,7 +2486,17 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
                 temperature: eff_temp,
                 seed: 42,
             };
-            let gen_res = guard.engine.generate(&prompt, &cfg);
+            let steering = guard
+                .shree
+                .as_ref()
+                .map(|p| p.steering_for(&runtime_steer(&guard.bhav, router)))
+                .unwrap_or_default();
+            let gen_res = guard
+                .engine
+                .set_steering(steering)
+                .and_then(|()| guard.engine.generate(&prompt, &cfg));
+            // Steering is per request: never let one user's state leak into the next request.
+            let _ = guard.engine.set_steering(Vec::new());
             let mid = req.model.unwrap_or_else(|| guard.model_id.clone());
             (gen_res, mid)
         };

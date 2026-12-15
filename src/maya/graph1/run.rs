@@ -16,6 +16,7 @@ pub struct ContributionLogEntry {
     pub owner: String,
     pub role: String,
     pub drivers_on: bool,
+    pub steering_on: bool,
     pub outcome: String,
     pub tokens: usize,
 }
@@ -23,6 +24,8 @@ pub struct ContributionLogEntry {
 #[derive(Clone, Debug)]
 pub struct Graph1RunOptions {
     pub emotion_on: bool,
+    /// Apply each role's Shree steering (needs an agent with a verified profile).
+    pub steering_on: bool,
     pub approve_irreversible: bool,
     pub simulate_lease_expiry_first_node: bool,
 }
@@ -68,7 +71,28 @@ pub fn run_graph1(
     bhav: &BhavState,
     opts: &Graph1RunOptions,
 ) -> Result<Graph1RunResult, String> {
-    let mut graph: TaskGraph = decompose_task(agent, task, bhav, opts.emotion_on)?;
+    let persona = |card: &crate::maya::graph1::roles::RoleCard| -> Vec<(String, f32)> {
+        if opts.steering_on {
+            card.persona.steer.clone()
+        } else {
+            Vec::new()
+        }
+    };
+    agent.set_persona(&persona(&leader_card()))?;
+    let decomposed = decompose_task(agent, task, bhav, opts.emotion_on);
+    let result = decomposed.and_then(|graph| run_graph(agent, graph, task, opts, &persona));
+    // Never leave steering on after a run, even when it failed.
+    agent.set_persona(&[])?;
+    result
+}
+
+fn run_graph(
+    agent: &mut dyn Agent,
+    mut graph: TaskGraph,
+    task: &str,
+    opts: &Graph1RunOptions,
+    persona: &dyn Fn(&crate::maya::graph1::roles::RoleCard) -> Vec<(String, f32)>,
+) -> Result<Graph1RunResult, String> {
     let mermaid = graph.to_mermaid();
     let mut trace_lines = Vec::new();
     let mut ledger = RuleLedger::default();
@@ -85,6 +109,7 @@ pub fn run_graph1(
         graph.nodes.len(),
         task
     );
+    agent.set_persona(&persona(&auditor_card()))?;
     let aud_note = agent.complete(&aud_sys, &aud_usr, 96)?;
     trace_lines.push(format!("[AUDITOR] {}", aud_note.trim()));
 
@@ -119,6 +144,7 @@ pub fn run_graph1(
                     "Node '{}' (owner {}): {}\nProvide concise evidence-backed findings.",
                     node.id, node.owner, node.goal
                 );
+                agent.set_persona(&persona(&follower_card()))?;
                 let reply = agent.complete(&fol_sys, &fol_usr, 128)?;
                 let approx_tokens = reply.split_whitespace().count();
                 evidence_box.submit(EvidenceReport {
@@ -140,6 +166,7 @@ pub fn run_graph1(
                     owner: node.owner.clone(),
                     role: "follower".to_string(),
                     drivers_on: opts.emotion_on,
+                    steering_on: opts.steering_on,
                     outcome: "completed".to_string(),
                     tokens: approx_tokens,
                 });
@@ -152,6 +179,7 @@ pub fn run_graph1(
                     owner: node.owner.clone(),
                     role: "follower".to_string(),
                     drivers_on: opts.emotion_on,
+                    steering_on: opts.steering_on,
                     outcome: "blocked".to_string(),
                     tokens: 0,
                 });
@@ -179,6 +207,7 @@ pub fn run_graph1(
             synth_input.push_str(&format!("- {who}: {d}\n"));
         }
     }
+    agent.set_persona(&persona(&leader_card()))?;
     let final_answer = agent.complete(&lead_sys, &synth_input, 160)?;
 
     let active_before_expiry = ledger.active_rules().len();

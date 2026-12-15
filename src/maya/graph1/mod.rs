@@ -6,12 +6,26 @@ pub mod ledger;
 pub mod roles;
 pub mod run;
 
+use crate::maya::shree::ShreeProfile;
 use crate::server::{format_chat_prompt, OpenAiChatMessage};
 use crate::tefq_engine::{TefqGenerateConfig, TefqMoeEngine};
 
 /// Minimal completion interface implemented by both `TefqMoeEngine` and deterministic `FakeAgent`.
 pub trait Agent {
     fn complete(&mut self, system: &str, user: &str, max_tokens: u32) -> Result<String, String>;
+
+    /// Sets the emotional steering for the following `complete` calls: `(concept, multiplier)`
+    /// pairs from a role's `PersonaSpec.steer`; empty = steering off. Agents without a verified
+    /// Shree profile ignore it.
+    fn set_persona(&mut self, _steer: &[(String, f32)]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// True when `set_persona` with these concepts actually changes the model
+    /// (a Shree profile in which at least one of them passed every gate).
+    fn steering_available(&self, _concepts: &[&str]) -> bool {
+        false
+    }
 }
 
 /// Engine-backed agent sharing one loaded `TefqMoeEngine`.
@@ -19,6 +33,8 @@ pub struct EngineAgent<'a> {
     pub engine: &'a mut TefqMoeEngine,
     pub temperature: f32,
     pub total_tokens: usize,
+    /// Verified emotion vectors for this model (from `sri shree`).
+    pub profile: Option<ShreeProfile>,
 }
 
 impl<'a> EngineAgent<'a> {
@@ -27,11 +43,41 @@ impl<'a> EngineAgent<'a> {
             engine,
             temperature,
             total_tokens: 0,
+            profile: None,
         }
+    }
+
+    /// Attaches a Shree profile after checking it was measured on this model type.
+    pub fn with_profile(mut self, profile: ShreeProfile) -> Result<Self, String> {
+        if profile.model_type != self.engine.manifest.model_type {
+            return Err(format!(
+                "Shree profile is for '{}' but the model is '{}'",
+                profile.model_type, self.engine.manifest.model_type
+            ));
+        }
+        self.profile = Some(profile);
+        Ok(self)
     }
 }
 
 impl Agent for EngineAgent<'_> {
+    fn set_persona(&mut self, steer: &[(String, f32)]) -> Result<(), String> {
+        let steering = self
+            .profile
+            .as_ref()
+            .map(|p| p.steering_for(steer))
+            .unwrap_or_default();
+        self.engine.set_steering(steering)
+    }
+
+    fn steering_available(&self, concepts: &[&str]) -> bool {
+        self.profile.as_ref().is_some_and(|p| {
+            p.vectors
+                .iter()
+                .any(|v| v.passed && concepts.contains(&v.concept.as_str()))
+        })
+    }
+
     fn complete(&mut self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
         let msgs = [
             OpenAiChatMessage {
