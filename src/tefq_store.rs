@@ -87,6 +87,13 @@ pub enum Tier {
     Cold,
 }
 
+/// Where an expert pack resides after `prepare_expert_for_gpu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertLocation {
+    Hot,
+    Warm,
+}
+
 /// Byte-capacity caps for `HOT` (VRAM), `WARM` (RAM), and `STAGE` (pinned ring).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierCaps {
@@ -258,6 +265,33 @@ impl LruIndex {
         self.key_to_tick.remove(&key);
         Some(key)
     }
+
+    fn peek_lowest_freq_victim(
+        &self,
+        freq: &HashMap<(usize, usize), u32>,
+        sample_k: usize,
+    ) -> Option<((usize, usize), u32)> {
+        let mut best: Option<((usize, usize), u32)> = None;
+        for &key in self.tick_to_key.values().take(sample_k) {
+            let f = freq.get(&key).copied().unwrap_or(0);
+            match best {
+                None => best = Some((key, f)),
+                Some((_, best_f)) if f < best_f => best = Some((key, f)),
+                _ => {}
+            }
+        }
+        best
+    }
+}
+
+pub struct StoreProfile {
+    pub cold_io_ns: u64,
+    pub h2d_ns: u64,
+    pub d2h_ns: u64,
+    pub hot_alloc_ns: u64,
+    pub cold_calls: u64,
+    pub h2d_calls: u64,
+    pub d2h_calls: u64,
 }
 
 /// Exclusive 4-tier expert store with $O(\log n)$ LRU, async D2H demotion, and dynamic `shrink_to`.
@@ -270,11 +304,14 @@ pub struct FourTierExpertStore {
     hot_lru: LruIndex,
     warm_cache: HashMap<(usize, usize), Vec<u8>>,
     warm_lru: LruIndex,
+    freq: HashMap<(usize, usize), u32>,
+    access_ticks: u64,
     ioring: Option<ColdIoRingReader>,
     fallback_file: Option<File>,
     gpu_free_pool: Vec<CudaSlice<u8>>,
     cpu_free_pool: Vec<Vec<u8>>,
     stats: StoreStats,
+    pub profile: StoreProfile,
 }
 
 impl FourTierExpertStore {
@@ -301,11 +338,22 @@ impl FourTierExpertStore {
             hot_lru: LruIndex::with_capacity(est_hot),
             warm_cache: HashMap::with_capacity(est_warm),
             warm_lru: LruIndex::with_capacity(est_warm),
+            freq: HashMap::with_capacity(est_hot + est_warm),
+            access_ticks: 0,
             ioring,
             fallback_file,
             gpu_free_pool: Vec::new(),
             cpu_free_pool: Vec::new(),
             stats: StoreStats::default(),
+            profile: StoreProfile {
+                cold_io_ns: 0,
+                h2d_ns: 0,
+                d2h_ns: 0,
+                hot_alloc_ns: 0,
+                cold_calls: 0,
+                h2d_calls: 0,
+                d2h_calls: 0,
+            },
         }
     }
 
@@ -355,6 +403,143 @@ impl FourTierExpertStore {
 
     pub fn reset_stats(&mut self) {
         self.stats = StoreStats::default();
+        self.profile = StoreProfile {
+            cold_io_ns: 0,
+            h2d_ns: 0,
+            d2h_ns: 0,
+            hot_alloc_ns: 0,
+            cold_calls: 0,
+            h2d_calls: 0,
+            d2h_calls: 0,
+        };
+    }
+
+    fn record_access(&mut self, key: (usize, usize)) -> u32 {
+        self.access_ticks = self.access_ticks.wrapping_add(1);
+        if self.access_ticks.is_multiple_of(8_192) {
+            self.freq.retain(|_, v| {
+                *v >>= 1;
+                *v > 0
+            });
+        }
+        let entry = self.freq.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Batch-stages cold experts into `WARM` (CPU RAM) with zero `HOT` evictions or D2H demotions.
+    pub fn stage_cold_experts_to_warm_batch(
+        &mut self,
+        layer: usize,
+        cold_ids: &[u32],
+    ) -> Result<(), String> {
+        if cold_ids.is_empty() {
+            return Ok(());
+        }
+        let exp_bytes = self
+            .catalog
+            .get(layer)
+            .and_then(|l| l.first())
+            .map(|e| e.size_bytes)
+            .ok_or_else(|| format!("Invalid layer {layer} in expert catalog"))?;
+        if self.caps.warm_bytes < exp_bytes as u64 {
+            return Ok(());
+        }
+        let Some(stage_bytes) = self.ioring.as_ref().map(|r| r.stage_ring_bytes()) else {
+            for &eid in cold_ids {
+                let key = (layer, eid as usize);
+                if self.hot_cache.contains_key(&key) || self.warm_cache.contains_key(&key) {
+                    continue;
+                }
+                let pack = self.read_cold_pack(key)?;
+                self.insert_warm(key, pack);
+            }
+            return Ok(());
+        };
+
+        for chunk in stage_sub_chunks(cold_ids, exp_bytes, stage_bytes) {
+            let mut items = Vec::with_capacity(chunk.len());
+            for &eid in chunk {
+                let entry = self
+                    .catalog_entry(layer, eid as usize)
+                    .ok_or_else(|| format!("Invalid expert ({layer}, {eid}) in catalog"))?;
+                items.push((entry.offset, entry.size_bytes));
+            }
+            let t_io = std::time::Instant::now();
+            let packs = self
+                .ioring
+                .as_mut()
+                .ok_or_else(|| "IoRing reader missing during batch stage".to_string())?
+                .read_expert_packs_batch(&items)?;
+            self.profile.cold_io_ns += t_io.elapsed().as_nanos() as u64;
+            self.profile.cold_calls += chunk.len() as u64;
+            for (&eid, pack) in chunk.iter().zip(packs) {
+                let key = (layer, eid as usize);
+                self.stats.cold_reads += 1;
+                self.stats.cold_bytes += pack.len() as u64;
+                if self.hot_cache.contains_key(&key) {
+                    self.hot_lru.touch(key);
+                    if self.cpu_free_pool.len() < 32 {
+                        self.cpu_free_pool.push(pack);
+                    }
+                    continue;
+                }
+                self.insert_warm(key, pack);
+            }
+        }
+        Ok(())
+    }
+
+    /// Frequency-gated placement for GPU execution: keeps hot experts in `HOT` and streams
+    /// low-frequency `WARM`/`COLD` misses via `WARM` without triggering D2H demotion thrashing.
+    pub fn prepare_expert_for_gpu(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        gpu: Option<&TefqGpuRuntime>,
+    ) -> Result<ExpertLocation, String> {
+        let key = (layer, expert);
+        let cand_freq = self.record_access(key);
+        if self.hot_cache.contains_key(&key) {
+            self.stats.hot_hits += 1;
+            self.hot_lru.touch(key);
+            return Ok(ExpertLocation::Hot);
+        }
+
+        let pack_bytes = self
+            .catalog_entry(layer, expert)
+            .map(|e| e.size_bytes as u64)
+            .ok_or_else(|| format!("Invalid expert key ({layer}, {expert})"))?;
+
+        let has_hot_room = self.hot_used_bytes + pack_bytes <= self.caps.hot_bytes;
+        let can_use_warm = self.caps.warm_bytes >= pack_bytes;
+        let victim = self.hot_lru.peek_lowest_freq_victim(&self.freq, 16);
+        let victim_freq = victim.map(|(_, f)| f).unwrap_or(0);
+        let should_promote = has_hot_room
+            || !can_use_warm
+            || (cand_freq >= 6 && cand_freq > victim_freq);
+
+        if should_promote {
+            if !has_hot_room {
+                if let Some((victim_key, _)) = victim {
+                    if self.hot_lru.remove(&victim_key) {
+                        self.evict_hot_key(victim_key, gpu)?;
+                    }
+                }
+            }
+            self.ensure_expert_hot(layer, expert, gpu)?;
+            return Ok(ExpertLocation::Hot);
+        }
+
+        if self.warm_cache.contains_key(&key) {
+            self.stats.warm_hits += 1;
+            self.warm_lru.touch(key);
+            return Ok(ExpertLocation::Warm);
+        }
+
+        let pack = self.read_cold_pack(key)?;
+        self.insert_warm(key, pack);
+        Ok(ExpertLocation::Warm)
     }
 
     /// Ensures `(layer, expert)` is resident in `HOT`, promoting from `WARM` or `COLD` if needed.
@@ -424,11 +609,14 @@ impl FourTierExpertStore {
                     .ok_or_else(|| format!("Invalid expert ({layer}, {eid}) in catalog"))?;
                 items.push((entry.offset, entry.size_bytes));
             }
+            let t_io = std::time::Instant::now();
             let packs = self
                 .ioring
                 .as_mut()
                 .ok_or_else(|| "IoRing reader missing during batch stage".to_string())?
                 .read_expert_packs_batch(&items)?;
+            self.profile.cold_io_ns += t_io.elapsed().as_nanos() as u64;
+            self.profile.cold_calls += 1;
             for (&eid, pack) in chunk.iter().zip(packs) {
                 let key = (layer, eid as usize);
                 self.stats.cold_reads += 1;
@@ -486,6 +674,7 @@ impl FourTierExpertStore {
         let offset = entry.offset;
         let size_bytes = entry.size_bytes;
 
+        let t_io = std::time::Instant::now();
         let pack = if let Some(ioring) = &mut self.ioring {
             ioring.read_expert_pack(offset, size_bytes)?
         } else if let Some(file) = &mut self.fallback_file {
@@ -497,6 +686,8 @@ impl FourTierExpertStore {
         } else {
             return Err("No cold storage backend available for experts.tefq".into());
         };
+        self.profile.cold_io_ns += t_io.elapsed().as_nanos() as u64;
+        self.profile.cold_calls += 1;
 
         self.stats.cold_reads += 1;
         self.stats.cold_bytes += size_bytes as u64;
@@ -536,6 +727,7 @@ impl FourTierExpertStore {
         }
 
         let cached = if let Some(rt) = gpu {
+            let t_h2d = std::time::Instant::now();
             let d_pack = if let Some(idx) = self
                 .gpu_free_pool
                 .iter()
@@ -545,9 +737,13 @@ impl FourTierExpertStore {
                 rt.upload_u8_into(pack, &mut recycled)?;
                 recycled
             } else {
-                rt.upload_u8(pack)?
+                let t_al = std::time::Instant::now();
+                let res = rt.upload_u8(pack)?;
+                self.profile.hot_alloc_ns += t_al.elapsed().as_nanos() as u64;
+                res
             };
-            rt.synchronize_transfer()?;
+            self.profile.h2d_ns += t_h2d.elapsed().as_nanos() as u64;
+            self.profile.h2d_calls += 1;
             self.stats.h2d_bytes += pack_bytes;
             CachedExpert::Gpu {
                 pack: d_pack,
@@ -573,6 +769,14 @@ impl FourTierExpertStore {
         let Some(evicted_key) = self.hot_lru.pop_lru() else {
             return Ok(false);
         };
+        self.evict_hot_key(evicted_key, gpu)
+    }
+
+    fn evict_hot_key(
+        &mut self,
+        evicted_key: (usize, usize),
+        gpu: Option<&TefqGpuRuntime>,
+    ) -> Result<bool, String> {
         let Some(evicted_val) = self.hot_cache.remove(&evicted_key) else {
             return Ok(false);
         };
@@ -601,7 +805,10 @@ impl FourTierExpertStore {
                         .cpu_free_pool
                         .pop()
                         .unwrap_or_else(|| Vec::with_capacity(size_bytes));
+                    let t_d2h = std::time::Instant::now();
                     rt.download_u8_len_async_into_vec(&pack, size_bytes, &mut host_vec)?;
+                    self.profile.d2h_ns += t_d2h.elapsed().as_nanos() as u64;
+                    self.profile.d2h_calls += 1;
                     Some(host_vec)
                 } else {
                     None

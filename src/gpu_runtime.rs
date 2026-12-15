@@ -12,6 +12,7 @@ use cudarc::nvrtc::Ptx;
 use std::sync::{Arc, Mutex};
 
 const ASYNC_D2H_BOUNCE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB bounded pinned bounce buffer
+const H2D_BOUNCE_SLOTS: usize = 8;
 
 /// Arguments for fused SwiGLU expert evaluation (`gate=W1`, `up=W3`, `down=W2`).
 pub struct FusedSwigluArgs<'a> {
@@ -29,7 +30,7 @@ pub struct TefqGpuRuntime {
     context: Arc<CudaContext>,
     compute: Arc<CudaStream>,
     transfer: Arc<CudaStream>,
-    h2d_bounce: Mutex<PinnedHostSlice<u8>>,
+    h2d_bounce: Mutex<Vec<PinnedHostSlice<u8>>>,
     fn_matvec_f32: CudaFunction,
     fn_matvec_q4k_warp: CudaFunction,
     fn_matvec_q4k_warp_axpy: CudaFunction,
@@ -51,11 +52,16 @@ impl TefqGpuRuntime {
         let context = CudaContext::new(0).map_err(|e| e.to_string())?;
         let compute = context.new_stream().map_err(|e| e.to_string())?;
         let transfer = context.new_stream().map_err(|e| e.to_string())?;
-        let h2d_bounce = unsafe {
-            context
-                .alloc_pinned::<u8>(ASYNC_D2H_BOUNCE_BYTES)
-                .map_err(|e| e.to_string())?
-        };
+        let mut h2d_slots = Vec::with_capacity(H2D_BOUNCE_SLOTS);
+        for _ in 0..H2D_BOUNCE_SLOTS {
+            let slot = unsafe {
+                context
+                    .alloc_pinned::<u8>(ASYNC_D2H_BOUNCE_BYTES)
+                    .map_err(|e| e.to_string())?
+            };
+            h2d_slots.push(slot);
+        }
+        let h2d_bounce = Mutex::new(h2d_slots);
         let module = context
             .load_module(Ptx::from_src(include_str!("kernels.ptx")))
             .map_err(|e| e.to_string())?;
@@ -68,7 +74,7 @@ impl TefqGpuRuntime {
             context,
             compute,
             transfer,
-            h2d_bounce: Mutex::new(h2d_bounce),
+            h2d_bounce,
             fn_matvec_f32: load("matvec_f32_warp")?,
             fn_matvec_q4k_warp: load("matvec_q4_k_ggml_warp")?,
             fn_matvec_q4k_warp_axpy: load("matvec_q4_k_ggml_warp_axpy")?,
@@ -122,14 +128,17 @@ impl TefqGpuRuntime {
             .h2d_bounce
             .lock()
             .map_err(|_| "h2d_bounce mutex poisoned".to_string())?;
+        let slot = bounce
+            .first_mut()
+            .ok_or_else(|| "h2d_bounce has zero slots".to_string())?;
         let mut offset = 0usize;
         while offset < total {
             let chunk = (total - offset).min(ASYNC_D2H_BOUNCE_BYTES);
             {
-                let bounce_slice = bounce.as_mut_slice().map_err(|e| e.to_string())?;
+                let bounce_slice = slot.as_mut_slice().map_err(|e| e.to_string())?;
                 bounce_slice[..chunk].copy_from_slice(&data[offset..offset + chunk]);
             }
-            let bounce_ro = bounce.as_slice().map_err(|e| e.to_string())?;
+            let bounce_ro = slot.as_slice().map_err(|e| e.to_string())?;
             let mut dst_view = dst.slice_mut(offset..offset + chunk);
             self.transfer
                 .memcpy_htod(&bounce_ro[..chunk], &mut dst_view)
@@ -138,6 +147,44 @@ impl TefqGpuRuntime {
             offset += chunk;
         }
         Ok(())
+    }
+
+    /// Queues an asynchronous H2D upload into `dst` using pinned `slot_idx` on `transfer`
+    /// without synchronizing. Caller must call `synchronize_transfer()` before reading `dst`.
+    pub fn upload_u8_into_slot_async(
+        &self,
+        data: &[u8],
+        dst: &mut CudaSlice<u8>,
+        slot_idx: usize,
+    ) -> Result<(), String> {
+        let total = data.len();
+        if total == 0 {
+            return Ok(());
+        }
+        if dst.len() < total {
+            return Err(format!(
+                "upload_u8_into_slot_async destination len {} < source len {}",
+                dst.len(),
+                total
+            ));
+        }
+        if total > ASYNC_D2H_BOUNCE_BYTES || slot_idx >= H2D_BOUNCE_SLOTS {
+            return self.upload_u8_into(data, dst);
+        }
+        let mut bounce = self
+            .h2d_bounce
+            .lock()
+            .map_err(|_| "h2d_bounce mutex poisoned".to_string())?;
+        let slot = &mut bounce[slot_idx];
+        {
+            let bounce_slice = slot.as_mut_slice().map_err(|e| e.to_string())?;
+            bounce_slice[..total].copy_from_slice(data);
+        }
+        let bounce_ro = slot.as_slice().map_err(|e| e.to_string())?;
+        let mut dst_view = dst.slice_mut(0..total);
+        self.transfer
+            .memcpy_htod(&bounce_ro[..total], &mut dst_view)
+            .map_err(|e| e.to_string())
     }
 
     pub fn upload_f32(&self, data: &[f32]) -> Result<CudaSlice<f32>, String> {
@@ -152,6 +199,10 @@ impl TefqGpuRuntime {
 
     pub fn alloc_f32(&self, len: usize) -> Result<CudaSlice<f32>, String> {
         self.compute.alloc_zeros::<f32>(len).map_err(|e| e.to_string())
+    }
+
+    pub fn alloc_u8(&self, len: usize) -> Result<CudaSlice<u8>, String> {
+        unsafe { self.transfer.alloc::<u8>(len.max(1)) }.map_err(|e| e.to_string())
     }
 
     pub fn download_f32(&self, buf: &CudaSlice<f32>) -> Result<Vec<f32>, String> {

@@ -1,6 +1,6 @@
 # MAYA Build Roadmap: modules, models, phases
 
-> **Status:** 2026-12-13.
+> **Status:** 2026-12-15 (§1 state refreshed; §12 Graph1; §13 12-hour sprint).
 > **Purpose:** this file sets the build order. It says what to build next, which module it belongs to and which model each part uses. Every task has an ID you can give to `@coder`, and every phase has an exit gate.
 > **Detail lives in:**
 > - [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md): Phase 1 file-level spec.
@@ -8,6 +8,8 @@
 > - [MAYA_ROADMAP.md](MAYA_ROADMAP.md): Bhav rules, Context Scope, Indra/Varuna.
 > - [SHREE_ROADMAP.md](SHREE_ROADMAP.md): reading model emotions.
 > - [MAYA_SPECIES_CATALOG.md](MAYA_SPECIES_CATALOG.md): why each model was picked.
+> - [GRAPH1_ROADMAP.md](GRAPH1_ROADMAP.md): governed multi-agent task graphs with emotional contribution drivers.
+> - [AGENT_PROMPTS.md](AGENT_PROMPTS.md): copy-paste prompts per task (§8 is the 12-hour sprint).
 >
 > **Order rule:** when the docs disagree on *order*, this file wins. IMPLEMENTATION_PLAN's flowchart runs P1 → P8 in a straight line. Maya moves P4, P6 and P8 to after Maya 1.0 (see Stage 5).
 
@@ -21,10 +23,14 @@
 | P1A: OLMoE baseline (57–67 tok/s direct, 9.71 tok/s capped) | ✅ Done | IMPLEMENTATION_PLAN baseline |
 | P1.0: `ResolvedBudget`, live WDDM caps, `cuMemGetInfo` probe | ✅ Done | `c5eee30` (branch `sri/phase1-engine`). `@coder` reported **168/168 tests, 0 clippy warnings**, and no hardcoded 768 / 64 MiB reserves. `sri doctor` live values: **VRAM ceiling 6,580 MiB, RAM ceiling 11,586 MiB, WDDM OS reserve 1,543 MiB, OS RAM reserve 4,506 MiB**. The OLMoE direct/capped parity run was started; its result isn't in the screenshot, so re-run it once P1-A compiles. |
 | P1 spec: `@planner` mapped Phase 1 (Tasks 1.0–1.6, `TefqMoeEngine` + `tefq_store.rs` + Qwen3-30B-A3B) into IMPLEMENTATION_PLAN.md | ✅ Written (uncommitted edit to IMPLEMENTATION_PLAN.md) | The Qwen3-Coder GGUF was verified on Hugging Face (size only, not downloaded) |
-| P1 Batch A: Task 1.1 (HAL `ModelSpec`/`ModelAdapter`, `inspect.rs`, `convert.rs`) + Task 1.2 (`quant.rs`, PTX kernels, `gpu_runtime.rs`) | ✅ **Fixed and verified 2026-12-13, not committed yet.** Fixes: 2 `CudaView` call sites (`olmoe.rs`), 4 test struct literals (`model.rs`), 2 warnings (`gpu_runtime.rs`), 7 clippy lints (`convert.rs`, `inspect.rs`, `quant.rs`). | `cargo test --workspace`: **172 passed, 0 failed, 0 warnings**. All 4 clippy gates clean (default, `--features research`, lib and bin no-unwrap). |
-| Task 1.0: Qwen3 GGUF download, prompts, golden fixtures | ⬜ Not started | `C:\onep\models\qwen3-30b-a3b\`, `tests/prompts/` and `tests/fixtures/` do not exist |
-| Tasks 1.3–1.6: store, engine, feature gating, parity tests | ⬜ Not started | `src/tefq_store.rs` and `src/tefq_engine.rs` do not exist |
-| Everything in Maya, Bhav and Shree | ⬜ Design only | MAYA, SHREE and SPECIES docs |
+| P1 Batch A: Tasks 1.1 + 1.2 | ✅ Committed | `46ae579` |
+| Tasks 1.0, 1.3–1.6: Qwen3 pack + fixtures, 4-tier store, `TefqMoeEngine` (replaces `olmoe.rs`), feature gating, `sri lab`, parity suites | ✅ Committed | `b03b509`, `7d3ba1d`, `979c76a`, `c410068`, `e8b063b` |
+| Results (2026-12-14) | **190/190 tests, 0 clippy warnings, 0 import cycles.** OLMoE 3/3 × 64 exact (52.3–53.1 tok/s direct, 8.6–14.4 tok/s capped). **Qwen3 3/3 × 32 exact at 5.00 tok/s** (92.4% HOT+WARM hit rate, 14,332 D2H demotions in 128 tokens). | Graph `e8b063b`: 1,953 nodes, 4,318 edges, 147 communities |
+| **Phase 1 gate (Qwen3 ≥ 12 tok/s)** | ❌ **Phase 1 gate: NOT passed (7.82 tok/s)** — `128`-tok `code.txt` (`--vram-cap-mb 5632 --ram-cap-mb 9216`): `7.82 tok/s` decode (`3.95` prefill), `92.6%` HOT+WARM hit rate (`57.2%` HOT + `35.4%` WARM), `6.9` D2H demotions/token (`887` total, down 16x from `14,332`), `6,872.4 MiB` VRAM peak (`SRI_PROFILE=1`). Parity: `Qwen3 3/3 × 32` (`9.27–11.57 tok/s`), `OLMoE 3/3 × 64` Direct (`49.3–52.5 tok/s`) & Capped (`12.3–17.5 tok/s`). | `tefq_engine.rs`, `tefq_store.rs`, `gpu_runtime.rs`, `quant.rs` |
+| Real chat server | ⬜ `server.rs` `/v1/chat/completions` still runs the research-only `SparseModel` demo. The real engine is reachable only through `sri generate`. | `src/server.rs:1543`, `src/main.rs:2125` |
+| Maya, Bhav, Shree, Graph1 | ⬜ Design only. `src/maya/` does not exist. | MAYA, SHREE, SPECIES, GRAPH1 docs |
+
+**Fastest route to a demo:** the 12-hour sprint in §13.
 
 **Model choice to confirm in Task 1.0:**
 - The verified download is **Qwen3-*Coder*-30B-A3B-Instruct** (Q4_K_M, 18,556,689,568 bytes).
@@ -393,7 +399,7 @@ A single section in Mission Control. Every tab writes to `~/.sri/config.toml` or
 | `SensoryBridge` exists with no implementation | Scheduled as A7 (P7a / P7b) |
 | No user-facing place for skills or settings | A6 Control Center |
 | Calendar omitted the §8 additions | Recalculated: Maya 1.0 ≈ week 52–62 |
-| **Batch A compile errors (6)** | **Not fixed: source code is still off-limits under your rule.** The exact fixes are in P1-A and in the prompt in §10. |
+| **Batch A compile errors (6)** | **Fixed 2026-12-13** after you lifted the no-code rule. Committed since then (HEAD `c410068`). |
 
 ### 11.6 Updated phase placement
 
@@ -412,3 +418,41 @@ A single section in Mission Control. Every tab writes to `~/.sri/config.toml` or
    > "Add a `skills` store: parse SKILL.md (front-matter + body) into a `Skill` struct with permissions, version and signature fields. Add an eval-runner stub, and unit tests. No UI."
 10. **R1:**
     > "Write `docs/ruflo_interop.md` and an integration test showing ruflo's Ollama provider calling Maya's `/api/chat`. Add the MCP handle allowlist to the PermissionGate config. Do not vendor ruflo."
+
+---
+
+## 12. Update 2026-12-15: Graph1 (governed multi-agent task graphs)
+
+Full spec: [GRAPH1_ROADMAP.md](GRAPH1_ROADMAP.md). Graph1 does three things:
+- breaks a big request into a **task graph** with exactly one owner per node;
+- gives every agent a **role card** (Leader / Follower / Auditor), with a persona from **Shree** vectors;
+- makes the daemon enforce resources, rule caps, exactly-once execution and leader failover.
+
+It answers the five failures in Anthropic's *political economy of multi-agent governance* (commons, rule proliferation, coordination, cascades, free riding).
+
+| ID | Stage | Needs | Effort |
+|---|---|---|---|
+| **G0** harness + control baselines | End of Stage 2 | P3 | 1.5 weeks |
+| **G1** core + prompt-only personas + Control Center graph view | Stage 3, after M1 and B4 + B6a | M0, M1, B6a | 3 weeks |
+| **G2** Emotional steering: Shree contribution drivers per agent + live read-compare-nudge loop + different-species Auditor | Stage 4 | S3, S5, M2 | 2–2.5 weeks |
+| **G3** ruflo followers, Neelvaak scale | Stage 5 | R1, N0 | — |
+
+**Calendar:** Maya 1.0 moves to ≈ weeks 58–68. To keep 52–62, move G2 to Stage 5.
+
+---
+
+## 13. 12-hour sprint: Maya v0.1 demo (2026-12-15)
+
+The full plan is about 60 weeks. The sprint builds a thin, honest, end-to-end slice. The prompts are in [AGENT_PROMPTS.md](AGENT_PROMPTS.md) §8.
+
+| Block | Hours | Builds | Roadmap item it starts |
+|---|---|---|---|
+| 0 | 0–1 | Commit current throughput work with measured tok/s | P1-D (gate stays open if < 12) |
+| 1 | 1–3.5 | `sri serve`: real OpenAI-compatible server on `TefqMoeEngine` | P3 (lite) |
+| 2 | 3.5–5 | `src/maya/`: Bhav (lexicon reader), Indra/Varuna runtime profile | B0, B6a (lite) |
+| 3 | 5–8 | Graph1 core: DAG, owners, leases, exactly-once, RuleLedger, EvidenceBox, emotional role framing, `sri graph1` | G1 |
+| 4 | 8–10 | Governance mini-bench: 2 of the article's tests × 3 conditions | G0 (lite) |
+| 5 | 10–11.25 | README "Built vs designed", architecture, demo script | — |
+| 6 | 11.25–12 | Gates, graphify, tag `v0.1-demo` | — |
+
+After the sprint, return to Stage 1 order: the P1 12 tok/s gate, then B1, S0.

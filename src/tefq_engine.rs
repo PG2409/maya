@@ -15,8 +15,8 @@ use crate::quant::{
     matvec_q6_k_cpu,
 };
 use crate::tefq_store::{
-    CachedExpert, ColdIoRingReader, ExpertCatalogEntry, FourTierExpertStore, StoreStats, TierCaps,
-    WeightDtype,
+    CachedExpert, ColdIoRingReader, ExpertCatalogEntry, ExpertLocation, FourTierExpertStore,
+    StoreStats, TierCaps, WeightDtype,
 };
 use cudarc::driver::{CudaSlice, CudaView};
 use serde::{Deserialize, Serialize};
@@ -367,32 +367,48 @@ struct TefqGpuScratch {
     d_ffn_accum: CudaSlice<f32>,
     d_router_logits: CudaSlice<f32>,
     d_logits_vocab: CudaSlice<f32>,
+    d_stage_slots: Vec<CudaSlice<u8>>,
+}
+
+type StepProfTuple<'a> = (
+    &'a mut HashMap<(usize, usize), usize>,
+    &'a mut u64,
+    &'a mut u64,
+    &'a mut u64,
+    &'a mut u64,
+);
+
+struct ScratchDims {
+    hidden_size: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    intermediate_size: usize,
+    num_experts: usize,
+    vocab_size: usize,
+    max_expert_bytes: usize,
 }
 
 impl TefqGpuScratch {
-    fn new(
-        rt: &TefqGpuRuntime,
-        hidden_size: usize,
-        q_dim: usize,
-        kv_dim: usize,
-        intermediate_size: usize,
-        num_experts: usize,
-        vocab_size: usize,
-    ) -> Result<Self, String> {
+    fn new(rt: &TefqGpuRuntime, d: ScratchDims) -> Result<Self, String> {
+        let mut d_stage_slots = Vec::with_capacity(8);
+        for _ in 0..8 {
+            d_stage_slots.push(rt.alloc_u8(d.max_expert_bytes.max(1))?);
+        }
         Ok(Self {
-            d_h: rt.alloc_f32(hidden_size)?,
-            d_in_hidden: rt.alloc_f32(hidden_size)?,
-            d_attn_out: rt.alloc_f32(q_dim)?,
-            d_q: rt.alloc_f32(q_dim)?,
-            d_k: rt.alloc_f32(kv_dim)?,
-            d_v: rt.alloc_f32(kv_dim)?,
-            d_o: rt.alloc_f32(hidden_size)?,
-            d_inter: rt.alloc_f32(intermediate_size)?,
-            d_inter_up: rt.alloc_f32(intermediate_size)?,
-            d_exp_out: rt.alloc_f32(hidden_size)?,
-            d_ffn_accum: rt.alloc_f32(hidden_size)?,
-            d_router_logits: rt.alloc_f32(num_experts.max(1))?,
-            d_logits_vocab: rt.alloc_f32(vocab_size)?,
+            d_h: rt.alloc_f32(d.hidden_size)?,
+            d_in_hidden: rt.alloc_f32(d.hidden_size)?,
+            d_attn_out: rt.alloc_f32(d.q_dim)?,
+            d_q: rt.alloc_f32(d.q_dim)?,
+            d_k: rt.alloc_f32(d.kv_dim)?,
+            d_v: rt.alloc_f32(d.kv_dim)?,
+            d_o: rt.alloc_f32(d.hidden_size)?,
+            d_inter: rt.alloc_f32(d.intermediate_size)?,
+            d_inter_up: rt.alloc_f32(d.intermediate_size)?,
+            d_exp_out: rt.alloc_f32(d.hidden_size)?,
+            d_ffn_accum: rt.alloc_f32(d.hidden_size)?,
+            d_router_logits: rt.alloc_f32(d.num_experts.max(1))?,
+            d_logits_vocab: rt.alloc_f32(d.vocab_size)?,
+            d_stage_slots,
         })
     }
 }
@@ -1317,12 +1333,15 @@ impl TefqMoeEngine {
         let gpu_scratch = match gpu.as_ref() {
             Some(rt) => Some(TefqGpuScratch::new(
                 rt,
-                hidden_size,
-                q_dim,
-                kv_dim,
-                intermediate_size,
-                num_experts,
-                vocab_size,
+                ScratchDims {
+                    hidden_size,
+                    q_dim,
+                    kv_dim,
+                    intermediate_size,
+                    num_experts,
+                    vocab_size,
+                    max_expert_bytes,
+                },
             )?),
             None => None,
         };
@@ -1448,6 +1467,124 @@ impl TefqMoeEngine {
         }
     }
 
+    fn run_gpu_pack_accum(
+        rt: &TefqGpuRuntime,
+        scratch: &mut TefqGpuScratch,
+        entry: &ExpertCatalogEntry,
+        pack: Option<&CudaSlice<u8>>,
+        stage_slot: usize,
+        prob: f32,
+        dims: (usize, usize),
+    ) -> Result<(), String> {
+        let (hidden_size, intermediate_size) = dims;
+        let pack_ref = pack.unwrap_or(&scratch.d_stage_slots[stage_slot]);
+        let w1_view = pack_ref.slice(entry.w1_offset..entry.w1_offset + entry.w1_bytes);
+        let w3_view = pack_ref.slice(entry.w3_offset..entry.w3_offset + entry.w3_bytes);
+        let w2_view = pack_ref.slice(entry.w2_offset..entry.w2_offset + entry.w2_bytes);
+
+        if entry.w1_dtype == WeightDtype::Q4K
+            && entry.w3_dtype == WeightDtype::Q4K
+            && (entry.w2_dtype == WeightDtype::Q4K || entry.w2_dtype == WeightDtype::Q6K)
+        {
+            rt.fused_swiglu_into_accum(
+                FusedSwigluArgs {
+                    w1_weights: w1_view,
+                    w3_weights: w3_view,
+                    w2_weights: w2_view,
+                    input: &scratch.d_in_hidden,
+                    hidden_dim: hidden_size,
+                    inter_dim: intermediate_size,
+                    w2_is_q6k: entry.w2_dtype == WeightDtype::Q6K,
+                },
+                &mut scratch.d_ffn_accum,
+                &mut scratch.d_inter,
+                prob,
+            )
+        } else {
+            matvec_gpu_view_into(
+                rt,
+                w1_view,
+                entry.w1_dtype,
+                &scratch.d_in_hidden,
+                &mut scratch.d_inter,
+                intermediate_size,
+                hidden_size,
+            )?;
+            matvec_gpu_view_into(
+                rt,
+                w3_view,
+                entry.w3_dtype,
+                &scratch.d_in_hidden,
+                &mut scratch.d_inter_up,
+                intermediate_size,
+                hidden_size,
+            )?;
+            rt.silu_mul_f32_inplace(
+                &mut scratch.d_inter,
+                &scratch.d_inter_up,
+                intermediate_size,
+            )?;
+            matvec_gpu_view_into(
+                rt,
+                w2_view,
+                entry.w2_dtype,
+                &scratch.d_inter,
+                &mut scratch.d_exp_out,
+                hidden_size,
+                intermediate_size,
+            )?;
+            rt.axpy_f32_inplace(
+                &mut scratch.d_ffn_accum,
+                &scratch.d_exp_out,
+                prob,
+                hidden_size,
+            )
+        }
+    }
+
+    fn run_cpu_pack_accum(
+        pack: &[u8],
+        entry: &ExpertCatalogEntry,
+        host_in: &[f32],
+        prob: f32,
+        hidden_size: usize,
+        intermediate_size: usize,
+        ffn_cpu_accum: &mut [f32],
+    ) -> Result<(), String> {
+        let w1_slice = &pack[entry.w1_offset..entry.w1_offset + entry.w1_bytes];
+        let w3_slice = &pack[entry.w3_offset..entry.w3_offset + entry.w3_bytes];
+        let w2_slice = &pack[entry.w2_offset..entry.w2_offset + entry.w2_bytes];
+        let mut gate = matvec_cpu_by_dtype(
+            w1_slice,
+            entry.w1_dtype,
+            host_in,
+            intermediate_size,
+            hidden_size,
+        )?;
+        let up = matvec_cpu_by_dtype(
+            w3_slice,
+            entry.w3_dtype,
+            host_in,
+            intermediate_size,
+            hidden_size,
+        )?;
+        for (g, u) in gate.iter_mut().zip(up.iter()) {
+            let silu = *g / (1.0f32 + (-*g).exp());
+            *g = silu * *u;
+        }
+        let exp_out = matvec_cpu_by_dtype(
+            w2_slice,
+            entry.w2_dtype,
+            &gate,
+            hidden_size,
+            intermediate_size,
+        )?;
+        for d in 0..hidden_size {
+            ffn_cpu_accum[d] += prob * exp_out[d];
+        }
+        Ok(())
+    }
+
     fn run_expert_accum(
         &mut self,
         layer: usize,
@@ -1456,92 +1593,72 @@ impl TefqMoeEngine {
         input_host: Option<&[f32]>,
         ffn_cpu_accum: &mut [f32],
     ) -> Result<bool, String> {
-        self.store
-            .ensure_expert_hot(layer, expert, self.gpu.as_ref())?;
         let entry = self
             .store
             .catalog_entry(layer, expert)
             .ok_or_else(|| format!("Expert ({layer}, {expert}) missing from catalog"))?
             .clone();
+
+        if self.gpu.is_some() {
+            let loc = self
+                .store
+                .prepare_expert_for_gpu(layer, expert, self.gpu.as_ref())?;
+            let rt = self
+                .gpu
+                .as_ref()
+                .ok_or_else(|| "GPU runtime missing".to_string())?;
+            let scratch = self
+                .gpu_scratch
+                .as_mut()
+                .ok_or_else(|| "GPU scratch missing".to_string())?;
+            match loc {
+                ExpertLocation::Hot => {
+                    let cached = self
+                        .store
+                        .hot_expert(layer, expert)
+                        .ok_or_else(|| format!("Expert ({layer}, {expert}) missing from HOT cache"))?;
+                    let CachedExpert::Gpu { pack, .. } = cached else {
+                        return Err("Expected GPU CachedExpert in HOT cache".into());
+                    };
+                    Self::run_gpu_pack_accum(
+                        rt,
+                        scratch,
+                        &entry,
+                        Some(pack),
+                        0,
+                        prob,
+                        (self.hidden_size, self.intermediate_size),
+                    )?;
+                }
+                ExpertLocation::Warm => {
+                    let warm_bytes = self
+                        .store
+                        .warm_pack(layer, expert)
+                        .ok_or_else(|| format!("Expert ({layer}, {expert}) missing from WARM cache"))?;
+                    rt.upload_u8_into(warm_bytes, &mut scratch.d_stage_slots[0])?;
+                    Self::run_gpu_pack_accum(
+                        rt,
+                        scratch,
+                        &entry,
+                        None,
+                        0,
+                        prob,
+                        (self.hidden_size, self.intermediate_size),
+                    )?;
+                }
+            }
+            return Ok(true);
+        }
+
+        self.store
+            .ensure_expert_hot(layer, expert, None)?;
         let cached = self
             .store
             .hot_expert(layer, expert)
             .ok_or_else(|| format!("Expert ({layer}, {expert}) missing from HOT cache"))?;
 
         match cached {
-            CachedExpert::Gpu { pack, .. } => {
-                let rt = self
-                    .gpu
-                    .as_ref()
-                    .ok_or_else(|| "GPU expert cached without GPU runtime".to_string())?;
-                let scratch = self
-                    .gpu_scratch
-                    .as_mut()
-                    .ok_or_else(|| "GPU expert cached without GPU scratch".to_string())?;
-                let w1_view = pack.slice(entry.w1_offset..entry.w1_offset + entry.w1_bytes);
-                let w3_view = pack.slice(entry.w3_offset..entry.w3_offset + entry.w3_bytes);
-                let w2_view = pack.slice(entry.w2_offset..entry.w2_offset + entry.w2_bytes);
-
-                if entry.w1_dtype == WeightDtype::Q4K
-                    && entry.w3_dtype == WeightDtype::Q4K
-                    && (entry.w2_dtype == WeightDtype::Q4K || entry.w2_dtype == WeightDtype::Q6K)
-                {
-                    rt.fused_swiglu_into_accum(
-                        FusedSwigluArgs {
-                            w1_weights: w1_view,
-                            w3_weights: w3_view,
-                            w2_weights: w2_view,
-                            input: &scratch.d_in_hidden,
-                            hidden_dim: self.hidden_size,
-                            inter_dim: self.intermediate_size,
-                            w2_is_q6k: entry.w2_dtype == WeightDtype::Q6K,
-                        },
-                        &mut scratch.d_ffn_accum,
-                        &mut scratch.d_inter,
-                        prob,
-                    )?;
-                } else {
-                    matvec_gpu_view_into(
-                        rt,
-                        w1_view,
-                        entry.w1_dtype,
-                        &scratch.d_in_hidden,
-                        &mut scratch.d_inter,
-                        self.intermediate_size,
-                        self.hidden_size,
-                    )?;
-                    matvec_gpu_view_into(
-                        rt,
-                        w3_view,
-                        entry.w3_dtype,
-                        &scratch.d_in_hidden,
-                        &mut scratch.d_inter_up,
-                        self.intermediate_size,
-                        self.hidden_size,
-                    )?;
-                    rt.silu_mul_f32_inplace(
-                        &mut scratch.d_inter,
-                        &scratch.d_inter_up,
-                        self.intermediate_size,
-                    )?;
-                    matvec_gpu_view_into(
-                        rt,
-                        w2_view,
-                        entry.w2_dtype,
-                        &scratch.d_inter,
-                        &mut scratch.d_exp_out,
-                        self.hidden_size,
-                        self.intermediate_size,
-                    )?;
-                    rt.axpy_f32_inplace(
-                        &mut scratch.d_ffn_accum,
-                        &scratch.d_exp_out,
-                        prob,
-                        self.hidden_size,
-                    )?;
-                }
-                Ok(true)
-            }
+            CachedExpert::Gpu { .. } => Err("Unexpected GPU CachedExpert on CPU path".into()),
             CachedExpert::CpuPack(pack) => {
                 let host_in = match input_host {
                     Some(slice) => slice,
@@ -1549,37 +1666,15 @@ impl TefqMoeEngine {
                         return Err("CPU expert pack encountered without host input slice".into());
                     }
                 };
-                let w1_slice = &pack[entry.w1_offset..entry.w1_offset + entry.w1_bytes];
-                let w3_slice = &pack[entry.w3_offset..entry.w3_offset + entry.w3_bytes];
-                let w2_slice = &pack[entry.w2_offset..entry.w2_offset + entry.w2_bytes];
-                let mut gate = matvec_cpu_by_dtype(
-                    w1_slice,
-                    entry.w1_dtype,
+                Self::run_cpu_pack_accum(
+                    pack,
+                    &entry,
                     host_in,
-                    self.intermediate_size,
-                    self.hidden_size,
-                )?;
-                let up = matvec_cpu_by_dtype(
-                    w3_slice,
-                    entry.w3_dtype,
-                    host_in,
-                    self.intermediate_size,
-                    self.hidden_size,
-                )?;
-                for (g, u) in gate.iter_mut().zip(up.iter()) {
-                    let silu = *g / (1.0f32 + (-*g).exp());
-                    *g = silu * *u;
-                }
-                let exp_out = matvec_cpu_by_dtype(
-                    w2_slice,
-                    entry.w2_dtype,
-                    &gate,
+                    prob,
                     self.hidden_size,
                     self.intermediate_size,
+                    ffn_cpu_accum,
                 )?;
-                for d in 0..self.hidden_size {
-                    ffn_cpu_accum[d] += prob * exp_out[d];
-                }
                 Ok(false)
             }
         }
@@ -1636,12 +1731,13 @@ impl TefqMoeEngine {
         ranked
     }
 
-    fn forward_step_gpu(
+    fn forward_step_gpu_prof(
         &mut self,
         token_id: u32,
         pos: usize,
         kv_caches: &mut [GpuKvCache],
         logits_out: &mut [f32],
+        mut prof: Option<StepProfTuple<'_>>,
     ) -> Result<(), String> {
         let h_init = self.embed_token(token_id)?;
         let q_dim = self.num_heads * self.head_dim;
@@ -1651,7 +1747,7 @@ impl TefqMoeEngine {
         let mut router_probs = Vec::with_capacity(self.num_experts);
         let mut ranked = Vec::with_capacity(self.num_experts);
         let mut cold_ids = Vec::with_capacity(self.top_k);
-        let mut ffn_cpu_unused = Vec::new();
+        let mut expert_locs: Vec<Option<usize>> = Vec::with_capacity(self.top_k);
 
         {
             let rt = self
@@ -1666,6 +1762,7 @@ impl TefqMoeEngine {
         }
 
         for (l, kv_cache) in kv_caches.iter_mut().enumerate().take(self.num_layers) {
+            let t_d = Instant::now();
             {
                 let rt = self
                     .gpu
@@ -1773,8 +1870,17 @@ impl TefqMoeEngine {
                 rt.download_f32_into(&scratch.d_router_logits, &mut router_logits)?;
                 rt.zero_f32(&mut scratch.d_ffn_accum)?;
             }
+            if let Some(ref mut p) = prof {
+                *p.1 += t_d.elapsed().as_nanos() as u64;
+            }
 
+            let t_s = Instant::now();
             self.select_top_k_into(&router_logits, &mut router_probs, &mut ranked);
+            if let Some(ref mut p) = prof {
+                for &(eid, _) in &ranked {
+                    *p.0.entry((l, eid)).or_insert(0) += 1;
+                }
+            }
             cold_ids.clear();
             for &(eid, _) in &ranked {
                 if !self.store.contains_hot(l, eid) && !self.store.contains_warm(l, eid) {
@@ -1783,11 +1889,130 @@ impl TefqMoeEngine {
             }
             if !cold_ids.is_empty() {
                 self.store
-                    .stage_cold_experts_batch(l, &cold_ids, self.gpu.as_ref())?;
+                    .stage_cold_experts_to_warm_batch(l, &cold_ids)?;
+            }
+            if let Some(ref mut p) = prof {
+                *p.2 += t_s.elapsed().as_nanos() as u64;
             }
 
-            for &(eid, prob) in &ranked {
-                self.run_expert_accum(l, eid, prob, None, &mut ffn_cpu_unused)?;
+            let t_e = Instant::now();
+            expert_locs.clear();
+            let mut warm_slot = 0usize;
+            for &(eid, _) in &ranked {
+                let loc = self.store.prepare_expert_for_gpu(l, eid, self.gpu.as_ref())?;
+                match loc {
+                    ExpertLocation::Hot => expert_locs.push(None),
+                    ExpertLocation::Warm => {
+                        let slot = warm_slot;
+                        warm_slot += 1;
+                        if slot < 8 {
+                            let rt = self
+                                .gpu
+                                .as_ref()
+                                .ok_or_else(|| "GPU runtime missing".to_string())?;
+                            let scratch = self
+                                .gpu_scratch
+                                .as_mut()
+                                .ok_or_else(|| "GPU scratch missing".to_string())?;
+                            let warm_bytes = self
+                                .store
+                                .warm_pack(l, eid)
+                                .ok_or_else(|| format!("Expert ({l}, {eid}) missing from WARM cache"))?;
+                            rt.upload_u8_into_slot_async(
+                                warm_bytes,
+                                &mut scratch.d_stage_slots[slot],
+                                slot,
+                            )?;
+                            expert_locs.push(Some(slot));
+                        } else {
+                            expert_locs.push(Some(usize::MAX));
+                        }
+                    }
+                }
+            }
+
+            // Execute all HOT experts first on `compute` so they overlap with `transfer` H2D DMAs.
+            for (&(eid, prob), &slot_opt) in ranked.iter().zip(expert_locs.iter()) {
+                if slot_opt.is_some() {
+                    continue;
+                }
+                let entry = self
+                    .store
+                    .catalog_entry(l, eid)
+                    .ok_or_else(|| format!("Expert ({l}, {eid}) missing from catalog"))?
+                    .clone();
+                let rt = self
+                    .gpu
+                    .as_ref()
+                    .ok_or_else(|| "GPU runtime missing".to_string())?;
+                let scratch = self
+                    .gpu_scratch
+                    .as_mut()
+                    .ok_or_else(|| "GPU scratch missing".to_string())?;
+                let cached = self
+                    .store
+                    .hot_expert(l, eid)
+                    .ok_or_else(|| format!("Expert ({l}, {eid}) missing from HOT cache"))?;
+                let CachedExpert::Gpu { pack, .. } = cached else {
+                    return Err("Expected GPU CachedExpert in HOT cache".into());
+                };
+                Self::run_gpu_pack_accum(
+                    rt,
+                    scratch,
+                    &entry,
+                    Some(pack),
+                    0,
+                    prob,
+                    (self.hidden_size, self.intermediate_size),
+                )?;
+            }
+
+            if warm_slot > 0 {
+                let rt = self
+                    .gpu
+                    .as_ref()
+                    .ok_or_else(|| "GPU runtime missing".to_string())?;
+                rt.synchronize_transfer()?;
+                for (&(eid, prob), &slot_opt) in ranked.iter().zip(expert_locs.iter()) {
+                    let Some(slot) = slot_opt else {
+                        continue;
+                    };
+                    let entry = self
+                        .store
+                        .catalog_entry(l, eid)
+                        .ok_or_else(|| format!("Expert ({l}, {eid}) missing from catalog"))?
+                        .clone();
+                    let scratch = self
+                        .gpu_scratch
+                        .as_mut()
+                        .ok_or_else(|| "GPU scratch missing".to_string())?;
+                    if slot < 8 {
+                        Self::run_gpu_pack_accum(
+                            rt,
+                            scratch,
+                            &entry,
+                            None,
+                            slot,
+                            prob,
+                            (self.hidden_size, self.intermediate_size),
+                        )?;
+                    } else {
+                        let warm_bytes = self
+                            .store
+                            .warm_pack(l, eid)
+                            .ok_or_else(|| format!("Expert ({l}, {eid}) missing from WARM cache"))?;
+                        rt.upload_u8_into(warm_bytes, &mut scratch.d_stage_slots[0])?;
+                        Self::run_gpu_pack_accum(
+                            rt,
+                            scratch,
+                            &entry,
+                            None,
+                            0,
+                            prob,
+                            (self.hidden_size, self.intermediate_size),
+                        )?;
+                    }
+                }
             }
 
             let rt = self
@@ -1799,8 +2024,12 @@ impl TefqMoeEngine {
                 .as_mut()
                 .ok_or_else(|| "GPU scratch missing".to_string())?;
             rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_ffn_accum, 1.0, self.hidden_size)?;
+            if let Some(ref mut p) = prof {
+                *p.3 += t_e.elapsed().as_nanos() as u64;
+            }
         }
 
+        let t_l = Instant::now();
         let rt = self
             .gpu
             .as_ref()
@@ -1827,7 +2056,11 @@ impl TefqMoeEngine {
             &scratch.d_in_hidden,
             &mut scratch.d_logits_vocab,
         )?;
-        rt.download_f32_into(&scratch.d_logits_vocab, &mut logits_out[..self.vocab_size])
+        let r = rt.download_f32_into(&scratch.d_logits_vocab, &mut logits_out[..self.vocab_size]);
+        if let Some(ref mut p) = prof {
+            *p.4 += t_l.elapsed().as_nanos() as u64;
+        }
+        r
     }
 
     fn forward_step_cpu(
@@ -1988,11 +2221,71 @@ impl TefqMoeEngine {
                 .collect::<Result<Vec<_>, _>>()?;
 
             let prefill_start = Instant::now();
+            let mut hit_counts: HashMap<(usize, usize), usize> = HashMap::new();
+            let mut prof_dense_ns = 0u64;
+            let mut prof_stage_ns = 0u64;
+            let mut prof_expert_ns = 0u64;
+            let mut prof_logits_ns = 0u64;
+            let do_prof = std::env::var_os("SRI_PROFILE").is_some();
+            if do_prof {
+                if let Some(rt) = self.gpu.as_ref() {
+                    if let Ok((free_b, total_b)) = rt.context().mem_get_info() {
+                        eprintln!(
+                            "[PROF:load] total_vram={:.1}MiB free_vram={:.1}MiB used_vram={:.1}MiB hot_cap={} warm_cap={} hot_bytes={:.1}MiB warm_bytes={:.1}MiB",
+                            total_b as f64 / 1048576.0,
+                            free_b as f64 / 1048576.0,
+                            (total_b - free_b) as f64 / 1048576.0,
+                            self.store.caps().hot_bytes / (self.store.catalog_entry(0,0).map(|e| e.size_bytes as u64).unwrap_or(1)),
+                            self.store.caps().warm_bytes / (self.store.catalog_entry(0,0).map(|e| e.size_bytes as u64).unwrap_or(1)),
+                            self.store.caps().hot_bytes as f64 / 1048576.0,
+                            self.store.caps().warm_bytes as f64 / 1048576.0,
+                        );
+                    }
+                }
+            }
             for &tok in &prompt_tokens {
-                self.forward_step_gpu(tok, pos, &mut gpu_kv, &mut logits)?;
+                self.forward_step_gpu_prof(
+                    tok,
+                    pos,
+                    &mut gpu_kv,
+                    &mut logits,
+                    do_prof.then_some((
+                        &mut hit_counts,
+                        &mut prof_dense_ns,
+                        &mut prof_stage_ns,
+                        &mut prof_expert_ns,
+                        &mut prof_logits_ns,
+                    )),
+                )?;
                 pos += 1;
             }
             prefill_secs = prefill_start.elapsed().as_secs_f64().max(1e-6);
+            if do_prof {
+                let sp = &self.store.profile;
+                eprintln!(
+                    "[PROF:prefill] tokens={} secs={:.3} dense={:.1}ms stage={:.1}ms (cold_io={:.1}ms/{}) expert={:.1}ms logits={:.1}ms | store_h2d={:.1}ms/{} (alloc={:.1}ms) d2h={:.1}ms/{}",
+                    prompt_tokens.len(),
+                    prefill_secs,
+                    prof_dense_ns as f64 / 1e6,
+                    prof_stage_ns as f64 / 1e6,
+                    sp.cold_io_ns as f64 / 1e6,
+                    sp.cold_calls,
+                    prof_expert_ns as f64 / 1e6,
+                    prof_logits_ns as f64 / 1e6,
+                    sp.h2d_ns as f64 / 1e6,
+                    sp.h2d_calls,
+                    sp.hot_alloc_ns as f64 / 1e6,
+                    sp.d2h_ns as f64 / 1e6,
+                    sp.d2h_calls,
+                );
+                prof_dense_ns = 0;
+                prof_stage_ns = 0;
+                prof_expert_ns = 0;
+                prof_logits_ns = 0;
+                self.store.profile = crate::tefq_store::StoreProfile {
+                    cold_io_ns: 0, h2d_ns: 0, d2h_ns: 0, hot_alloc_ns: 0, cold_calls: 0, h2d_calls: 0, d2h_calls: 0,
+                };
+            }
 
             let decode_start = Instant::now();
             for _ in 0..cfg.max_tokens {
@@ -2001,10 +2294,56 @@ impl TefqMoeEngine {
                 if Some(next_tok) == self.eos_token_id {
                     break;
                 }
-                self.forward_step_gpu(next_tok, pos, &mut gpu_kv, &mut logits)?;
+                self.forward_step_gpu_prof(
+                    next_tok,
+                    pos,
+                    &mut gpu_kv,
+                    &mut logits,
+                    do_prof.then_some((
+                        &mut hit_counts,
+                        &mut prof_dense_ns,
+                        &mut prof_stage_ns,
+                        &mut prof_expert_ns,
+                        &mut prof_logits_ns,
+                    )),
+                )?;
                 pos += 1;
             }
             decode_secs = decode_start.elapsed().as_secs_f64().max(1e-6);
+            if do_prof {
+                let sp = &self.store.profile;
+                let uniq = hit_counts.len();
+                let mut h1 = 0usize;
+                let mut h2 = 0usize;
+                let mut h3_5 = 0usize;
+                let mut h6p = 0usize;
+                for &c in hit_counts.values() {
+                    if c == 1 { h1 += 1; }
+                    else if c == 2 { h2 += 1; }
+                    else if c <= 5 { h3_5 += 1; }
+                    else { h6p += 1; }
+                }
+                let vram_used = self.gpu.as_ref().and_then(|rt| rt.context().mem_get_info().ok()).map(|(f, t)| (t - f) as f64 / 1048576.0).unwrap_or(0.0);
+                eprintln!(
+                    "[PROF:decode] tokens={} secs={:.3} dense={:.1}ms stage={:.1}ms (cold_io={:.1}ms/{}) expert={:.1}ms logits={:.1}ms | store_h2d={:.1}ms/{} (alloc={:.1}ms) d2h={:.1}ms/{} | vram_used={:.1}MiB | uniq_exp={} (1x={}, 2x={}, 3-5x={}, 6+x={})",
+                    generated.len(),
+                    decode_secs,
+                    prof_dense_ns as f64 / 1e6,
+                    prof_stage_ns as f64 / 1e6,
+                    sp.cold_io_ns as f64 / 1e6,
+                    sp.cold_calls,
+                    prof_expert_ns as f64 / 1e6,
+                    prof_logits_ns as f64 / 1e6,
+                    sp.h2d_ns as f64 / 1e6,
+                    sp.h2d_calls,
+                    sp.hot_alloc_ns as f64 / 1e6,
+                    sp.d2h_ns as f64 / 1e6,
+                    sp.d2h_calls,
+                    vram_used,
+                    uniq,
+                    h1, h2, h3_5, h6p,
+                );
+            }
         } else {
             let mut kv_caches = vec![LayerKvCache::default(); self.num_layers];
 
