@@ -17,6 +17,7 @@ flowchart LR
     B --> R["Indra / Varuna Router (B-2)"]
     R --> E["SRI Engine (TefqMoeEngine + 4-Tier Store)"]
     E --> G["Graph1 (DAG + Leases + RuleLedger + EvidenceBox)"]
+    SH["Shree profile (gated emotion vectors)"] -.->|"h += α·v after layer L"| E
 ```
 
 ### 3. Measured Numbers (Blocks 0–4)
@@ -35,8 +36,9 @@ flowchart LR
 | **SRI Engine** | `TefqMoeEngine`, 4-tier `FourTierExpertStore`, `WindowsIoRingStorage`, PTX kernels | Phase 2–4 Batch-Union, Schur prefetch, `MFlashKV` hibernate/radix | [SRI_MASTER_ROADMAP.md](SRI_MASTER_ROADMAP.md) |
 | **Server (`P3-lite`)** | `sri serve` (`127.0.0.1`), `/v1/chat/completions` (JSON + SSE), `/v1/models`, `/health`, 1 MiB / 4096-tok caps | Ollama/Anthropic/MCP endpoints, Jinja template engine | [MAYA_BUILD_ROADMAP.md](MAYA_BUILD_ROADMAP.md) |
 | **Bhav & Routers** | `AffectVector`, lexicon+negation `read_text`, EMA fast/slow, `Pause->Neutral`, `Indra`/`Varuna` (`X-Maya-Router`), `B-5` redaction | `B1` GoEmotions MLP heads, `B2` Kalman+CUSUM, `B5` prosody | [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
-| **Graph1** | DAG decompose (3/6 node caps), cycle check, leases, `RuleLedger` (cap 10, expiry), `EvidenceBox`, `IrreversibleGate`, `sri graph1`, `sri graph1-bench` | Different-species Auditor (`G2`), live `Shree` steering/monitoring | [GRAPH1_ROADMAP.md](GRAPH1_ROADMAP.md) |
-| **Shree / Senses / UI / Ethics** | — | `Shree` probes & activation steering (`S1–S5`), Voice (Whisper/Kokoro), Gmail, Control Center UI, `Neelvaak` | [SHREE_ROADMAP.md](SHREE_ROADMAP.md), [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
+| **Graph1** | DAG decompose (3/6 node caps), cycle check, leases, `RuleLedger` (cap 10, expiry), `EvidenceBox`, `IrreversibleGate`, `sri graph1`, `sri graph1-bench` , per-role Shree personas (`--shree`) | Different-species Auditor (`G2`), live Shree monitoring of agent state | [GRAPH1_ROADMAP.md](GRAPH1_ROADMAP.md) |
+| **Shree (S1–S3-lite)** | In-engine residual steering + hidden-state capture, `sri shree` (mean-difference vectors, lexical direction removed, 4 gates + NLL-bounded max strength), `serve --shree` (Bhav-driven, never mirrors distress). v2 adds model-written training pairs, a causal layer search and an independent 1–9 judge. Measured on OLMoE: steering clearly changes behaviour (calm: causal ρ 1.00, judge ρ 0.99; joy: causal ρ 1.00), but no vector passes the split-half stability gate (0.46–0.79 vs 0.80), so none is applied by default ([docs/shree_report.md](docs/shree_report.md), live outputs in [docs/shree_demo.md](docs/shree_demo.md), `sri feel --force`) | Larger stimulus bank, vigilance vector, live probes during Graph1 (`S4–S5`) | [SHREE_ROADMAP.md](SHREE_ROADMAP.md) |
+| **Senses / UI / Ethics** | — | Voice (Whisper/Kokoro), Gmail, Control Center UI, `Neelvaak` | [SHREE_ROADMAP.md](SHREE_ROADMAP.md), [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
 
 ### 5. Quick Start
 Requirements:
@@ -59,6 +61,13 @@ curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type:
 
 # 3. Run a governed Graph1 task
 .\target\release\sri.exe graph1 --model <pack-dir> --task "Compare quicksort and mergesort across average speed, worst case, and memory usage."
+
+# 4. Extract and verify emotion vectors (about 4 min on OLMoE), then use them
+.\target\release\sri.exe shree --model <pack-dir> --report shree_report.md
+.\target\release\sri.exe serve --model <pack-dir> --shree <pack-dir>\shree_profile.json
+#    Only vectors that passed every gate are ever applied.
+#    See steering live (unverified vectors are labelled):
+.\target\release\sri.exe feel --model <pack-dir> --shree <pack-dir>\shree_profile.json --prompt "My manager moved the deadline to tomorrow. What should I do?" --force
 ```
 
 ### 6. Hardware Used

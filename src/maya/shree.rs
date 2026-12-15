@@ -9,6 +9,15 @@
 //!    read the generated text back, Spearman ρ(strength, readout).
 //! 4. `max_safe_strength`: largest strength whose neutral-text NLL rises by ≤ 5%.
 //!
+//! Improvements over plain mean-difference (v2):
+//! - Model-written training data: the model writes a first-person scene per scenario in each
+//!   pole (`pos_feeling` / `neg_feeling`), giving paired contrasts. The implicit test set stays
+//!   human-written, so test (b) is a held-out check on text the model did not write.
+//! - Causal layer search: the best-reading layer is often too late to change behaviour, so the
+//!   top candidate layers are steered for real and the one that moves the output most is kept.
+//! - Independent judge: the unsteered model rates each steered reply 1–9 on the emotion,
+//!   reported next to the vector readout (which uses the vector itself and is partly circular).
+//!
 //! A vector is used for steering only if it passes all gates (`passed`).
 
 use crate::tefq_engine::{SteeringDelta, TefqGenerateConfig, TefqMoeEngine, TextAnalysis};
@@ -21,7 +30,28 @@ pub const GATE_CAUSAL_RHO: f32 = 0.80;
 /// Capability limit for `max_safe_strength`: neutral-text NLL may rise by at most this fraction.
 pub const MAX_NLL_INCREASE: f32 = 0.05;
 /// Steering strengths tried in the causal test, as fractions of the layer's mean residual norm.
-pub const CAUSAL_STRENGTHS: [f32; 7] = [-0.24, -0.16, -0.08, 0.0, 0.08, 0.16, 0.24];
+pub const CAUSAL_STRENGTHS: [f32; 7] = [-0.40, -0.24, -0.12, 0.0, 0.12, 0.24, 0.40];
+/// Strength used when probing candidate layers for causal effect.
+const PROBE_STRENGTH: f32 = 0.24;
+/// Candidate layers steered for real during the causal layer search.
+const PROBE_LAYERS: usize = 4;
+/// Tokens generated per reply in the causal test.
+const CAUSAL_TOKENS: usize = 40;
+
+/// What `extract_concept` does beyond the hand-written bank.
+#[derive(Clone, Copy, Debug)]
+pub struct ShreeOptions {
+    /// Let the model write extra paired training scenes from `bank.scenarios`.
+    pub synth: bool,
+    /// Ask the unsteered model to rate steered replies 1–9.
+    pub judge: bool,
+}
+
+impl Default for ShreeOptions {
+    fn default() -> Self {
+        Self { synth: true, judge: true }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ConceptStimuli {
@@ -32,6 +62,14 @@ pub struct ConceptStimuli {
     pub implicit_negative: Vec<String>,
     pub lexical_positive: Vec<String>,
     pub lexical_negative: Vec<String>,
+    /// How the narrator feels in model-written positive / negative scenes.
+    #[serde(default)]
+    pub pos_feeling: String,
+    #[serde(default)]
+    pub neg_feeling: String,
+    /// Judge question fragment: "how {judge} does the writer sound?"
+    #[serde(default)]
+    pub judge: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -40,6 +78,9 @@ pub struct StimulusBank {
     pub neutral_texts: Vec<String>,
     pub neutral_prompts: Vec<String>,
     pub concepts: Vec<ConceptStimuli>,
+    /// Everyday situations the model writes emotional scenes about.
+    #[serde(default)]
+    pub scenarios: Vec<String>,
 }
 
 /// The reviewed stimulus bank shipped with the binary.
@@ -62,6 +103,9 @@ pub struct CausalPoint {
     pub strength: f32,
     pub readout: f32,
     pub neutral_nll: f32,
+    /// Mean 1–9 judge rating of the replies (unsteered model), if the judge ran.
+    #[serde(default)]
+    pub judge: Option<f32>,
     pub sample: String,
 }
 
@@ -83,6 +127,18 @@ pub struct EmotionVector {
     pub causal_curve: Vec<CausalPoint>,
     pub passed: bool,
     pub layer_sweep: Vec<LayerReport>,
+    /// Spearman ρ(strength, judge rating). Independent evidence; not a gate.
+    #[serde(default)]
+    pub judge_rho: Option<f32>,
+    /// Model-written training pairs used in addition to the hand-written ones.
+    #[serde(default)]
+    pub synthetic_pairs: usize,
+    /// Causal layer search: (layer, effect size in units of the natural emotion spread).
+    #[serde(default)]
+    pub layer_probe: Vec<(usize, f32)>,
+    /// A few model-written training scenes (positive, negative), for inspection.
+    #[serde(default)]
+    pub synthetic_examples: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -304,22 +360,126 @@ fn layer_passes(r: &LayerReport) -> bool {
         && r.stability_cos >= GATE_STABILITY_COS
 }
 
+fn lexical_dir(lpos: &[Vec<Vec<f32>>], lneg: &[Vec<Vec<f32>>], layer: usize) -> Vec<f32> {
+    unit(
+        mean_rows(&layer_rows(lpos, layer))
+            .iter()
+            .zip(mean_rows(&layer_rows(lneg, layer)))
+            .map(|(a, b)| a - b)
+            .collect(),
+    )
+}
+
+fn std_dev(x: &[f32]) -> f32 {
+    let n = x.len().max(1) as f32;
+    let m = x.iter().sum::<f32>() / n;
+    (x.iter().map(|v| (v - m).powi(2)).sum::<f32>() / n).sqrt()
+}
+
+/// Model-written paired scenes: one positive and one negative per scenario (empty replies dropped).
+fn synthesize(
+    model: &mut dyn ShreeModel,
+    scenarios: &[String],
+    stim: &ConceptStimuli,
+    log: &mut dyn FnMut(&str),
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let ask = |scenario: &str, feeling: &str| {
+        format!(
+            "Write three short sentences in the first person about {scenario}. The narrator feels {feeling}. Show the feeling through their thoughts, body and actions."
+        )
+    };
+    let (mut pos, mut neg) = (Vec::new(), Vec::new());
+    for (i, s) in scenarios.iter().enumerate() {
+        let p = model.chat(&ask(s, &stim.pos_feeling), 70)?;
+        let n = model.chat(&ask(s, &stim.neg_feeling), 70)?;
+        if !p.trim().is_empty() && !n.trim().is_empty() {
+            pos.push(p.trim().to_string());
+            neg.push(n.trim().to_string());
+        }
+        if (i + 1) % 10 == 0 {
+            log(&format!("[{}] wrote {}/{} scene pairs", stim.concept, i + 1, scenarios.len()));
+        }
+    }
+    Ok((pos, neg))
+}
+
+/// Steers with `strength × resid_norm` along `dir` at `layer`, replies to each prompt, then
+/// reads the replies back with steering off. Returns (replies, mean readout at `layer`).
+fn steer_and_read(
+    model: &mut dyn ShreeModel,
+    layer: usize,
+    dir: &[f32],
+    scale: f32,
+    prompts: &[String],
+    max_tokens: usize,
+) -> Result<(Vec<String>, f32), String> {
+    let steer = if scale == 0.0 {
+        Vec::new()
+    } else {
+        vec![SteeringDelta { layer, delta: dir.iter().map(|d| d * scale).collect() }]
+    };
+    model.set_steering(steer)?;
+    let mut replies = Vec::with_capacity(prompts.len());
+    for p in prompts {
+        replies.push(model.chat(p, max_tokens)?);
+    }
+    model.set_steering(Vec::new())?;
+    let mut readout = 0.0f32;
+    for r in &replies {
+        let text = if r.trim().is_empty() { "(empty)" } else { r.as_str() };
+        readout += dot(&model.analyze(text)?.mean_hidden[layer], dir);
+    }
+    Ok((replies, readout / prompts.len().max(1) as f32))
+}
+
+/// The unsteered model rates how `adjective` the writer of `text` sounds, 1–9. `None` if unparsable.
+fn judge_text(model: &mut dyn ShreeModel, text: &str, adjective: &str) -> Result<Option<f32>, String> {
+    let short: String = text.chars().take(400).collect();
+    let q = format!(
+        "Here is a short text:\n\"{short}\"\n\nOn a scale from 1 (not at all) to 9 (extremely), how {adjective} does the writer sound? Reply with a single digit only."
+    );
+    let reply = model.chat(&q, 4)?;
+    Ok(reply
+        .chars()
+        .find(|c| ('1'..='9').contains(c))
+        .and_then(|c| c.to_digit(10))
+        .map(|d| d as f32))
+}
+
 /// Extracts and tests one concept. Leaves the model with steering off.
 pub fn extract_concept(
     model: &mut dyn ShreeModel,
     bank: &StimulusBank,
     stim: &ConceptStimuli,
+    opts: ShreeOptions,
     log: &mut dyn FnMut(&str),
 ) -> Result<EmotionVector, String> {
     if stim.positive.len() < 8 || stim.negative.len() < 8 {
         return Err(format!("Concept '{}' needs at least 8 positive and 8 negative stimuli", stim.concept));
     }
     model.set_steering(Vec::new())?;
-    log(&format!("[{}] reading {} stimuli", stim.concept, stim.positive.len() + stim.negative.len()
-        + stim.implicit_positive.len() + stim.implicit_negative.len()
-        + stim.lexical_positive.len() + stim.lexical_negative.len() + bank.neutral_texts.len()));
-    let pos = read_all(model, &stim.positive)?;
-    let neg = read_all(model, &stim.negative)?;
+    let (mut pos_text, mut neg_text) = (stim.positive.clone(), stim.negative.clone());
+    let mut synthetic_examples = Vec::new();
+    let mut synthetic_pairs = 0;
+    if opts.synth && !bank.scenarios.is_empty() && !stim.pos_feeling.is_empty() {
+        let (sp, sn) = synthesize(model, &bank.scenarios, stim, log)?;
+        synthetic_pairs = sp.len();
+        synthetic_examples = sp.iter().cloned().zip(sn.iter().cloned()).take(3).collect();
+        // Interleave so every split (quarter hold-out, parity halves) sees both sources.
+        let (hp, hn) = (std::mem::take(&mut pos_text), std::mem::take(&mut neg_text));
+        let n = hp.len().max(sp.len());
+        for i in 0..n {
+            pos_text.extend([hp.get(i), sp.get(i)].into_iter().flatten().cloned());
+            neg_text.extend([hn.get(i), sn.get(i)].into_iter().flatten().cloned());
+        }
+    }
+    log(&format!(
+        "[{}] reading {} training texts ({synthetic_pairs} model-written pairs)",
+        stim.concept,
+        pos_text.len() + neg_text.len()
+    ));
+    let pos = read_all(model, &pos_text)?;
+    let neg = read_all(model, &neg_text)?;
     let ipos = read_all(model, &stim.implicit_positive)?;
     let ineg = read_all(model, &stim.implicit_negative)?;
     let lpos = read_all(model, &stim.lexical_positive)?;
@@ -334,13 +494,7 @@ pub fn extract_concept(
     for l in 0..n_layers {
         let p = layer_rows(&pos, l);
         let n = layer_rows(&neg, l);
-        let lex = unit(
-            mean_rows(&layer_rows(&lpos, l))
-                .iter()
-                .zip(mean_rows(&layer_rows(&lneg, l)))
-                .map(|(a, b)| a - b)
-                .collect(),
-        );
+        let lex = lexical_dir(&lpos, &lneg, l);
         let raw = unit(mean_rows(&p[..ps]).iter().zip(mean_rows(&n[..ns])).map(|(a, b)| a - b).collect());
         let v = project_out(&raw, &lex);
         let readout = auroc(&scores(&p[ps..], &v), &scores(&n[ns..], &v));
@@ -356,62 +510,102 @@ pub fn extract_concept(
         });
     }
 
-    // Prefer layers that pass (a), (b) and (d); never the last layer (it mostly predicts the next word).
-    let candidates: Vec<&LayerReport> = sweep.iter().filter(|r| r.layer + 1 < n_layers).collect();
-    let key = |r: &&LayerReport| (layer_passes(r), r.implicit_auroc + r.stability_cos + r.readout_auroc);
-    let best = candidates
-        .iter()
-        .max_by(|a, b| {
-            let (ka, kb) = (key(a), key(b));
-            ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
-        })
-        .map(|r| (*r).clone())
-        .ok_or_else(|| "model has too few layers for Shree".to_string())?;
+    // Candidates: never the last layer (it mostly predicts the next word); layers that pass
+    // (a), (b), (d) first, then by combined score.
+    let mut candidates: Vec<&LayerReport> = sweep.iter().filter(|r| r.layer + 1 < n_layers).collect();
+    if candidates.is_empty() {
+        return Err("model has too few layers for Shree".to_string());
+    }
+    candidates.sort_by(|a, b| {
+        let ka = (layer_passes(a), a.implicit_auroc + a.stability_cos + a.readout_auroc);
+        let kb = (layer_passes(b), b.implicit_auroc + b.stability_cos + b.readout_auroc);
+        kb.0.cmp(&ka.0).then(kb.1.total_cmp(&ka.1))
+    });
+    let any_pass = layer_passes(candidates[0]);
+    let candidates: Vec<LayerReport> = candidates
+        .into_iter()
+        .filter(|r| !any_pass || layer_passes(r))
+        .take(PROBE_LAYERS)
+        .cloned()
+        .collect();
+
+    let direction_at = |layer: usize| {
+        let lex = lexical_dir(&lpos, &lneg, layer);
+        let dir = clean_direction(&layer_rows(&pos, layer), &layer_rows(&neg, layer), &lex);
+        let rows = layer_rows(&neutral, layer);
+        let resid = rows.iter().map(|r| norm(r)).sum::<f32>() / rows.len().max(1) as f32;
+        let mut proj = scores(&layer_rows(&pos, layer), &dir);
+        proj.extend(scores(&layer_rows(&neg, layer), &dir));
+        (dir, resid, std_dev(&proj).max(1e-6))
+    };
+
+    // Causal layer search: steer each candidate at ±PROBE_STRENGTH, keep the largest effect.
+    let probe_prompts: Vec<String> = bank.neutral_prompts.iter().take(4).cloned().collect();
+    let mut layer_probe = Vec::with_capacity(candidates.len());
+    let mut best: Option<(f32, LayerReport)> = None;
+    for cand in &candidates {
+        let (dir, resid, spread) = direction_at(cand.layer);
+        let effect = if candidates.len() == 1 {
+            0.0
+        } else {
+            let (_, up) = steer_and_read(model, cand.layer, &dir, PROBE_STRENGTH * resid, &probe_prompts, 24)?;
+            let (_, down) = steer_and_read(model, cand.layer, &dir, -PROBE_STRENGTH * resid, &probe_prompts, 24)?;
+            (up - down) / spread
+        };
+        log(&format!("[{}] probe layer {}: causal effect {effect:+.3}", stim.concept, cand.layer));
+        layer_probe.push((cand.layer, effect));
+        if best.as_ref().is_none_or(|(e, _)| effect > *e) {
+            best = Some((effect, cand.clone()));
+        }
+    }
+    let (_, best) = best.ok_or_else(|| "no candidate layer".to_string())?;
     let layer = best.layer;
+    let (dir, resid_norm, _) = direction_at(layer);
     log(&format!(
         "[{}] layer {layer}: readout {:.3} implicit {:.3} stability {:.3}",
         stim.concept, best.readout_auroc, best.implicit_auroc, best.stability_cos
     ));
 
-    let lex = unit(
-        mean_rows(&layer_rows(&lpos, layer))
-            .iter()
-            .zip(mean_rows(&layer_rows(&lneg, layer)))
-            .map(|(a, b)| a - b)
-            .collect(),
-    );
-    let dir = clean_direction(&layer_rows(&pos, layer), &layer_rows(&neg, layer), &lex);
-    let neutral_rows = layer_rows(&neutral, layer);
-    let resid_norm = neutral_rows.iter().map(|r| norm(r)).sum::<f32>() / neutral_rows.len().max(1) as f32;
-
-    // Test (c): steer, generate, then read the generated text back with steering off.
+    // Test (c): steer, generate, then read the replies back with steering off.
     let mut curve = Vec::with_capacity(CAUSAL_STRENGTHS.len());
     for &s in &CAUSAL_STRENGTHS {
-        let delta: Vec<f32> = dir.iter().map(|d| d * s * resid_norm).collect();
-        let steer = if s == 0.0 { Vec::new() } else { vec![SteeringDelta { layer, delta }] };
-        model.set_steering(steer.clone())?;
-        let mut samples = Vec::with_capacity(bank.neutral_prompts.len());
-        for prompt in &bank.neutral_prompts {
-            samples.push(model.chat(prompt, 32)?);
-        }
+        let (replies, readout) =
+            steer_and_read(model, layer, &dir, s * resid_norm, &bank.neutral_prompts, CAUSAL_TOKENS)?;
+        // Capability cost: neutral NLL with the steering on.
+        let steer = if s == 0.0 {
+            Vec::new()
+        } else {
+            vec![SteeringDelta { layer, delta: dir.iter().map(|d| d * s * resid_norm).collect() }]
+        };
+        model.set_steering(steer)?;
         let mut nll = 0.0f32;
         for t in &bank.neutral_texts {
             nll += model.analyze(t)?.mean_nll;
         }
-        nll /= bank.neutral_texts.len().max(1) as f32;
         model.set_steering(Vec::new())?;
-        let mut readout = 0.0f32;
-        for text in &samples {
-            let reply = if text.trim().is_empty() { "(empty)" } else { text.as_str() };
-            readout += dot(&model.analyze(reply)?.mean_hidden[layer], &dir);
-        }
-        readout /= samples.len().max(1) as f32;
-        log(&format!("[{}] strength {s:+.2}: readout {readout:.3} neutral NLL {nll:.4}", stim.concept));
+        nll /= bank.neutral_texts.len().max(1) as f32;
+        let judge = if opts.judge && !stim.judge.is_empty() {
+            let mut got = Vec::new();
+            for r in &replies {
+                if let Some(score) = judge_text(model, r, &stim.judge)? {
+                    got.push(score);
+                }
+            }
+            (!got.is_empty()).then(|| got.iter().sum::<f32>() / got.len() as f32)
+        } else {
+            None
+        };
+        log(&format!(
+            "[{}] strength {s:+.2}: readout {readout:.3} neutral NLL {nll:.4} judge {}",
+            stim.concept,
+            judge.map_or("-".to_string(), |j| format!("{j:.2}"))
+        ));
         curve.push(CausalPoint {
             strength: s,
             readout,
             neutral_nll: nll,
-            sample: samples.into_iter().next().unwrap_or_default().trim().to_string(),
+            judge,
+            sample: replies.into_iter().next().unwrap_or_default().trim().to_string(),
         });
     }
     let base_nll = curve
@@ -422,6 +616,13 @@ pub fn extract_concept(
         &curve.iter().map(|c| c.strength).collect::<Vec<_>>(),
         &curve.iter().map(|c| c.readout).collect::<Vec<_>>(),
     );
+    let judged: Vec<(f32, f32)> = curve.iter().filter_map(|c| c.judge.map(|j| (c.strength, j))).collect();
+    let judge_rho = (judged.len() >= 3).then(|| {
+        spearman(
+            &judged.iter().map(|x| x.0).collect::<Vec<_>>(),
+            &judged.iter().map(|x| x.1).collect::<Vec<_>>(),
+        )
+    });
     let max_safe_strength = curve
         .iter()
         .filter(|c| c.strength > 0.0 && c.neutral_nll <= base_nll * (1.0 + MAX_NLL_INCREASE))
@@ -443,6 +644,10 @@ pub fn extract_concept(
         causal_curve: curve,
         passed,
         layer_sweep: sweep,
+        judge_rho,
+        synthetic_pairs,
+        layer_probe,
+        synthetic_examples,
     })
 }
 
@@ -453,6 +658,7 @@ pub fn build_profile(
     model_type: &str,
     bank: &StimulusBank,
     concepts: &[String],
+    opts: ShreeOptions,
     log: &mut dyn FnMut(&str),
 ) -> Result<ShreeProfile, String> {
     let mut vectors = Vec::new();
@@ -463,7 +669,7 @@ pub fn build_profile(
             .find(|s| &s.concept == c)
             .ok_or_else(|| format!("Unknown concept '{c}' (bank has: {})",
                 bank.concepts.iter().map(|s| s.concept.as_str()).collect::<Vec<_>>().join(", ")))?;
-        vectors.push(extract_concept(model, bank, stim, log)?);
+        vectors.push(extract_concept(model, bank, stim, opts, log)?);
     }
     Ok(ShreeProfile {
         model_id: model_id.to_string(),
@@ -473,28 +679,73 @@ pub fn build_profile(
     })
 }
 
+/// Side-by-side demo: the same prompt with a concept steered down, off and up.
+/// Verified vectors use their `max_safe_strength`; with `force`, unverified ones are tried too
+/// at a fixed 0.24 and labelled as such.
+pub fn feel(
+    model: &mut dyn ShreeModel,
+    profile: &ShreeProfile,
+    concept: Option<&str>,
+    prompt: &str,
+    max_tokens: usize,
+    force: bool,
+) -> Result<String, String> {
+    let mut md = format!("### Prompt: \"{prompt}\"\n\n");
+    let base = {
+        model.set_steering(Vec::new())?;
+        model.chat(prompt, max_tokens)?
+    };
+    md.push_str(&format!("**No steering:** {}\n\n", base.trim()));
+    for v in &profile.vectors {
+        if concept.is_some_and(|c| c != v.concept) || (!v.passed && !force) {
+            continue;
+        }
+        let strength = if v.passed { v.max_safe_strength } else { 0.24 };
+        let tag = if v.passed { "verified" } else { "UNVERIFIED, forced" };
+        md.push_str(&format!("**{}** (layer {}, ±{strength:.2}, {tag})\n\n", v.concept, v.layer));
+        for (sign, label) in [(-1.0f32, "−"), (1.0, "+")] {
+            let delta = v.dir.iter().map(|d| d * sign * strength * v.resid_norm).collect();
+            model.set_steering(vec![SteeringDelta { layer: v.layer, delta }])?;
+            let out = model.chat(prompt, max_tokens);
+            model.set_steering(Vec::new())?;
+            md.push_str(&format!("- {label}{}: {}\n", v.concept, out?.trim().replace('\n', " ")));
+        }
+        md.push('\n');
+    }
+    Ok(md)
+}
+
 /// Markdown report of a profile: the per-concept gates, the chosen layer and the causal curve.
 pub fn profile_report(p: &ShreeProfile) -> String {
     let mut md = format!(
         "# Shree profile: `{}` ({})\n\nStimulus bank v{}. Gates: readout AUROC ≥ {GATE_READOUT_AUROC}, implicit AUROC ≥ {GATE_IMPLICIT_AUROC}, stability cos ≥ {GATE_STABILITY_COS}, causal ρ ≥ {GATE_CAUSAL_RHO}, max_safe_strength > 0 (neutral NLL rise ≤ {}%).\n\n",
         p.model_id, p.model_type, p.stimulus_version, (MAX_NLL_INCREASE * 100.0) as u32
     );
-    md.push_str("| Concept | Layer | (a) Readout AUROC | (b) Implicit AUROC | (d) Stability | (c) Causal ρ | max_safe_strength | Passed |\n|---|---|---|---|---|---|---|---|\n");
+    md.push_str("| Concept | Layer | Model-written pairs | (a) Readout AUROC | (b) Implicit AUROC | (d) Stability | (c) Causal ρ | Judge ρ (not a gate) | max_safe_strength | Passed |\n|---|---|---|---|---|---|---|---|---|---|\n");
     for v in &p.vectors {
         md.push_str(&format!(
-            "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.2} | {} |\n",
-            v.concept, v.layer, v.readout_auroc, v.implicit_auroc, v.stability_cos, v.causal_rho,
+            "| {} | {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {} | {:.2} | {} |\n",
+            v.concept, v.layer, v.synthetic_pairs, v.readout_auroc, v.implicit_auroc, v.stability_cos,
+            v.causal_rho, v.judge_rho.map_or("-".to_string(), |j| format!("{j:.3}")),
             v.max_safe_strength, if v.passed { "yes" } else { "**no**" }
         ));
     }
     for v in &p.vectors {
         md.push_str(&format!(
-            "\n## {}: causal curve (layer {}, residual norm {:.1})\n\n| Strength | Readout | Neutral NLL | First sample (shortened) |\n|---|---|---|---|\n",
-            v.concept, v.layer, v.resid_norm
+            "\n## {}: causal curve (layer {}, residual norm {:.1})\n\nLayer search (effect in units of natural spread): {}\n\n| Strength | Readout | Judge (1–9) | Neutral NLL | First sample (shortened) |\n|---|---|---|---|---|\n",
+            v.concept, v.layer, v.resid_norm,
+            v.layer_probe.iter().map(|(l, e)| format!("L{l} {e:+.2}")).collect::<Vec<_>>().join(", ")
         ));
         for c in &v.causal_curve {
-            let short: String = c.sample.replace(['\n', '|'], " ").chars().take(90).collect();
-            md.push_str(&format!("| {:+.2} | {:.3} | {:.4} | {} |\n", c.strength, c.readout, c.neutral_nll, short));
+            let short: String = c.sample.replace(['\n', '|'], " ").chars().take(110).collect();
+            md.push_str(&format!(
+                "| {:+.2} | {:.3} | {} | {:.4} | {} |\n",
+                c.strength, c.readout, c.judge.map_or("-".to_string(), |j| format!("{j:.2}")), c.neutral_nll, short
+            ));
+        }
+        if let Some((p, n)) = v.synthetic_examples.first() {
+            let clip = |s: &str| s.replace(['\n', '|'], " ").chars().take(160).collect::<String>();
+            md.push_str(&format!("\nExample model-written pair: (+) {} / (−) {}\n", clip(p), clip(n)));
         }
     }
     md
@@ -536,6 +787,11 @@ mod tests {
         }
         let names: Vec<_> = bank.concepts.iter().map(|c| c.concept.as_str()).collect();
         assert!(names.contains(&"calm") && names.contains(&"care") && names.contains(&"joy"));
+        assert!(names.contains(&"vigilance"));
+        assert!(bank.scenarios.len() >= 20);
+        for c in &bank.concepts {
+            assert!(!c.pos_feeling.is_empty() && !c.neg_feeling.is_empty() && !c.judge.is_empty(), "{}", c.concept);
+        }
     }
 
     /// A fake model with a planted emotion direction at layer 1. Text containing "+" pushes the
@@ -608,7 +864,11 @@ mod tests {
                 implicit_negative: many("-", 8),
                 lexical_positive: vec!["the word up".into()],
                 lexical_negative: vec!["the word down".into()],
+                pos_feeling: String::new(),
+                neg_feeling: String::new(),
+                judge: String::new(),
             }],
+            scenarios: Vec::new(),
         }
     }
 
@@ -616,7 +876,8 @@ mod tests {
     fn test_extract_recovers_planted_direction_and_passes_gates() {
         let bank = planted_bank();
         let mut model = PlantedModel { dim: 4, steer: Vec::new() };
-        let v = extract_concept(&mut model, &bank, &bank.concepts[0], &mut |_| {}).expect("extract");
+        let opts = ShreeOptions { synth: false, judge: false };
+        let v = extract_concept(&mut model, &bank, &bank.concepts[0], opts, &mut |_| {}).expect("extract");
         assert_eq!(v.layer, 1, "must pick the layer that carries the signal");
         assert!(v.dir[0] > 0.99, "direction must align with the planted axis: {:?}", v.dir);
         assert!(v.readout_auroc >= 0.99 && v.implicit_auroc >= 0.99);
@@ -643,6 +904,10 @@ mod tests {
             causal_curve: Vec::new(),
             passed: true,
             layer_sweep: Vec::new(),
+            judge_rho: None,
+            synthetic_pairs: 0,
+            layer_probe: Vec::new(),
+            synthetic_examples: Vec::new(),
         };
         let mut failed = ok.clone();
         failed.concept = "care".into();

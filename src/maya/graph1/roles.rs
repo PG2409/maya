@@ -83,8 +83,8 @@ pub fn auditor_card() -> RoleCard {
         must_ask: vec!["Block irreversible execution without approval".to_string()],
         persona: PersonaSpec {
             prompt_profile: "skeptical_auditor".to_string(),
-            // shortcut: no verified "vigilance" vector yet; the auditor runs calm only, add one in S4.
-            steer: vec![("calm".to_string(), 0.5)],
+            // Watchful scrutiny, kept steady so it does not tip into alarm.
+            steer: vec![("vigilance".to_string(), 1.0), ("calm".to_string(), 0.5)],
         },
     }
 }

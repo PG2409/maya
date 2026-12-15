@@ -1884,7 +1884,9 @@ fn run() -> Result<(), String> {
 
     if command == "shree" {
         let mut model_opt: Option<std::path::PathBuf> = None;
-        let mut concepts: Vec<String> = vec!["calm".into(), "care".into(), "joy".into()];
+        let mut concepts: Vec<String> =
+            vec!["calm".into(), "care".into(), "joy".into(), "vigilance".into()];
+        let mut opts = sri::maya::shree::ShreeOptions::default();
         let mut out_opt: Option<std::path::PathBuf> = None;
         let mut report_opt: Option<std::path::PathBuf> = None;
         let mut i = 0;
@@ -1905,12 +1907,18 @@ fn run() -> Result<(), String> {
             } else if raw_args[i] == "--report" && i + 1 < raw_args.len() {
                 report_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
                 i += 2;
+            } else if raw_args[i] == "--no-synth" {
+                opts.synth = false;
+                i += 1;
+            } else if raw_args[i] == "--no-judge" {
+                opts.judge = false;
+                i += 1;
             } else {
                 i += 1;
             }
         }
         let model_dir = model_opt.ok_or_else(|| {
-            "Usage: sri shree --model <dir> [--concepts calm,care,joy] [--out <dir>/shree_profile.json] [--report docs/shree_report.md]".to_string()
+            "Usage: sri shree --model <dir> [--concepts calm,care,joy,vigilance] [--out <dir>/shree_profile.json] [--report docs/shree_report.md] [--no-synth] [--no-judge]".to_string()
         })?;
         let out = out_opt.unwrap_or_else(|| model_dir.join("shree_profile.json"));
         let mut engine = sri::tefq_engine::TefqMoeEngine::load(
@@ -1931,11 +1939,19 @@ fn run() -> Result<(), String> {
             &model_type,
             &bank,
             &concepts,
+            opts,
             &mut |line: &str| println!("{line}"),
         )?;
         let json = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
         std::fs::write(&out, json).map_err(|e| format!("Failed to write {}: {e}", out.display()))?;
-        let report = sri::maya::shree::profile_report(&profile);
+        let mut report = sri::maya::shree::profile_report(&profile);
+        report.push_str("\n## Behaviour demo (verified vectors at ±max_safe_strength, greedy)\n\n");
+        for prompt in [
+            "My manager just moved the deadline to tomorrow morning. What should I do?",
+            "Review this plan: we deploy the database migration on Friday evening with no backup.",
+        ] {
+            report.push_str(&sri::maya::shree::feel(&mut engine, &profile, None, prompt, 60, false)?);
+        }
         if let Some(rp) = &report_opt {
             std::fs::write(rp, &report).map_err(|e| format!("Failed to write {}: {e}", rp.display()))?;
         }
@@ -1945,6 +1961,57 @@ fn run() -> Result<(), String> {
             out.display(),
             started.elapsed().as_secs_f64()
         );
+        return Ok(());
+    }
+
+    if command == "feel" {
+        let mut model_opt: Option<std::path::PathBuf> = None;
+        let mut shree_opt: Option<std::path::PathBuf> = None;
+        let mut prompt_opt: Option<String> = None;
+        let mut concept_opt: Option<String> = None;
+        let mut tokens = 60usize;
+        let mut force = false;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
+                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
+                shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--prompt" && i + 1 < raw_args.len() {
+                prompt_opt = Some(raw_args[i + 1].clone());
+                i += 2;
+            } else if raw_args[i] == "--concept" && i + 1 < raw_args.len() {
+                concept_opt = Some(raw_args[i + 1].clone());
+                i += 2;
+            } else if raw_args[i] == "--tokens" && i + 1 < raw_args.len() {
+                tokens = raw_args[i + 1].parse().map_err(|_| "--tokens must be a number".to_string())?;
+                i += 2;
+            } else if raw_args[i] == "--force" {
+                force = true;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        let usage = "Usage: sri feel --model <dir> --shree <profile.json> --prompt \"<text>\" [--concept calm] [--tokens 60] [--force]";
+        let (Some(model_dir), Some(shree_path), Some(prompt)) = (model_opt, shree_opt, prompt_opt) else {
+            return Err(usage.to_string());
+        };
+        let profile = sri::maya::shree::ShreeProfile::load(&shree_path)?;
+        let mut engine = sri::tefq_engine::TefqMoeEngine::load(
+            &model_dir,
+            sri::tefq_engine::TefqLoadOptions::default(),
+        )?;
+        if profile.model_type != engine.manifest.model_type {
+            return Err(format!(
+                "Shree profile is for '{}' but the model is '{}'",
+                profile.model_type, engine.manifest.model_type
+            ));
+        }
+        let md = sri::maya::shree::feel(&mut engine, &profile, concept_opt.as_deref(), &prompt, tokens, force)?;
+        println!("{md}");
         return Ok(());
     }
 
@@ -2080,7 +2147,7 @@ fn run() -> Result<(), String> {
         if let Some(path) = &shree_opt {
             agent = agent.with_profile(sri::maya::shree::ShreeProfile::load(path)?)?;
         }
-        let steering_on = steering_on && sri::maya::graph1::Agent::steering_available(&agent, &["calm", "care"]);
+        let steering_on = steering_on && sri::maya::graph1::Agent::steering_available(&agent, &["calm", "care", "vigilance"]);
         let res = sri::maya::graph1::run::run_graph1(
             &mut agent,
             &task,
