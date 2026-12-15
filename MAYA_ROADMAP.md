@@ -410,6 +410,14 @@ The local picks, external escalation menu, patterns, security tests and rejects 
 
 ---
 
+## 12a. Graph1 (emotional multi-agent layer, added 2026-12-15)
+
+[GRAPH1_ROADMAP.md](GRAPH1_ROADMAP.md) has the full spec.
+- Graph1 breaks a request into a task graph with one owner per node.
+- Agents get Leader / Follower / Auditor role cards. Shree's emotional drivers (responsibility, group care, security, curiosity, diligence) make agents *want* to contribute.
+- The daemon enforces rules, leases and exactly-once execution.
+- Bhav rules hold: the planner takes `&BhavState`, and Bhav data never enters an agent's context.
+
 ## 12. Build order
 
 The build order (what to do next, by module and model, with task IDs for agents) is in [MAYA_BUILD_ROADMAP.md](MAYA_BUILD_ROADMAP.md).

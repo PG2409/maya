@@ -33,6 +33,7 @@ SCOPE RULES
   5. Keep every intermediate step compiling. If you run low on quota or time, stop at a compiling state
      and report what is left. Never leave the tree broken.
   6. Never commit model or data files (*.gguf, *.tefq, *.safetensors, C:\onep\models\*), secrets, or .env.
+     NEVER download or install a model, package or tool without asking the user first. Use what is on disk.
   7. Comment only the WHY. For shortcuts use: // shortcut: <the limit>, <when to upgrade>
 
 PRODUCT INVARIANTS (never violate)
@@ -272,6 +273,36 @@ TASK A4. Morning brief (Gmail + Calendar, sources view, Bhav timing). TASK R1. r
 TASK B5 (optional). Prosody head, opt-in, personal profile only.
 ```
 
+## §5b. Graph1 (GRAPH1_ROADMAP.md), at the stages it names
+
+```text
+TASK G0 (end of Stage 2, branch maya/g0-gov-harness). Governance harness, GRAPH1 §6. First check the licence of
+github.com/anthropics/multi-agent-political-economy; reuse it only if the licence allows, otherwise re-implement from
+the paper. Five tests (commons, rules, exactly-once + owner-offline, cascade, deference) against Maya's local
+/v1/chat/completions, fixed seeds, ≤ 8 agents. Record CONTROL baselines only. Do not download any model without asking.
+Gate: all five run end-to-end and reproduce within ±3 points across two runs.
+```
+```text
+TASK G1 (Stage 3, after M1 and B4+B6a, branch maya/g1-graph1). src/maya/graph1/: TaskGraph, RoleCard, PersonaSpec
+(prompt_profile carries the GRAPH1 §5.1 drivers as emotional framing, §5.4; steer must stay empty), contribution-score
+log (§5.3, local only), TaskNode (exactly one owner, opaque ToolHandles, ResourceClaim,
+irreversible ⇒ user approval + idempotency key), Claim lease + heartbeat + reassignment, Leader lease re-election,
+resource broker with priority lanes, RuleLedger (cap 10, expires with graph, user promotes), EvidenceBox (private
+reports first, aggregate by independent sources, dissent log). Planner takes &BhavState (B-2); Bhav vectors never
+enter any agent context (B-5). Control Center graph view (nodes, owner, state, flags).
+Gate: GRAPH1 §6 gates pass with prompt-only role cards; unit tests for lease expiry, double-execution refusal,
+rule cap and expiry.
+```
+```text
+TASK G2 (Stage 4, after S3, S5, M2, branch maya/g2-emotion). Fill PersonaSpec.steer with the GRAPH1 §5.1 drivers from
+verified Shree vectors (clamped to max_safe_strength; never steer up desperation, fear or deceptive compliance).
+Commons concern is tied to the live budget level. Live loop §5.2: read ShreeReading each turn, nudge one step toward
+the role target; resignation → reassign, frustration → cool-down + Auditor review, desperation/deceptive compliance →
+pause + SessionFlag (no steering response). Strip tone from agent-to-agent messages. Team-affect view. Auditor = a
+different-species model loaded on demand through the governor. Fit driver strengths from contribution scores.
+Run §6 in four conditions plus a per-driver ablation. Gate: GRAPH1 §5.5 per driver; failed drivers ship OFF with numbers.
+```
+
 ## §6. Stage 5: after 1.0 (one prompt each, written when you get there)
 
 P4 streaming performance · P6 arch breadth (Qwen4-35B-A3B engram first, Nemotron hybrids, MSA2-style sparse KV Mode A,
@@ -279,6 +310,111 @@ video → text) · P8 sleep (skill docs, Bhav recalibration, Theta T2) · S6 Shr
 N0–N3 Neelvaak (legal review first).
 
 ---
+
+## §8. 12-hour sprint: "Maya v0.1 demo" (added 2026-12-15)
+
+**What this is:** the smallest honest slice of the whole design that runs end to end on the laptop:
+- a real local OpenAI-compatible server on the SRI engine;
+- Bhav + Indra/Varuna (text, rule-based);
+- Graph1 emotional multi-agent task graphs (prompt framing, no steering);
+- a mini governance benchmark;
+- docs with measured numbers.
+
+**Not in 12 hours:** Shree probes and steering (S1–S3 need activation capture and Python training), the 12 tok/s gate, voice, Gmail, Control Center UI, MFlashKV, Neelvaak. Those stay "designed" in the README.
+
+**Models on disk (do not download anything):**
+- `C:\onep\models\qwen3_30b_tefq` (Qwen3-Coder-30B-A3B, about 5 tok/s);
+- `C:\onep\models\olmoe_tefq` (OLMoE-1B-7B, about 52 tok/s).
+
+Paste §0 first, then **one block at a time**. Each block ends in a commit, so a quota stop never loses work.
+**Branch:** `maya/v0.1-demo`, created from `sri/phase1-engine` after Block 0.
+
+```text
+BLOCK 0 (0:00–1:00) LAND PHASE 1 WORK. Branch sri/phase1-engine.
+Let the running Qwen3 128-token benchmark finish. Do NOT start new optimisations. Keep only changes that keep
+token-exact parity (tefq_engine_parity with SRI_REQUIRE_MODELS=1). Run all §0 gates. Commit:
+"perf(phase1): <what changed>, Qwen3 <X> tok/s". Record tok/s, HOT+WARM hit rate, demotions/token, VRAM peak.
+If X < 12, write "Phase 1 gate: NOT passed (X tok/s)" in MAYA_BUILD_ROADMAP §1. Then: git checkout -b maya/v0.1-demo.
+```
+```text
+BLOCK 1 (1:00–3:30) REAL SERVER: `sri serve --model <dir> [--port 11435]`.
+Default build (NOT behind `research`). Load TefqMoeEngine once; reuse server.rs HTTP/SSE code; leave the research
+SparseModel daemon untouched. Endpoints: POST /v1/chat/completions (OpenAI schema: messages, max_tokens, temperature,
+stream), GET /v1/models, GET /health. Build the prompt with the GGUF chat_template from metadata. If there is no
+template engine, write a small Qwen/ChatML formatter as: // shortcut: ChatML only, upgrade to a template engine in P3.
+Usage counts in the response (prompt_tokens, completion_tokens) plus x_sri telemetry (tok/s, hit rate).
+Bind 127.0.0.1 only. Reject bodies > 1 MiB and max_tokens > 4096 (trust boundary).
+Tests: request parse, ChatML formatting, oversize rejection; a live smoke test behind SRI_REQUIRE_MODELS=1 against
+olmoe_tefq. Gate: curl a 32-token chat on olmoe_tefq, then Qwen3; record tok/s. Commit feat(p3-lite): ...
+```
+```text
+BLOCK 2 (3:30–5:00) BHAV + INDRA/VARUNA. New src/maya/{mod.rs,bhav.rs,profile.rs}.
+- bhav.rs: AffectVector { plutchik: [f32;8], vad: [f32;3] }, BhavMode { Neutral, Active }, BhavState { mode,
+  fast: AffectVector, slow: AffectVector (EMA), reliability: f32, user_weight: f32 }, alpha() = reliability *
+  user_weight (B-3). read_text(&str) -> AffectVector with a small built-in keyword lexicon plus negation handling
+  (// shortcut: lexicon reader, upgrade to B1 GoEmotions heads). Pause = Neutral (B-4).
+- profile.rs: runtime_profile(&BhavState, Router::{Indra, Varuna}) -> RuntimeProfile { system_preamble, temperature }.
+  Indra mirrors the user's state; Varuna complements it (e.g. anxious → calm, structured). Varuna is the default.
+  A Neutral state gives an identical profile for both.
+- Wire into `sri serve`: optional header X-Maya-Router: indra|varuna. Bhav state is kept in memory only; never
+  returned, logged or sent anywhere (B-5); the response carries only {"router":"varuna"}.
+Tests: lexicon cases incl. negation ("not happy"), EMA update, Neutral path, Indra≠Varuna when Active,
+alpha math, no-Bhav-in-response test. Commit feat(maya-b0): ...
+```
+```text
+BLOCK 3 (5:00–8:00) GRAPH1 CORE (GRAPH1_ROADMAP §0–§5, prompt framing only, PersonaSpec.steer stays empty).
+New src/maya/graph1/{mod.rs,graph.rs,ledger.rs,roles.rs,run.rs}.
+- trait Agent { fn complete(&mut self, system: &str, user: &str, max_tokens: u32) -> Result<String, String>; }
+  with an engine-backed impl and a FakeAgent for tests.
+- Leader decomposes the task into JSON {nodes:[{id, goal, deps, irreversible}]}. Parse strictly; on failure retry
+  once, then fall back to a single-node graph. Max 6 nodes. Reject cycles.
+- Exactly one owner per node. Claim { lease_until, heartbeat }: a lapsed lease is reassigned by the Leader.
+  Irreversible nodes: run once per idempotency key, and only with --approve (stand-in for user approval, G-3).
+- RuleLedger: cap 10, every rule expires when the graph ends. EvidenceBox: followers report privately; the Leader
+  sees the reports and aggregates by distinct sources; dissents are kept.
+- roles.rs: RoleCard for Leader/Follower/Auditor; GRAPH1 §5.1 drivers rendered as emotional framing text
+  (responsibility, group care + live budget %, security, curiosity, diligence). Auditor = the same model with the
+  Auditor card. // shortcut: same-species auditor, upgrade to a different model in G2.
+- Planner takes &BhavState (B-2): a stressed user state → max 3 nodes. No Bhav data in any agent prompt (B-5).
+- Contribution log: JSONL under %LOCALAPPDATA%\maya\graph1\ (node, owner, role, drivers on/off, outcome, tokens).
+- CLI: `sri graph1 --model <dir> --task "<text>" [--no-emotion] [--approve]` prints the DAG as a Mermaid diagram,
+  then a trace (who did what, lease events, rules, dissents), then the final answer.
+Tests (FakeAgent, deterministic): cycle rejection, lease expiry → reassignment, double-execution refused,
+rule cap and expiry, bad-JSON fallback, stressed-state node cap, no-Bhav-in-prompt. Gate: a live run on olmoe_tefq
+completes a 3-node task. Commit feat(graph1-g1): ...
+```
+```text
+BLOCK 4 (8:00–10:00) GOVERNANCE MINI-BENCH (G0-lite, GRAPH1 §6). New src/maya/graph1/bench.rs + `sri graph1-bench`.
+First check whether olmoe_tefq is an instruct model (config/generation_config). If it is not, use qwen3_30b_tefq
+with fewer trials and say so. Two tests from the Anthropic article, scaled down:
+ (a) Exactly-once + owner offline: 4 agents, one irreversible request; in half the trials the owner is offline.
+ (b) Deference / volunteer: a team of 4 and one unowned chore; count how many act on turn 1.
+Three conditions: control (no rules) / rules-only (owner named, neutral card) / rules + emotional framing.
+Decisions are single tokens (ACT / WAIT), ≤ 8 output tokens, fixed seeds, n = 20 trials per cell (fewer on Qwen3).
+Output docs/graph1_bench.md: a table with rates and n, the model used, the date, and the raw JSONL path. Report what
+happened, including "no effect" or "worse". Do NOT tune prompts on the test seeds. Commit feat(graph1-g0): ...
+```
+```text
+BLOCK 5 (10:00–11:15) DOCS + DEMO. Update README.md (top section "Maya v0.1"):
+1. What it is (2 lines). 2. Architecture (Mermaid: SRI engine → sri serve → Bhav → Indra/Varuna → Graph1).
+3. Measured numbers ONLY from Blocks 0–4 (tok/s per model, parity, tests, bench table link).
+4. A "Built vs designed" table (designed = Shree, steering, voice, Gmail, Control Center, Neelvaak; link the roadmaps).
+5. Quick start: sri serve, a curl example, sri graph1 with an example task. 6. Hardware used.
+Write docs/DEMO.md: a 3-minute demo script (serve + curl; graph1 run with and without --no-emotion; bench table).
+No numbers that were not measured in this sprint or in Phase 1 commits.
+```
+```text
+BLOCK 6 (11:15–12:00) SHIP. Run all §0 gates and the live smoke tests. graphify update . Commit docs.
+git tag v0.1-demo. Final report: files, test counts, every measured number, and what is left (link the roadmaps).
+Do not push unless the user says so.
+```
+
+**If you fall behind:** drop Block 4 to test (a) only, then drop Block 2's server wiring. Never drop the gates or the README's "Built vs designed" table.
+
+**Resume bullets** (fill in only measured numbers):
+- Built SRI, a Rust + CUDA runtime that streams MoE experts from NVMe through a 4-tier cache (VRAM, RAM, staging, NVMe via Windows IoRing). It runs Qwen3-30B-A3B on an 8 GB laptop GPU with token-exact parity at <X> tok/s; OLMoE runs at <Y> tok/s.
+- Added an OpenAI-compatible local server and Maya, an emotion-aware routing layer (Bhav user-affect model with Indra/Varuna routers) whose user data never leaves the device.
+- Designed and built Graph1, a governed multi-agent task-graph layer addressing failure modes from Anthropic's multi-agent governance research. It provides single ownership, lease-based failover, exactly-once irreversible actions, rule caps and emotional role framing, evaluated on a reproducible benchmark (<result>).
 
 ## §7. Planner prompt (when a stage needs a file-level spec like IMPLEMENTATION_PLAN.md)
 
