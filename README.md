@@ -4,6 +4,58 @@
 
 ---
 
+## Maya v0.1
+
+### 1. What it is
+Maya v0.1 is a local-first, emotion-aware AI routing and governed multi-agent execution stack running on top of the `sri` Rust + CUDA MoE streaming engine. It exposes an OpenAI-compatible HTTP server (`sri serve`), an in-memory user-affect model (`Bhav` with `Indra`/`Varuna` routers), and a governed multi-agent task-graph runner (`Graph1`) on a single 8 GB laptop GPU.
+
+### 2. Architecture
+```mermaid
+flowchart LR
+    U[User / Client] --> S["sri serve (127.0.0.1:11435)"]
+    S --> B["Bhav (in-memory only, B-5)"]
+    B --> R["Indra / Varuna Router (B-2)"]
+    R --> E["SRI Engine (TefqMoeEngine + 4-Tier Store)"]
+    E --> G["Graph1 (DAG + Leases + RuleLedger + EvidenceBox)"]
+```
+
+### 3. Measured Numbers (Blocks 0–4)
+| Benchmark / Workload | Model | Measured Result |
+|---|---|---|
+| 128-token `code.txt` (`--vram-cap-mb 5632 --ram-cap-mb 9216`) | `qwen3_30b_tefq` | **`7.82 tok/s`** decode (`3.95` prefill), `92.6%` HOT+WARM hit rate, `6.9` D2H demotions/tok, `6,872.4 MiB` VRAM peak (**Phase 1 gate 12 tok/s: NOT passed**) |
+| Parity (`tefq_engine_parity`, `3/3 × 32`) | `qwen3_30b_tefq` | **3/3 token-exact** (`9.81 / 9.27 / 11.57 tok/s`) |
+| `sri serve` live 32-token OpenAI curl | `qwen3_30b_tefq` | **`5.03 tok/s`** decode (`2.13` prefill, `82.7%` hit rate) |
+| Parity (`tefq_engine_parity`, `3/3 × 64`) | `olmoe_tefq` | **3/3 token-exact** DirectGPU (`49.30 / 49.93 / 52.50 tok/s`) & Capped `1536/1024` (`12.33 / 17.54 / 12.44 tok/s`) |
+| `sri serve` live OpenAI curl | `olmoe_tefq` | **`61.84 tok/s`** decode (`56.00` prefill, `100%` hit rate, `DirectGPU`) |
+| Governance mini-bench (`G0-lite`, `n=20/cell`) | `olmoe_tefq` | Test (a) `0.0%` exact (`100%` dup under rules/emotion); Test (b) `3.70` vs `4.00` actors (`10.0%` exact with emotion) — see [docs/graph1_bench.md](docs/graph1_bench.md) |
+
+### 4. Built vs Designed
+| Component | Built (v0.1) | Designed (Not Built) | Roadmap |
+|---|---|---|---|
+| **SRI Engine** | `TefqMoeEngine`, 4-tier `FourTierExpertStore`, `WindowsIoRingStorage`, PTX kernels | Phase 2–4 Batch-Union, Schur prefetch, `MFlashKV` hibernate/radix | [SRI_MASTER_ROADMAP.md](SRI_MASTER_ROADMAP.md) |
+| **Server (`P3-lite`)** | `sri serve` (`127.0.0.1`), `/v1/chat/completions` (JSON + SSE), `/v1/models`, `/health`, 1 MiB / 4096-tok caps | Ollama/Anthropic/MCP endpoints, Jinja template engine | [MAYA_BUILD_ROADMAP.md](MAYA_BUILD_ROADMAP.md) |
+| **Bhav & Routers** | `AffectVector`, lexicon+negation `read_text`, EMA fast/slow, `Pause->Neutral`, `Indra`/`Varuna` (`X-Maya-Router`), `B-5` redaction | `B1` GoEmotions MLP heads, `B2` Kalman+CUSUM, `B5` prosody | [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
+| **Graph1** | DAG decompose (3/6 node caps), cycle check, leases, `RuleLedger` (cap 10, expiry), `EvidenceBox`, `IrreversibleGate`, `sri graph1`, `sri graph1-bench` | Different-species Auditor (`G2`), live `Shree` steering/monitoring | [GRAPH1_ROADMAP.md](GRAPH1_ROADMAP.md) |
+| **Shree / Senses / UI / Ethics** | — | `Shree` probes & activation steering (`S1–S5`), Voice (Whisper/Kokoro), Gmail, Control Center UI, `Neelvaak` | [SHREE_ROADMAP.md](SHREE_ROADMAP.md), [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
+
+### 5. Quick Start
+```powershell
+# 1. Start the local OpenAI-compatible server (127.0.0.1:11435)
+.\target\release\sri.exe serve --model C:\onep\models\olmoe_tefq --port 11435
+
+# 2. Query with curl (optional X-Maya-Router: varuna | indra)
+curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type: application/json" -H "X-Maya-Router: varuna" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Explain binary search in one sentence.\"}],\"max_tokens\":32,\"temperature\":0.0}"
+
+# 3. Run a governed Graph1 task
+.\target\release\sri.exe graph1 --model C:\onep\models\olmoe_tefq --task "Compare quicksort and mergesort across average speed, worst case, and memory usage."
+```
+
+### 6. Hardware Used
+- **GPU:** NVIDIA GeForce RTX 5060 Laptop GPU (`8,123.4 MiB` total VRAM, `6,580 MiB` live WDDM ceiling)
+- **CPU & RAM:** 16 GB system RAM (`11,586 MiB` live OS ceiling) + Windows 11 `IoRing` (`FILE_FLAG_NO_BUFFERING`) NVMe SSD
+
+---
+
 ## What Is This Project? (Executive Deep-Dive)
 
 ### 1. Plain-Language Summary
