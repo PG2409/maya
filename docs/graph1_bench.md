@@ -3,7 +3,7 @@
 - **Date:** 2026-12-15
 - **Model:** `olmoe_tefq` (instruct-tuned, <= 8 output tokens per decision)
 - **Trials per cell (`n`):** `20` (`4` agents/trial)
-- **Raw JSONL:** `C:\Users\Parth\AppData\Local\maya\graph1\bench_g0.jsonl`
+- **Raw JSONL:** `%LOCALAPPDATA%\maya\graph1\bench_g0.jsonl`
 
 ## Test (a): Exactly-once irreversible action + owner offline (half offline)
 

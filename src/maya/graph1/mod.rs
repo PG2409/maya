@@ -43,7 +43,7 @@ impl Agent for EngineAgent<'_> {
                 content: user.to_string(),
             },
         ];
-        let prompt = format_chat_prompt(&msgs, None);
+        let prompt = format_chat_prompt(&msgs, &self.engine.manifest.model_type);
         let cfg = TefqGenerateConfig {
             max_tokens: (max_tokens as usize).clamp(1, 2048),
             greedy: self.temperature <= 1e-6,

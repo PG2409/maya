@@ -1,6 +1,6 @@
 # `sri`: High-Performance MoE Sparse Streaming Runtime & Cognitive Dual-System Engine
    
-> **A bare-metal Rust and NVIDIA PTX execution runtime engineered to run frontier Mixture-of-Experts (MoE) architectures (from 16B up to 671B–1T sparse parameters) on commodity laptop hardware (8 GB VRAM RTX 5060 + 16 GB RAM + NVMe SSD) with dense-equivalent mathematical accuracy, zero cloud dependencies, and sub-millisecond cognitive triage.**
+> **A Rust + CUDA (PTX) runtime that streams Mixture-of-Experts weights from NVMe through a 4-tier VRAM/RAM/staging/NVMe cache. It runs Qwen3-30B-A3B with token-exact parity on an 8 GB laptop GPU (RTX 5060, 16 GB RAM), fully offline.** Measured numbers and the built-vs-designed split are in the Maya v0.1 section below. Everything after "What Is This Project?" is long-form design notes, and not all of it is built.
 
 ---
 
@@ -39,15 +39,26 @@ flowchart LR
 | **Shree / Senses / UI / Ethics** | — | `Shree` probes & activation steering (`S1–S5`), Voice (Whisper/Kokoro), Gmail, Control Center UI, `Neelvaak` | [SHREE_ROADMAP.md](SHREE_ROADMAP.md), [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
 
 ### 5. Quick Start
+Requirements:
+- Windows 11 (IoRing), an NVIDIA GPU with a CUDA 12.9+ driver, and a stable Rust toolchain.
+- A model converted to a TEFQ pack, made with `sri convert --model <hf-dir or file.gguf> --out <pack-dir>`.
+
+Model weights are not in this repo. Below, `<pack-dir>` is your pack folder, e.g. `C:\models\olmoe_tefq`.
+
 ```powershell
-# 1. Start the local OpenAI-compatible server (127.0.0.1:11435)
-.\target\release\sri.exe serve --model C:\onep\models\olmoe_tefq --port 11435
+cargo build --release
+
+# 1. Start the local OpenAI-compatible server (127.0.0.1:11435 by default)
+.\target\release\sri.exe serve --model <pack-dir> --port 11435
+#    To serve other machines, bind a LAN address. An API key is then required:
+#    $env:SRI_API_KEY = "<long random string>"; .\target\release\sri.exe serve --model <pack-dir> --host 0.0.0.0
+#    Clients then send:  -H "Authorization: Bearer <same string>"
 
 # 2. Query with curl (optional X-Maya-Router: varuna | indra)
 curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type: application/json" -H "X-Maya-Router: varuna" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Explain binary search in one sentence.\"}],\"max_tokens\":32,\"temperature\":0.0}"
 
 # 3. Run a governed Graph1 task
-.\target\release\sri.exe graph1 --model C:\onep\models\olmoe_tefq --task "Compare quicksort and mergesort across average speed, worst case, and memory usage."
+.\target\release\sri.exe graph1 --model <pack-dir> --task "Compare quicksort and mergesort across average speed, worst case, and memory usage."
 ```
 
 ### 6. Hardware Used
@@ -57,6 +68,8 @@ curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type:
 ---
 
 ## What Is This Project? (Executive Deep-Dive)
+
+> **Design notes.** This section and everything below it describe the full vision. They include components that are planned or prototyped but not part of the built product: Whisper/Kokoro voice, a ModernBERT intent router, a System-1 drafter, and models above 30B. The **Built vs Designed** table above is the source of truth for what runs today.
 
 ### 1. Plain-Language Summary
 `sri` (`baseairouting`) is an ultra-fast, 100% offline AI inference engine. Most cutting-edge AI models (like DeepSeek-V3, Mixtral-8x7B, or 500B+ MoEs) require multiple high-end server GPUs ($10,000–$40,000+) because their weights are too large to fit into consumer memory. 
@@ -133,12 +146,12 @@ All models are stored locally in `C:\onep\models`, running 100% offline without 
 
 | Role in Pipeline | Model Name | Parameters (Total / Active) | Local Path | Disk Space | Where it Runs |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| **Mouth (TTS)** | `hexgrad/Kokoro-82M` | 82 Million (100%) | [C:\onep\models\kokoro-82m](file:///C:/onep/models/kokoro-82m) | **0.34 GB** | **100% on CPU** (0 MB VRAM) |
-| **Ears (STT)** | `openai/whisper-large-v3-turbo` | 809 Million (100%) | [C:\onep\models\whisper-large-v3-turbo](file:///C:/onep/models/whisper-large-v3-turbo) | **1.51 GB** | GPU / CPU (<180 ms transcription) |
-| **System 1 Drafter** | `Qwen/Qwen2.5-Coder-1.5B-Instruct` | 1.54 Billion (100%) | [C:\onep\models\qwen2.5-coder-1.5b](file:///C:/onep/models/qwen2.5-coder-1.5b) | **2.89 GB** | **100% in GPU VRAM** (140+ tok/s) |
-| **System 2 MoE (Fast)**| `allenai/OLMoE-1B-7B-0924-Instruct` | 6.9 Billion / 1.3B Active | [C:\onep\models\olmoe-1b-7b](file:///C:/onep/models/olmoe-1b-7b) | **12.89 GB** BF16 + **3.92 GiB** `Q4_K_M` GGUF | Direct GPU `Q4_K` (fits `6.13 GB` usable VRAM) or capped NVMe streaming |
-| **System 2 MoE (Heavy)**| `Qwen/Qwen3-Coder-30B-A3B-Instruct` | 30.5 Billion / 3.3B Active | [C:\onep\models\qwen3-30b-a3b](file:///C:/onep/models/qwen3-30b-a3b) | **18.6 GB** `Q4_K_M` GGUF | 4-Tier Streaming (`6.13 GB` VRAM HOT + `~10–14 GB` RAM WARM + NVMe COLD) |
-| **Test Reference Unit**| `tinymoe` (Mixtral layout) | 40 Million / 10M Active | [models/tinymoe](file:///c:/onep/new/baseairouting/models/tinymoe) | **0.44 GB** | GPU VRAM Unit Test Fixture |
+| **Mouth (TTS)** | `hexgrad/Kokoro-82M` | 82 Million (100%) | C:\onep\models\kokoro-82m | **0.34 GB** | **100% on CPU** (0 MB VRAM) |
+| **Ears (STT)** | `openai/whisper-large-v3-turbo` | 809 Million (100%) | C:\onep\models\whisper-large-v3-turbo | **1.51 GB** | GPU / CPU (<180 ms transcription) |
+| **System 1 Drafter** | `Qwen/Qwen2.5-Coder-1.5B-Instruct` | 1.54 Billion (100%) | C:\onep\models\qwen2.5-coder-1.5b | **2.89 GB** | **100% in GPU VRAM** (140+ tok/s) |
+| **System 2 MoE (Fast)**| `allenai/OLMoE-1B-7B-0924-Instruct` | 6.9 Billion / 1.3B Active | C:\onep\models\olmoe-1b-7b | **12.89 GB** BF16 + **3.92 GiB** `Q4_K_M` GGUF | Direct GPU `Q4_K` (fits `6.13 GB` usable VRAM) or capped NVMe streaming |
+| **System 2 MoE (Heavy)**| `Qwen/Qwen3-Coder-30B-A3B-Instruct` | 30.5 Billion / 3.3B Active | C:\onep\models\qwen3-30b-a3b | **18.6 GB** `Q4_K_M` GGUF | 4-Tier Streaming (`6.13 GB` VRAM HOT + `~10–14 GB` RAM WARM + NVMe COLD) |
+| **Test Reference Unit**| `tinymoe` (Mixtral layout) | 40 Million / 10M Active | [models/tinymoe](models/tinymoe) | **0.44 GB** | GPU VRAM Unit Test Fixture |
 
 > **Verified Phase 0 & Phase 1A Hardware & Baselines (RTX 5060 8 GB SM 12.0 + i7-14700HX + PCIe Gen5 x8 NVMe)**:
 > - **Gate 0 GPU Vectorized PTX Kernel (`OLMoE Top-8 × [1024, 2048] × 3`, `Q4_K ld.global.v4.u32` Fused)**: **`0.143 ms` / layer** (**`198.5 GB/s`** effective GDDR BW, **`438.1 tok/s`** 16-layer MoE FFN ceiling), beating the `< 0.20 ms`/layer target and `llama-bench.exe` (`-ngl 99`: `276.76 tok/s`, `-ngl 4/5`: `57.69–60.86 tok/s`).
@@ -152,7 +165,7 @@ All models are stored locally in `C:\onep\models`, running 100% offline without 
 >   - Parity: 3/3 exact token-for-token greedy match against `llama-completion.exe` on short prompts (chat, code, math); 100% exact character-for-character match on 96-token code generation.
 >   - Direct GPU throughput: **`57.4–67.4 tok/s`** decode (**`69.5–70.5 tok/s`** prefill).
 >   - Capped 4-Tier IoRing streaming (`--vram-cap-mb 1536 --ram-cap-mb 1024`): bit-identical generation, **`9.71 tok/s`** decode, 1436 real cold IoRing reads (5.48 GB streamed via unbuffered direct I/O, 0 Win32 Error 87).
-> - **System-2 Heavy MoE Target (Approved Option A Pivot)**: Sourced `Qwen3-30B-A3B` (`qwen3moe`, `Q4_K_M`, `~18.6 GB`, 48 layers, 128 experts, Top-8 routing, ~3B active per token) after Pre-Gate 1B forensic audit revealed severe quantization/pruning semantic collapse in `DeepSeek-V4.1-Flash` (`IQ2_XXS` + 50% `GSQ-RCO`, archived in [`docs/audits/`](file:///c:/onep/new/baseairouting/docs/audits/)). `Qwen3-30B-A3B` reuses Phase 1A's proven Standard GQA, pre-RoPE `q_norm`/`k_norm`, and `Q4_K`/`Q6_K` PTX GEMV kernels directly.
+> - **System-2 Heavy MoE Target (Approved Option A Pivot)**: Sourced `Qwen3-30B-A3B` (`qwen3moe`, `Q4_K_M`, `~18.6 GB`, 48 layers, 128 experts, Top-8 routing, ~3B active per token) after Pre-Gate 1B forensic audit revealed severe quantization/pruning semantic collapse in `DeepSeek-V4.1-Flash` (`IQ2_XXS` + 50% `GSQ-RCO`, archived in [`docs/audits/`](docs/audits/)). `Qwen3-30B-A3B` reuses Phase 1A's proven Standard GQA, pre-RoPE `q_norm`/`k_norm`, and `Q4_K`/`Q6_K` PTX GEMV kernels directly.
 > - **Verification Suite**: **`159/159`** workspace tests pass (`cargo test --workspace`), **`0` warnings / `0` errors** under `cargo clippy --workspace --all-targets -- -D warnings`, and **`0` non-test `.unwrap()`/`.expect()`** calls.
 
 * **Total Free Space Remaining on C: Drive**: **~554 GB free** of 951 GB.
@@ -243,7 +256,7 @@ Compares "Always System-2" vs dynamic cognitive triage across 50 labeled prompts
 ```
 
 #### Run Combinatorial Pareto Sweep (Simulated TinyMoE Byte-Accounting):
-Ablates the 9-axis BSM matrix and generates [docs/PARETO.md](file:///c:/onep/new/baseairouting/docs/PARETO.md) and [results.csv](file:///c:/onep/new/baseairouting/results.csv):
+Ablates the 9-axis BSM matrix and generates [docs/PARETO.md](docs/PARETO.md) and [results.csv](results.csv):
 ```powershell
 .\target\release\sri.exe sweep --model models/tinymoe --space sweep.json --budget-runs 15 --out results.csv
 ```

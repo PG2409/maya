@@ -222,19 +222,19 @@ c:\onep\new\baseairouting\
 ```
 
 ### 5.1 Root Modules (`src/*.rs`)
-- **[src/main.rs](file:///c:/onep/new/baseairouting/src/main.rs)**: The unified command dispatcher. Implements CLI commands: `chat`, `generate`, `bench-looped`, `eval-ppl`, `sweep`, `convert`, `bench-triage`, `doctor`, `inspect`, `can-run`, `plan`, `serve`, `mcp`, `bench-colibri`, `bench-local`, `bench-sparse`, `kv-bench`, `prefix-bench`, `spec-bench`, `audit`, `edme`.
-- **[src/model.rs](file:///c:/onep/new/baseairouting/src/model.rs)**: Houses `CausalMoEModel`, `TransformerBlock`, `AttentionLayer`, `MoELayer`, `RMSNorm`, and `Linear`. Implements bit-exact HuggingFace forward decoding, greedy autoregressive generation, and `generate_looped` with ACT telemetry.
-- **[src/bsm.rs](file:///c:/onep/new/baseairouting/src/bsm.rs)**: Implements the 9-axis Budgeted Streaming MoE runtime matrix, constraint validation, `BsmCacheManager` (LRU, LFU, WTinyLFU, LearnedPinning), and comprehensive telemetry calculations (`BsmTelemetry`).
-- **[src/budget.rs](file:///c:/onep/new/baseairouting/src/budget.rs)**: Calculates memory partitions, solves feasibility across 5 strategy candidates, computes PCIe roofline intensity knees ($I_{\text{knee}} = 625\text{ FLOPs/Byte}$), and implements the `LyapunovPrecisionController`.
-- **[src/doctor.rs](file:///c:/onep/new/baseairouting/src/doctor.rs)**: Hardware capability inspector. Enforces the Windows WDDM $768\text{ MB}$ reservation, blocks volatile FP8 CPU-offload configurations that cause OS compositor thrashing, and audits AVX2/FMA instruction availability.
-- **[src/inspect.rs](file:///c:/onep/new/baseairouting/src/inspect.rs)**: Zero-weight inspection engine. Parses Safetensors and GGUF file headers in $< 1.2\text{ ms}$ without allocating tensor payload buffers.
-- **[src/kv_cache.rs](file:///c:/onep/new/baseairouting/src/kv_cache.rs)**: Memory-bounded KV cache architectures: Sliding Window Attention with attention sinks, SnapKV heavy-hitter clustering, asymmetric KIVI (Q4 key / Q2 value), and Multi-Latent Attention (MLA).
-- **[src/prefix_kv.rs](file:///c:/onep/new/baseairouting/src/prefix_kv.rs)**: Paged RadixAttention tree with Copy-on-Write physical pages, SSD-backed HNSW vector index (prefill-bypass claim `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`), and 64-byte Indirect Device Descriptors (`crates/sri-hal/src/lib.rs`) for CUDA Graph stability.
-- **[src/sparse.rs](file:///c:/onep/new/baseairouting/src/sparse.rs)**: Quantization definitions and bit-exact unpackers for `BlockQ4_0`, `BlockQ4_K`, `BlockIQ2_XXS`, `BlockIQ3_S`, and `BlockQ8_0`. Implements bit-exact 5-stage warp butterfly reductions.
-- **[src/cuda_sparse.rs](file:///c:/onep/new/baseairouting/src/cuda_sparse.rs)**: Safe Rust wrapper around the CUDA driver API (`cudarc`). Loads `kernels.ptx`, compiles kernels JIT for the Blackwell RTX 5060, orchestrates dual non-blocking streams, and manages device memory.
-- **[src/convert.rs](file:///c:/onep/new/baseairouting/src/convert.rs)**: Converts monolithic checkpoints into 4096-byte page-aligned `.tefq` files with SHA-256 integrity digests, generating `manifest.json` and calibration learned pin sets.
-- **[src/triage.rs](file:///c:/onep/new/baseairouting/src/triage.rs)**: Request triage classifier that routes prompts to Pass-0 bypass, System-1 Mode A, or System-2 Mode E. Runs the 50-prompt empirical evaluation benchmark.
-- **[src/server.rs](file:///c:/onep/new/baseairouting/src/server.rs)**: Zero-dependency multi-protocol server. Hosts the Mission Control 2.0 Web UI, OpenAI-compatible streaming SSE `/v1/chat/completions`, native `/v1/efpe/infer`, Prometheus `/metrics`, and stdio Model Context Protocol (MCP) JSON-RPC 2.0.
+- **[src/main.rs](../src/main.rs)**: The unified command dispatcher. Implements CLI commands: `chat`, `generate`, `bench-looped`, `eval-ppl`, `sweep`, `convert`, `bench-triage`, `doctor`, `inspect`, `can-run`, `plan`, `serve`, `mcp`, `bench-colibri`, `bench-local`, `bench-sparse`, `kv-bench`, `prefix-bench`, `spec-bench`, `audit`, `edme`.
+- **[src/model.rs](../src/model.rs)**: Houses `CausalMoEModel`, `TransformerBlock`, `AttentionLayer`, `MoELayer`, `RMSNorm`, and `Linear`. Implements bit-exact HuggingFace forward decoding, greedy autoregressive generation, and `generate_looped` with ACT telemetry.
+- **[src/bsm.rs](../src/bsm.rs)**: Implements the 9-axis Budgeted Streaming MoE runtime matrix, constraint validation, `BsmCacheManager` (LRU, LFU, WTinyLFU, LearnedPinning), and comprehensive telemetry calculations (`BsmTelemetry`).
+- **[src/budget.rs](../src/budget.rs)**: Calculates memory partitions, solves feasibility across 5 strategy candidates, computes PCIe roofline intensity knees ($I_{\text{knee}} = 625\text{ FLOPs/Byte}$), and implements the `LyapunovPrecisionController`.
+- **[src/doctor.rs](../src/doctor.rs)**: Hardware capability inspector. Enforces the Windows WDDM $768\text{ MB}$ reservation, blocks volatile FP8 CPU-offload configurations that cause OS compositor thrashing, and audits AVX2/FMA instruction availability.
+- **[src/inspect.rs](../src/inspect.rs)**: Zero-weight inspection engine. Parses Safetensors and GGUF file headers in $< 1.2\text{ ms}$ without allocating tensor payload buffers.
+- **[src/kv_cache.rs](../src/kv_cache.rs)**: Memory-bounded KV cache architectures: Sliding Window Attention with attention sinks, SnapKV heavy-hitter clustering, asymmetric KIVI (Q4 key / Q2 value), and Multi-Latent Attention (MLA).
+- **[src/prefix_kv.rs](../src/prefix_kv.rs)**: Paged RadixAttention tree with Copy-on-Write physical pages, SSD-backed HNSW vector index (prefill-bypass claim `[removed / pending real sri bench reproduction per SRI_MASTER_ROADMAP §1.8]`), and 64-byte Indirect Device Descriptors (`crates/sri-hal/src/lib.rs`) for CUDA Graph stability.
+- **[src/sparse.rs](../src/sparse.rs)**: Quantization definitions and bit-exact unpackers for `BlockQ4_0`, `BlockQ4_K`, `BlockIQ2_XXS`, `BlockIQ3_S`, and `BlockQ8_0`. Implements bit-exact 5-stage warp butterfly reductions.
+- **[src/cuda_sparse.rs](../src/cuda_sparse.rs)**: Safe Rust wrapper around the CUDA driver API (`cudarc`). Loads `kernels.ptx`, compiles kernels JIT for the Blackwell RTX 5060, orchestrates dual non-blocking streams, and manages device memory.
+- **[src/convert.rs](../src/convert.rs)**: Converts monolithic checkpoints into 4096-byte page-aligned `.tefq` files with SHA-256 integrity digests, generating `manifest.json` and calibration learned pin sets.
+- **[src/triage.rs](../src/triage.rs)**: Request triage classifier that routes prompts to Pass-0 bypass, System-1 Mode A, or System-2 Mode E. Runs the 50-prompt empirical evaluation benchmark.
+- **[src/server.rs](../src/server.rs)**: Zero-dependency multi-protocol server. Hosts the Mission Control 2.0 Web UI, OpenAI-compatible streaming SSE `/v1/chat/completions`, native `/v1/efpe/infer`, Prometheus `/metrics`, and stdio Model Context Protocol (MCP) JSON-RPC 2.0.
 
 ### 5.2 NVIDIA PTX Assembly (`src/kernels.ptx`)
 Hand-crafted PTX assembly engineered for NVIDIA Ampere, Ada Lovelace, and Blackwell architectures:
@@ -248,22 +248,22 @@ Hand-crafted PTX assembly engineered for NVIDIA Ampere, Ada Lovelace, and Blackw
 - `fused_swiglu_matvec_iq2_tefq`: Fuses 8D codebook $\mathcal{C}_{256}$ dequantization and butterfly reduction.
 
 ### 5.3 EDME Subsystems (`src/edme/*.rs`)
-- **[src/edme/mod.rs](file:///c:/onep/new/baseairouting/src/edme/mod.rs)**: Pipeline coordinator binding cognitive intent, spectral clustering, memory residency, predictive prefetch, and execution guards.
-- **[src/edme/cognitive.rs](file:///c:/onep/new/baseairouting/src/edme/cognitive.rs)**: 5D Cognitive Intent Appraiser ($D = [G, S, U, R, C]$), pure Rust Tool Bypass Router, and LayerSkip self-speculative early exit controller.
-- **[src/edme/spectral.rs](file:///c:/onep/new/baseairouting/src/edme/spectral.rs)**: Computes the Symmetric Graph Laplacian $L_{\text{sym}} = I - D^{-1/2} A D^{-1/2}$ over co-activation traces and clusters experts into topological families.
-- **[src/edme/residency.rs](file:///c:/onep/new/baseairouting/src/edme/residency.rs)**: Adaptive 4-level memory residency manager (HOT/STAGE/WARM/COLD) enforcing Invariant 2 (Lossless Expert Retention on storage).
-- **[src/edme/prefetch.rs](file:///c:/onep/new/baseairouting/src/edme/prefetch.rs)**: Cost-aware prefetch scheduler evaluating activation probability against bus transfer latency and eviction penalty.
-- **[src/edme/guard.rs](file:///c:/onep/new/baseairouting/src/edme/guard.rs)**: Authoritative fallback guard enforcing Invariant 3 (Model Router Authority). Tracks prediction precision, recall, and prefetch waste.
-- **[src/edme/timesfm_forecaster.rs](file:///c:/onep/new/baseairouting/src/edme/timesfm_forecaster.rs)**: Google Research TimesFM-inspired patched time-series transformer forecasting polar trajectory points and router margin hesitation ($\Delta g < 0.08$) 8 layers ahead in $< 15\ \mu\text{s}$.
+- **[src/edme/mod.rs](../src/edme/mod.rs)**: Pipeline coordinator binding cognitive intent, spectral clustering, memory residency, predictive prefetch, and execution guards.
+- **[src/edme/cognitive.rs](../src/edme/cognitive.rs)**: 5D Cognitive Intent Appraiser ($D = [G, S, U, R, C]$), pure Rust Tool Bypass Router, and LayerSkip self-speculative early exit controller.
+- **[src/edme/spectral.rs](../src/edme/spectral.rs)**: Computes the Symmetric Graph Laplacian $L_{\text{sym}} = I - D^{-1/2} A D^{-1/2}$ over co-activation traces and clusters experts into topological families.
+- **[src/edme/residency.rs](../src/edme/residency.rs)**: Adaptive 4-level memory residency manager (HOT/STAGE/WARM/COLD) enforcing Invariant 2 (Lossless Expert Retention on storage).
+- **[src/edme/prefetch.rs](../src/edme/prefetch.rs)**: Cost-aware prefetch scheduler evaluating activation probability against bus transfer latency and eviction penalty.
+- **[src/edme/guard.rs](../src/edme/guard.rs)**: Authoritative fallback guard enforcing Invariant 3 (Model Router Authority). Tracks prediction precision, recall, and prefetch waste.
+- **[src/edme/timesfm_forecaster.rs](../src/edme/timesfm_forecaster.rs)**: Google Research TimesFM-inspired patched time-series transformer forecasting polar trajectory points and router margin hesitation ($\Delta g < 0.08$) 8 layers ahead in $< 15\ \mu\text{s}$.
 
 ### 5.4 Python Subsystems (`C:\onep\chat.py`, `download_pipeline.py`)
-- **[C:\onep\chat.py](file:///C:/onep/chat.py)**: Autonomous Conversational Gateway. Features:
+- **C:\onep\chat.py**: Autonomous Conversational Gateway. Features:
   - Pass-0 math expression evaluator and JSON syntax validator (< 1 ms).
   - 5D intent appraisal routing casual queries to System-1 and deep algorithmic/concurrency queries to System-2.
   - Interactive commands: `/auto`, `/s1 <prompt>`, `/s2 <prompt>`, `/deepseek <prompt>`, `/voice`, `/status`, `/clear`, `/exit`.
   - System-1 fast resident drafting via Qwen 2.5 Coder 1.5B (140+ tok/s).
   - System-2 deliberative reasoning with systems architect instructions, low temperature (`0.2`), and 800-token budget.
-- **[C:\onep\models\download_pipeline.py](file:///C:/onep/models/download_pipeline.py)**: Automated offline model pipeline downloader managing downloads and local verification for all 5 project models in `C:\onep\models`.
+- **C:\onep\models\download_pipeline.py**: Automated offline model pipeline downloader managing downloads and local verification for all 5 project models in `C:\onep\models`.
 
 ---
 
@@ -273,12 +273,12 @@ All models run 100% locally and offline without external network dependencies:
 
 | Role in Pipeline | Model Name | Total Parameters | Active per Token | Local Path | Disk Space | Execution Device |
 | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
-| **Mouth (TTS)** | `hexgrad/Kokoro-82M` | 82 Million | 82 Million (100%) | [C:\onep\models\kokoro-82m](file:///C:/onep/models/kokoro-82m) | **0.34 GB** | **100% on CPU** (0 MB VRAM) |
-| **Ears (STT)** | `openai/whisper-large-v3-turbo` | 809 Million | 809 Million (100%) | [C:\onep\models\whisper-large-v3-turbo](file:///C:/onep/models/whisper-large-v3-turbo) | **1.51 GB** | GPU / CPU (<180 ms transcription) |
-| **System 1 Drafter** | `Qwen/Qwen2.5-Coder-1.5B-Instruct` | 1.54 Billion | 1.54 Billion (100%) | [C:\onep\models\qwen2.5-coder-1.5b](file:///C:/onep/models/qwen2.5-coder-1.5b) | **2.89 GB** | **100% in GPU VRAM** (140+ tok/s) |
-| **System 2 MoE (Fast)** | `allenai/OLMoE-1B-7B-0924-Instruct` | 6.9 Billion | 1.3 Billion (Top-8) | [C:\onep\models\olmoe-1b-7b](file:///C:/onep/models/olmoe-1b-7b) | **12.89 GB** | VRAM + Host RAM (64 experts) |
-| **System 2 MoE (Heavy)** | `DeepSeek-V4.1-Flash` (IQ2_XXS) | 552 Billion | 16 Billion (Top-6) | [C:\onep\models\deepseek-v4.1-flash](file:///C:/onep/models/deepseek-v4.1-flash) | **72.12 GB** (Shards 1–5) | NVMe Direct I/O Shard Streaming |
-| **Test Reference Unit** | `tinymoe` (Mixtral layout) | 40 Million | 10 Million (Top-2) | [models/tinymoe](file:///c:/onep/new/baseairouting/models/tinymoe) | **0.44 GB** | GPU VRAM Unit Test Fixture |
+| **Mouth (TTS)** | `hexgrad/Kokoro-82M` | 82 Million | 82 Million (100%) | C:\onep\models\kokoro-82m | **0.34 GB** | **100% on CPU** (0 MB VRAM) |
+| **Ears (STT)** | `openai/whisper-large-v3-turbo` | 809 Million | 809 Million (100%) | C:\onep\models\whisper-large-v3-turbo | **1.51 GB** | GPU / CPU (<180 ms transcription) |
+| **System 1 Drafter** | `Qwen/Qwen2.5-Coder-1.5B-Instruct` | 1.54 Billion | 1.54 Billion (100%) | C:\onep\models\qwen2.5-coder-1.5b | **2.89 GB** | **100% in GPU VRAM** (140+ tok/s) |
+| **System 2 MoE (Fast)** | `allenai/OLMoE-1B-7B-0924-Instruct` | 6.9 Billion | 1.3 Billion (Top-8) | C:\onep\models\olmoe-1b-7b | **12.89 GB** | VRAM + Host RAM (64 experts) |
+| **System 2 MoE (Heavy)** | `DeepSeek-V4.1-Flash` (IQ2_XXS) | 552 Billion | 16 Billion (Top-6) | C:\onep\models\deepseek-v4.1-flash | **72.12 GB** (Shards 1–5) | NVMe Direct I/O Shard Streaming |
+| **Test Reference Unit** | `tinymoe` (Mixtral layout) | 40 Million | 10 Million (Top-2) | [models/tinymoe](../models/tinymoe) | **0.44 GB** | GPU VRAM Unit Test Fixture |
 
 > **Note on DeepSeek-V4.1-Flash Topology (Historical Pre-Gate 1B Record)**:
 > Shards 1–5 house 100% of all 40 transformer layers and 1,042 tensors (evaluated by `sri plan`), while Shard 6 is the 110.60 GB Engram embedding table (`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`). **Update:** `DeepSeek-V4.1-Flash-IQ2_XXS` failed Pre-Gate 1B (`3/3` greedy repetition loops); Phase 1B pivoted to unpruned **`Qwen3-30B-A3B` (`Q4_K_M`, `~18.6 GB`)** per `IMPLEMENTATION_PLAN.md` and `SRI_MASTER_ROADMAP.md`.
@@ -349,7 +349,7 @@ Directly measures tok/s, ACT mean computational depth, and text output compariso
 ```powershell
 .\target\release\sri.exe sweep --model models/tinymoe --space sweep.json --budget-runs 15 --out results.csv
 ```
-Explores the 9-axis BSM configuration space on `models/tinymoe` and outputs simulated telemetry to `results.csv` and [docs/PARETO.md](file:///c:/onep/new/baseairouting/docs/PARETO.md).
+Explores the 9-axis BSM configuration space on `models/tinymoe` and outputs simulated telemetry to `results.csv` and [docs/PARETO.md](../docs/PARETO.md).
 
 #### 4. Colibrì Head-to-Head Comparative Benchmark (Synthetic PRNG Simulation)
 ```powershell

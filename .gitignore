@@ -34,6 +34,13 @@
 
 models/
 data/
+
+# Private notes and source material (not for publishing)
+/imro
+/options
+.env
+*.gguf
+*.tefq
 demo-moe-schur/
 sri-prefix-storage/
 graphify-out/

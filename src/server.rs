@@ -2221,6 +2221,7 @@ mod tests {
 
 pub const TEFQ_MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const TEFQ_MAX_TOKENS_CAP: usize = 4096;
+pub const TEFQ_MAX_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OpenAiChatMessage {
@@ -2241,10 +2242,31 @@ pub struct OpenAiChatRequest {
     pub stream: Option<bool>,
 }
 
-/// Formats OpenAI chat messages into a prompt using ChatML markers.
-// shortcut: ChatML only, upgrade to a template engine in P3
-pub fn format_chat_prompt(messages: &[OpenAiChatMessage], _chat_template: Option<&str>) -> String {
+/// Formats OpenAI chat messages into the prompt format the model was trained on.
+/// `model_type` is the TEFQ manifest's `model_type`: `olmoe` uses the Tulu format from
+/// OLMoE-Instruct's tokenizer_config; everything else (qwen3moe) uses ChatML.
+// shortcut: two hand-written formats, upgrade to a Jinja template engine in P3
+pub fn format_chat_prompt(messages: &[OpenAiChatMessage], model_type: &str) -> String {
     let mut out = String::new();
+    if model_type.eq_ignore_ascii_case("olmoe") {
+        out.push_str("<|endoftext|>");
+        for msg in messages {
+            let tag = match msg.role.trim() {
+                "system" => "<|system|>",
+                "assistant" => "<|assistant|>",
+                _ => "<|user|>",
+            };
+            out.push_str(tag);
+            out.push('\n');
+            out.push_str(&msg.content);
+            if tag == "<|assistant|>" {
+                out.push_str("<|endoftext|>");
+            }
+            out.push('\n');
+        }
+        out.push_str("<|assistant|>\n");
+        return out;
+    }
     for msg in messages {
         let role = msg.role.trim();
         out.push_str("<|im_start|>");
@@ -2260,18 +2282,16 @@ pub fn format_chat_prompt(messages: &[OpenAiChatMessage], _chat_template: Option
 pub struct TefqServerState {
     pub engine: TefqMoeEngine,
     pub model_id: String,
-    pub chat_template: Option<String>,
+    pub model_type: String,
     pub bhav: BhavState,
+    /// When set, every endpoint except `/health` requires `Authorization: Bearer <key>`.
+    pub api_key: Option<String>,
 }
 
 impl TefqServerState {
     pub fn load(model_dir: &std::path::Path, opts: TefqLoadOptions) -> Result<Self, String> {
-        let manifest_path = model_dir.join("manifest.json");
-        let chat_template = std::fs::read_to_string(&manifest_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("chat_template").and_then(|t| t.as_str()).map(str::to_string));
         let engine = TefqMoeEngine::load(model_dir, opts)?;
+        let model_type = engine.manifest.model_type.clone();
         let model_id = model_dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -2281,15 +2301,26 @@ impl TefqServerState {
         Ok(Self {
             engine,
             model_id,
-            chat_template,
+            model_type,
             bhav: BhavState::active(AffectVector::neutral(), 0.5, 1.0),
+            api_key: None,
         })
     }
 }
 
+/// Constant-time bearer check, so response timing does not leak how much of the key matched.
+fn bearer_matches(header_value: Option<&str>, key: &str) -> bool {
+    let Some(given) = header_value.and_then(|v| v.trim().strip_prefix("Bearer ")) else {
+        return false;
+    };
+    let (a, b) = (given.trim().as_bytes(), key.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// No CORS headers: a wildcard origin would let any web page the user visits drive the local model.
 fn write_http_json<W: Write>(writer: &mut W, status: &str, body: &str) -> Result<(), String> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     writer.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
@@ -2324,7 +2355,8 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
     reader: R,
     mut writer: W,
 ) -> Result<(), String> {
-    let mut buf_reader = BufReader::new(reader);
+    // Hard cap on everything read from one connection: headers can't grow memory without bound.
+    let mut buf_reader = BufReader::new(reader.take((TEFQ_MAX_BODY_BYTES + TEFQ_MAX_HEADER_BYTES) as u64));
     let mut req_line = String::new();
     if buf_reader.read_line(&mut req_line).map_err(|e| e.to_string())? == 0 {
         return Ok(());
@@ -2338,10 +2370,20 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
 
     let mut content_length = 0usize;
     let mut router = Router::default();
+    let mut authorization: Option<String> = None;
+    let mut header_bytes = req_line.len();
     loop {
         let mut header_line = String::new();
         if buf_reader.read_line(&mut header_line).map_err(|e| e.to_string())? == 0 {
             break;
+        }
+        header_bytes += header_line.len();
+        if header_bytes > TEFQ_MAX_HEADER_BYTES {
+            return write_http_json(
+                &mut writer,
+                "431 Request Header Fields Too Large",
+                r#"{"error":"Headers exceed 64 KiB"}"#,
+            );
         }
         let line = header_line.trim();
         if line.is_empty() {
@@ -2353,12 +2395,21 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
                 content_length = v.trim().parse::<usize>().unwrap_or(usize::MAX);
             } else if key.eq_ignore_ascii_case("x-maya-router") {
                 router = Router::parse(v);
+            } else if key.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.trim().to_string());
             }
         }
     }
 
     if let Err((status, err_json)) = validate_tefq_request_limits(content_length, None) {
         return write_http_json(&mut writer, status, err_json);
+    }
+
+    let api_key = state.lock().map_err(|e| e.to_string())?.api_key.clone();
+    if let Some(key) = api_key {
+        if !uri.starts_with("/health") && !bearer_matches(authorization.as_deref(), &key) {
+            return write_http_json(&mut writer, "401 Unauthorized", r#"{"error":"Missing or invalid API key"}"#);
+        }
     }
 
     let mut body = vec![0u8; content_length];
@@ -2423,7 +2474,7 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
                 content: profile.system_preamble,
             });
             effective_msgs.extend(req.messages.iter().cloned());
-            let prompt = format_chat_prompt(&effective_msgs, guard.chat_template.as_deref());
+            let prompt = format_chat_prompt(&effective_msgs, &guard.model_type);
             let eff_temp = req.temperature.unwrap_or(profile.temperature).max(0.0);
             let cfg = TefqGenerateConfig {
                 max_tokens,
@@ -2431,9 +2482,20 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
                 temperature: eff_temp,
                 seed: 42,
             };
-            let gen_res = guard.engine.generate(&prompt, &cfg)?;
+            let gen_res = guard.engine.generate(&prompt, &cfg);
             let mid = req.model.unwrap_or_else(|| guard.model_id.clone());
             (gen_res, mid)
+        };
+        let res = match res {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("generation failed: {e}");
+                return write_http_json(
+                    &mut writer,
+                    "500 Internal Server Error",
+                    r#"{"error":"Generation failed; see server log"}"#,
+                );
+            }
         };
 
         let created = SystemTime::now()
@@ -2467,7 +2529,7 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
 
         if stream {
             writer
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
                 .map_err(|e| e.to_string())?;
             let chunk1 = json!({
                 "id": format!("chatcmpl-sri-{created}"),
@@ -2530,15 +2592,33 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
     write_http_json(&mut writer, "404 Not Found", r#"{"error":"Not Found"}"#)
 }
 
-/// Starts the default-build OpenAI-compatible HTTP server bound to `127.0.0.1:port`.
-pub fn serve_tefq(state: Arc<Mutex<TefqServerState>>, port: u16) -> Result<(), String> {
-    let listener = TcpListener::bind(format!("127.0.0.1:{port}")).map_err(|e| e.to_string())?;
-    let model_id = state
-        .lock()
-        .map_err(|e| e.to_string())?
-        .model_id
-        .clone();
-    println!("sri server listening on http://127.0.0.1:{port} (model={model_id})");
+/// Refuses to expose the server beyond this machine unless an API key is configured.
+pub fn check_bind_policy(host: &str, api_key: Option<&str>) -> Result<(), String> {
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if !loopback && api_key.is_none_or(|k| k.len() < 16) {
+        return Err(format!(
+            "Refusing to bind {host} without an API key: set SRI_API_KEY (at least 16 chars) or use --host 127.0.0.1"
+        ));
+    }
+    Ok(())
+}
+
+/// Starts the default-build OpenAI-compatible HTTP server on `host:port` (default host 127.0.0.1).
+pub fn serve_tefq(state: Arc<Mutex<TefqServerState>>, host: &str, port: u16) -> Result<(), String> {
+    let (model_id, api_key) = {
+        let guard = state.lock().map_err(|e| e.to_string())?;
+        (guard.model_id.clone(), guard.api_key.clone())
+    };
+    check_bind_policy(host, api_key.as_deref())?;
+    let listener = TcpListener::bind((host, port)).map_err(|e| e.to_string())?;
+    println!(
+        "sri server listening on http://{host}:{port} (model={model_id}, auth={})",
+        if api_key.is_some() { "bearer" } else { "off" }
+    );
     println!("  - POST /v1/chat/completions");
     println!("  - GET  /v1/models");
     println!("  - GET  /health");
@@ -2546,6 +2626,9 @@ pub fn serve_tefq(state: Arc<Mutex<TefqServerState>>, port: u16) -> Result<(), S
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                // Idle or slow clients must not pin a thread forever.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
                 let state_clone = Arc::clone(&state);
                 std::thread::spawn(move || {
                     if let Ok(reader_clone) = stream.try_clone() {
@@ -2570,11 +2653,42 @@ mod tefq_server_tests {
         let req: OpenAiChatRequest = serde_json::from_str(raw).expect("parse request");
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.max_tokens, Some(32));
-        let formatted = format_chat_prompt(&req.messages, None);
+        let formatted = format_chat_prompt(&req.messages, "qwen3moe");
         assert_eq!(
             formatted,
             "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
         );
+    }
+
+    #[test]
+    fn test_olmoe_uses_tulu_chat_format() {
+        let msgs = [
+            OpenAiChatMessage { role: "system".into(), content: "Be concise.".into() },
+            OpenAiChatMessage { role: "user".into(), content: "Hi".into() },
+            OpenAiChatMessage { role: "assistant".into(), content: "Hello".into() },
+            OpenAiChatMessage { role: "user".into(), content: "Bye".into() },
+        ];
+        assert_eq!(
+            format_chat_prompt(&msgs, "olmoe"),
+            "<|endoftext|><|system|>\nBe concise.\n<|user|>\nHi\n<|assistant|>\nHello<|endoftext|>\n<|user|>\nBye\n<|assistant|>\n"
+        );
+    }
+
+    #[test]
+    fn test_bearer_check_and_bind_policy() {
+        let key = "0123456789abcdef";
+        assert!(bearer_matches(Some("Bearer 0123456789abcdef"), key));
+        assert!(!bearer_matches(Some("Bearer 0123456789abcdeX"), key));
+        assert!(!bearer_matches(Some("Bearer 0123"), key));
+        assert!(!bearer_matches(Some("0123456789abcdef"), key));
+        assert!(!bearer_matches(None, key));
+
+        assert!(check_bind_policy("127.0.0.1", None).is_ok());
+        assert!(check_bind_policy("::1", None).is_ok());
+        assert!(check_bind_policy("localhost", None).is_ok());
+        assert!(check_bind_policy("0.0.0.0", None).is_err());
+        assert!(check_bind_policy("0.0.0.0", Some("short")).is_err());
+        assert!(check_bind_policy("0.0.0.0", Some(key)).is_ok());
     }
 
     #[test]
@@ -2673,6 +2787,34 @@ mod tefq_server_tests {
         assert!(!resp_str.contains("plutchik"));
         assert!(!resp_str.contains("bhav"));
         assert!(!resp_str.contains("vad"));
+        assert!(!resp_str.contains("Access-Control-Allow-Origin"));
+
+        // 5. With an API key set: missing key -> 401, /health stays open.
+        state.lock().expect("lock").api_key = Some("0123456789abcdef".into());
+        let mut out_401 = Vec::new();
+        handle_tefq_http_connection(
+            Arc::clone(&state),
+            Cursor::new(b"GET /v1/models HTTP/1.1\r\n\r\n".as_slice()),
+            &mut out_401,
+        )
+        .expect("unauthorized");
+        assert!(String::from_utf8_lossy(&out_401).contains("401 Unauthorized"));
+        let mut out_ok_auth = Vec::new();
+        handle_tefq_http_connection(
+            Arc::clone(&state),
+            Cursor::new(b"GET /v1/models HTTP/1.1\r\nAuthorization: Bearer 0123456789abcdef\r\n\r\n".as_slice()),
+            &mut out_ok_auth,
+        )
+        .expect("authorized");
+        assert!(String::from_utf8_lossy(&out_ok_auth).contains("200 OK"));
+        let mut out_health = Vec::new();
+        handle_tefq_http_connection(
+            Arc::clone(&state),
+            Cursor::new(b"GET /health HTTP/1.1\r\n\r\n".as_slice()),
+            &mut out_health,
+        )
+        .expect("health with key set");
+        assert!(String::from_utf8_lossy(&out_health).contains("200 OK"));
     }
 
     #[test]

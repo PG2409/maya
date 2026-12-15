@@ -1,7 +1,7 @@
 # SRI Implementation Plan: Phase 1 — One Engine (`TefqMoeEngine`) + `Qwen3-30B-A3B` + Exclusive Tiering
 
 > [!NOTE]
-> **Active Master Roadmap:** [`SRI_MASTER_ROADMAP.md`](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md) is the authoritative Phase 0–8 execution & verification roadmap for SRI. This document preserves the completed Phase 0, Phase 1A, and Phase 1.0 baselines plus the `DeepSeek-V4.1-Flash` Pre-Gate 1B audit record, and specifies **Phase 1 (`TefqMoeEngine` + `Qwen3-30B-A3B` + Exclusive Tiering)** 1-to-1 with [`SRI_MASTER_ROADMAP.md` lines 615–686](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md#L615-L686).
+> **Active Master Roadmap:** [`SRI_MASTER_ROADMAP.md`](SRI_MASTER_ROADMAP.md) is the authoritative Phase 0–8 execution & verification roadmap for SRI. This document preserves the completed Phase 0, Phase 1A, and Phase 1.0 baselines plus the `DeepSeek-V4.1-Flash` Pre-Gate 1B audit record, and specifies **Phase 1 (`TefqMoeEngine` + `Qwen3-30B-A3B` + Exclusive Tiering)** 1-to-1 with [`SRI_MASTER_ROADMAP.md` lines 615–686](SRI_MASTER_ROADMAP.md#L615-L686).
 
 > **Current Milestone Status:** **Phase 0, Phase 1A, & Phase 1.0 COMPLETE & VERIFIED (`c5eee30`) | Phase 1 Active**  
 > **Current Active Phase:** **Phase 1: One Engine (`TefqMoeEngine`) + `Qwen3-30B-A3B` + Exclusive Tiering + Pre-Gate 1B**
@@ -16,7 +16,7 @@
   - `sri doctor`: `8,120 MiB` VRAM (`~6,577 MiB` ceiling) / `16,087 MiB` RAM (`~11,583 MiB` ceiling).
   - `OLMoE-1B-7B` (`olmoe_tefq`): **57.41–67.4 tok/s** (`DirectGPU`), **9.71 tok/s** (`Capped4TierIoRing` `--vram-cap-mb 1536 --ram-cap-mb 1024`), 3/3 greedy parity vs `llama-completion.exe`, zero Win32 Error 87.
 - **Pre-Gate 1B Historical Audit (`DeepSeek-V4.1-Flash` → `Qwen3-30B-A3B` Option A Pivot):**
-  - `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS` (`182.72 GB`, 50% pruned) failed Pre-Gate 1B on 3/3 greedy coding tasks (infinite thinking loops, 0 code emitted; logs preserved in [`tests/pre_gate_1b_outputs/`](file:///c:/onep/new/baseairouting/tests/pre_gate_1b_outputs/task1_concurrency.txt)).
+  - `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS` (`182.72 GB`, 50% pruned) failed Pre-Gate 1B on 3/3 greedy coding tasks (infinite thinking loops, 0 code emitted; logs preserved in [`tests/pre_gate_1b_outputs/`](tests/pre_gate_1b_outputs/task1_concurrency.txt)).
   - Human approved **Option A**: pivot Phase 1 to unpruned **`Qwen3-30B-A3B` (`qwen3moe`, `Q4_K_M`, `~18.6 GB`)** (`48` layers, `hidden_size = 2048`, `moe_intermediate_size = 768`, `128` experts, `top_k = 8`, `32` Q / `4` KV heads, `head_dim = 128`, per-head pre-RoPE `q_norm`/`k_norm`, `norm_topk_prob = true`, NeoX RoPE, `vocab_size = 151,936`).
 
 ---
@@ -40,7 +40,7 @@ flowchart LR
 
 ## Current Active Phase — Phase 1: One Engine (`TefqMoeEngine`) + `Qwen3-30B-A3B` + Exclusive Tiering
 
-**Goal:** Consolidate SRI onto one clean, modular, cycle-free streaming engine (`TefqMoeEngine` in [`src/tefq_engine.rs`](file:///c:/onep/new/baseairouting/src/tefq_engine.rs) + [`src/tefq_store.rs`](file:///c:/onep/new/baseairouting/src/tefq_store.rs) + [`src/gpu_runtime.rs`](file:///c:/onep/new/baseairouting/src/gpu_runtime.rs) + [`src/quant.rs`](file:///c:/onep/new/baseairouting/src/quant.rs)), eliminate tiering coverage losses via **exclusive tiering with async D2H demotion** and $O(\log n)$ LRU, eliminate per-layer CPU-GPU attention/norm sync stalls via GPU PTX kernels, generalize GGUF conversion/inspection/inference to **`Qwen3-30B-A3B` (`qwen3moe`, `Q4_K_M`)** while preserving 100% `OLMoE-1B-7B` parity/throughput, and gate research/lab modules behind `--features research`.
+**Goal:** Consolidate SRI onto one clean, modular, cycle-free streaming engine (`TefqMoeEngine` in [`src/tefq_engine.rs`](src/tefq_engine.rs) + [`src/tefq_store.rs`](src/tefq_store.rs) + [`src/gpu_runtime.rs`](src/gpu_runtime.rs) + [`src/quant.rs`](src/quant.rs)), eliminate tiering coverage losses via **exclusive tiering with async D2H demotion** and $O(\log n)$ LRU, eliminate per-layer CPU-GPU attention/norm sync stalls via GPU PTX kernels, generalize GGUF conversion/inspection/inference to **`Qwen3-30B-A3B` (`qwen3moe`, `Q4_K_M`)** while preserving 100% `OLMoE-1B-7B` parity/throughput, and gate research/lab modules behind `--features research`.
 
 **Out of Scope (Deferred to Phase 2+):** Prefetch and lookahead (`P4`), CPU AVX2 rescue integration (`P4`), speculative decoding (`P5`), KIVI (`P6`), MLA (`P6`), DeltaNet (`P6`), HTTP/MCP daemon `TefqMoeEngine` wiring (`P3`), TOML config / `HardwareGovernor` / `ModelOrchestrator` (`P2`).
 
@@ -90,13 +90,13 @@ flowchart TD
 > Real `Qwen3-30B-A3B` parity and streaming throughput testing are gated on downloading `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` (`Q4_K_M`, `~18.6 GB`) into `C:\onep\models\qwen3-30b-a3b\` and verifying 3/3 coherent greedy outputs (`--temp 0.0`) with `C:\onep\tools\llama\llama-cli.exe` plus `llama-bench.exe` baselines. Code tasks `1.1`–`1.5` and all unit / PTX / synthetic tiering / `OLMoE` regression gates have no dependency on the Qwen3 download and can proceed immediately.
 
 > [!IMPORTANT]
-> **2. GGML `Q8_0` (`34` B/32) vs. Legacy `BlockQ8_0` (`36` B/32) in [`src/quant.rs`](file:///c:/onep/new/baseairouting/src/quant.rs) & [`src/kernels.ptx`](file:///c:/onep/new/baseairouting/src/kernels.ptx)**
-> Inspection of [`src/sparse.rs:324`](file:///c:/onep/new/baseairouting/src/sparse.rs#L324) and [`src/kernels.ptx:94`](file:///c:/onep/new/baseairouting/src/kernels.ptx#L94) confirms that the legacy `BlockQ8_0` struct and `matvec_q8_0` kernel use **`36` bytes per `32` weights** (`f32` scale + `32 x i8`) for `jev-q8-moe-v3`, whereas standard GGUF `Q8_0` (`convert.rs:586`) uses **`34` bytes per `32` weights** (`f16` scale + `32 x i8`). `Q4_K_M` GGUFs commonly use GGML `Q8_0`, `Q6_K`, or `Q5_K` on `token_embd.weight` / `attn_v.weight` / `output.weight`.
+> **2. GGML `Q8_0` (`34` B/32) vs. Legacy `BlockQ8_0` (`36` B/32) in [`src/quant.rs`](src/quant.rs) & [`src/kernels.ptx`](src/kernels.ptx)**
+> Inspection of [`src/sparse.rs:324`](src/sparse.rs#L324) and [`src/kernels.ptx:94`](src/kernels.ptx#L94) confirms that the legacy `BlockQ8_0` struct and `matvec_q8_0` kernel use **`36` bytes per `32` weights** (`f32` scale + `32 x i8`) for `jev-q8-moe-v3`, whereas standard GGUF `Q8_0` (`convert.rs:586`) uses **`34` bytes per `32` weights** (`f16` scale + `32 x i8`). `Q4_K_M` GGUFs commonly use GGML `Q8_0`, `Q6_K`, or `Q5_K` on `token_embd.weight` / `attn_v.weight` / `output.weight`.
 > - **Plan Contract:** Keep legacy 36-byte `BlockQ8_0`/`MappedQ8Matrix`/`quantize_q8_0` intact for `research` compatibility, and add explicit 34-byte GGML `Q8_0` helpers (`dequantize_ggml_q8_0_slice`, `matvec_ggml_q8_0_cpu`, and PTX `matvec_q8_0_ggml_warp`) alongside exact GGML `Q5_K` (`176` B/256), `F16`, and `BF16` support in `TefqMoeEngine`.
 
 > [!IMPORTANT]
 > **3. Fixing `inspect.rs` GGUF Stream Desynchronization & Type ID Table**
-> Reading [`src/inspect.rs:289-475`](file:///c:/onep/new/baseairouting/src/inspect.rs#L289-L475) revealed three latent bugs that would silently break `sri inspect` on `Qwen3-30B-A3B` (`151,936`-token vocab):
+> Reading [`src/inspect.rs:289-475`](src/inspect.rs#L289-L475) revealed three latent bugs that would silently break `sri inspect` on `Qwen3-30B-A3B` (`151,936`-token vocab):
 > 1. `read_gguf_value` (`L427`) truncates array reads to `.min(1024)` **without skipping the remaining array elements in the stream**, corrupting all subsequent KV keys and tensor headers whenever `tokenizer.ggml.tokens` exceeds `1024` entries.
 > 2. `gguf_type_to_string` (`L461, L472`) mis-maps ID `7` (`Q5_1`, not `Q8_0`), ID `8` (`Q8_0`, not `Q8_1`), omits ID `13` (`Q5_K`), and maps `28` instead of `30` to `BF16`.
 > 3. `classify_from_gguf` (`L798, L811`) hardcodes `vocab_size = 32000` and `estimate_memory` (`L909`) hardcodes `head_dim = hidden_dim / 32`.
@@ -107,7 +107,7 @@ flowchart TD
 > Under `Cargo.toml` `[features] default = []`, `research = []`, gating `import`, `sparse`, `cuda_sparse`, `bench`, and `model` behind `#[cfg(any(test, feature = "research"))]` impacts downstream non-test callers unless handled cleanly:
 > - `src/convert.rs` currently imports `import::sha256_digest` and `model::CausalMoEModel`: moving `sha256_digest` to `convert.rs` (re-exported by `import.rs`) removes the `convert -> import` edge; gating `convert`'s Safetensors `CausalMoEModel` branch + `profile_expert_usage` behind `#[cfg(any(test, feature = "research"))]` breaks the `convert -> model` edge while preserving GGUF conversion in all builds.
 > - `src/server.rs`, `src/sweep.rs`, `src/bsm.rs::BsmEngine`, `src/triage.rs::run_triage_benchmark`, and `src/budget.rs::MemoryBudget::compute` reference `SparseModel`/`CudaSparseExecutor`/`CausalMoEModel`/`SparseManifest` until Phases 2–3 replace them; they are gated `#[cfg(any(test, feature = "research"))]` so default `cargo build` and `cargo test --workspace` compile with zero warnings, and **all 165 existing lib & integration tests remain active** under default `cargo test --workspace`.
-> - **TinyMoE `generate` Contract ([`SRI_MASTER_ROADMAP.md:635`](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md#L635)):** `sri generate` dispatches `.tefq` packs unconditionally via `TefqMoeEngine`, and dispatches Safetensors `TinyMoE` (`CausalMoEModel`) under `#[cfg(feature = "research")]` (returning an explicit message directing users to `--features research` if built without `research`).
+> - **TinyMoE `generate` Contract ([`SRI_MASTER_ROADMAP.md:635`](SRI_MASTER_ROADMAP.md#L635)):** `sri generate` dispatches `.tefq` packs unconditionally via `TefqMoeEngine`, and dispatches Safetensors `TinyMoE` (`CausalMoEModel`) under `#[cfg(feature = "research")]` (returning an explicit message directing users to `--features research` if built without `research`).
 
 > [!IMPORTANT]
 > **5. `GpuKvCache` Sizing Inside `ResolvedBudget.kv_reserve_bytes`**
@@ -144,9 +144,9 @@ flowchart TD
 
 #### Task 1.0: Mandatory Pre-Gate 1B (`Qwen3-30B-A3B` `Q4_K_M`) & Golden Greedy Fixtures
 **Files:**
-- `[NEW]` [`tests/prompts/chat.txt`](file:///c:/onep/new/baseairouting/tests/prompts/chat.txt), [`tests/prompts/code.txt`](file:///c:/onep/new/baseairouting/tests/prompts/code.txt), [`tests/prompts/math.txt`](file:///c:/onep/new/baseairouting/tests/prompts/math.txt)
-- `[NEW]` [`tests/fixtures/olmoe_greedy_ref.json`](file:///c:/onep/new/baseairouting/tests/fixtures/olmoe_greedy_ref.json) *(can be generated immediately from `C:\onep\models\olmoe-1b-7b\olmoe-1b-7b-0924-instruct-q4_k_m.gguf` via `llama-completion.exe`)*
-- `[NEW]` [`tests/fixtures/qwen3_greedy_ref.json`](file:///c:/onep/new/baseairouting/tests/fixtures/qwen3_greedy_ref.json) *(generated after Pre-Gate 1B download)*
+- `[NEW]` [`tests/prompts/chat.txt`](tests/prompts/chat.txt), [`tests/prompts/code.txt`](tests/prompts/code.txt), [`tests/prompts/math.txt`](tests/prompts/math.txt)
+- `[NEW]` [`tests/fixtures/olmoe_greedy_ref.json`](tests/fixtures/olmoe_greedy_ref.json) *(can be generated immediately from `C:\onep\models\olmoe-1b-7b\olmoe-1b-7b-0924-instruct-q4_k_m.gguf` via `llama-completion.exe`)*
+- `[NEW]` [`tests/fixtures/qwen3_greedy_ref.json`](tests/fixtures/qwen3_greedy_ref.json) *(generated after Pre-Gate 1B download)*
 
 **Steps:**
 - [ ] **Step 1:** Create canonical prompt files `tests/prompts/{chat,code,math}.txt` covering conversational explanation, coding (`binary_search` / algorithm), and arithmetic/math reasoning.
@@ -159,11 +159,11 @@ flowchart TD
 
 #### Task 1.1: HAL `ModelSpec` / `ModelAdapter`, `inspect.rs`, `convert.rs`, & `doctor.rs`
 **Files:**
-- `[MODIFY]` [`crates/sri-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/sri-hal/src/lib.rs)
-- `[MODIFY]` [`src/inspect.rs`](file:///c:/onep/new/baseairouting/src/inspect.rs)
-- `[MODIFY]` [`src/convert.rs`](file:///c:/onep/new/baseairouting/src/convert.rs)
-- `[MODIFY]` [`src/doctor.rs`](file:///c:/onep/new/baseairouting/src/doctor.rs)
-- `[MODIFY]` [`src/budget.rs`](file:///c:/onep/new/baseairouting/src/budget.rs), [`tests/budget_and_ap_enforcement.rs`](file:///c:/onep/new/baseairouting/tests/budget_and_ap_enforcement.rs), [`src/server.rs`](file:///c:/onep/new/baseairouting/src/server.rs) *(minor updates for `ModelMetadata.head_dim: Option<usize>` and `infer_kv_geometry`)*
+- `[MODIFY]` [`crates/sri-hal/src/lib.rs`](crates/sri-hal/src/lib.rs)
+- `[MODIFY]` [`src/inspect.rs`](src/inspect.rs)
+- `[MODIFY]` [`src/convert.rs`](src/convert.rs)
+- `[MODIFY]` [`src/doctor.rs`](src/doctor.rs)
+- `[MODIFY]` [`src/budget.rs`](src/budget.rs), [`tests/budget_and_ap_enforcement.rs`](tests/budget_and_ap_enforcement.rs), [`src/server.rs`](src/server.rs) *(minor updates for `ModelMetadata.head_dim: Option<usize>` and `infer_kv_geometry`)*
 
 **Interfaces & Specifications:**
 1. **`crates/sri-hal/src/lib.rs`:**
@@ -210,12 +210,12 @@ flowchart TD
 
 #### Task 1.2: Quantization Module (`src/quant.rs`) & PTX/GPU Runtime (`src/kernels.ptx`, `src/gpu_runtime.rs`)
 **Files:**
-- `[NEW]` [`src/quant.rs`](file:///c:/onep/new/baseairouting/src/quant.rs)
-- `[MODIFY]` [`src/sparse.rs`](file:///c:/onep/new/baseairouting/src/sparse.rs) *(remove moved pure quant types/functions and pure quant tests; import them from `crate::quant`)*
-- `[MODIFY]` [`src/kernels.ptx`](file:///c:/onep/new/baseairouting/src/kernels.ptx)
-- `[NEW]` [`src/gpu_runtime.rs`](file:///c:/onep/new/baseairouting/src/gpu_runtime.rs)
-- `[MODIFY]` [`src/cuda_sparse.rs`](file:///c:/onep/new/baseairouting/src/cuda_sparse.rs) *(remove `OlmoeGpuRuntime` lines 1315-1508; retain `CudaSparseExecutor` + `FusedSwigluOlmoeArgs`? Wait: move `FusedSwigluOlmoeArgs` -> `FusedSwigluArgs` in `gpu_runtime.rs`)*
-- `[MODIFY]` [`src/speculative.rs`](file:///c:/onep/new/baseairouting/src/speculative.rs) *(import quant helpers from `crate::quant` instead of `crate::sparse`)*
+- `[NEW]` [`src/quant.rs`](src/quant.rs)
+- `[MODIFY]` [`src/sparse.rs`](src/sparse.rs) *(remove moved pure quant types/functions and pure quant tests; import them from `crate::quant`)*
+- `[MODIFY]` [`src/kernels.ptx`](src/kernels.ptx)
+- `[NEW]` [`src/gpu_runtime.rs`](src/gpu_runtime.rs)
+- `[MODIFY]` [`src/cuda_sparse.rs`](src/cuda_sparse.rs) *(remove `OlmoeGpuRuntime` lines 1315-1508; retain `CudaSparseExecutor` + `FusedSwigluOlmoeArgs`? Wait: move `FusedSwigluOlmoeArgs` -> `FusedSwigluArgs` in `gpu_runtime.rs`)*
+- `[MODIFY]` [`src/speculative.rs`](src/speculative.rs) *(import quant helpers from `crate::quant` instead of `crate::sparse`)*
 
 **Interfaces & Specifications:**
 1. **`src/quant.rs` (Pure Move + GGML `Q5_K` + GGML `Q8_0` + `F16`/`BF16`):**
@@ -252,9 +252,9 @@ flowchart TD
 
 #### Task 1.3: Break `model <-> olmoe` Cycle (`src/kv_cache.rs`, `src/model.rs`) & Exclusive 4-Tier Store (`src/tefq_store.rs`)
 **Files:**
-- `[MODIFY]` [`src/kv_cache.rs`](file:///c:/onep/new/baseairouting/src/kv_cache.rs)
-- `[MODIFY]` [`src/model.rs`](file:///c:/onep/new/baseairouting/src/model.rs)
-- `[NEW]` [`src/tefq_store.rs`](file:///c:/onep/new/baseairouting/src/tefq_store.rs)
+- `[MODIFY]` [`src/kv_cache.rs`](src/kv_cache.rs)
+- `[MODIFY]` [`src/model.rs`](src/model.rs)
+- `[NEW]` [`src/tefq_store.rs`](src/tefq_store.rs)
 
 **Interfaces & Specifications:**
 1. **`src/kv_cache.rs` & `src/model.rs`:**
@@ -281,8 +281,8 @@ flowchart TD
 
 #### Task 1.4: Generalized `TefqMoeEngine` (`src/olmoe.rs` → `src/tefq_engine.rs`)
 **Files:**
-- `[DELETE]` [`src/olmoe.rs`](file:///c:/onep/new/baseairouting/src/olmoe.rs)
-- `[NEW]` [`src/tefq_engine.rs`](file:///c:/onep/new/baseairouting/src/tefq_engine.rs)
+- `[DELETE]` [`src/olmoe.rs`](src/olmoe.rs)
+- `[NEW]` [`src/tefq_engine.rs`](src/tefq_engine.rs)
 
 **Interfaces & Specifications:**
 1. **Types & Signatures (Zero Alias Layer):**
@@ -318,10 +318,10 @@ flowchart TD
 
 #### Task 1.5: Feature Gating (`Cargo.toml`, `src/lib.rs`, `src/main.rs`, Research Modules)
 **Files:**
-- `[MODIFY]` [`Cargo.toml`](file:///c:/onep/new/baseairouting/Cargo.toml)
-- `[MODIFY]` [`src/lib.rs`](file:///c:/onep/new/baseairouting/src/lib.rs)
-- `[MODIFY]` [`src/main.rs`](file:///c:/onep/new/baseairouting/src/main.rs)
-- `[MODIFY]` [`src/import.rs`](file:///c:/onep/new/baseairouting/src/import.rs), [`src/bsm.rs`](file:///c:/onep/new/baseairouting/src/bsm.rs), [`src/sweep.rs`](file:///c:/onep/new/baseairouting/src/sweep.rs), [`src/triage.rs`](file:///c:/onep/new/baseairouting/src/triage.rs), [`src/server.rs`](file:///c:/onep/new/baseairouting/src/server.rs), [`src/budget.rs`](file:///c:/onep/new/baseairouting/src/budget.rs), [`src/bench.rs`](file:///c:/onep/new/baseairouting/src/bench.rs)
+- `[MODIFY]` [`Cargo.toml`](Cargo.toml)
+- `[MODIFY]` [`src/lib.rs`](src/lib.rs)
+- `[MODIFY]` [`src/main.rs`](src/main.rs)
+- `[MODIFY]` [`src/import.rs`](src/import.rs), [`src/bsm.rs`](src/bsm.rs), [`src/sweep.rs`](src/sweep.rs), [`src/triage.rs`](src/triage.rs), [`src/server.rs`](src/server.rs), [`src/budget.rs`](src/budget.rs), [`src/bench.rs`](src/bench.rs)
 
 **Changes:**
 1. **`Cargo.toml`:** Add `[features] default = []` and `research = []`.
@@ -346,9 +346,9 @@ flowchart TD
 
 #### Task 1.6: Phase 1 Parity, Tiering, & Kernel Test Suites
 **Files:**
-- `[NEW]` [`tests/tefq_store_tiering.rs`](file:///c:/onep/new/baseairouting/tests/tefq_store_tiering.rs)
-- `[NEW]` [`tests/tefq_engine_parity.rs`](file:///c:/onep/new/baseairouting/tests/tefq_engine_parity.rs)
-- `[MODIFY]` [`tests/kernels_ptx_parity.rs`](file:///c:/onep/new/baseairouting/tests/kernels_ptx_parity.rs)
+- `[NEW]` [`tests/tefq_store_tiering.rs`](tests/tefq_store_tiering.rs)
+- `[NEW]` [`tests/tefq_engine_parity.rs`](tests/tefq_engine_parity.rs)
+- `[MODIFY]` [`tests/kernels_ptx_parity.rs`](tests/kernels_ptx_parity.rs)
 
 **Coverage (14+ New Tests):**
 1. **`tests/tefq_store_tiering.rs` (CPU-only synthetic catalog + optional GPU D2H check):**
@@ -426,7 +426,7 @@ cargo test --release --test tefq_engine_parity
 # Qwen3-30B-A3B bounded 4-tier streaming check
 .\target\release\sri.exe generate --model "C:\onep\models\qwen3_30b_tefq" --prompt-file "tests\prompts\code.txt" --max-tokens 128 --greedy --vram-cap-mb 5632 --ram-cap-mb 9216
 ```
-- **Exact Exit Gate Criteria ([`SRI_MASTER_ROADMAP.md:678-684`](file:///c:/onep/new/baseairouting/SRI_MASTER_ROADMAP.md#L678-L684)):**
+- **Exact Exit Gate Criteria ([`SRI_MASTER_ROADMAP.md:678-684`](SRI_MASTER_ROADMAP.md#L678-L684)):**
   - **Conversion:** Every shard has `offset % 4096 == 0`; zero Win32 Error 87; `manifest.json` has `attention_key_length = 128` and `expert_weights_norm = true`.
   - **Parity:** Qwen3 token-ID exact vs `llama-completion.exe` (`3/3` prompts, `32` tokens); OLMoE token-ID exact (`3/3` prompts, `64` tokens).
   - **OLMoE Regression:** Direct `>= 57 tok/s`; Capped (`1536/1024`) `>= 9.7 tok/s` (`+-10%`).

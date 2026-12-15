@@ -2020,6 +2020,7 @@ fn run() -> Result<(), String> {
 
     if command == "serve" {
         let mut port = 11435u16;
+        let mut host = "127.0.0.1".to_string();
         let mut model_opt: Option<std::path::PathBuf> = None;
         let mut vram_cap_mb: Option<usize> = None;
         let mut ram_cap_mb: Option<usize> = None;
@@ -2031,6 +2032,9 @@ fn run() -> Result<(), String> {
                 if let Ok(p) = raw_args[i + 1].parse::<u16>() {
                     port = p;
                 }
+                i += 2;
+            } else if raw_args[i] == "--host" && i + 1 < raw_args.len() {
+                host = raw_args[i + 1].clone();
                 i += 2;
             } else if raw_args[i] == "--model" && i + 1 < raw_args.len() {
                 model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
@@ -2053,18 +2057,22 @@ fn run() -> Result<(), String> {
         }
 
         if let Some(model_dir) = model_opt {
-            let state = std::sync::Arc::new(std::sync::Mutex::new(
-                sri::server::TefqServerState::load(
-                    &model_dir,
-                    sri::tefq_engine::TefqLoadOptions {
-                        vram_cap_mb,
-                        ram_cap_mb,
-                        is_looped: false,
-                        force_cpu,
-                    },
-                )?,
-            ));
-            sri::server::serve_tefq(state, port)?;
+            // The key comes only from the environment so it never lands in shell history or process lists.
+            let api_key = std::env::var("SRI_API_KEY").ok().filter(|k| !k.trim().is_empty());
+            // Check before loading the model, so a bad config fails in milliseconds, not after a long load.
+            sri::server::check_bind_policy(&host, api_key.as_deref())?;
+            let mut loaded = sri::server::TefqServerState::load(
+                &model_dir,
+                sri::tefq_engine::TefqLoadOptions {
+                    vram_cap_mb,
+                    ram_cap_mb,
+                    is_looped: false,
+                    force_cpu,
+                },
+            )?;
+            loaded.api_key = api_key;
+            let state = std::sync::Arc::new(std::sync::Mutex::new(loaded));
+            sri::server::serve_tefq(state, &host, port)?;
             return Ok(());
         }
 
@@ -2086,7 +2094,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(feature = "research"))]
         {
             let _ = manifest_opt;
-            return Err("Usage: sri serve --model <dir> [--port 11435] [--vram-cap-mb N] [--ram-cap-mb N]".into());
+            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY)".into());
         }
     }
 

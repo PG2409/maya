@@ -8,9 +8,9 @@
 
 ## 1. Gate Verdict & Forensic Evidence Summary
 
-Per [`IMPLEMENTATION_PLAN.md`](file:///c:/onep/new/baseairouting/IMPLEMENTATION_PLAN.md), **Pre-Gate 1B** is a hard mandatory gate before writing any Phase 1B Rust code: `DeepSeek-V4.1-Flash` Shards 1–6 had to pass `3` coding tasks in `llama-cli.exe` (`-c 2048 -n 256 --temp 0.0 -ngl 4 --single-turn --no-warmup`) with coherent, passing outputs and zero repetition/infinite loops.
+Per [`IMPLEMENTATION_PLAN.md`](../../IMPLEMENTATION_PLAN.md), **Pre-Gate 1B** is a hard mandatory gate before writing any Phase 1B Rust code: `DeepSeek-V4.1-Flash` Shards 1–6 had to pass `3` coding tasks in `llama-cli.exe` (`-c 2048 -n 256 --temp 0.0 -ngl 4 --single-turn --no-warmup`) with coherent, passing outputs and zero repetition/infinite loops.
 
-As documented in [`FLAW_REPORT.md`](file:///c:/onep/new/baseairouting/FLAW_REPORT.md) and directly verified in raw logs and GGUF metadata:
+As documented in [`FLAW_REPORT.md`](../../FLAW_REPORT.md) and directly verified in raw logs and GGUF metadata:
 
 ### 1.1 Verification Against Infrastructure / Download Corruption (Ruled Out)
 - **Exact Shard Completeness:** All 6 shards under `C:\onep\models\deepseek-v4.1-flash\IQ2_XXS\` match their exact expected Hugging Face byte lengths (`182,718,858,272` bytes = `182.72 GB` / `170.17 GiB` across Shards 1–6, with `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` matching Shard 6 at `110,595,290,816` bytes, and Shard 1 matching its `.bak` SHA-256 `108E63D27240DA2D99846250727A7B282E05A7FDF2448435E81904B9A98D8A4A`).
@@ -20,16 +20,16 @@ As documented in [`FLAW_REPORT.md`](file:///c:/onep/new/baseairouting/FLAW_REPOR
 
 | Task | Prompt Domain | Raw Output Log | Exit Code | Prompt / Gen Speed | Observed Failure Signature |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **Task 1** | C++20 Lock-Free SPSC Ring Buffer | [`tests/pre_gate_1b_outputs/task1_concurrency.txt`](file:///c:/onep/new/baseairouting/tests/pre_gate_1b_outputs/task1_concurrency.txt) | `0` | `0.9 t/s` / `0.5 t/s` | Stuck inside `[Start thinking]`; fractured telegraphic reflection (`"Need likely code"`, `"alignas(64) cache-line padding likely alignas typo?"`), then repeated `"std::atomic acquire/release memory ordering"` loop until 256-token exhaustion. **0 code emitted.** |
-| **Task 2** | Rust Dijkstra (`BinaryHeap`, Error Handling, Tests) | [`tests/pre_gate_1b_outputs/task2_algorithms.txt`](file:///c:/onep/new/baseairouting/tests/pre_gate_1b_outputs/task2_algorithms.txt) | `0` | `0.9 t/s` / `0.9 t/s` | Stuck inside `[Start thinking]`; tautological entity-doubt loop (`'"Dijkstra''s" typo Dijkstra = Dijkstra? ... maybe "Dijkstra" is misspelling of "Dijkstra"?'`) until 256-token exhaustion. **0 code emitted.** |
-| **Task 3** | Python GGUF v3 Binary Header Parser (`struct.unpack`) | [`tests/pre_gate_1b_outputs/task3_systems.txt`](file:///c:/onep/new/baseairouting/tests/pre_gate_1b_outputs/task3_systems.txt) | `0` | `0.7 t/s` / `0.9 t/s` | Stuck inside `[Start thinking]`; circular self-querying loop (`'Could be "GGUF" = "GGUF" format from "gguf" in llama.cpp? Let''s recall llama.cpp has GGUF? ... I know llama.cpp has "gguf" format?'`) until 256-token exhaustion. **0 code emitted.** |
+| **Task 1** | C++20 Lock-Free SPSC Ring Buffer | [`tests/pre_gate_1b_outputs/task1_concurrency.txt`](../../tests/pre_gate_1b_outputs/task1_concurrency.txt) | `0` | `0.9 t/s` / `0.5 t/s` | Stuck inside `[Start thinking]`; fractured telegraphic reflection (`"Need likely code"`, `"alignas(64) cache-line padding likely alignas typo?"`), then repeated `"std::atomic acquire/release memory ordering"` loop until 256-token exhaustion. **0 code emitted.** |
+| **Task 2** | Rust Dijkstra (`BinaryHeap`, Error Handling, Tests) | [`tests/pre_gate_1b_outputs/task2_algorithms.txt`](../../tests/pre_gate_1b_outputs/task2_algorithms.txt) | `0` | `0.9 t/s` / `0.9 t/s` | Stuck inside `[Start thinking]`; tautological entity-doubt loop (`'"Dijkstra''s" typo Dijkstra = Dijkstra? ... maybe "Dijkstra" is misspelling of "Dijkstra"?'`) until 256-token exhaustion. **0 code emitted.** |
+| **Task 3** | Python GGUF v3 Binary Header Parser (`struct.unpack`) | [`tests/pre_gate_1b_outputs/task3_systems.txt`](../../tests/pre_gate_1b_outputs/task3_systems.txt) | `0` | `0.7 t/s` / `0.9 t/s` | Stuck inside `[Start thinking]`; circular self-querying loop (`'Could be "GGUF" = "GGUF" format from "gguf" in llama.cpp? Let''s recall llama.cpp has GGUF? ... I know llama.cpp has "gguf" format?'`) until 256-token exhaustion. **0 code emitted.** |
 
 ---
 
 ## 2. Forensic Root Cause Analysis (`analyze-project` & `architect-review`)
 
 1. **Primary Root Cause — Extreme Quantization + Aggressive Pruning Semantic Collapse (`IQ2_XXS` + `50%` `GSQ-RCO`):**
-   - Inspection of Shard 1 GGUF KV metadata (`general.name: DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder`, `general.quantized_by: ISTA DASLab`, `general.file_type: 19`) and [`DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json`](file:///C:/onep/models/deepseek-v4.1-flash/expert-selection/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json) confirms the model combines **2.0625 bpw (`IQ2_XXS`)** weight quantization with **50% routed expert pruning (`384 -> 192` experts/layer across 40 layers, `top_k = 6` + `1` shared expert)**.
+   - Inspection of Shard 1 GGUF KV metadata (`general.name: DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder`, `general.quantized_by: ISTA DASLab`, `general.file_type: 19`) and `DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS.kept-experts.json` confirms the model combines **2.0625 bpw (`IQ2_XXS`)** weight quantization with **50% routed expert pruning (`384 -> 192` experts/layer across 40 layers, `top_k = 6` + `1` shared expert)**.
    - Under this combined distortion, residual and MoE routing representations lose grammatical and logical stability on multi-constraint coding prompts. Across all three independent languages (C++20, Rust, Python), the model immediately exhibits **telegraphic syntactic breakdown** (`"We need answer. Need understand request. ... Need likely code."`), **hallucinated spelling paranoia** (`"alignas typo?"`, `"Dijkstra is misspelling of Dijkstra?"`), and **infinite self-echo attractor loops** inside `<think>` (`[Start thinking]`), never reaching `</think>` (`[End thinking]`) or emitting a single line of valid code.
 2. **Secondary Execution & Template Amplification Factors:**
    - The GGUF `tokenizer.chat_template` defaults to `thinking_mode = "thinking"` and `reasoning_effort = "high"` (`budget = 75`), forcing `<｜Assistant｜><think>` on every turn.
@@ -44,7 +44,7 @@ As documented in [`FLAW_REPORT.md`](file:///c:/onep/new/baseairouting/FLAW_REPOR
 
 ## 3. Proposed Pivot Options (For Human Review & `@planner` Revision)
 
-> **Architectural Compatibility Note:** Per [`crates/jev-hal/src/lib.rs`](file:///c:/onep/new/baseairouting/crates/jev-hal/src/lib.rs) (`ModelSpec`, `KvStrategy::{StandardGqa, MlaLatent, Csa2CrossLayer}`, `RoutingFunc`), [`src/olmoe.rs`](file:///c:/onep/new/baseairouting/src/olmoe.rs), and [`src/kernels.ptx`](file:///c:/onep/new/baseairouting/src/kernels.ptx), the Phase 0 & Phase 1A foundation (exact `Q4_K`/`Q6_K` PTX & AVX2 kernels, `pre_rope_qk_norm`, `DirectIoReader` `.tefq`, `WindowsIoRingStorage`, `AP-01`/`AP-04` enforcement) is model-agnostic and already verified at `57.4–67.4 tok/s` Direct GPU / `9.71 tok/s` capped IoRing on `OLMoE-1B-7B`.
+> **Architectural Compatibility Note:** Per [`crates/jev-hal/src/lib.rs`](../../crates/jev-hal/src/lib.rs) (`ModelSpec`, `KvStrategy::{StandardGqa, MlaLatent, Csa2CrossLayer}`, `RoutingFunc`), [`src/olmoe.rs`](../../src/olmoe.rs), and [`src/kernels.ptx`](../../src/kernels.ptx), the Phase 0 & Phase 1A foundation (exact `Q4_K`/`Q6_K` PTX & AVX2 kernels, `pre_rope_qk_norm`, `DirectIoReader` `.tefq`, `WindowsIoRingStorage`, `AP-01`/`AP-04` enforcement) is model-agnostic and already verified at `57.4–67.4 tok/s` Direct GPU / `9.71 tok/s` capped IoRing on `OLMoE-1B-7B`.
 
 ### Option A (Recommended): Pivot Phase 1B to Unpruned Qwen3 MoE (`Qwen/Qwen3-30B-A3B-Instruct` or `Qwen3.6-35B-A3B` in `Q3_K` / `Q4_K`)
 - **Model Profile:** Clean unpruned native MoE (~`30B–35B` total, `~3B` active/token), `~18–22 GB` GGUF in `Q3_K_M` / `Q4_K_M`.
@@ -55,7 +55,7 @@ As documented in [`FLAW_REPORT.md`](file:///c:/onep/new/baseairouting/FLAW_REPOR
 - **Security & Reliability Trade-offs:** Uses clean unpruned official/canonical weights rather than third-party 50%-pruned 2-bit derivatives, eliminating coherence-induced hallucinated code/tool-call corruption and preserving deterministic greedy (`--temp 0.0`) reproducibility.
 
 ### Option B: Pivot Phase 1B to Unpruned DeepSeek MLA + MoE (`deepseek-ai/DeepSeek-V2-Lite-Chat` in `Q4_K_M`)
-- **Model Profile:** `16B` total parameters, `2.4B` active parameters, `Q4_K_M` `~10.5 GB`, clean native unpruned MLA (`KvStrategy::MlaLatent`) + MoE topology (already partially modeled in [`src/inspect.rs`](file:///c:/onep/new/baseairouting/src/inspect.rs) via `build_preset_deepseek_v2`).
+- **Model Profile:** `16B` total parameters, `2.4B` active parameters, `Q4_K_M` `~10.5 GB`, clean native unpruned MLA (`KvStrategy::MlaLatent`) + MoE topology (already partially modeled in [`src/inspect.rs`](../../src/inspect.rs) via `build_preset_deepseek_v2`).
 - **Architectural Trade-offs:**
   - *Preserves DeepSeek MLA Research Path:* Exercises `KvStrategy::MlaLatent` compressed KV caching (vital for Phase 4 long-context `16K+` goals) and DeepSeek MoE shared+routed expert execution, without needing `mHC`, `CSA2`, `Engram`, `IQ1_M`, or `IQ2_XXS`.
   - *Memory Fit on Target Hardware:* At `~10.5 GB`, the entire model nearly fits across `6.13 GB` VRAM + `15.71 GB` RAM (`HOT + WARM`), leaving ample headroom for `AP-04` (`<= 256–512 MiB` `STAGE`), `System-1` (`Qwen2.5-Coder-1.5B`, `2.89 GB`), and long-context KV cache, while remaining testable under strict `--vram-cap-mb` / `--ram-cap-mb` cold IoRing budgets.
@@ -75,5 +75,5 @@ As documented in [`FLAW_REPORT.md`](file:///c:/onep/new/baseairouting/FLAW_REPOR
 
 1. **Recommended Choice:** **Approve Option A (`Qwen/Qwen3-30B-A3B-Instruct` or `Qwen3.6-35B-A3B` in `Q4_K_M` / `Q3_K_M`)** as the primary Phase 1B System-2 MoE target (or **Option B: `deepseek-ai/DeepSeek-V2-Lite-Chat` `Q4_K_M`** if preserving DeepSeek MLA attention testing in Phase 1B takes priority over raw coding capability).
 2. **Gate Procedure After Human Decision:**
-   - Route the chosen option back to `@planner` to revise Phase 1B–4 in [`IMPLEMENTATION_PLAN.md`](file:///c:/onep/new/baseairouting/IMPLEMENTATION_PLAN.md) (updating model target, `ModelSpec` topology, quantization scope, and adding a clean **Pre-Gate 1B** 3-task `llama-cli.exe` `--temp 0.0` baseline verification on the replacement GGUF before any Phase 1B Rust code is written).
+   - Route the chosen option back to `@planner` to revise Phase 1B–4 in [`IMPLEMENTATION_PLAN.md`](../../IMPLEMENTATION_PLAN.md) (updating model target, `ModelSpec` topology, quantization scope, and adding a clean **Pre-Gate 1B** 3-task `llama-cli.exe` `--temp 0.0` baseline verification on the replacement GGUF before any Phase 1B Rust code is written).
    - Clear `FLAW_REPORT.md` and `ESCALATION.md` only after the revised plan passes the Human Start Gate.
