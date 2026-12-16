@@ -15,6 +15,7 @@ use crate::maya::profile::{runtime_profile, runtime_steer, Router};
 use crate::maya::provider_router::{self, Plan, Provider, Task};
 use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
+use crate::maya::passkey::{self, Challenges, Purpose};
 use crate::maya::{hub, neel, scrub, vak};
 use crate::server::{format_chat_prompt, OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
@@ -58,6 +59,9 @@ pub struct AppState {
     pub verified_emotions: Vec<String>,
     /// Folder scans read local files, so they are allowed only when bound to this machine.
     pub local_files: bool,
+    /// `http://localhost:<port>` when passkeys can work (WebAuthn needs a localhost or https origin).
+    pub origin: Option<String>,
+    challenges: Mutex<Challenges>,
 }
 
 impl AppState {
@@ -86,6 +90,8 @@ impl AppState {
             cloud: None,
             verified_emotions: Vec::new(),
             local_files: false,
+            origin: None,
+            challenges: Mutex::new(Challenges::default()),
         })
     }
 
@@ -257,6 +263,14 @@ pub fn handle<W: Write>(
         ("GET", "/app.js") => return write_static(w, "text/javascript; charset=utf-8", APP_JS),
         ("GET", "/app.css") => return write_static(w, "text/css; charset=utf-8", APP_CSS),
         ("POST", "/api/login") => return login(app, body, w),
+        ("POST", "/api/passkey/login/begin") => {
+            let res = passkey_login_begin(app, body);
+            return respond(w, res);
+        }
+        ("POST", "/api/passkey/login/finish") => {
+            let res = passkey_login_finish(app, body);
+            return respond(w, res);
+        }
         _ => {}
     }
     let ctx = match authorize(app, auth) {
@@ -316,8 +330,15 @@ pub fn handle<W: Write>(
         ("GET", "/api/org/terms") => Ok(json!({ "terms": org_terms(app) })),
         ("POST", "/api/org/terms") => terms_save(app, body),
         ("GET", "/api/neel") => neel_graph(app),
+        ("POST", "/api/passkey/register/begin") => passkey_register_begin(app, &ctx),
+        ("POST", "/api/passkey/register/finish") => passkey_register_finish(app, &ctx, body),
+        ("POST", "/api/scrub") => scrub_preview(app, &ctx, body),
         _ => Err(refuse("404 Not Found", "Not found")),
     };
+    respond(w, res)
+}
+
+fn respond<W: Write>(w: &mut W, res: Result<Value, Refusal>) -> Result<(), String> {
     match res {
         Ok(v) => write_json(w, "200 OK", &v),
         Err((status, v)) => write_json(w, status, &v),
@@ -369,6 +390,8 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
         "voice": app.voice.lock().map(|v| v.is_some()).unwrap_or(false),
         "local_files": app.local_files,
         "cloud": app.cloud,
+        "passkey_origin": app.origin,
+        "passkeys": app.accounts.lock().ok().and_then(|a| a.find(&ctx.name).map(|acc| acc.passkeys.len())).unwrap_or(0),
     })
 }
 
@@ -943,6 +966,160 @@ fn neel_graph(app: &AppState) -> Result<Value, Refusal> {
     Ok(json!(neel::build(&boards)))
 }
 
+// ---------- passkeys ----------
+
+fn locked<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>, Refusal> {
+    lock(m).map_err(|e| refuse("500 Internal Server Error", &e))
+}
+
+fn passkey_origin(app: &AppState) -> Result<&str, Refusal> {
+    app.origin.as_deref().ok_or_else(|| refuse("404 Not Found", "Passkeys need Maya on this computer (open it at http://localhost)"))
+}
+
+fn b64(field: &str, v: &str) -> Result<Vec<u8>, Refusal> {
+    passkey::unb64url(v).ok_or_else(|| refuse("400 Bad Request", &format!("{field} is not base64url")))
+}
+
+fn save_accounts(app: &AppState, accounts: &AccountStore) -> Result<(), Refusal> {
+    accounts.save(&AppState::accounts_path(&app.root)).map_err(|e| {
+        eprintln!("saving accounts failed: {e}");
+        refuse("500 Internal Server Error", "Could not save; see server log")
+    })
+}
+
+fn passkey_register_begin(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
+    passkey_origin(app)?;
+    if ctx.kind != AccountKind::Personal {
+        return Err(refuse("403 Forbidden", "Office accounts sign in through the company; passkeys are for personal accounts"));
+    }
+    let challenge = locked(&app.challenges)?.issue(Purpose::Register(ctx.user_id.clone()), Instant::now()).map_err(|e| refuse("503 Service Unavailable", &e))?;
+    Ok(json!({ "challenge": challenge, "rp_id": passkey::RP_ID, "user_id": passkey::b64url(ctx.user_id.as_bytes()), "name": ctx.name }))
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    id: String,
+    public_key: String,
+    alg: i64,
+    client_data: String,
+    authenticator_data: String,
+}
+
+fn passkey_register_finish(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let origin = passkey_origin(app)?;
+    let req: RegisterReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let bad = |e: String| refuse("400 Bad Request", &format!("Passkey not added: {e}"));
+    let client = b64("client_data", &req.client_data)?;
+    let challenge = passkey::client_challenge(&client, "webauthn.create", origin).map_err(bad)?;
+    if locked(&app.challenges)?.take(&challenge, Instant::now()) != Some(Purpose::Register(ctx.user_id.clone())) {
+        return Err(bad("the request expired; try again".into()));
+    }
+    passkey::check_auth_data(&b64("authenticator_data", &req.authenticator_data)?).map_err(bad)?;
+    let pk = passkey::new_passkey(&req.id, &b64("public_key", &req.public_key)?, req.alg).map_err(bad)?;
+    let mut accounts = locked(&app.accounts)?;
+    let acc = accounts.by_id_mut(&ctx.user_id).ok_or_else(|| refuse("404 Not Found", "Account not found"))?;
+    if acc.passkeys.iter().any(|p| p.id == pk.id) {
+        return Err(bad("this passkey is already added".into()));
+    }
+    if acc.passkeys.len() >= passkey::MAX_PER_ACCOUNT {
+        return Err(bad(format!("at most {} passkeys per account", passkey::MAX_PER_ACCOUNT)));
+    }
+    acc.passkeys.push(pk);
+    let n = acc.passkeys.len();
+    save_accounts(app, &accounts)?;
+    Ok(json!({ "passkeys": n }))
+}
+
+#[derive(Deserialize)]
+struct PasskeyBeginReq {
+    name: String,
+}
+
+fn passkey_login_begin(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    passkey_origin(app)?;
+    let req: PasskeyBeginReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let name = req.name.trim().to_ascii_lowercase();
+    locked(&app.sessions)?.check_rate(&name, Instant::now()).map_err(|_| refuse("429 Too Many Requests", "Too many attempts. Wait a minute and try again"))?;
+    // shortcut: an empty list for unknown names still tells a local caller which names have passkeys;
+    // fine on a single-user laptop, return decoy ids before exposing Maya on a network.
+    let allow: Vec<String> = locked(&app.accounts)?
+        .find(&name)
+        .filter(|a| a.kind == AccountKind::Personal)
+        .map(|a| a.passkeys.iter().map(|p| p.id.clone()).collect())
+        .unwrap_or_default();
+    let challenge = locked(&app.challenges)?.issue(Purpose::Login(name), Instant::now()).map_err(|e| refuse("503 Service Unavailable", &e))?;
+    Ok(json!({ "challenge": challenge, "rp_id": passkey::RP_ID, "allow": allow }))
+}
+
+#[derive(Deserialize)]
+struct PasskeyFinishReq {
+    name: String,
+    id: String,
+    client_data: String,
+    authenticator_data: String,
+    signature: String,
+}
+
+fn passkey_login_finish(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    let origin = passkey_origin(app)?;
+    let req: PasskeyFinishReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let name = req.name.trim().to_ascii_lowercase();
+    let now = Instant::now();
+    locked(&app.sessions)?.check_rate(&name, now).map_err(|_| refuse("429 Too Many Requests", "Too many attempts. Wait a minute and try again"))?;
+    let (client, auth, sig) = (b64("client_data", &req.client_data)?, b64("authenticator_data", &req.authenticator_data)?, b64("signature", &req.signature)?);
+
+    let mut accounts = locked(&app.accounts)?;
+    let checked = (|| -> Result<(String, u32), String> {
+        let challenge = passkey::client_challenge(&client, "webauthn.get", origin)?;
+        if locked(&app.challenges).map_err(|(_, v)| v.to_string())?.take(&challenge, now) != Some(Purpose::Login(name.clone())) {
+            return Err("challenge expired or not for this name".into());
+        }
+        let acc = accounts.find(&name).filter(|a| a.kind == AccountKind::Personal).ok_or("no such personal account")?;
+        let pk = acc.passkeys.iter().find(|p| p.id == req.id).ok_or("unknown passkey")?;
+        let count = passkey::verify_assertion(pk, &auth, &client, &sig)?;
+        Ok((acc.id.clone(), count))
+    })();
+    let (user_id, count) = match checked {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("passkey sign-in refused: {e}");
+            locked(&app.sessions)?.fail(&name, now);
+            return Err(refuse("401 Unauthorized", "Passkey sign-in failed"));
+        }
+    };
+    let acc = accounts.by_id_mut(&user_id).ok_or_else(|| refuse("404 Not Found", "Account not found"))?;
+    if let Some(pk) = acc.passkeys.iter_mut().find(|p| p.id == req.id) {
+        pk.sign_count = count;
+    }
+    let acc = acc.clone();
+    save_accounts(app, &accounts)?;
+    drop(accounts);
+    let token = locked(&app.sessions)?.start(&acc, now).map_err(|e| {
+        eprintln!("session start failed: {e:?}");
+        refuse("500 Internal Server Error", "Sign-in failed; see server log")
+    })?;
+    Ok(json!({ "token": token, "name": acc.name, "kind": acc.kind.as_str() }))
+}
+
+// ---------- privacy preview ----------
+
+#[derive(Deserialize)]
+struct ScrubReq {
+    text: String,
+}
+
+/// Shows what would leave the laptop if this text went to a cloud model. Nothing is sent or logged.
+fn scrub_preview(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: ScrubReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if req.text.chars().count() > MAX_DOC_CHARS {
+        return Err(refuse("400 Bad Request", "Text must be at most 12,000 characters"));
+    }
+    let terms = if ctx.kind == AccountKind::Office { org_terms(app) } else { Vec::new() };
+    let s = scrub::scrub(&req.text, &terms);
+    let kinds: Vec<&str> = s.map.iter().map(|(p, _)| p.split('_').next().unwrap_or("")).collect();
+    Ok(json!({ "text": s.text, "replaced": s.map.len(), "kinds": kinds }))
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -1002,6 +1179,52 @@ mod tests {
 
         call(&app, "POST", "/api/logout", Some(&ravi), "");
         assert!(call(&app, "GET", "/api/me", Some(&ravi), "").starts_with("HTTP/1.1 401"));
+    }
+
+    #[test]
+    fn test_passkey_register_and_sign_in() {
+        use crate::maya::crypto::{sha256, tests::sign_with_new_key};
+        use crate::maya::passkey::{b64url, tests::der, RP_ID, SPKI_P256_PREFIX};
+        let mut app = app("passkey");
+        let asha = sign_in(&app, "asha", "correct horse");
+        // Without a localhost origin passkeys are off.
+        assert!(call(&app, "POST", "/api/passkey/register/begin", Some(&asha), "").starts_with("HTTP/1.1 404"));
+        let origin = "http://localhost:11435";
+        app.origin = Some(origin.into());
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        assert!(call(&app, "POST", "/api/passkey/register/begin", Some(&ravi), "").starts_with("HTTP/1.1 403"));
+
+        let reg = body_of(&call(&app, "POST", "/api/passkey/register/begin", Some(&asha), ""));
+        let login = body_of(&call(&app, "POST", "/api/passkey/login/begin", None, r#"{"name":"Asha"}"#));
+        assert_eq!(login["allow"], json!([]));
+        let client = |typ: &str, c: &Value| format!(r#"{{"type":"{typ}","challenge":"{}","origin":"{origin}"}}"#, c.as_str().unwrap());
+        let auth = |count: u32| [&sha256(RP_ID.as_bytes()).unwrap()[..], &[0x05], &count.to_be_bytes()].concat();
+        let get_client = client("webauthn.get", &login["challenge"]);
+        let signed = [auth(1), sha256(get_client.as_bytes()).unwrap().to_vec()].concat();
+        let (x, y, sig) = sign_with_new_key(&sha256(&signed).unwrap());
+        let cred = b64url(&[7; 32]);
+
+        let r = call(&app, "POST", "/api/passkey/register/finish", Some(&asha), &json!({
+            "id": cred, "alg": -7, "public_key": b64url(&[&SPKI_P256_PREFIX[..], &x, &y].concat()),
+            "client_data": b64url(client("webauthn.create", &reg["challenge"]).as_bytes()), "authenticator_data": b64url(&auth(0)),
+        }).to_string());
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["passkeys"], 1);
+
+        let finish = json!({
+            "name": "asha", "id": cred, "client_data": b64url(get_client.as_bytes()),
+            "authenticator_data": b64url(&auth(1)), "signature": b64url(&der(&sig)),
+        }).to_string();
+        let r = call(&app, "POST", "/api/passkey/login/finish", None, &finish);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let token = body_of(&r)["token"].as_str().unwrap().to_string();
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&token), ""))["kind"], "personal");
+        // The same answer cannot be replayed: the challenge was used up.
+        assert!(call(&app, "POST", "/api/passkey/login/finish", None, &finish).starts_with("HTTP/1.1 401"));
+
+        let r = body_of(&call(&app, "POST", "/api/scrub", Some(&asha), r#"{"text":"mail me at a@b.co about C:\\site\\app.py"}"#));
+        assert_eq!(r["replaced"], 2, "{r}");
+        assert!(!r["text"].as_str().unwrap().contains("a@b.co"));
     }
 
     #[test]

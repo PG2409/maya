@@ -37,6 +37,64 @@ mod ffi {
             out: *mut u8,
             out_len: u32,
         ) -> i32;
+        pub fn BCryptOpenAlgorithmProvider(alg: *mut Handle, id: *const u16, implementation: *const u16, flags: u32) -> i32;
+        pub fn BCryptCloseAlgorithmProvider(alg: Handle, flags: u32) -> i32;
+        pub fn BCryptImportKeyPair(
+            alg: Handle,
+            import_key: Handle,
+            blob_type: *const u16,
+            key: *mut Handle,
+            input: *const u8,
+            input_len: u32,
+            flags: u32,
+        ) -> i32;
+        pub fn BCryptVerifySignature(
+            key: Handle,
+            padding: *const u8,
+            hash: *const u8,
+            hash_len: u32,
+            sig: *const u8,
+            sig_len: u32,
+            flags: u32,
+        ) -> i32;
+        pub fn BCryptDestroyKey(key: Handle) -> i32;
+    }
+
+    pub const ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345; // "ECS1"
+    pub const STATUS_INVALID_SIGNATURE: i32 = 0xC000_A000_u32 as i32;
+
+    pub fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// An opened CNG algorithm provider, closed on drop.
+    pub struct Alg(pub Handle);
+    impl Alg {
+        pub fn open(id: &str) -> Result<Self, String> {
+            let mut h: Handle = 0;
+            let id_w = wide(id);
+            // SAFETY: `h` is a valid out-pointer and `id_w` is NUL-terminated.
+            let st = unsafe { BCryptOpenAlgorithmProvider(&mut h, id_w.as_ptr(), std::ptr::null(), 0) };
+            if st != 0 {
+                return Err(format!("BCryptOpenAlgorithmProvider({id}) failed: 0x{st:08x}"));
+            }
+            Ok(Self(h))
+        }
+    }
+    impl Drop for Alg {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from BCryptOpenAlgorithmProvider and is closed once.
+            unsafe { BCryptCloseAlgorithmProvider(self.0, 0) };
+        }
+    }
+
+    /// A CNG key, destroyed on drop.
+    pub struct Key(pub Handle);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a CNG key call and is destroyed once.
+            unsafe { BCryptDestroyKey(self.0) };
+        }
     }
 }
 
@@ -93,6 +151,37 @@ pub fn sha256(data: &[u8]) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+/// ECDSA P-256 check of a SHA-256 digest. `sig` is r||s. Ok(false) means a wrong signature;
+/// Err means the key or call is invalid (callers treat both as a refusal).
+#[cfg(windows)]
+pub fn ecdsa_p256_verify(x: &[u8; 32], y: &[u8; 32], digest: &[u8; 32], sig: &[u8; 64]) -> Result<bool, String> {
+    let alg = ffi::Alg::open("ECDSA_P256")?;
+    let mut blob = Vec::with_capacity(72);
+    blob.extend_from_slice(&ffi::ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
+    blob.extend_from_slice(&32u32.to_le_bytes());
+    blob.extend_from_slice(x);
+    blob.extend_from_slice(y);
+    let blob_type = ffi::wide("ECCPUBLICBLOB");
+    let mut key = ffi::Key(0);
+    // SAFETY: all pointers are valid for the given lengths; CNG rejects points that are not on the curve.
+    let st = unsafe { ffi::BCryptImportKeyPair(alg.0, 0, blob_type.as_ptr(), &mut key.0, blob.as_ptr(), 72, 0) };
+    if st != 0 {
+        return Err(format!("invalid P-256 public key: 0x{st:08x}"));
+    }
+    // SAFETY: digest and signature pointers are valid for 32 and 64 bytes.
+    let st = unsafe { ffi::BCryptVerifySignature(key.0, std::ptr::null(), digest.as_ptr(), 32, sig.as_ptr(), 64, 0) };
+    match st {
+        0 => Ok(true),
+        ffi::STATUS_INVALID_SIGNATURE => Ok(false),
+        _ => Err(format!("BCryptVerifySignature failed: 0x{st:08x}")),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn ecdsa_p256_verify(_x: &[u8; 32], _y: &[u8; 32], _d: &[u8; 32], _s: &[u8; 64]) -> Result<bool, String> {
+    Err("Passkeys need Windows CNG".into())
+}
+
 #[cfg(not(windows))]
 pub fn random_bytes(_n: usize) -> Result<Vec<u8>, String> {
     Err("Maya app accounts need Windows CNG".into())
@@ -123,7 +212,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -143,5 +232,42 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(unhex(&hex(&a)).unwrap(), a);
         assert!(ct_eq(&a, &a) && !ct_eq(&a, &b) && !ct_eq(&a, &a[..31]));
+    }
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenerateKeyPair(alg: ffi::Handle, key: *mut ffi::Handle, bits: u32, flags: u32) -> i32;
+        fn BCryptFinalizeKeyPair(key: ffi::Handle, flags: u32) -> i32;
+        fn BCryptSignHash(key: ffi::Handle, pad: *const u8, hash: *const u8, hash_len: u32, out: *mut u8, out_len: u32, got: *mut u32, flags: u32) -> i32;
+        fn BCryptExportKey(key: ffi::Handle, exp: ffi::Handle, blob_type: *const u16, out: *mut u8, out_len: u32, got: *mut u32, flags: u32) -> i32;
+    }
+
+    /// A fresh P-256 key pair: (x, y, signature of `digest`).
+    pub fn sign_with_new_key(digest: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 64]) {
+        let alg = ffi::Alg::open("ECDSA_P256").unwrap();
+        let mut key = ffi::Key(0);
+        let (mut sig, mut blob, mut got) = ([0u8; 64], [0u8; 72], 0u32);
+        let blob_type = ffi::wide("ECCPUBLICBLOB");
+        // SAFETY: test-only CNG calls with valid out-pointers and buffer sizes.
+        unsafe {
+            assert_eq!(BCryptGenerateKeyPair(alg.0, &mut key.0, 256, 0), 0);
+            assert_eq!(BCryptFinalizeKeyPair(key.0, 0), 0);
+            assert_eq!(BCryptSignHash(key.0, std::ptr::null(), digest.as_ptr(), 32, sig.as_mut_ptr(), 64, &mut got, 0), 0);
+            assert_eq!(BCryptExportKey(key.0, 0, blob_type.as_ptr(), blob.as_mut_ptr(), 72, &mut got, 0), 0);
+        }
+        (blob[8..40].try_into().unwrap(), blob[40..72].try_into().unwrap(), sig)
+    }
+
+    #[test]
+    fn test_ecdsa_p256_verify() {
+        let digest = sha256(b"maya passkey").unwrap();
+        let (x, y, sig) = sign_with_new_key(&digest);
+        assert!(ecdsa_p256_verify(&x, &y, &digest, &sig).unwrap());
+        let mut bad = sig;
+        bad[10] ^= 1;
+        assert!(!ecdsa_p256_verify(&x, &y, &digest, &bad).unwrap());
+        assert!(!ecdsa_p256_verify(&x, &y, &sha256(b"other").unwrap(), &sig).unwrap());
+        // A point that is not on the curve is refused at import.
+        assert!(ecdsa_p256_verify(&[1; 32], &[2; 32], &digest, &sig).is_err());
     }
 }

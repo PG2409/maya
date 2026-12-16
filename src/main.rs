@@ -2397,7 +2397,8 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    if command == "serve" {
+    // `sri app` = `sri serve --ui --desktop`: Maya in its own window with a tray icon.
+    if command == "serve" || command == "app" {
         let mut port = 11435u16;
         let mut host = "127.0.0.1".to_string();
         let mut shree_opt: Option<std::path::PathBuf> = None;
@@ -2406,12 +2407,17 @@ fn run() -> Result<(), String> {
         let mut ram_cap_mb: Option<usize> = None;
         let mut force_cpu = false;
         let mut manifest_opt: Option<std::path::PathBuf> = None;
-        let mut ui = false;
+        let mut ui = command == "app";
+        let mut desktop = command == "app";
         let mut whisper: Option<std::path::PathBuf> = None;
         let mut i = 0;
         while i < raw_args.len() {
             if raw_args[i] == "--ui" {
                 ui = true;
+                i += 1;
+            } else if raw_args[i] == "--desktop" {
+                ui = true;
+                desktop = true;
                 i += 1;
             } else if raw_args[i] == "--whisper" && i + 1 < raw_args.len() {
                 whisper = Some(std::path::PathBuf::from(&raw_args[i + 1]));
@@ -2478,6 +2484,8 @@ fn run() -> Result<(), String> {
                 let mut app = sri::maya::app::AppState::open(sri::maya::app::AppState::default_root())?;
                 app.python = std::env::var_os("SRI_PYTHON").map(std::path::PathBuf::from);
                 app.local_files = sri::server::check_bind_policy(&host, None).is_ok();
+                // WebAuthn accepts http only on localhost, so passkeys need the localhost address.
+                app.origin = app.local_files.then(|| format!("http://localhost:{port}"));
                 match (&app.python, whisper) {
                     (Some(py), Some(model)) => {
                         println!("Voice: Whisper on the CPU from {} (loads on first use)", model.display());
@@ -2500,6 +2508,32 @@ fn run() -> Result<(), String> {
                 None
             };
             let state = std::sync::Arc::new(std::sync::Mutex::new(loaded));
+            if desktop {
+                let url = format!("http://localhost:{port}/");
+                let server_host = host.clone();
+                let server = std::thread::spawn(move || sri::server::serve_tefq(state, app, &server_host, port));
+                // Open the window only once the server answers, so it never shows a connection error.
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                for _ in 0..50 {
+                    if server.is_finished() || std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if server.is_finished() {
+                    return server.join().map_err(|_| "server thread panicked".to_string())?;
+                }
+                let root = sri::maya::app::AppState::default_root();
+                if let Err(e) = sri::maya::desktop::open_window(&url, &root) {
+                    println!("{e}");
+                }
+                println!("Maya is in the tray. Right-click its icon to quit.");
+                if let Err(e) = sri::maya::desktop::run_tray(url, root) {
+                    println!("{e}");
+                    return server.join().map_err(|_| "server thread panicked".to_string())?;
+                }
+                return Ok(());
+            }
             sri::server::serve_tefq(state, app, &host, port)?;
             return Ok(());
         }
@@ -2522,7 +2556,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(feature = "research"))]
         {
             let _ = manifest_opt;
-            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--whisper <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY)".into());
+            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--desktop] [--whisper <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY). `sri app --model <dir> ...` = serve --ui --desktop".into());
         }
     }
 

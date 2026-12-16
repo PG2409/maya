@@ -13,13 +13,11 @@
   <header class="top">
     <div class="brand"><span class="logo" aria-hidden="true">◆</span> Maya</div>
     <div id="who" class="who" hidden>
-      <span id="running" class="pill" hidden></span>
-      <button id="mic" type="button" class="mic" aria-pressed="false" title="Push to talk (Ctrl+M)">
-        <span class="dot" aria-hidden="true"></span><span id="mic-label">Talk</span>
-      </button>
+      <span id="voice-state" class="voice-state" role="status" aria-live="polite"></span>
       <label class="toggle" title="Read replies aloud with this computer's own voices"><input type="checkbox" id="speak"> Speak replies</label>
+      <label class="toggle" id="converse-wrap" title="Hands-free: Maya listens again after each reply; talk over her to interrupt"><input type="checkbox" id="converse"> Conversation</label>
+      <button id="inspector-toggle" type="button" class="ghost" aria-controls="inspector" aria-expanded="false" title="Inspector (Ctrl+I)">Inspector</button>
       <span id="who-name" class="who-name"></span>
-      <span id="who-kind" class="badge"></span>
       <button id="logout" type="button" class="ghost">Sign out</button>
     </div>
   </header>
@@ -33,12 +31,26 @@
       <label for="login-pass">Password</label>
       <input id="login-pass" type="password" autocomplete="current-password" required>
       <button type="submit" class="primary">Sign in</button>
+      <button type="button" id="passkey-login" class="ghost" hidden>Sign in with a passkey (personal)</button>
+      <p id="passkey-hint" class="muted small" hidden>Passkeys work at <a id="passkey-link" href="/">localhost</a>.</p>
+      <p class="muted small">Office: company single sign-on is not set up on this install yet, so use your Maya password.</p>
       <p id="login-error" class="error" role="alert"></p>
     </form>
   </section>
 
   <div id="shell" class="shell" hidden>
-    <nav id="nav" class="nav" aria-label="Workspace"></nav>
+    <aside id="rail" class="rail" aria-label="Workspace">
+      <div class="rail-head">
+        <button id="rail-toggle" type="button" class="ghost icon" aria-expanded="true" aria-controls="rail" title="Collapse sidebar (Ctrl+B)">⟨</button>
+        <span id="who-kind" class="badge"></span>
+      </div>
+      <p id="route-pill" class="route-pill" title="Where your requests run"></p>
+      <nav id="nav" class="nav"></nav>
+      <section class="workers" aria-labelledby="workers-title">
+        <h2 id="workers-title"><span>Workers</span> <span id="running" class="pill" hidden></span></h2>
+        <ol id="worker-list" class="worker-list" aria-live="polite"></ol>
+      </section>
+    </aside>
     <main id="main" tabindex="-1">
       <p id="flag" class="flag" role="alert" hidden></p>
 
@@ -47,11 +59,12 @@
         <h1 id="greet" class="greet"></h1>
         <form id="cmd-form" class="command">
           <label for="cmd" class="sr-only">Tell Maya what to do</label>
-          <textarea id="cmd" rows="2" placeholder="Tell Maya what to do… e.g. “Open YouTube and find short videos that explain ML in 3 hours, and also fix the bug in my count_vowels”"></textarea>
-          <div class="row">
+          <div class="prompt-bar">
+            <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
+            <textarea id="cmd" rows="2" placeholder="Tell Maya what to do… e.g. “Open YouTube and find short videos that explain ML in 3 hours, and also fix the bug in my count_vowels”"></textarea>
             <button type="submit" class="primary">Go</button>
-            <span class="muted small">Ctrl+K to type · Ctrl+M to talk · one sentence can start several agents</span>
           </div>
+          <p class="muted small">Ctrl+K to type · Ctrl+M to talk · one sentence can start several agents</p>
         </form>
         <div class="chips" id="examples">
           <button type="button" class="chip">Open YouTube and find short videos that explain all of machine learning in 3 hours</button>
@@ -76,9 +89,12 @@
             </label>
             <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Use the cloud model (through the privacy gateway)</label>
           </div>
-          <label for="chat-input" class="sr-only">Message</label>
-          <textarea id="chat-input" rows="2" placeholder="Message Maya…"></textarea>
-          <button type="submit" id="chat-send" class="primary">Send</button>
+          <div class="prompt-bar">
+            <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
+            <label for="chat-input" class="sr-only">Message</label>
+            <textarea id="chat-input" rows="2" placeholder="Message Maya…"></textarea>
+            <button type="submit" id="chat-send" class="primary">Send</button>
+          </div>
         </form>
       </section>
 
@@ -150,6 +166,13 @@
           <button type="submit" class="primary">Measure my style</button>
           <p id="style-result" class="answer" role="status"></p>
         </form>
+        <section class="card" aria-labelledby="passkey-title">
+          <h2 id="passkey-title">Passkey</h2>
+          <p class="muted small">Sign in with Windows Hello (face, fingerprint or PIN) instead of your password. Only the public key is stored, on this computer.</p>
+          <p id="passkey-count" class="small"></p>
+          <button type="button" id="passkey-add" class="primary">Add a passkey</button>
+          <span id="passkey-msg" class="muted small" role="status"></span>
+        </section>
       </section>
 
       <!-- Office: canvas -->
@@ -276,6 +299,30 @@
         <p id="emotions" class="muted"></p>
       </section>
     </main>
+    <aside id="inspector" class="inspector" aria-label="Inspector" hidden>
+      <section>
+        <h2>Where this runs</h2>
+        <ul id="insp-route" class="plain small"></ul>
+      </section>
+      <section class="personal-only">
+        <h2>Bhav (your mood, this laptop only)</h2>
+        <p id="insp-bhav" class="small muted">Turn on “Read my mood” in Chat to let replies adapt.</p>
+      </section>
+      <section class="office-only">
+        <h2>Neel + Vak</h2>
+        <p id="insp-org" class="small muted"></p>
+      </section>
+      <section>
+        <h2>Privacy preview</h2>
+        <p class="small muted">What would leave this laptop if your current message went to a cloud model.</p>
+        <p id="insp-scrub-count" class="small"></p>
+        <pre id="insp-scrub" class="scrub"></pre>
+      </section>
+      <section>
+        <h2>Agent log</h2>
+        <ol id="insp-log" class="trace small"></ol>
+      </section>
+    </aside>
   </div>
 </body>
 </html>

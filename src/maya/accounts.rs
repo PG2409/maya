@@ -45,6 +45,9 @@ pub struct Account {
     salt: String,
     hash: String,
     iters: u32,
+    /// Passkeys (public keys only) for passwordless sign-in.
+    #[serde(default)]
+    pub passkeys: Vec<super::passkey::Passkey>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -95,8 +98,17 @@ impl AccountStore {
             salt: hex(&salt),
             hash: hex(&hash),
             iters,
+            passkeys: Vec::new(),
         });
         self.accounts.last().ok_or_else(|| "account was not stored".to_string())
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Account> {
+        self.accounts.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn by_id_mut(&mut self, id: &str) -> Option<&mut Account> {
+        self.accounts.iter_mut().find(|a| a.id == id)
     }
 
     /// The account if the password matches.
@@ -140,17 +152,31 @@ pub struct Sessions {
 
 impl Sessions {
     pub fn login(&mut self, store: &AccountStore, name: &str, password: &str, now: Instant) -> Result<String, LoginError> {
-        let key = name.to_ascii_lowercase();
-        let recent = self.failures.entry(key.clone()).or_default();
+        self.check_rate(name, now)?;
+        let Some(acc) = store.verify(name, password) else {
+            self.fail(name, now);
+            return Err(LoginError::BadCredentials);
+        };
+        self.start(acc, now)
+    }
+
+    /// Refuses a name with too many recent failed sign-ins (password or passkey).
+    pub fn check_rate(&mut self, name: &str, now: Instant) -> Result<(), LoginError> {
+        let recent = self.failures.entry(name.to_ascii_lowercase()).or_default();
         recent.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
         if recent.len() >= MAX_FAILED_PER_MINUTE {
             return Err(LoginError::TooManyAttempts);
         }
-        let Some(acc) = store.verify(name, password) else {
-            recent.push(now);
-            return Err(LoginError::BadCredentials);
-        };
-        self.failures.remove(&key);
+        Ok(())
+    }
+
+    pub fn fail(&mut self, name: &str, now: Instant) {
+        self.failures.entry(name.to_ascii_lowercase()).or_default().push(now);
+    }
+
+    /// A new session for an account whose credentials were already checked.
+    pub fn start(&mut self, acc: &Account, now: Instant) -> Result<String, LoginError> {
+        self.failures.remove(&acc.name.to_ascii_lowercase());
         let token = hex(&random_bytes(32).map_err(LoginError::Internal)?);
         self.map.insert(
             token.clone(),

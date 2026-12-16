@@ -76,7 +76,26 @@ curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type:
 $env:SRI_PYTHON = "<path to python.exe>"                           # optional: syntax checks and sandboxed tests
 .\target\release\sri.exe serve --model <pack-dir> --shree <pack-dir>\shree_profile.json --ui --whisper <whisper-model-dir>
 # then open http://127.0.0.1:11435/   (--whisper is optional; it turns on the mic, needs SRI_PYTHON with torch + transformers)
+
+# Desktop: same server, but Maya opens in its own window (Edge app mode, separate profile) with a tray icon
+.\target\release\sri.exe app --model <pack-dir> --shree <pack-dir>\shree_profile.json --whisper <whisper-model-dir>
 ```
+- **Desktop shell** (`sri app`, or `serve --desktop`):
+  - Maya opens at `http://localhost:11435` in its own window. Edge runs in app mode with a profile under `%LOCALAPPDATA%\maya\webview`, so no tabs, history or extensions are shared with your browser.
+  - The tray icon reopens the window with a click; right-click it to quit.
+  - The layout follows the Ollama style:
+    - a collapsible left rail (Ctrl+B) holding the workspace and route pills and a live **Workers** drawer;
+    - a prompt bar with a voice orb;
+    - a right **Inspector** (Ctrl+I) showing where requests run, your Bhav reading (personal), Neel and Vak (office), a privacy preview (what would leave the laptop after scrubbing; nothing is sent) and the agent log.
+- **Passkeys** (personal accounts):
+  - Add one under My profile, then sign in with Windows Hello. Only the public key is stored.
+  - The signature is checked with Windows CNG ECDSA P-256. User verification is required, the counter must grow, and each challenge is single-use and expires after 2 minutes.
+  - Passkeys need the `localhost` address, because WebAuthn refuses IP addresses.
+  - Office accounts keep passwords until a company sign-on (SSO) provider is chosen.
+- **Conversation mode**:
+  - Maya detects when you stop talking (about 1.2 s of quiet), transcribes on this laptop, answers, and listens again.
+  - Talking over her interrupts her.
+  - Esc stops listening and turns conversation mode off.
 - **Personal accounts** get:
   - **Home**: one sentence can start several agents. For example, "find short videos that explain ML in 3 hours and also fix my code" starts a Learn job and a code job in the background, each with a job card and a Stop button.
   - **Chat**, with an optional "read my mood".

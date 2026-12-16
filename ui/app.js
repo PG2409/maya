@@ -104,7 +104,11 @@ function signedOut() {
   $("login").hidden = false;
   $("chat-log").replaceChildren();
   $("jobs").replaceChildren();
+  $("worker-list").replaceChildren();
+  $("insp-log").replaceChildren();
   watched.clear();
+  stopListening();
+  speechSynthesis.cancel();
 }
 
 async function enter() {
@@ -123,7 +127,12 @@ async function enter() {
   document.querySelectorAll(".personal-only").forEach((e) => { e.hidden = me.kind !== "personal"; });
   $("chat-cloud-wrap").hidden = !(me.kind === "office" && me.cloud);
   $("code-tests").disabled = !me.python;
-  $("mic").hidden = !me.voice;
+  document.querySelectorAll(".orb").forEach((o) => { o.hidden = !me.voice; });
+  $("converse-wrap").hidden = !me.voice;
+  document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
+  $("route-pill").textContent = me.kind === "office" ? (me.cloud ? "Auto-route · local first, cloud via gateway" : "Local · OLMoE on this laptop") : "Local · OLMoE on this laptop";
+  $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
+  setupPasskeyCard();
   $("style-folder").hidden = $("style-folder-label").hidden = !me.local_files;
   $("models").replaceChildren(...me.models.map((m) => el("li", m)));
   $("emotions").textContent = me.verified_emotions.length
@@ -187,15 +196,78 @@ document.addEventListener("keydown", (e) => {
   } else if (e.ctrlKey && e.key.toLowerCase() === "m" && me.voice) {
     e.preventDefault();
     toggleMic();
+  } else if (e.ctrlKey && e.key.toLowerCase() === "b") {
+    e.preventDefault();
+    toggleRail();
+  } else if (e.ctrlKey && e.key.toLowerCase() === "i") {
+    e.preventDefault();
+    toggleInspector();
   } else if (e.key === "Escape") {
-    if (recorder) stopMic(false);
+    $("converse").checked = false;
+    stopListening();
     speechSynthesis.cancel();
+    setVoice("idle");
   }
 });
+
+// ---------- rail and inspector ----------
+
+function toggleRail() {
+  const collapsed = $("shell").classList.toggle("collapsed");
+  $("rail-toggle").setAttribute("aria-expanded", String(!collapsed));
+  $("rail-toggle").textContent = collapsed ? "⟩" : "⟨";
+  localStorage.setItem("maya_rail", collapsed ? "collapsed" : "open");
+}
+$("rail-toggle").addEventListener("click", toggleRail);
+if (localStorage.getItem("maya_rail") === "collapsed") toggleRail();
+
+function toggleInspector() {
+  const open = $("inspector").hidden;
+  $("inspector").hidden = !open;
+  $("inspector-toggle").setAttribute("aria-expanded", String(open));
+  if (open) { refreshScrub(); loadOrgSummary(); }
+}
+$("inspector-toggle").addEventListener("click", toggleInspector);
+
+function inspLog(line) {
+  const log = $("insp-log");
+  log.append(el("li", line, traceClass(line)));
+  while (log.children.length > 40) log.firstChild.remove();
+  log.scrollTop = log.scrollHeight;
+}
+
+async function loadOrgSummary() {
+  if (!me || me.kind !== "office") return;
+  const [n, v] = await Promise.all([api("GET", "/api/neel"), api("GET", "/api/vak")]);
+  if (!n.ok || !v.ok) return;
+  const tense = n.data.conflicts.length;
+  $("insp-org").textContent = n.data.nodes.length + " agents tracked, " + (tense ? tense + " in conflict" : "no conflicts") + " · " +
+    v.data.rules.length + " company rules, " + v.data.decisions.length + " human approvals logged.";
+}
+
+// Shows, without sending anything, how the current message would look after scrubbing.
+let scrubTimer = null;
+function refreshScrub() {
+  clearTimeout(scrubTimer);
+  scrubTimer = setTimeout(async () => {
+    if ($("inspector").hidden || !me) return;
+    const text = (current === "chat" ? $("chat-input") : $("cmd")).value;
+    if (!text.trim()) { $("insp-scrub").textContent = ""; $("insp-scrub-count").textContent = "Type a message to preview it."; return; }
+    const r = await api("POST", "/api/scrub", { text });
+    if (!r.ok) return;
+    $("insp-scrub").textContent = r.data.text;
+    $("insp-scrub-count").textContent = r.data.replaced ? r.data.replaced + " private item(s) replaced: " + [...new Set(r.data.kinds)].join(", ") : "Nothing private found.";
+  }, 400);
+}
+$("cmd").addEventListener("input", refreshScrub);
+$("chat-input").addEventListener("input", refreshScrub);
 
 // ---------- jobs (background agents) ----------
 
 const watched = new Map();   // id -> { next, handlers }
+const progress = new Map();  // id -> model calls so far
+let lastJobs = [];
+let jobsTimer = null;
 
 async function startJob(body, handlers) {
   let r = await api("POST", "/api/jobs", body);
@@ -228,7 +300,12 @@ async function poll(id) {
   const r = await api("GET", "/api/jobs/" + id + "?after=" + w.next);
   if (!r.ok) { watched.delete(id); return; }
   w.next = r.data.next;
-  for (const ev of r.data.events) { if (w.handlers.onEvent) w.handlers.onEvent(ev); }
+  for (const ev of r.data.events) {
+    if (ev.progress) progress.set(id, ev.progress);
+    if (ev.trace) inspLog(ev.trace);
+    if (w.handlers.onEvent) w.handlers.onEvent(ev);
+  }
+  renderWorkers();
   const finished = ["done", "failed", "cancelled"].includes(r.data.status);
   if (finished) {
     watched.delete(id);
@@ -240,13 +317,29 @@ async function poll(id) {
 }
 
 async function refreshJobs() {
+  clearTimeout(jobsTimer);
   const r = await api("GET", "/api/jobs");
   if (!r.ok) return;
-  const running = r.data.jobs.filter((j) => j.status === "queued" || j.status === "running").length;
+  lastJobs = r.data.jobs;
+  const running = lastJobs.filter((j) => j.status === "queued" || j.status === "running").length;
   $("running").hidden = running === 0;
-  $("running").textContent = running + (running === 1 ? " agent working" : " agents working");
-  $("jobs").replaceChildren(...(r.data.jobs.length ? r.data.jobs.map(jobCard) : [el("p", "No agents yet. Tell Maya what to do above.", "muted")]));
-  if (running) setTimeout(refreshJobs, 2000);
+  $("running").textContent = running + " working";
+  $("jobs").replaceChildren(...(lastJobs.length ? lastJobs.map(jobCard) : [el("p", "No agents yet. Tell Maya what to do above.", "muted")]));
+  renderWorkers();
+  if (running) jobsTimer = setTimeout(refreshJobs, 2000);
+}
+
+// The sidebar drawer: every background worker with its live state.
+function renderWorkers() {
+  $("worker-list").replaceChildren(...lastJobs.slice(0, 8).map((j) => {
+    const live = j.status === "queued" || j.status === "running";
+    const li = el("li", null, live ? "running" : "");
+    const calls = progress.get(j.id);
+    li.append(el("span", j.title, "w-title"), el("span", (KIND_LABEL[j.kind] || j.kind) + " · " + j.status + (live && calls ? " · model call " + calls : ""), "w-meta"));
+    li.title = j.title;
+    return li;
+  }));
+  if (!lastJobs.length) $("worker-list").append(el("li", "No workers yet.", "w-meta"));
 }
 
 const KIND_LABEL = { agents: "Agent team", code_fix: "Code fix", learn: "Learning playlist", digest: "Meeting digest", doc: "Document" };
@@ -316,7 +409,9 @@ async function runCommand(text) {
     });
   } else if (r.data.jobs.length) {
     out.textContent += "Started " + r.data.jobs.length + " agent(s). They work in the background; results appear below.";
+    speak("Started " + r.data.jobs.length + (r.data.jobs.length === 1 ? " worker." : " workers.") + " I will tell you when it is ready.");
   }
+  if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
 }
 
 function handlersFor(kind) {
@@ -346,14 +441,20 @@ async function sendChat(text) {
   bot.append(body, meta);
   log.append(bot);
   let started = false;
+  if (!$("chat-bhav").checked) $("insp-bhav").textContent = "Mood reading is off for this message.";
+  setVoice("thinking");
   await stream("/api/chat", { message: text, bhav: $("chat-bhav").checked, router: $("chat-router").value, cloud: $("chat-cloud").checked }, (e) => {
     if (e.queue) meta.textContent = "Waiting for the model (" + e.queue + " ahead)…";
-    if (e.steer) meta.textContent = "Reply shaped by: " + e.steer.join(", ");
+    if (e.steer) {
+      meta.textContent = "Reply shaped by: " + e.steer.join(", ");
+      $("insp-bhav").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
+    }
     if (e.delta) { if (!started) { body.textContent = ""; started = true; } body.textContent += e.delta; }
     if (e.done) {
       body.textContent = e.text;
       meta.textContent += (meta.textContent ? " · " : "") + Math.round(e.tok_per_sec) + " tok/s";
       speak(e.text);
+      if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
     }
     if (e.error) {
       body.textContent = e.error;
@@ -750,54 +851,145 @@ async function loadEgress() {
   $("egress-list").replaceChildren(...(items.length ? items : [el("li", "Nothing has left this laptop.")]));
 }
 
-// ---------- voice: push-to-talk (local Whisper) and local text-to-speech ----------
+// ---------- voice: conversation state machine (local Whisper in, offline voices out) ----------
+//
+// idle -> listening -> transcribing -> thinking -> speaking -> (conversation on: listening | off: idle).
+// Speech start and end are found by loudness, so a reply is sent when the user stops talking. In
+// conversation mode the mic stays open while Maya speaks, and talking over her interrupts her.
 
-let recorder = null;
+const VOICE_LABEL = { idle: "", listening: "Listening…", transcribing: "Transcribing on this laptop…", thinking: "Thinking…", speaking: "Speaking… (talk to interrupt)" };
+const SPEECH_RMS = 0.02;        // above this a chunk counts as speech
+const BARGE_IN_RMS = 0.06;      // louder bar while Maya talks, so her own voice does not trigger it
+const END_SILENCE_MS = 1200;
+const MAX_UTTERANCE_MS = 30000; // the server takes 60 s; 30 s keeps the upload under 1 MB
+const PREROLL_CHUNKS = 6;       // keep ~0.5 s before speech so the first word is not cut
+let voiceState = "idle";
+let rec = null;
 
-$("mic").addEventListener("click", toggleMic);
+function setVoice(state) {
+  voiceState = state;
+  document.body.dataset.voice = state;
+  $("voice-state").textContent = VOICE_LABEL[state];
+  document.querySelectorAll(".orb").forEach((o) => o.setAttribute("aria-pressed", String(!!rec)));
+}
+
+document.querySelectorAll(".orb").forEach((o) => o.addEventListener("click", toggleMic));
+$("converse").addEventListener("change", () => {
+  if ($("converse").checked) {
+    if (localVoice) $("speak").checked = true;
+    if (!rec) startListening();
+  } else if (rec && !rec.speech) {
+    stopListening();
+    setVoice("idle");
+  }
+});
 
 function toggleMic() {
-  if (recorder) stopMic(true); else startMic();
+  if (rec) finishUtterance(rec.speech); else startListening();
 }
 
-async function startMic() {
+async function startListening() {
+  if (rec) return;
   let media;
   try { media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
-  catch (_) { $("mic-label").textContent = "Mic blocked"; return; }
-  speechSynthesis.cancel();
+  catch (_) { $("voice-state").textContent = "Microphone blocked"; return; }
   const ctx = new AudioContext();
   const src = ctx.createMediaStreamSource(media);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 512;
   const proc = ctx.createScriptProcessor(4096, 1, 1);
-  const chunks = [];
-  proc.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  const chunkMs = 4096 / ctx.sampleRate * 1000;
+  rec = { media, ctx, src, proc, analyser, chunks: [], speech: false, loud: 0, silentMs: 0, spokenMs: 0, idleMs: 0 };
+  const r = rec;
+  proc.onaudioprocess = (e) => {
+    const data = new Float32Array(e.inputBuffer.getChannelData(0));
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+    const rms = Math.sqrt(sum / data.length);
+    const bar = voiceState === "speaking" ? BARGE_IN_RMS : SPEECH_RMS;
+    r.chunks.push(data);
+    if (!r.speech) {
+      r.loud = rms > bar ? r.loud + 1 : 0;
+      if (r.loud >= 2) {
+        r.speech = true;
+        if (voiceState === "speaking") speechSynthesis.cancel();
+        setVoice("listening");
+      } else {
+        if (r.chunks.length > PREROLL_CHUNKS) r.chunks.shift();
+        r.idleMs += chunkMs;
+        // Push-to-talk with nothing said for 10 s: give up quietly.
+        if (!$("converse").checked && r.idleMs > 10000) { stopListening(); setVoice("idle"); }
+      }
+      return;
+    }
+    r.spokenMs += chunkMs;
+    r.silentMs = rms < SPEECH_RMS * 0.6 ? r.silentMs + chunkMs : 0;
+    if (r.silentMs >= END_SILENCE_MS || r.spokenMs >= MAX_UTTERANCE_MS) finishUtterance(true);
+  };
+  src.connect(analyser);
   src.connect(proc);
   proc.connect(ctx.destination);
-  recorder = { media, ctx, proc, src, chunks, timer: setTimeout(() => stopMic(true), 30000) };
-  $("mic").setAttribute("aria-pressed", "true");
-  $("mic-label").textContent = "Listening… (Ctrl+M to stop)";
+  speechSynthesis.cancel();
+  setVoice("listening");
+  drawOrbs();
 }
 
-async function stopMic(send) {
-  const r = recorder;
-  recorder = null;
-  if (!r) return;
-  clearTimeout(r.timer);
+// Closes the mic and returns the captured chunks and their sample rate.
+function stopListening() {
+  const r = rec;
+  rec = null;
+  if (!r) return null;
+  r.proc.onaudioprocess = null;
   r.proc.disconnect(); r.src.disconnect();
   r.media.getTracks().forEach((t) => t.stop());
   const rate = r.ctx.sampleRate;
-  await r.ctx.close();
-  $("mic").setAttribute("aria-pressed", "false");
-  if (!send) { $("mic-label").textContent = "Talk"; return; }
-  $("mic").classList.add("busy");
-  $("mic-label").textContent = "Transcribing on this laptop…";
-  const wav = encodeWav(r.chunks, rate, 16000);
-  const res = await fetch("/api/voice", { method: "POST", headers: auth({ "Content-Type": "audio/wav" }), body: wav });
+  r.ctx.close();
+  setVoice(voiceState);
+  return { chunks: r.chunks, rate };
+}
+
+async function finishUtterance(send) {
+  const got = stopListening();
+  if (!got || !send) { setVoice("idle"); return; }
+  setVoice("transcribing");
+  const res = await fetch("/api/voice", { method: "POST", headers: auth({ "Content-Type": "audio/wav" }), body: encodeWav(got.chunks, got.rate, 16000) });
   const data = await res.json().catch(() => ({}));
-  $("mic").classList.remove("busy");
-  $("mic-label").textContent = "Talk";
-  if (!res.ok || !data.text) { alert(data.error || "Did not catch that. Try again."); return; }
-  if (me.kind === "personal") { show("home"); $("cmd").value = data.text; runCommand(data.text); }
-  else { show("chat"); sendChat(data.text); }
+  if ($("converse").checked) startListening();
+  if (!res.ok || !data.text || !data.text.trim()) {
+    setVoice(rec ? "listening" : "idle");
+    $("voice-state").textContent = data.error || "Did not catch that";
+    return;
+  }
+  setVoice("thinking");
+  if (me.kind === "personal") { if (current !== "home") show("home"); $("cmd").value = data.text; runCommand(data.text); }
+  else { if (current !== "chat") show("chat"); sendChat(data.text); }
+}
+
+// The orb shows the live mic level, so the user can see Maya hears them.
+let orbLoop = false;
+function drawOrbs() {
+  if (orbLoop) return;
+  orbLoop = true;
+  const canvases = [...document.querySelectorAll(".orb canvas")];
+  const wave = new Uint8Array(256);
+  const colors = { idle: "#30363d", listening: "#f85149", transcribing: "#d29922", thinking: "#d29922", speaking: "#3fb950" };
+  const frame = () => {
+    let level = 0;
+    if (rec) {
+      rec.analyser.getByteTimeDomainData(wave);
+      for (const v of wave) level = Math.max(level, Math.abs(v - 128) / 128);
+    }
+    for (const c of canvases) {
+      const g = c.getContext("2d");
+      g.clearRect(0, 0, c.width, c.height);
+      g.fillStyle = colors[voiceState] || colors.idle;
+      g.beginPath();
+      g.arc(c.width / 2, c.height / 2, 7 + Math.min(1, level * 2.5) * 13, 0, Math.PI * 2);
+      g.fill();
+    }
+    if (rec || voiceState !== "idle") requestAnimationFrame(frame); else orbLoop = false;
+  };
+  requestAnimationFrame(frame);
 }
 
 // Mono 16-bit PCM WAV at `outRate`, averaged down from the capture rate.
@@ -844,7 +1036,74 @@ function speak(text) {
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text.slice(0, 600));
   u.voice = localVoice;
+  u.onstart = () => { setVoice("speaking"); drawOrbs(); };
+  u.onend = u.onerror = () => { if (voiceState === "speaking") setVoice(rec ? "listening" : "idle"); };
   speechSynthesis.speak(u);
 }
+
+// ---------- passkeys (personal accounts, Windows Hello) ----------
+
+const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+// WebAuthn allows plain http only on localhost.
+const passkeyHere = !!window.PublicKeyCredential && location.hostname === "localhost";
+
+$("passkey-login").hidden = !passkeyHere;
+if (!passkeyHere && window.PublicKeyCredential) {
+  $("passkey-hint").hidden = false;
+  $("passkey-link").href = "http://localhost:" + location.port + "/";
+  $("passkey-link").textContent = $("passkey-link").href;
+}
+
+$("passkey-login").addEventListener("click", async () => {
+  const name = $("login-name").value.trim();
+  $("login-error").textContent = "";
+  if (!name) { $("login-error").textContent = "Type your name first."; $("login-name").focus(); return; }
+  const begin = await api("POST", "/api/passkey/login/begin", { name });
+  if (!begin.ok) { $("login-error").textContent = begin.data.error || "Passkey sign-in is not available"; return; }
+  let cred;
+  try {
+    cred = await navigator.credentials.get({ publicKey: {
+      challenge: unb64u(begin.data.challenge), rpId: begin.data.rp_id, userVerification: "required", timeout: 60000,
+      allowCredentials: begin.data.allow.map((id) => ({ type: "public-key", id: unb64u(id) })),
+    } });
+  } catch (_) { $("login-error").textContent = "Passkey sign-in was cancelled."; return; }
+  const r = await api("POST", "/api/passkey/login/finish", {
+    name, id: b64u(cred.rawId), client_data: b64u(cred.response.clientDataJSON),
+    authenticator_data: b64u(cred.response.authenticatorData), signature: b64u(cred.response.signature),
+  });
+  if (!r.ok) { $("login-error").textContent = r.data.error || "Passkey sign-in failed"; return; }
+  token = r.data.token;
+  sessionStorage.setItem("maya_token", token);
+  await enter();
+});
+
+function setupPasskeyCard() {
+  const usable = me.kind === "personal" && me.passkey_origin && location.origin === me.passkey_origin && !!window.PublicKeyCredential;
+  $("passkey-add").hidden = !usable;
+  $("passkey-count").textContent = (me.passkeys ? me.passkeys + " passkey(s) added." : "No passkey yet.") +
+    (usable ? "" : me.passkey_origin ? " To add one, open Maya at " + me.passkey_origin + "." : " Passkeys need Maya running on this computer.");
+}
+
+$("passkey-add").addEventListener("click", async () => {
+  $("passkey-msg").textContent = "";
+  const begin = await api("POST", "/api/passkey/register/begin");
+  if (!begin.ok) { $("passkey-msg").textContent = begin.data.error || "Not available"; return; }
+  let cred;
+  try {
+    cred = await navigator.credentials.create({ publicKey: {
+      challenge: unb64u(begin.data.challenge), rp: { id: begin.data.rp_id, name: "Maya" },
+      user: { id: unb64u(begin.data.user_id), name: begin.data.name, displayName: begin.data.name },
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }], attestation: "none", timeout: 60000,
+      authenticatorSelection: { userVerification: "required", residentKey: "preferred" },
+    } });
+  } catch (_) { $("passkey-msg").textContent = "Cancelled."; return; }
+  const r = await api("POST", "/api/passkey/register/finish", {
+    id: b64u(cred.rawId), public_key: b64u(cred.response.getPublicKey()), alg: cred.response.getPublicKeyAlgorithm(),
+    client_data: b64u(cred.response.clientDataJSON), authenticator_data: b64u(cred.response.getAuthenticatorData()),
+  });
+  $("passkey-msg").textContent = r.ok ? "Passkey added. Next time, sign in with it." : (r.data.error || "Could not add the passkey");
+  if (r.ok) { me.passkeys = r.data.passkeys; setupPasskeyCard(); }
+});
 
 if (token) enter();
