@@ -2362,38 +2362,84 @@ fn run() -> Result<(), String> {
     }
 
     if command == "user" {
-        let usage = "Usage: sri user add --kind office|personal --name <name>   (asks for the password)";
+        let usage = "Usage:\n  sri user add --kind office|personal --name <name> [--email <address>] [--admin]   (asks for the password)\n  sri user set --name <name> [--email <address> | --no-email] [--admin | --no-admin]\nWith an email set, every sign-in also needs the code emailed to it (needs SRI_SMTP_USER and SRI_SMTP_PASS on the server).";
         let mut kind = None;
         let mut name = None;
-        let mut i = 0;
+        let mut email: Option<Option<String>> = None;
+        let mut admin: Option<bool> = None;
+        let mut i = 1;
         while i < raw_args.len() {
-            if raw_args[i] == "--kind" && i + 1 < raw_args.len() {
-                kind = sri::maya::accounts::AccountKind::parse(&raw_args[i + 1]);
-                i += 2;
-            } else if raw_args[i] == "--name" && i + 1 < raw_args.len() {
-                name = Some(raw_args[i + 1].clone());
-                i += 2;
-            } else {
-                i += 1;
+            match raw_args[i].as_str() {
+                "--kind" if i + 1 < raw_args.len() => {
+                    kind = sri::maya::accounts::AccountKind::parse(&raw_args[i + 1]);
+                    i += 2;
+                }
+                "--name" if i + 1 < raw_args.len() => {
+                    name = Some(raw_args[i + 1].clone());
+                    i += 2;
+                }
+                "--email" if i + 1 < raw_args.len() => {
+                    let e = raw_args[i + 1].trim().to_ascii_lowercase();
+                    if !sri::maya::otp::valid_email(&e) {
+                        return Err(format!("Not a valid email address: {e}"));
+                    }
+                    email = Some(Some(e));
+                    i += 2;
+                }
+                "--no-email" => {
+                    email = Some(None);
+                    i += 1;
+                }
+                "--admin" => {
+                    admin = Some(true);
+                    i += 1;
+                }
+                "--no-admin" => {
+                    admin = Some(false);
+                    i += 1;
+                }
+                _ => return Err(usage.into()),
             }
         }
-        if raw_args.first().map(String::as_str) != Some("add") {
-            return Err(usage.into());
-        }
-        let (Some(kind), Some(name)) = (kind, name) else {
+        let Some(name) = name else {
             return Err(usage.into());
         };
         let root = sri::maya::app::AppState::default_root();
         let path = sri::maya::app::AppState::accounts_path(&root);
         let mut store = sri::maya::accounts::AccountStore::load(&path)?;
-        let pw = sri::maya::accounts::read_password("Password (8+ characters): ")?;
-        let again = sri::maya::accounts::read_password("Repeat password: ")?;
-        if pw != again {
-            return Err("Passwords do not match".into());
+        match raw_args.first().map(String::as_str) {
+            Some("add") => {
+                let Some(kind) = kind else {
+                    return Err(usage.into());
+                };
+                let pw = sri::maya::accounts::read_password("Password (8+ characters): ")?;
+                let again = sri::maya::accounts::read_password("Repeat password: ")?;
+                if pw != again {
+                    return Err("Passwords do not match".into());
+                }
+                store.add(&name, kind, &pw, sri::maya::crypto::PBKDF2_ITERS)?;
+                println!("Created {} account '{name}' in {}", kind.as_str(), path.display());
+            }
+            Some("set") if email.is_some() || admin.is_some() => {}
+            _ => return Err(usage.into()),
         }
-        store.add(&name, kind, &pw, sri::maya::crypto::PBKDF2_ITERS)?;
+        let acc = store.find_mut(&name).ok_or_else(|| format!("No account named '{name}'"))?;
+        if let Some(e) = email {
+            acc.email = e;
+        }
+        if let Some(a) = admin {
+            if a && acc.kind != sri::maya::accounts::AccountKind::Office {
+                return Err("Only office accounts can be administrators".into());
+            }
+            acc.admin = a;
+        }
+        println!(
+            "'{}': email {}, {}",
+            acc.name,
+            acc.email.as_deref().map_or("not set (no sign-in code)".to_string(), sri::maya::otp::mask),
+            if acc.admin { "administrator" } else { "not an administrator" }
+        );
         store.save(&path)?;
-        println!("Created {} account '{name}' in {}", kind.as_str(), path.display());
         return Ok(());
     }
 
@@ -2495,6 +2541,11 @@ fn run() -> Result<(), String> {
                     _ => {}
                 }
                 app.cloud = std::env::var("MAYA_CLOUD_PROVIDER").ok().filter(|s| !s.trim().is_empty());
+                app.mail = sri::maya::otp::Mail::from_env();
+                println!(
+                    "Email sign-in codes: {}",
+                    if app.mail.is_some() { "on (Gmail SMTP)" } else { "off (set SRI_SMTP_USER and SRI_SMTP_PASS to a Gmail address and app password)" }
+                );
                 app.verified_emotions = loaded
                     .shree
                     .iter()

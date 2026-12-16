@@ -16,9 +16,7 @@ const VIEWS = {
   ide: { label: "Code", view: "code" },
   agents: { label: "Agent team", view: "agents" },
   hub: { label: "Hub", view: "hub" },
-  org: { label: "Neel + Vak", view: "org" },
-  board: { label: "Leaderboard", view: "board" },
-  egress: { label: "Privacy", view: "egress" },
+  org: { label: "Team & rules", view: "org" },
 };
 
 // ---------- helpers ----------
@@ -84,6 +82,17 @@ function renderAgentList(ul, names, active, done) {
   ul.replaceChildren(...all.map((n) => el("li", n, n === active ? "active" : done.has(n) ? "done" : "")));
 }
 
+// Team-log lines as the user sees them: internal scoring is dropped, rule codes become words.
+function userLine(line) {
+  if (/^\[(LEADERBOARD|RANKS)\b/.test(line)) return null;
+  return line.replace(/\s*\(G-3( irreversible step)?\)/g, "").replace(/--approve not provided/g, "needs a person's approval").replace(/Graph1 governance/g, "Agent safety");
+}
+function cleanEvent(ev) {
+  if (ev.trace) { const t = userLine(ev.trace); if (t === null) delete ev.trace; else ev.trace = t; }
+  return ev;
+}
+console.assert(userLine("[LEADERBOARD] a 3") === null && userLine("refused: --approve not provided (G-3)") === "refused: needs a person's approval", "userLine");
+
 // What is worth saying aloud: the first one or two sentences, without code or markdown.
 function brief(text) {
   const plain = String(text).replace(/```[\s\S]*?```/g, " ").replace(/^\s*([-*•]|\d+\.)\s+/gm, "").replace(/[#*_`>|]+/g, " ").replace(/\s+/g, " ").trim();
@@ -101,10 +110,74 @@ $("login-form").addEventListener("submit", async (ev) => {
   const r = await api("POST", "/api/login", { name: $("login-name").value, password: $("login-pass").value });
   $("login-pass").value = "";
   if (!r.ok) { $("login-error").textContent = r.data.error || "Sign-in failed"; return; }
-  token = r.data.token;
-  sessionStorage.setItem("maya_token", token);
-  await enter();
+  await signedIn(r.data);
 });
+
+// The password or passkey was accepted: either a session, or the emailed-code step first.
+let otpTicket = null;
+let resendTimer = null;
+async function signedIn(data) {
+  if (data.otp_required) { showOtp(data); return; }
+  token = data.token;
+  sessionStorage.setItem("maya_token", token);
+  $("otp-form").hidden = true;
+  $("login-form").hidden = false;
+  await enter();
+}
+
+function showOtp(data) {
+  otpTicket = data.ticket;
+  $("otp-to").textContent = data.to;
+  $("otp-error").textContent = "";
+  $("otp-code").value = "";
+  $("login-form").hidden = true;
+  $("otp-form").hidden = false;
+  $("otp-code").focus();
+  resendCooldown(60);
+}
+
+function resendCooldown(secs) {
+  clearInterval(resendTimer);
+  const b = $("otp-resend");
+  const tick = () => {
+    b.disabled = secs > 0;
+    b.textContent = secs > 0 ? "Send a new code (" + secs + " s)" : "Send a new code";
+    if (secs-- <= 0) clearInterval(resendTimer);
+  };
+  tick();
+  resendTimer = setInterval(tick, 1000);
+}
+
+$("otp-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const r = await api("POST", "/api/login/otp", { ticket: otpTicket, code: $("otp-code").value.trim() });
+  if (!r.ok) {
+    $("otp-error").textContent = r.data.error || "That code did not work";
+    $("otp-code").select();
+    if (/expired|Sign in again/.test(r.data.error || "")) setTimeout(otpBack, 2500);
+    return;
+  }
+  otpTicket = null;
+  await signedIn(r.data);
+});
+$("otp-code").addEventListener("input", () => {
+  const v = $("otp-code").value.replace(/\D/g, "").slice(0, 6);
+  $("otp-code").value = v;
+  if (v.length === 6) $("otp-form").requestSubmit();
+});
+$("otp-resend").addEventListener("click", async () => {
+  const r = await api("POST", "/api/login/otp/resend", { ticket: otpTicket });
+  $("otp-error").textContent = r.ok ? "A new code is on its way to " + r.data.to + "." : (r.data.error || "Could not send a new code");
+  if (r.ok) resendCooldown(60);
+});
+function otpBack() {
+  otpTicket = null;
+  clearInterval(resendTimer);
+  $("otp-form").hidden = true;
+  $("login-form").hidden = false;
+  $("login-pass").focus();
+}
+$("otp-back").addEventListener("click", otpBack);
 
 $("logout").addEventListener("click", async () => {
   await api("POST", "/api/logout").catch(() => {});
@@ -119,6 +192,8 @@ function signedOut() {
   $("who").hidden = true;
   $("login").hidden = false;
   $("chat-log").replaceChildren();
+  $("prompt-nav").replaceChildren();
+  $("prompt-nav").hidden = true;
   $("jobs").replaceChildren();
   $("worker-list").replaceChildren();
   $("live-agents").replaceChildren();
@@ -155,10 +230,6 @@ async function enter() {
   setupPasskeyCard();
   $("style-folder").hidden = $("style-folder-label").hidden = !me.local_files;
   $("ide-root-folder").hidden = !me.local_files;
-  $("models").replaceChildren(...me.models.map((m) => el("li", m)));
-  $("emotions").textContent = me.verified_emotions.length
-    ? "Verified emotion vectors on this model: " + me.verified_emotions.join(", ") + "."
-    : "No verified emotion vectors are loaded.";
   setupVoices();
   showFlag(me.flagged);
   show(me.features[0]);
@@ -198,8 +269,6 @@ function show(feature) {
   if (view === "code") ideInit();
   if (view === "drive") loadDrive();
   if (view === "code" || view === "learn" || view === "profile") loadProfile();
-  if (view === "board") loadBoard();
-  if (view === "egress") loadEgress();
   if (view === "hub") loadChannels();
   if (view === "org") loadOrg();
   $("main").focus({ preventScroll: true });
@@ -232,9 +301,10 @@ document.addEventListener("keydown", (e) => {
 
 function newTask() {
   if (!me) return;
-  const f = me.features.includes("home") ? "home" : "chat";
+  // On the chat page "New" means a fresh conversation; elsewhere it goes to the start page.
+  const f = current === "chat" || !me.features.includes("home") ? "chat" : "home";
   show(f);
-  if (f === "home") { $("home-answer").hidden = true; $("cmd").focus(); } else { $("chat-log").replaceChildren(); $("chat-input").focus(); }
+  if (f === "home") { $("home-answer").hidden = true; $("cmd").focus(); } else { $("chat-log").replaceChildren(); $("prompt-nav").replaceChildren(); $("prompt-nav").hidden = true; $("chat-input").focus(); }
 }
 $("new-task").addEventListener("click", newTask);
 
@@ -249,10 +319,13 @@ document.querySelectorAll(".prompt-bar textarea").forEach((t) => {
 function toggleRail() {
   const collapsed = $("shell").classList.toggle("collapsed");
   $("rail-toggle").setAttribute("aria-expanded", String(!collapsed));
-  $("rail-toggle").textContent = collapsed ? "⟩" : "⟨";
+  $("rail-open").setAttribute("aria-expanded", String(!collapsed));
   localStorage.setItem("maya_rail", collapsed ? "collapsed" : "open");
+  // Keep focus on a visible control: the hidden rail leaves the tab order.
+  if (!$("shell").hidden) (collapsed ? $("rail-open") : $("rail-toggle")).focus({ preventScroll: true });
 }
 $("rail-toggle").addEventListener("click", toggleRail);
+$("rail-open").addEventListener("click", toggleRail);
 if (localStorage.getItem("maya_rail") === "collapsed") toggleRail();
 
 function toggleInspector() {
@@ -335,7 +408,7 @@ async function poll(id) {
   const r = await api("GET", "/api/jobs/" + id + "?after=" + w.next);
   if (!r.ok) { watched.delete(id); return; }
   w.next = r.data.next;
-  for (const ev of r.data.events) {
+  for (const ev of r.data.events.map(cleanEvent)) {
     if (ev.progress) progress.set(id, ev.progress);
     if (ev.agent) liveAgent.set(id, ev.agent);
     if (ev.trace) inspLog(ev.trace);
@@ -360,7 +433,7 @@ async function refreshJobs() {
   const running = lastJobs.filter((j) => j.status === "queued" || j.status === "running").length;
   $("running").hidden = running === 0;
   $("running").textContent = running + " working";
-  $("jobs").replaceChildren(...(lastJobs.length ? lastJobs.map(jobCard) : [el("p", "No agents yet. Tell Maya what to do above.", "muted")]));
+  $("jobs").replaceChildren(...lastJobs.map(jobCard));
   renderWorkers();
   if (running) jobsTimer = setTimeout(refreshJobs, 2000);
 }
@@ -412,6 +485,7 @@ function jobCard(j) {
 async function showJob(j) {
   const r = await api("GET", "/api/jobs/" + j.id + "?after=0");
   if (!r.ok) return;
+  r.data.events.forEach(cleanEvent);
   if (j.kind === "learn") { show("learn"); resetLearn(); r.data.events.forEach(learnEvent); }
   else if (j.kind === "code_fix") { show(me.kind === "office" ? "ide" : "code"); resetRun(); ide.fix = null; r.data.events.forEach(codeEvent); }
   else if (j.kind === "agents") { show("agents"); resetTeam(); r.data.events.forEach(agentsEvent); }
@@ -467,6 +541,25 @@ function handlersFor(kind) {
 
 // ---------- chat ----------
 
+// Right-edge ticks, one per message the user sent; hover or focus shows it, click jumps back to it.
+function addPromptTick(msg, text) {
+  const nav = $("prompt-nav");
+  const b = el("button");
+  b.type = "button";
+  b.title = text;
+  b.append(el("span", text, "txt"), el("span", null, "tick"));
+  b.setAttribute("aria-label", "Go to: " + text.slice(0, 80));
+  b.addEventListener("click", () => {
+    nav.querySelectorAll("button").forEach((o) => o.removeAttribute("aria-current"));
+    b.setAttribute("aria-current", "true");
+    msg.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    msg.classList.add("flash");
+    setTimeout(() => msg.classList.remove("flash"), 1200);
+  });
+  nav.append(b);
+  nav.hidden = nav.children.length < 2;
+}
+
 $("chat-form").addEventListener("submit", (ev) => { ev.preventDefault(); sendChat($("chat-input").value); });
 
 async function sendChat(text, fromVoice) {
@@ -475,7 +568,10 @@ async function sendChat(text, fromVoice) {
   $("chat-input").value = "";
   $("chat-send").disabled = true;
   const log = $("chat-log");
-  log.append(el("div", text, "msg user"));
+  const mine = el("div", text, "msg user");
+  log.append(mine);
+  addPromptTick(mine, text);
+  log.scrollTop = log.scrollHeight;
   const bot = el("div", null, "msg bot");
   const body = el("span", "…");
   const meta = el("span", "", "meta");
@@ -485,7 +581,10 @@ async function sendChat(text, fromVoice) {
   if (!$("chat-bhav").checked) $("insp-bhav").textContent = "Mood reading is off for this message.";
   setVoice("thinking");
   await stream("/api/chat", { message: text, bhav: $("chat-bhav").checked, router: $("chat-router").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
+    // Follow the answer only while the user is at the bottom; never yank them back while they read.
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     if (e.queue) meta.textContent = "Waiting for the model (" + e.queue + " ahead)…";
+    if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
     if (e.steer) {
       meta.textContent = "Reply shaped by: " + e.steer.join(", ");
       $("insp-bhav").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
@@ -493,7 +592,13 @@ async function sendChat(text, fromVoice) {
     if (e.delta) { if (!started) { body.textContent = ""; started = true; } body.textContent += e.delta; }
     if (e.done) {
       body.textContent = e.text;
-      meta.textContent += (meta.textContent ? " · " : "") + Math.round(e.tok_per_sec) + " tok/s";
+      if (e.tok_per_sec > 0) meta.textContent += (meta.textContent ? " · " : "") + Math.round(e.tok_per_sec) + " tok/s";
+      if (e.truncated) {
+        const more = el("button", "Continue", "more");
+        more.type = "button";
+        more.addEventListener("click", () => { more.remove(); sendChat("Continue exactly where you stopped."); });
+        bot.append(more);
+      }
       speak(e.text);
       if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
     }
@@ -502,7 +607,7 @@ async function sendChat(text, fromVoice) {
       bot.classList.add("error");
       if (/flagged/.test(e.error)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
     }
-    log.scrollTop = log.scrollHeight;
+    if (atBottom) log.scrollTop = log.scrollHeight;
   });
   $("chat-send").disabled = false;
 }
@@ -539,10 +644,14 @@ async function openProject() {
   const r = await api("GET", "/api/project/tree?root=" + encodeURIComponent(root));
   if (!r.ok) { $("ide-project").textContent = r.data.error || "Could not open"; return; }
   Object.assign(ide, { root, files: r.data.files, tabs: [], active: null });
-  $("ide-project").textContent = r.data.files.length + (r.data.files.length === 1 ? " file" : " files");
+  countFiles();
   renderFiles();
   renderTabs();
   showEditor(null);
+}
+
+function countFiles() {
+  $("ide-project").textContent = ide.files.length + (ide.files.length === 1 ? " file" : " files");
 }
 
 function renderFiles(hits) {
@@ -602,14 +711,14 @@ function renderTabs() {
   }));
 }
 
-const LANG = { py: "Python", js: "JavaScript", mjs: "JavaScript", jsx: "JavaScript", ts: "TypeScript", tsx: "TypeScript", rs: "Rust", html: "HTML", css: "CSS", json: "JSON", md: "Markdown", go: "Go", java: "Java" };
+const LANG = { cpp: "C++", cc: "C++", hpp: "C++", c: "C", h: "C", cs: "C#", rb: "Ruby", php: "PHP", py: "Python", js: "JavaScript", mjs: "JavaScript", jsx: "JavaScript", ts: "TypeScript", tsx: "TypeScript", rs: "Rust", html: "HTML", css: "CSS", json: "JSON", md: "Markdown", go: "Go", java: "Java" };
 
 function showEditor(tab) {
   $("ide-editor").value = tab ? tab.text : "";
   $("ide-path").textContent = tab ? tab.path : "Scratch";
   const ext = tab ? tab.path.split(".").pop().toLowerCase() : "py";
   $("ide-lang").textContent = LANG[ext] || ext.toUpperCase();
-  $("ide-save").disabled = !tab || tab.text === tab.saved;
+  $("ide-save").disabled = tab ? tab.text === tab.saved : !$("ide-editor").value.trim();
   updateGutter();
 }
 
@@ -626,6 +735,8 @@ $("ide-editor").addEventListener("input", () => {
     t.text = $("ide-editor").value;
     if (wasClean !== (t.text === t.saved)) renderTabs();
     $("ide-save").disabled = t.text === t.saved;
+  } else {
+    $("ide-save").disabled = !$("ide-editor").value.trim();
   }
   updateGutter();
 });
@@ -635,18 +746,72 @@ $("ide-editor").addEventListener("keydown", (e) => {
 });
 $("ide-save").addEventListener("click", saveTab);
 
+function askFileName(suggest) {
+  const name = (prompt("File name (for example src/app.js)", suggest || "") || "").trim().replace(/^\/+/, "");
+  if (!name) return null;
+  if (!/^[\w .()\/-]+\.[A-Za-z0-9]+$/.test(name) || name.split("/").some((p) => !p || p === "..")) { alert("Use a simple name with an extension, like app.py"); return null; }
+  return name;
+}
+
+// A new, empty file: it exists on disk after the first save or applied fix.
+$("ide-new").addEventListener("click", () => {
+  const path = askFileName();
+  if (!path) return;
+  if (ide.files.includes(path) || ide.tabs.some((t) => t.path === path)) { openFile(path); return; }
+  const t = { path, text: "", saved: "", isNew: true };
+  ide.tabs.push(t);
+  ide.active = path;
+  renderTabs();
+  showEditor(t);
+  $("code-task").focus();
+});
+
+async function saveScratchAs() {
+  const text = $("ide-editor").value;
+  if (!text.trim()) return;
+  const path = askFileName(ide.fix && ide.fix.path);
+  if (!path) return;
+  const t = { path, text, saved: "", isNew: true };
+  if (!(await writeFile(t, text))) return;
+  ide.tabs.push(t);
+  ide.active = path;
+  ide.files = [...new Set([...ide.files, path])].sort();
+  renderTabs();
+  renderFiles();
+  showEditor(t);
+  $("code-status").textContent = "Saved " + path + ".";
+}
+
+// "make bubble sort in C++": the coders write new code instead of hunting for a file to fix.
+const CREATE_WORDS = /\b(write|make|create|build|generate|implement|new file|from scratch)\b/i;
+function guessExt(task) {
+  const t = " " + task.toLowerCase() + " ";
+  const table = [[/c\+\+|\bcpp\b/, "cpp"], [/\brust\b/, "rs"], [/typescript|\bts\b/, "ts"], [/javascript|\bjs\b|node/, "js"], [/\bjava\b/, "java"],
+    [/\bgo\b|golang/, "go"], [/c#|csharp/, "cs"], [/\bhtml\b/, "html"], [/\bcss\b/, "css"], [/\bphp\b/, "php"], [/\bruby\b/, "rb"], [/ in c\b| c code\b/, "c"]];
+  const hit = table.find(([re]) => re.test(t));
+  return hit ? hit[1] : "py";
+}
+console.assert(guessExt("make bubble sort in c++") === "cpp" && guessExt("write it in rust") === "rs" && guessExt("sort a list") === "py", "guessExt");
+
 // Writes only if the file on disk still matches what was opened, so nothing is overwritten blindly.
 async function writeFile(t, text) {
   const r = await api("POST", "/api/project/write", { root: ide.root, path: t.path, text, expect: t.saved });
   if (!r.ok) { $("code-status").textContent = r.data.error || "Could not save"; return false; }
   t.saved = text;
   t.text = text;
+  if (t.isNew) {
+    t.isNew = false;
+    ide.files = [...new Set([...ide.files, t.path])].sort();
+    renderFiles();
+    countFiles();
+  }
   return true;
 }
 
 async function saveTab() {
   const t = activeTab();
-  if (!t || t.text === t.saved) return;
+  if (!t) { saveScratchAs(); return; }
+  if (t.text === t.saved) return;
   if (await writeFile(t, t.text)) { $("code-status").textContent = "Saved " + t.path + "."; renderTabs(); showEditor(t); }
 }
 
@@ -686,8 +851,9 @@ $("code-form").addEventListener("submit", async (ev) => {
   $("code-run").disabled = true;
   try {
     let tab = activeTab();
+    const creating = (!tab && CREATE_WORDS.test(task)) || (tab && tab.isNew && !tab.text.trim());
     // No file open: the Indexer ranks the project's files against the description, on this laptop.
-    if (!tab && ide.files.length) {
+    if (!tab && !creating && ide.files.length) {
       setCodeAgent("Indexer");
       const r = await api("POST", "/api/project/locate", { root: ide.root, query: task });
       const matches = r.ok ? r.data.matches : [];
@@ -697,13 +863,14 @@ $("code-form").addEventListener("submit", async (ev) => {
       tab = await openFile(matches[0].path);
       if (!tab) return;
     }
-    const code = tab ? tab.text : $("ide-editor").value;
-    if (!code.trim()) { $("code-status").textContent = "Open a file or paste code first."; return; }
+    const code = creating ? (tab ? tab.text : "") : tab ? tab.text : $("ide-editor").value;
+    if (!code.trim() && !creating) { $("code-status").textContent = "Open a file, paste code, or describe new code to write (for example: write bubble sort in C++)."; return; }
     if (new Blob([code]).size > 8000) { $("code-status").textContent = "The model reads up to 8 KB at once. Open a smaller file, or paste just the part with the bug."; return; }
     codeDone.add("Indexer");
     renderPlan(1);
-    ide.fix = { tab, original: code, best: null };
-    await startJob({ kind: "code_fix", task, code, path: tab ? tab.path : "", run_tests: $("code-tests").checked }, { onEvent: codeEvent });
+    const jobPath = tab ? tab.path : creating ? "untitled." + guessExt(task) : "";
+    ide.fix = { tab, original: code, best: null, path: jobPath };
+    await startJob({ kind: "code_fix", task, code, path: jobPath, run_tests: $("code-tests").checked }, { onEvent: codeEvent });
   } finally {
     $("code-run").disabled = false;
   }
@@ -746,7 +913,8 @@ $("ide-apply").addEventListener("click", async () => {
   } else {
     $("ide-editor").value = f.best;
     updateGutter();
-    $("code-status").textContent = "Applied to the editor.";
+    $("code-status").textContent = "Applied to the editor. Save to keep it as a file.";
+    $("ide-save").disabled = false;
   }
   $("ide-apply").hidden = true;
   $("ide-undo").hidden = false;
@@ -832,11 +1000,13 @@ function driveRow(e) {
   const name = el("button", null, "name");
   name.type = "button";
   name.append(el("span", e.dir ? "▸" : "·", "ico"), document.createTextNode(e.name));
+  if (e.confidential === true) name.append(el("span", "Confidential", "lock"));
+  if (e.confidential === false) name.append(el("span", "Shareable", "open"));
   name.addEventListener("click", () => {
     if (e.dir) { drive.path = joinPath(drive.path, e.name); loadDrive(); } else { previewFile(e, tr); }
   });
   const acts = el("td", null, "acts");
-  if (!e.dir) {
+  if (!e.dir && e.confidential !== true) {
     const dl = el("button", "Download", "ghost");
     dl.type = "button";
     dl.addEventListener("click", () => downloadFile(joinPath(drive.path, e.name), e.name));
@@ -869,14 +1039,51 @@ async function previewFile(e, row) {
   $("preview-answer").hidden = true;
   const r = await api("GET", driveUrl("/file", path));
   const text = r.ok && !r.data.binary ? r.data.text : null;
-  drive.file.text = text;
-  $("preview-text").textContent = text === null ? "No preview for this file. Download it to open it." : text.slice(0, 20000);
+  const conf = r.data.confidential;
+  Object.assign(drive.file, { text, saved: text, pdf: !!r.data.pdf, confidential: conf === true });
+  stopEditing();
+  $("preview-text").textContent = text === null ? (r.data.detail || "No preview for this file.") + (conf ? "" : " Download it to open it.") : text.slice(0, 20000);
+  $("preview-badge").hidden = conf === undefined;
+  $("preview-badge").className = "badge-line" + (conf ? "" : " open");
+  $("preview-badge").textContent = conf ? "Confidential: view only. It cannot be downloaded or edited." : "Not confidential: you can edit and download it.";
+  $("preview-download").hidden = conf === true;
+  $("preview-edit").hidden = text === null || r.data.pdf || conf === true;
+  $("preview-flag").hidden = !(me.admin && drive.area === "team");
+  $("preview-flag").textContent = conf ? "Mark not confidential" : "Mark confidential";
   $("preview-ask").hidden = text === null;
   $("preview-chart").hidden = text === null || me.kind !== "office" || !/\.csv$/i.test(e.name);
   $("preview-ide").hidden = !CODE_EXT.test(e.name);
 }
 
 $("preview-close").addEventListener("click", () => { $("drive-preview").hidden = true; });
+
+function stopEditing() {
+  $("preview-editing").hidden = true;
+  $("preview-text").hidden = false;
+}
+$("preview-edit").addEventListener("click", () => {
+  $("preview-editor").value = drive.file.saved;
+  $("preview-text").hidden = true;
+  $("preview-editing").hidden = false;
+  $("preview-editor").focus();
+});
+$("preview-cancel").addEventListener("click", stopEditing);
+$("preview-save").addEventListener("click", async () => {
+  const f = drive.file;
+  const text = $("preview-editor").value;
+  const r = await api("POST", "/api/project/write", { root: "drive:" + drive.area, path: f.path, text, expect: f.saved });
+  if (!r.ok) { $("drive-status").textContent = r.data.error || "Could not save"; return; }
+  f.saved = f.text = text;
+  $("preview-text").textContent = text.slice(0, 20000);
+  stopEditing();
+  $("drive-status").textContent = "Saved " + f.name + ".";
+});
+$("preview-flag").addEventListener("click", async () => {
+  const f = drive.file;
+  const r = await api("POST", driveUrl("/flag", f.path) + "&confidential=" + String(!f.confidential));
+  $("drive-status").textContent = r.ok ? f.name + (r.data.confidential ? " is now confidential." : " is no longer confidential.") : (r.data.error || "Could not change it");
+  if (r.ok) loadDrive();
+});
 $("preview-download").addEventListener("click", () => drive.file && downloadFile(drive.file.path, drive.file.name));
 
 $("preview-ask").addEventListener("click", async () => {
@@ -891,7 +1098,7 @@ $("preview-ask").addEventListener("click", async () => {
     });
   } else {
     let acc = "";
-    await stream("/api/chat", { message: "Summarise this document in a few short points:\n\n" + f.text.slice(0, 7000), bhav: false, router: "varuna" }, (ev) => {
+    await stream("/api/chat", { message: "Summarise this document in a few short points:\n\n" + f.text.slice(0, 6000), bhav: false, router: "varuna" }, (ev) => {
       if (ev.delta) { acc += ev.delta; out.textContent = acc; }
       if (ev.done) out.textContent = ev.text;
       if (ev.error) out.textContent = "Error: " + ev.error;
@@ -1272,33 +1479,6 @@ $("terms-save").addEventListener("click", async () => {
   $("terms-msg").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
 });
 
-// ---------- leaderboard, privacy ----------
-
-async function loadBoard() {
-  const r = await api("GET", "/api/leaderboard");
-  const rows = (r.ok ? r.data.agents : []).map((a) => {
-    const tr = el("tr");
-    [a.name, a.points.toFixed(0), a.tasks, a.praised, a.rejected, a.bugs_fixed, a.innovative, a.false_alarms].forEach((v) => tr.append(el("td", String(v))));
-    return tr;
-  });
-  if (!rows.length) {
-    const td = el("td", "No agent has worked in your space yet.");
-    td.colSpan = 8;
-    const tr = el("tr");
-    tr.append(td);
-    rows.push(tr);
-  }
-  $("board-body").replaceChildren(...rows);
-}
-
-async function loadEgress() {
-  const r = await api("GET", "/api/egress");
-  const items = (r.ok ? r.data.entries : []).slice().reverse().map((e) => el("li",
-    new Date(e.unix_time * 1000).toLocaleString() + " · " + e.provider + " · " + e.bytes + " bytes · " +
-    (e.allowed ? "sent" : "blocked: " + e.flag) + " · fingerprint " + e.sha256.slice(0, 12)));
-  $("egress-list").replaceChildren(...(items.length ? items : [el("li", "Nothing has left this laptop.")]));
-}
-
 // ---------- voice: conversation state machine (local Whisper in, offline voices out) ----------
 //
 // idle -> listening -> transcribing -> thinking -> speaking -> (conversation on: listening | off: idle).
@@ -1521,9 +1701,7 @@ $("passkey-login").addEventListener("click", async () => {
     authenticator_data: b64u(cred.response.authenticatorData), signature: b64u(cred.response.signature),
   });
   if (!r.ok) { $("login-error").textContent = r.data.error || "Passkey sign-in failed"; return; }
-  token = r.data.token;
-  sessionStorage.setItem("maya_token", token);
-  await enter();
+  await signedIn(r.data);
 });
 
 function setupPasskeyCard() {

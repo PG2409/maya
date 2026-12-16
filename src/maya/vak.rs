@@ -148,7 +148,7 @@ pub fn default_rules() -> Vec<VakRule> {
             when: Condition::Test { field: Field::Irreversible, op: Op::Eq, value: true.into() },
             then: Action::RequireApproval,
             severity: Severity::Medium,
-            source: "Graph1 governance".into(),
+            source: "Agent safety".into(),
         },
         VakRule {
             id: "R-credentials".into(),

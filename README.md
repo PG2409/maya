@@ -73,6 +73,9 @@ curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type:
 ### 5b. Maya App (one app; your sign-in decides the space)
 ```powershell
 .\target\release\sri.exe user add --kind personal --name <name>   # or --kind office; asks for the password
+.\target\release\sri.exe user set --name <name> --email <address>  # every sign-in then needs the emailed code
+.\target\release\sri.exe user set --name <office-name> --admin     # office admin: decides which Team files are not confidential
+$env:SRI_SMTP_USER = "<sender>@gmail.com"; $env:SRI_SMTP_PASS = "<Gmail app password>"   # needed for sign-in codes
 $env:SRI_PYTHON = "<path to python.exe>"                           # optional: syntax checks and sandboxed tests
 .\target\release\sri.exe serve --model <pack-dir> --shree <pack-dir>\shree_profile.json --ui --whisper <whisper-model-dir>
 # then open http://127.0.0.1:11435/   (--whisper is optional; it turns on the mic, needs SRI_PYTHON with torch + transformers)
@@ -84,9 +87,12 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - Maya opens at `http://localhost:11435` in its own window. Edge runs in app mode with a profile under `%LOCALAPPDATA%\maya\webview`, so no tabs, history or extensions are shared with your browser.
   - The tray icon reopens the window with a click; right-click it to quit.
   - The layout follows the Ollama style, on a pure black background, with no example prompts:
-    - a collapsible left rail (Ctrl+B) with **New** (Ctrl+K), the pages, **Running now** (each live agent: who is working, on what, which step) and **Recent** (click to reopen a result);
+    - a left sidebar that closes completely (Ctrl+B, or the ☰ button in the top bar), with **New** (Ctrl+K; on the Chat page it starts a fresh chat), the pages, **Running now** (each live agent: who is working, on what, which step) and **Recent** (click to reopen a result);
     - a round prompt bar with a voice orb (Enter sends, Shift+Enter adds a line);
-    - a right **Inspector** (Ctrl+I) showing where requests run, your Bhav reading (personal), Neel and Vak (office), a privacy preview (what would leave the laptop after scrubbing; nothing is sent) and the agent log.
+    - a right **Inspector** (Ctrl+I) showing where requests run, your tone reading (personal), team mood and rules (office), a privacy preview (what would leave the laptop after scrubbing; nothing is sent) and the agent log.
+  - Only the panels scroll (chat, file lists, editor, logs), never the whole window, and the prompt bar stays in place.
+  - Internal names and scores (the routers, emotion vectors, rule engine, agent points) stay out of the interface; leaderboards remain internal.
+- **Sign-in codes (email OTP)**: an account with an email address must also type the 6-digit code emailed to it, after the password or passkey and before any session exists. Codes expire after 10 minutes, work once, allow 5 tries, and can be resent after 60 s (5 sends at most). Mail goes through Gmail SMTP (STARTTLS) with an app password, sent by Windows' built-in .NET mail client, so nothing is installed. Without `SRI_SMTP_USER`/`SRI_SMTP_PASS`, such accounts are refused rather than let in without a code.
 - **Passkeys** (personal accounts):
   - Add one under My profile, then sign in with Windows Hello. Only the public key is stored.
   - The signature is checked with Windows CNG ECDSA P-256. User verification is required, the counter must grow, and each challenge is single-use and expires after 2 minutes.
@@ -98,21 +104,23 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - Esc stops listening and turns conversation mode off.
 - **Personal accounts** get:
   - **Home**: one sentence can start several agents (for example a Learn job and a code job). They run in the background and show under Running now.
-  - **Chat**, with an optional "read my mood".
-  - **Drive**: your files on this laptop (`spaces\<kind>\<id>\drive`). Upload or drag files in (up to 1 MB each), make folders, preview, download, ask Maya to summarise, or open code in the IDE. Delete moves to a `.trash` folder; uploads never overwrite.
-  - **Code**: an agent-first IDE (explorer | editor tabs | agent panel, with Changes and Team log below). Open your Drive or, on a loopback server, a folder. Describe the bug: the Indexer finds the file if none is open, coder-1 and coder-2 write fixes, the Inspector reviews, the Leader picks one, and you Apply or Undo. Saving refuses to overwrite a file that changed since you opened it. Fixes follow your measured coding style.
+  - **Chat**, with an optional "read my mood". Answers run up to 1,200 tokens and stop only when complete; if one hits the limit, a **Continue** button picks up where it stopped. The ticks on the right edge list your earlier messages: hover to read one, click to jump back to it.
+    - Name a Drive file in a message ("summarise Lab07.pdf") and Maya reads it on this laptop (text files, and PDFs through PyMuPDF in `SRI_PYTHON`). If the file is not in your Drive, Maya says so instead of making up a summary.
+  - **Drive**: your files on this laptop (`spaces\<kind>\<id>\drive`). Upload or drag files in (up to 1 MB each), make folders, preview (PDFs as text), edit text files, download, ask Maya to summarise, or open code in the IDE. Delete moves to a `.trash` folder; uploads never overwrite.
+  - **Code**: an agent-first IDE (explorer | editor tabs | agent panel, with Changes and Team log below). Open your Drive or, on a loopback server, a folder. Describe a bug, and the Indexer finds the file if none is open. Or ask for new code ("write bubble sort in C++"), or make a new file with ＋, and the coders write it. coder-1 and coder-2 write, the Inspector reviews, the Leader picks one, and you Apply or Undo. Saving refuses to overwrite a file that changed since you opened it. Fixes follow your measured coding style.
   - **Learn**: a YouTube search playlist sized to your time budget and your learning profile.
   - **My profile**: your pace, depth and formats, plus a style scan of your code. Scanning a folder works only on a loopback server.
 - **Office accounts** get:
   - **Drive**, modelled on a team drive: My files plus shared **Team folders**. A CSV can go straight to a chart.
+    - Team files are **confidential** by default: anyone in the office can view them in Maya, but not download, edit or delete them. An office administrator marks a file or folder **not confidential** (a folder's mark covers its files; the nearest mark wins), and then it can be edited and downloaded. The server enforces this; the UI only hides the buttons.
   - **Chat**.
   - **Canvas**: drop a CSV to get a bar chart, or ask the model about a document.
   - **Code**: the same IDE, also on Team folders.
   - **Agent team**: Leader, Auditor and Follower, with moods.
   - **Hub**: channels, posts, and meeting notes turned into a digest that is posted to a channel.
-  - **Neel + Vak**:
-    - Neel is a team mood map built from the agents' leaderboards.
-    - Vak holds the company rules. Some rules block a task; others need a named person's approval before it runs, and that approval is logged.
+  - **Team & rules**:
+    - Team mood: a map built from the agents' work only (internally Neel).
+    - Company rules (internally Vak). Some rules block a task; others need a named person's approval before it runs, and that approval is logged.
     - Org terms are scrubbed out of anything sent to the cloud.
 - **Voice**:
   - Push-to-talk: click the mic button, or press Ctrl+M. Speech is transcribed on this laptop by Whisper on the CPU.
@@ -121,7 +129,7 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 - Every request is checked on the server against the session; the UI only hides what the server already refuses.
 - Each account's leaderboard and egress log live in `%LOCALAPPDATA%\maya\spaces\<kind>\<id>\`. Bhav and chat history stay in memory only.
 - Passwords are stored as PBKDF2-HMAC-SHA256 (600k iterations, Windows CNG). Sessions last 12 h. Five failed sign-ins lock a name for a minute.
-- **Privacy gateway** ([src/maya/gateway.rs](src/maya/gateway.rs)): anything bound for a cloud model is checked first. Tools, secrets, oversize payloads or internal Maya state block it and flag the session, after which nothing more may leave. The "What left this laptop" tab shows the log (size and hash only). Cloud sending itself is not enabled yet, because it needs an approved HTTPS client crate.
+- **Privacy gateway** ([src/maya/gateway.rs](src/maya/gateway.rs)): anything bound for a cloud model is checked first. Tools, secrets, oversize payloads or internal Maya state block it and flag the session, after which nothing more may leave. The egress log (size and hash only) stays on disk and is served at `/api/egress`; it is no longer a page in the app. Cloud sending itself is not enabled yet, because it needs an approved HTTPS client crate.
 
 **Which model and which emotion component runs where** ([src/maya/provider_router.rs](src/maya/provider_router.rs)):
 

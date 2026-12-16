@@ -16,6 +16,8 @@ const TEXT_EXT: [&str; 27] = [
 const SKIP_DIRS: [&str; 12] = [".git", "node_modules", "target", "venv", ".venv", "__pycache__", "dist", "build", ".next", ".trash", ".idea", ".vscode"];
 pub const MAX_TEXT_BYTES: u64 = 200_000;
 const TRASH: &str = ".trash";
+/// Team folder confidentiality flags (hidden from listings).
+const META: &str = ".maya-meta.json";
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Entry {
@@ -63,7 +65,7 @@ pub fn list(base: &Path, rel: &str) -> Result<Vec<Entry>, String> {
     for e in std::fs::read_dir(&dir).map_err(|e| format!("Cannot open folder: {e}"))?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
-        if name == TRASH || m.file_type().is_symlink() {
+        if name == TRASH || name == META || m.file_type().is_symlink() {
             continue;
         }
         out.push(Entry { name, dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, modified: modified(&m) });
@@ -146,22 +148,122 @@ pub fn is_text_path(rel: &str) -> bool {
 
 /// Replaces an existing text file, only if it still has the content the user saw (`expect`),
 /// so an edit made elsewhere in the meantime is never silently overwritten.
+/// A missing file is created when `expect` is empty (a new file in the editor).
 pub fn write_text(base: &Path, rel: &str, text: &str, expect: &str) -> Result<(), String> {
     if !is_text_path(rel) {
         return Err("Only text and code files can be written".into());
+    }
+    let p = resolve(base, rel)?;
+    if !p.exists() && expect.is_empty() {
+        if !p.parent().is_some_and(Path::is_dir) {
+            return Err("Folder not found".into());
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).map_err(|e| format!("Cannot create file: {e}"))?;
+        return std::io::Write::write_all(&mut f, text.as_bytes()).map_err(|e| format!("Cannot write file: {e}"));
     }
     let current = read_text(base, rel)?.ok_or("Not a text file")?;
     if current != expect {
         return Err("The file changed since you opened it; reopen it first".into());
     }
-    let p = resolve(base, rel)?;
     let tmp = p.with_extension("maya-tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("Cannot write file: {e}"))?;
     std::fs::rename(&tmp, &p).map_err(|e| format!("Cannot replace file: {e}"))
 }
 
+fn norm(rel: &str) -> String {
+    rel.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+fn load_meta(base: &Path) -> std::collections::BTreeMap<String, bool> {
+    std::fs::read_to_string(base.join(META)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Team files are confidential unless the office marked the file, or the nearest marked folder
+/// above it, as not confidential. Confidential files can be viewed in Maya but not downloaded or edited.
+pub fn confidential(base: &Path, rel: &str) -> bool {
+    let meta = load_meta(base);
+    let mut p = norm(rel);
+    loop {
+        if let Some(&c) = meta.get(&p) {
+            return c;
+        }
+        match p.rsplit_once('/') {
+            Some((parent, _)) => p = parent.to_string(),
+            None if !p.is_empty() => p.clear(),
+            None => return true,
+        }
+    }
+}
+
+pub fn set_confidential(base: &Path, rel: &str, conf: bool) -> Result<(), String> {
+    if !resolve(base, rel)?.exists() {
+        return Err("Not found".into());
+    }
+    let mut meta = load_meta(base);
+    meta.insert(norm(rel), conf);
+    let tmp = base.join(".maya-meta.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?).map_err(|e| format!("Cannot save: {e}"))?;
+    std::fs::rename(&tmp, base.join(META)).map_err(|e| format!("Cannot save: {e}"))
+}
+
+pub fn is_pdf(rel: &str) -> bool {
+    rel.to_ascii_lowercase().ends_with(".pdf")
+}
+
+/// Plain text of a PDF, up to `max_chars`, read by PyMuPDF in an isolated Python (`-I`, file path
+/// as an argument, never as code).
+pub fn pdf_text(python: &Path, file: &Path, max_chars: usize) -> Result<String, String> {
+    const SCRIPT: &str = "import sys\nimport fitz\nn = int(sys.argv[2]); out = []; total = 0\nwith fitz.open(sys.argv[1]) as d:\n    for page in d:\n        t = page.get_text()\n        out.append(t); total += len(t)\n        if total >= n: break\nsys.stdout.buffer.write(''.join(out)[:n].encode('utf-8', 'replace'))\n";
+    let mut child = std::process::Command::new(python)
+        .args(["-I", "-c", SCRIPT])
+        .arg(file)
+        .arg(max_chars.to_string())
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Cannot start the PDF reader: {e}"))?;
+    let mut out = child.stdout.take().ok_or("PDF reader has no output")?;
+    // Read on a thread so a full pipe can never stall the reader.
+    let reader = std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut out, &mut v);
+        v
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(st) => break st,
+            None if std::time::Instant::now() > deadline => {
+                let _ = child.kill();
+                return Err("Reading this PDF took too long".into());
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    let bytes = reader.join().map_err(|_| "PDF reader failed")?;
+    if !status.success() {
+        return Err("This PDF could not be read".into());
+    }
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    if text.is_empty() {
+        return Err("This PDF has no text layer (it may be scanned images)".into());
+    }
+    Ok(text)
+}
+
 /// Text and code files under `base` (relative, `/`-separated), for the IDE explorer.
 pub fn tree(base: &Path, max_files: usize) -> Vec<String> {
+    walk(base, max_files, is_text_path)
+}
+
+/// Every file under `base`, any type.
+pub fn files(base: &Path, max_files: usize) -> Vec<String> {
+    walk(base, max_files, |_| true)
+}
+
+fn walk(base: &Path, max_files: usize, keep: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![(base.to_path_buf(), String::new(), 0usize)];
     while let Some((dir, rel, depth)) = stack.pop() {
@@ -177,7 +279,7 @@ pub fn tree(base: &Path, max_files: usize) -> Vec<String> {
                 if depth < 8 && !SKIP_DIRS.contains(&name.as_str()) {
                     stack.push((e.path(), child, depth + 1));
                 }
-            } else if is_text_path(&name) {
+            } else if name != META && keep(&name) {
                 out.push(child);
                 if out.len() >= max_files {
                     out.sort();
@@ -272,5 +374,29 @@ mod tests {
         trash(&base, "notes.md").unwrap();
         assert!(!list(&base, "").unwrap().iter().any(|e| e.name == "notes.md" || e.name == ".trash"));
         assert!(trash(&base, "").is_err(), "the root cannot be trashed");
+
+        write_text(&base, "site/new.cpp", "int main() {}", "").unwrap();
+        assert!(write_text(&base, "site/new.cpp", "y", "").is_err(), "an existing file is never replaced as new");
+        assert!(write_text(&base, "nofolder/x.py", "y", "").is_err());
+    }
+
+    #[test]
+    fn test_confidential_by_default_and_inherited() {
+        let base = std::env::temp_dir().join(format!("maya-drive-conf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("public/sub")).unwrap();
+        std::fs::write(base.join("public/sub/a.txt"), "a").unwrap();
+        std::fs::write(base.join("secret.txt"), "s").unwrap();
+        assert!(confidential(&base, "secret.txt"), "unmarked files are confidential");
+        assert!(confidential(&base, "public/sub/a.txt"));
+        set_confidential(&base, "/public/", false).unwrap();
+        assert!(!confidential(&base, "public/sub/a.txt"), "a folder's mark covers its files");
+        set_confidential(&base, "public/sub/a.txt", true).unwrap();
+        assert!(confidential(&base, "public/sub/a.txt"), "the nearest mark wins");
+        assert!(confidential(&base, "secret.txt"));
+        assert!(set_confidential(&base, "missing.txt", false).is_err());
+        assert!(!list(&base, "").unwrap().iter().any(|e| e.name.starts_with(".maya")), "flags are hidden");
+        assert!(!files(&base, 10).iter().any(|f| f.contains(".maya")));
+        assert_eq!(files(&base, 10), ["public/sub/a.txt", "secret.txt"]);
     }
 }

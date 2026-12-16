@@ -12,6 +12,7 @@ pub mod graph1;
 pub mod hub;
 pub mod jobs;
 pub mod neel;
+pub mod otp;
 pub mod passkey;
 pub mod profile;
 pub mod provider_router;

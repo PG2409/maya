@@ -2,7 +2,7 @@
 //! checked on the server against the session, the model plan in `provider_router` and, in the
 //! office, the Vak rules; the UI only shows what the server allows.
 
-use crate::maya::accounts::{space_dir, AccountKind, AccountStore, LoginError, Sessions};
+use crate::maya::accounts::{space_dir, Account, AccountKind, AccountStore, Sessions};
 use crate::maya::bhav::{AffectVector, BhavMode, BhavState};
 use crate::maya::crypto::{hex, random_bytes};
 use crate::maya::gateway::{self, EgressEntry, Outbound};
@@ -16,6 +16,7 @@ use crate::maya::provider_router::{self, Plan, Provider, Task};
 use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
+use crate::maya::otp::{self, Mail, Otp, OtpError};
 use crate::maya::{drive, hub, neel, scrub, vak};
 use crate::server::{format_chat_prompt, OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
@@ -37,6 +38,21 @@ const MAX_TASK_CHARS: usize = 4_000;
 /// OLMoE has a 4k-token context: larger inputs would be cut off mid-document.
 const MAX_CODE_BYTES: usize = 8_000;
 const MAX_DOC_CHARS: usize = 12_000;
+/// The model sees 4096 tokens in all (prompt + answer). About 3 characters per token is a safe
+/// estimate for English and code.
+const CONTEXT_TOKENS: usize = 4096;
+const CHARS_PER_TOKEN: usize = 3;
+const CHAT_MAX_TOKENS: usize = 1200;
+const VOICE_MAX_TOKENS: usize = 160;
+const DOC_CHARS_IN_CHAT: usize = 4_500;
+/// Who the model is and what it cannot do: without this a small local model invents file
+/// contents and expands "LLM" as a law degree.
+const IDENTITY: &str = "You are Maya, a private assistant running as a local language model (an LLM, a large language model) on the user's own laptop. \
+You cannot browse the web or open files, links or apps yourself; you only see the text in this conversation. \
+If you are asked about a file, page or fact you were not given, or you are not sure, say so in one sentence instead of guessing. \
+Never invent what a document says. Finish every answer: a short complete answer is better than a long unfinished one.";
+const CONFIDENTIAL_DOWNLOAD: &str = "This file is confidential: you can view it in Maya, but it cannot be downloaded";
+const CONFIDENTIAL_EDIT: &str = "This file is confidential: you can view it, but not edit it. An administrator can mark it not confidential";
 /// Emotion concepts the agent roles steer (roles.rs); steering is on only if one is verified.
 const AGENT_CONCEPTS: [&str; 3] = ["calm", "care", "vigilance"];
 const IRREVERSIBLE_WORDS: [&str; 6] = ["delete", "drop table", "rm -rf", "wipe", "force push", "migrate"];
@@ -62,6 +78,9 @@ pub struct AppState {
     /// `http://localhost:<port>` when passkeys can work (WebAuthn needs a localhost or https origin).
     pub origin: Option<String>,
     challenges: Mutex<Challenges>,
+    /// Sends sign-in codes to accounts that have an email address.
+    pub mail: Option<Mail>,
+    otp: Mutex<Otp>,
 }
 
 impl AppState {
@@ -92,6 +111,8 @@ impl AppState {
             local_files: false,
             origin: None,
             challenges: Mutex::new(Challenges::default()),
+            mail: None,
+            otp: Mutex::new(Otp::default()),
         })
     }
 
@@ -263,6 +284,14 @@ pub fn handle<W: Write>(
         ("GET", "/app.js") => return write_static(w, "text/javascript; charset=utf-8", APP_JS),
         ("GET", "/app.css") => return write_static(w, "text/css; charset=utf-8", APP_CSS),
         ("POST", "/api/login") => return login(app, body, w),
+        ("POST", "/api/login/otp") => {
+            let res = otp_verify(app, body);
+            return respond(w, res);
+        }
+        ("POST", "/api/login/otp/resend") => {
+            let res = otp_resend(app, body);
+            return respond(w, res);
+        }
         ("POST", "/api/passkey/login/begin") => {
             let res = passkey_login_begin(app, body);
             return respond(w, res);
@@ -334,11 +363,34 @@ pub fn handle<W: Write>(
         ("POST", "/api/passkey/register/finish") => passkey_register_finish(app, &ctx, body),
         ("POST", "/api/scrub") => scrub_preview(app, &ctx, body),
         ("GET", "/api/drive") => drive_base(app, &ctx, uri).and_then(|b| {
-            drive::list(&b, &arg(uri, "path")).map(|e| json!({ "entries": e })).map_err(|e| refuse("400 Bad Request", &e))
+            let rel = arg(uri, "path");
+            let entries = drive::list(&b, &rel).map_err(|e| refuse("400 Bad Request", &e))?;
+            let team = is_team(uri);
+            Ok(json!({ "entries": entries.iter().map(|e| {
+                let mut v = json!(e);
+                if team {
+                    v["confidential"] = json!(drive::confidential(&b, &format!("{rel}/{}", e.name)));
+                }
+                v
+            }).collect::<Vec<_>>() }))
         }),
-        ("GET", "/api/drive/file") => drive_base(app, &ctx, uri).and_then(|b| drive_file(&b, &arg(uri, "path"))),
+        ("GET", "/api/drive/file") => drive_base(app, &ctx, uri).and_then(|b| {
+            let rel = arg(uri, "path");
+            let mut v = drive_file(app, &b, &rel)?;
+            if is_team(uri) {
+                v["confidential"] = json!(drive::confidential(&b, &rel));
+            }
+            Ok(v)
+        }),
         ("GET", "/api/drive/raw") => {
-            return match drive_base(app, &ctx, uri).and_then(|b| drive::read_bytes(&b, &arg(uri, "path"), 50_000_000).map_err(|e| refuse("404 Not Found", &e))) {
+            let rel = arg(uri, "path");
+            let res = drive_base(app, &ctx, uri).and_then(|b| {
+                if is_team(uri) && drive::confidential(&b, &rel) {
+                    return Err(refuse("403 Forbidden", CONFIDENTIAL_DOWNLOAD));
+                }
+                drive::read_bytes(&b, &rel, 50_000_000).map_err(|e| refuse("404 Not Found", &e))
+            });
+            return match res {
                 Ok(bytes) => write_bytes(w, &bytes),
                 Err((status, v)) => write_json(w, status, &v),
             };
@@ -350,10 +402,28 @@ pub fn handle<W: Write>(
             drive::mkdir(&b, &arg(uri, "path"), &arg(uri, "name")).map(|()| json!({ "ok": true })).map_err(|e| refuse("400 Bad Request", &e))
         }),
         ("POST", "/api/drive/trash") => drive_base(app, &ctx, uri).and_then(|b| {
-            drive::trash(&b, &arg(uri, "path")).map(|()| json!({ "ok": true })).map_err(|e| refuse("400 Bad Request", &e))
+            let rel = arg(uri, "path");
+            if is_team(uri) && drive::confidential(&b, &rel) && !is_admin(app, &ctx) {
+                return Err(refuse("403 Forbidden", "Only an administrator can delete confidential files"));
+            }
+            drive::trash(&b, &rel).map(|()| json!({ "ok": true })).map_err(|e| refuse("400 Bad Request", &e))
+        }),
+        ("POST", "/api/drive/flag") => drive_base(app, &ctx, uri).and_then(|b| {
+            if !is_team(uri) || !is_admin(app, &ctx) {
+                return Err(refuse("403 Forbidden", "Only an office administrator can change what is confidential"));
+            }
+            let conf = arg(uri, "confidential") != "false";
+            drive::set_confidential(&b, &arg(uri, "path"), conf).map(|()| json!({ "confidential": conf })).map_err(|e| refuse("400 Bad Request", &e))
         }),
         ("GET", "/api/project/tree") => project_base(app, &ctx, &arg(uri, "root")).map(|b| json!({ "files": drive::tree(&b, 500) })),
-        ("GET", "/api/project/file") => project_base(app, &ctx, &arg(uri, "root")).and_then(|b| drive_file(&b, &arg(uri, "path"))),
+        ("GET", "/api/project/file") => project_base(app, &ctx, &arg(uri, "root")).and_then(|b| {
+            let rel = arg(uri, "path");
+            let mut v = drive_file(app, &b, &rel)?;
+            if arg(uri, "root") == "drive:team" {
+                v["confidential"] = json!(drive::confidential(&b, &rel));
+            }
+            Ok(v)
+        }),
         ("POST", "/api/project/locate") => project_locate(app, &ctx, body),
         ("POST", "/api/project/write") => project_write(app, &ctx, body),
         _ => Err(refuse("404 Not Found", "Not found")),
@@ -379,28 +449,98 @@ fn login<W: Write>(app: &AppState, body: &[u8], w: &mut W) -> Result<(), String>
         Ok(r) => r,
         Err(e) => return json_err(w, "400 Bad Request", &e),
     };
-    let res = {
-        let accounts = lock(&app.accounts)?;
-        lock(&app.sessions)?.login(&accounts, &req.name, &req.password, Instant::now())
-    };
-    match res {
-        Ok(token) => {
-            let ctx = authorize(app, Some(&format!("Bearer {token}"))).map_err(|(_, m)| m.to_string())?;
-            write_json(w, "200 OK", &json!({ "token": token, "name": ctx.name, "kind": ctx.kind.as_str() }))
+    let now = Instant::now();
+    let checked = (|| {
+        let accounts = locked(&app.accounts)?;
+        let mut sessions = locked(&app.sessions)?;
+        sessions.check_rate(&req.name, now).map_err(|_| refuse("429 Too Many Requests", "Too many attempts. Wait a minute and try again"))?;
+        match accounts.verify(&req.name, &req.password) {
+            Some(acc) => Ok(acc.clone()),
+            None => {
+                sessions.fail(&req.name, now);
+                Err(refuse("401 Unauthorized", "Wrong name or password"))
+            }
         }
-        Err(LoginError::BadCredentials) => json_err(w, "401 Unauthorized", "Wrong name or password"),
-        Err(LoginError::TooManyAttempts) => json_err(w, "429 Too Many Requests", "Too many attempts. Wait a minute and try again"),
-        Err(LoginError::Internal(e)) => {
-            eprintln!("login failed: {e}");
-            json_err(w, "500 Internal Server Error", "Sign-in failed; see server log")
+    })();
+    let res = checked.and_then(|acc| finish_sign_in(app, &acc));
+    respond(w, res)
+}
+
+/// The password or passkey was right: start a session, or first email a sign-in code.
+fn finish_sign_in(app: &AppState, acc: &Account) -> Result<Value, Refusal> {
+    let Some(email) = &acc.email else {
+        return start_session(app, acc);
+    };
+    let Some(mail) = &app.mail else {
+        return Err(refuse("503 Service Unavailable", "Sign-in codes are not set up on this computer. Ask your administrator"));
+    };
+    let (ticket, code) = locked(&app.otp)?.begin(&acc.id, email, Instant::now()).map_err(otp_refusal)?;
+    send_code(mail, email, &code)?;
+    Ok(json!({ "otp_required": true, "ticket": ticket, "to": otp::mask(email) }))
+}
+
+fn start_session(app: &AppState, acc: &Account) -> Result<Value, Refusal> {
+    let token = locked(&app.sessions)?.start(acc, Instant::now()).map_err(|e| {
+        eprintln!("session start failed: {e:?}");
+        refuse("500 Internal Server Error", "Sign-in failed; see server log")
+    })?;
+    Ok(json!({ "token": token, "name": acc.name, "kind": acc.kind.as_str() }))
+}
+
+fn send_code(mail: &Mail, email: &str, code: &str) -> Result<(), Refusal> {
+    mail.send_code(email, code).map_err(|e| {
+        eprintln!("sign-in code not sent: {e}");
+        refuse("502 Bad Gateway", "Could not send the sign-in code. Check the connection and try again")
+    })
+}
+
+fn otp_refusal(e: OtpError) -> Refusal {
+    match e {
+        OtpError::Expired => refuse("401 Unauthorized", "This code has expired. Sign in again"),
+        OtpError::WrongCode { left } => refuse("401 Unauthorized", &format!("Wrong code. {left} {} left", if left == 1 { "try" } else { "tries" })),
+        OtpError::TooSoon { wait_secs } => refuse("429 Too Many Requests", &format!("Wait {wait_secs} s before asking for a new code")),
+        OtpError::TooManySends => refuse("429 Too Many Requests", "Too many codes sent. Sign in again later"),
+        OtpError::Internal(e) => {
+            eprintln!("sign-in code: {e}");
+            refuse("500 Internal Server Error", "Sign-in failed; see server log")
         }
     }
 }
 
+#[derive(Deserialize)]
+struct OtpReq {
+    ticket: String,
+    #[serde(default)]
+    code: String,
+}
+
+fn otp_verify(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    let req: OtpReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let id = locked(&app.otp)?.verify(&req.ticket, &req.code, Instant::now()).map_err(otp_refusal)?;
+    let acc = locked(&app.accounts)?.by_id(&id).cloned().ok_or_else(|| refuse("404 Not Found", "Account not found"))?;
+    start_session(app, &acc)
+}
+
+fn otp_resend(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    let req: OtpReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let mail = app.mail.as_ref().ok_or_else(|| refuse("503 Service Unavailable", "Sign-in codes are not set up on this computer"))?;
+    let (email, code) = locked(&app.otp)?.resend(&req.ticket, Instant::now()).map_err(otp_refusal)?;
+    send_code(mail, &email, &code)?;
+    Ok(json!({ "ok": true, "to": otp::mask(&email) }))
+}
+
+fn is_admin(app: &AppState, ctx: &Ctx) -> bool {
+    ctx.kind == AccountKind::Office && app.accounts.lock().ok().and_then(|a| a.find(&ctx.name).map(|acc| acc.admin)).unwrap_or(false)
+}
+
+fn is_team(uri: &str) -> bool {
+    arg(uri, "area") == "team"
+}
+
 fn me(app: &AppState, ctx: &Ctx) -> Value {
     let features: &[&str] = match ctx.kind {
-        AccountKind::Office => &["drive", "chat", "ide", "canvas", "agents", "hub", "org", "board", "egress"],
-        AccountKind::Personal => &["home", "chat", "code", "learn", "drive", "profile", "board", "egress"],
+        AccountKind::Office => &["drive", "chat", "ide", "canvas", "agents", "hub", "org"],
+        AccountKind::Personal => &["home", "chat", "code", "learn", "drive", "profile"],
     };
     json!({
         "name": ctx.name,
@@ -412,6 +552,7 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
         "python": app.python.is_some(),
         "voice": app.voice.lock().map(|v| v.is_some()).unwrap_or(false),
         "local_files": app.local_files,
+        "admin": is_admin(app, ctx),
         "cloud": app.cloud,
         "passkey_origin": app.origin,
         "passkeys": app.accounts.lock().ok().and_then(|a| a.find(&ctx.name).map(|acc| acc.passkeys.len())).unwrap_or(0),
@@ -451,6 +592,16 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         return cloud_chat(app, ctx, provider, &message, w);
     }
     let router = Router::parse(&req.router);
+    let max_tokens = if req.voice { VOICE_MAX_TOKENS } else { CHAT_MAX_TOKENS };
+    let doc = mentioned_file(app, ctx, &message);
+    // A small model invents a summary of a file it never saw; answer this case without it.
+    if doc.is_none() && asks_about_missing_doc(&message) {
+        let text = "I can't find that file in your Drive, so I can't read it. Upload it in Drive, then ask again.";
+        sse_start(w)?;
+        sse(w, &json!({ "delta": text }));
+        sse(w, &json!({ "done": true, "text": text, "truncated": false, "tok_per_sec": 0.0 }));
+        return Ok(());
+    }
 
     // Bhav and history live in the session (memory only, B-5).
     let (msgs, steer, temperature) = {
@@ -471,16 +622,44 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         s.history.push(OpenAiChatMessage { role: "user".into(), content: message.clone() });
         let excess = s.history.len().saturating_sub(HISTORY_MESSAGES);
         s.history.drain(..excess);
-        let mut system = profile.system_preamble;
+        let mut system = format!("{IDENTITY}\n{}", profile.system_preamble);
         if req.voice {
             system.push_str("\nThis is a spoken conversation: answer in one or two short sentences with only what matters most. No lists, no markdown.");
         }
+        // Prompt and answer share the context: keep the newest turns that fit, then the file.
+        let budget = (CONTEXT_TOKENS - max_tokens - 64) * CHARS_PER_TOKEN;
+        let mut first = s.history.len().saturating_sub(1);
+        let mut used = system.len() + s.history.last().map_or(0, |m| m.content.len());
+        let reserve = if doc.is_some() { DOC_CHARS_IN_CHAT + 200 } else { 0 };
+        while first > 0 && used + s.history[first - 1].content.len() <= budget.saturating_sub(reserve) {
+            first -= 1;
+            used += s.history[first].content.len();
+        }
+        if used > budget {
+            s.history.pop();
+            return json_err(w, "413 Payload Too Large", "That message is too long for the local model. Shorten it or split it");
+        }
+        match &doc {
+            Some((name, Ok(text))) => {
+                let room = (budget - used).saturating_sub(200).min(DOC_CHARS_IN_CHAT);
+                let part: String = text.chars().take(room).collect();
+                let cut = if part.len() < text.len() { ", first part only" } else { "" };
+                system.push_str(&format!("\n\nThe user's file \"{name}\" (read on this laptop{cut}):\n<<<\n{part}\n>>>\nAnswer from this text. If the answer is not in it, say so."));
+            }
+            Some((name, Err(e))) => system.push_str(&format!(
+                "\n\nThe user mentioned the file \"{name}\", but it could not be read ({e}). Say that in one sentence; do not guess what it contains."
+            )),
+            None => {}
+        }
         let mut msgs = vec![OpenAiChatMessage { role: "system".into(), content: system }];
-        msgs.extend(s.history.iter().cloned());
+        msgs.extend(s.history[first..].iter().cloned());
         (msgs, steer, profile.temperature)
     };
 
     sse_start(w)?;
+    if let Some((name, text)) = &doc {
+        sse(w, &json!({ "doc": name, "readable": text.is_ok() }));
+    }
     let mut guard = match lock_engine(app, engine, w) {
         Ok(g) => g,
         Err(e) => {
@@ -496,7 +675,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         sse(w, &json!({ "steer": names }));
     }
     let prompt = format_chat_prompt(&msgs, &st.model_type);
-    let cfg = TefqGenerateConfig { max_tokens: 400, greedy: temperature <= 1e-6, temperature: temperature.max(0.0), seed: 42 };
+    let cfg = TefqGenerateConfig { max_tokens, greedy: temperature <= 1e-6, temperature: temperature.max(0.0), seed: 42 };
     let res = st.engine.set_steering(steering).and_then(|()| {
         let mut on_text = |d: &str| sse(w, &json!({ "delta": d }));
         st.engine.generate_streaming(&prompt, &cfg, Some(&mut on_text))
@@ -511,7 +690,9 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
                     s.history.push(OpenAiChatMessage { role: "assistant".into(), content: r.text.clone() });
                 }
             }
-            sse(w, &json!({ "done": true, "text": r.text, "tok_per_sec": r.telemetry.decode_tok_per_sec }));
+            // Hit the length limit: the UI offers "Continue" instead of a silently cut answer.
+            let truncated = r.generated_count >= max_tokens;
+            sse(w, &json!({ "done": true, "text": r.text, "truncated": truncated, "tok_per_sec": r.telemetry.decode_tok_per_sec }));
         }
         Err(e) => {
             eprintln!("generation failed: {e}");
@@ -519,6 +700,58 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         }
     }
     Ok(())
+}
+
+/// "summarise report.pdf": the message asks Maya to read a document by file name.
+fn asks_about_missing_doc(message: &str) -> bool {
+    const DOC_EXTS: [&str; 11] = ["pdf", "doc", "docx", "txt", "md", "csv", "xls", "xlsx", "ppt", "pptx", "rtf"];
+    let lower = message.to_lowercase();
+    let reading = ["summar", "read", "open", "explain", "analy", "review", "what does", "what is in", "tell me about"].iter().any(|v| lower.contains(v));
+    let names_doc = lower.split_whitespace().any(|w| {
+        let w = w.trim_matches(|c: char| "\"'“”‘’()[]{},;:!?.".contains(c));
+        w.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && DOC_EXTS.contains(&ext))
+    });
+    reading && names_doc
+}
+
+/// A Drive file the message names ("summarise Lab07.pdf"), with its text or why it cannot be read.
+/// The longest matching name wins; names are matched with or without the extension.
+fn mentioned_file(app: &AppState, ctx: &Ctx, message: &str) -> Option<(String, Result<String, String>)> {
+    let lower = message.to_lowercase();
+    let mut bases = vec![ctx.space.join("drive")];
+    if ctx.kind == AccountKind::Office {
+        bases.push(app.org_dir().join("drive"));
+    }
+    let mut best: Option<(usize, PathBuf, String)> = None;
+    for base in &bases {
+        for rel in drive::files(base, 2000) {
+            let name = rel.rsplit('/').next().unwrap_or(&rel).to_lowercase();
+            let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+            let hit = if lower.contains(&name) {
+                name.len()
+            } else if stem.chars().count() >= 6 && lower.contains(stem) {
+                stem.len()
+            } else {
+                0
+            };
+            if hit >= 4 && !matches!(&best, Some((h, ..)) if *h >= hit) {
+                best = Some((hit, base.clone(), rel));
+            }
+        }
+    }
+    let (_, base, rel) = best?;
+    let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+    let text = if drive::is_pdf(&rel) {
+        match &app.python {
+            Some(py) => drive::resolve(&base, &rel).and_then(|p| drive::pdf_text(py, &p, DOC_CHARS_IN_CHAT)),
+            None => Err("reading PDFs needs Python on this computer".into()),
+        }
+    } else if drive::is_text_path(&rel) {
+        drive::read_text(&base, &rel).and_then(|t| t.ok_or_else(|| "it is not a text file".to_string()))
+    } else {
+        Err("only text and PDF files can be read".into())
+    };
+    Some((name, text))
 }
 
 fn org_terms(app: &AppState) -> Vec<String> {
@@ -602,6 +835,8 @@ fn language_of(path: &str) -> &'static str {
         Some("cs") => "CSharp",
         Some("php") => "PHP",
         Some("rb") => "Ruby",
+        Some("cpp" | "cc" | "cxx" | "hpp") => "C++",
+        Some("c" | "h") => "C",
         _ => "Python",
     }
 }
@@ -664,7 +899,7 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
             }
             _ if req.approved => {
                 // Every human approval is audited: a Vak rule, or an agent step the planner marked irreversible (G-3).
-                let rule = verdict.rule_id.unwrap_or_else(|| "G-3 irreversible step".into());
+                let rule = verdict.rule_id.unwrap_or_else(|| "Irreversible step".into());
                 let entry = json!({ "task": task, "rule": rule, "decided_by": "human", "approver": ctx.name, "unix_time": now_unix() });
                 vak::record_decision(&org, &entry).map_err(|e| refuse("500 Internal Server Error", &e))?;
             }
@@ -1092,7 +1327,17 @@ fn drive_base(app: &AppState, ctx: &Ctx, uri: &str) -> Result<PathBuf, Refusal> 
     Ok(base)
 }
 
-fn drive_file(base: &Path, rel: &str) -> Result<Value, Refusal> {
+fn drive_file(app: &AppState, base: &Path, rel: &str) -> Result<Value, Refusal> {
+    if let (true, Some(py)) = (drive::is_pdf(rel), &app.python) {
+        let p = drive::resolve(base, rel).map_err(|e| refuse("400 Bad Request", &e))?;
+        if !p.is_file() {
+            return Err(refuse("404 Not Found", "File not found"));
+        }
+        return Ok(match drive::pdf_text(py, &p, 20_000) {
+            Ok(text) => json!({ "text": text, "pdf": true }),
+            Err(e) => json!({ "binary": true, "detail": e }),
+        });
+    }
     match drive::read_bytes(base, rel, drive::MAX_TEXT_BYTES) {
         Ok(b) => Ok(match String::from_utf8(b) {
             Ok(text) => json!({ "text": text }),
@@ -1151,6 +1396,9 @@ fn project_write(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusa
         return Err(refuse("400 Bad Request", "File too large"));
     }
     let base = project_base(app, ctx, &req.root)?;
+    if req.root == "drive:team" && drive::confidential(&base, &req.path) {
+        return Err(refuse("403 Forbidden", CONFIDENTIAL_EDIT));
+    }
     drive::write_text(&base, &req.path, &req.text, &req.expect).map_err(|e| refuse("409 Conflict", &e))?;
     Ok(json!({ "ok": true }))
 }
@@ -1283,11 +1531,7 @@ fn passkey_login_finish(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
     let acc = acc.clone();
     save_accounts(app, &accounts)?;
     drop(accounts);
-    let token = locked(&app.sessions)?.start(&acc, now).map_err(|e| {
-        eprintln!("session start failed: {e:?}");
-        refuse("500 Internal Server Error", "Sign-in failed; see server log")
-    })?;
-    Ok(json!({ "token": token, "name": acc.name, "kind": acc.kind.as_str() }))
+    finish_sign_in(app, &acc)
 }
 
 // ---------- privacy preview ----------
@@ -1453,6 +1697,82 @@ mod tests {
         assert!(w.starts_with("HTTP/1.1 409"), "{w}");
         assert!(up(&asha, "/api/drive/trash?area=my&path=site", "").starts_with("HTTP/1.1 200"));
         assert_eq!(body_of(&call(&app, "GET", "/api/drive?area=my", Some(&asha), ""))["entries"], json!([]));
+    }
+
+    #[test]
+    fn test_missing_document_questions_are_caught() {
+        assert!(asks_about_missing_doc("can you summarize report_2025_final.pdf?"));
+        assert!(asks_about_missing_doc("Explain \"notes.docx\"."));
+        assert!(!asks_about_missing_doc("fix the bug in app.py: def f(x): return x+1"), "code files are not documents");
+        assert!(!asks_about_missing_doc("summarize version 3.5 of the plan"));
+        assert!(!asks_about_missing_doc("I saved it as plan.pdf yesterday"), "no request to read it");
+    }
+
+    #[test]
+    fn test_team_files_confidential_until_admin_says_otherwise() {
+        let app = app("conf");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+        let up = |tok: &str, uri: &str, body: &str| call(&app, "POST", uri, Some(tok), body);
+        assert!(up(&ravi, "/api/drive/upload?area=team&name=plan.md", "# Plan").starts_with("HTTP/1.1 200"));
+        let list = body_of(&call(&app, "GET", "/api/drive?area=team", Some(&ravi), ""));
+        assert_eq!(list["entries"][0]["confidential"], true, "new team files are confidential");
+        assert_eq!(body_of(&call(&app, "GET", "/api/drive/file?area=team&path=plan.md", Some(&ravi), ""))["text"], "# Plan", "but can be viewed");
+        assert!(call(&app, "GET", "/api/drive/raw?area=team&path=plan.md", Some(&ravi), "").starts_with("HTTP/1.1 403"));
+        let w = up(&ravi, "/api/project/write", r##"{"root":"drive:team","path":"plan.md","text":"x","expect":"# Plan"}"##);
+        assert!(w.starts_with("HTTP/1.1 403"), "{w}");
+        assert!(up(&ravi, "/api/drive/trash?area=team&path=plan.md", "").starts_with("HTTP/1.1 403"));
+        assert!(up(&ravi, "/api/drive/flag?area=team&path=plan.md&confidential=false", "").starts_with("HTTP/1.1 403"), "only admins mark files");
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&boss), ""))["admin"], true);
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""))["admin"], false);
+
+        assert!(up(&boss, "/api/drive/flag?area=team&path=plan.md&confidential=false", "").starts_with("HTTP/1.1 200"));
+        let raw = call(&app, "GET", "/api/drive/raw?area=team&path=plan.md", Some(&ravi), "");
+        assert!(raw.starts_with("HTTP/1.1 200") && raw.ends_with("# Plan"), "{raw}");
+        let w = up(&ravi, "/api/project/write", r##"{"root":"drive:team","path":"plan.md","text":"# Plan v2","expect":"# Plan"}"##);
+        assert!(w.starts_with("HTTP/1.1 200"), "{w}");
+        // My files are the user's own: never restricted.
+        assert!(up(&ravi, "/api/drive/upload?area=my&name=me.md", "x").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", "/api/drive/raw?area=my&path=me.md", Some(&ravi), "").starts_with("HTTP/1.1 200"));
+        let me = body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""));
+        for internal in ["board", "egress"] {
+            assert!(!me["features"].as_array().unwrap().contains(&json!(internal)), "{internal} is not a user page");
+        }
+    }
+
+    #[test]
+    fn test_email_code_required_before_any_session() {
+        let mut app = app("otp");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        app.accounts.lock().unwrap().find_mut("asha").unwrap().email = Some("asha@gmail.com".into());
+        let login = r#"{"name":"asha","password":"correct horse"}"#;
+
+        // No mail configured: refuse rather than skip the code.
+        assert!(call(&app, "POST", "/api/login", None, login).starts_with("HTTP/1.1 503"));
+        app.mail = Some(Mail::Capture(sent.clone()));
+
+        let r = body_of(&call(&app, "POST", "/api/login", None, login));
+        assert_eq!(r["otp_required"], true);
+        assert!(r.get("token").is_none(), "no session before the code");
+        assert_eq!(r["to"], "as***@gmail.com");
+        let ticket = r["ticket"].as_str().unwrap().to_string();
+        let code = sent.lock().unwrap()[0].1.clone();
+        assert_eq!(sent.lock().unwrap()[0].0, "asha@gmail.com");
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        let bad = call(&app, "POST", "/api/login/otp", None, &json!({ "ticket": ticket, "code": wrong }).to_string());
+        assert!(bad.starts_with("HTTP/1.1 401") && bad.contains("4 tries left"), "{bad}");
+        assert!(call(&app, "POST", "/api/login/otp/resend", None, &json!({ "ticket": ticket }).to_string()).starts_with("HTTP/1.1 429"), "resend cooldown");
+        let ok = body_of(&call(&app, "POST", "/api/login/otp", None, &json!({ "ticket": ticket, "code": code }).to_string()));
+        let token = ok["token"].as_str().unwrap();
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(token), ""))["name"], "asha");
+        assert!(call(&app, "POST", "/api/login/otp", None, &json!({ "ticket": ticket, "code": code }).to_string()).starts_with("HTTP/1.1 401"), "a code works once");
+        // Accounts without an email sign in as before.
+        assert!(body_of(&call(&app, "POST", "/api/login", None, r#"{"name":"ravi","password":"battery staple"}"#))["token"].is_string());
     }
 
     #[test]

@@ -48,6 +48,12 @@ pub struct Account {
     /// Passkeys (public keys only) for passwordless sign-in.
     #[serde(default)]
     pub passkeys: Vec<super::passkey::Passkey>,
+    /// Sign-in codes go here; with an address set, every sign-in needs the emailed code.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Office administrator: marks Team folder files confidential or not.
+    #[serde(default)]
+    pub admin: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -99,12 +105,22 @@ impl AccountStore {
             hash: hex(&hash),
             iters,
             passkeys: Vec::new(),
+            email: None,
+            admin: false,
         });
         self.accounts.last().ok_or_else(|| "account was not stored".to_string())
     }
 
     pub fn find(&self, name: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn find_mut(&mut self, name: &str) -> Option<&mut Account> {
+        self.accounts.iter_mut().find(|a| a.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&Account> {
+        self.accounts.iter().find(|a| a.id == id)
     }
 
     pub fn by_id_mut(&mut self, id: &str) -> Option<&mut Account> {

@@ -24,6 +24,19 @@
       <p id="passkey-hint" class="muted small" hidden>Passkeys work at <a id="passkey-link" href="/">localhost</a>.</p>
       <p id="login-error" class="error" role="alert"></p>
     </form>
+    <form id="otp-form" class="login-card" hidden>
+      <div class="brand big"><span class="logo" aria-hidden="true">◆</span> Maya</div>
+      <h2 class="otp-title">Check your email</h2>
+      <p class="muted small">We sent a 6-digit code to <span id="otp-to"></span>. It expires in 10 minutes.</p>
+      <label for="otp-code">Code</label>
+      <input id="otp-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+      <button type="submit" class="primary wide">Verify</button>
+      <div class="row between otp-links">
+        <button type="button" id="otp-back" class="ghost">Back</button>
+        <button type="button" id="otp-resend" class="ghost">Send a new code</button>
+      </div>
+      <p id="otp-error" class="error" role="alert"></p>
+    </form>
   </section>
 
   <div id="shell" class="shell" hidden>
@@ -53,7 +66,10 @@
 
     <div class="stage">
       <header class="top">
-        <h1 id="view-title" class="view-title"></h1>
+        <div class="top-left">
+          <button id="rail-open" type="button" class="ghost icon rail-open" aria-controls="rail" title="Open sidebar (Ctrl+B)" aria-label="Open sidebar">☰</button>
+          <h1 id="view-title" class="view-title"></h1>
+        </div>
         <div id="who" class="who">
           <span id="voice-state" class="voice-state" role="status" aria-live="polite"></span>
           <label class="toggle" title="Read short answers aloud with this computer's own voices"><input type="checkbox" id="speak"> Voice replies</label>
@@ -83,7 +99,10 @@
 
         <!-- Chat (both) -->
         <section id="view-chat" class="view chat-view" data-title="Chat" hidden>
-          <div id="chat-log" class="chat-log" aria-live="polite"></div>
+          <div class="chat-body">
+            <div id="chat-log" class="chat-log" aria-live="polite"></div>
+            <nav id="prompt-nav" class="prompt-nav" aria-label="Your earlier messages" hidden></nav>
+          </div>
           <form id="chat-form" class="composer">
             <div class="prompt-bar">
               <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
@@ -99,7 +118,7 @@
                   <option value="indra">Match me</option>
                 </select>
               </label>
-              <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Cloud model (through the privacy gateway)</label>
+              <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Cloud model (private details removed first)</label>
             </div>
           </form>
         </section>
@@ -133,13 +152,24 @@
                 <h2 id="preview-name"></h2>
                 <button type="button" id="preview-close" class="ghost icon" aria-label="Close preview">✕</button>
               </div>
+              <p id="preview-badge" class="badge-line" hidden></p>
               <div class="preview-actions">
                 <button type="button" id="preview-ask" class="ghost">Summarise</button>
+                <button type="button" id="preview-edit" class="ghost" hidden>Edit</button>
                 <button type="button" id="preview-chart" class="ghost" hidden>Chart</button>
                 <button type="button" id="preview-ide" class="ghost" hidden>Open in code</button>
                 <button type="button" id="preview-download" class="ghost">Download</button>
+                <button type="button" id="preview-flag" class="ghost" hidden></button>
               </div>
               <pre id="preview-text" class="preview-text"></pre>
+              <div id="preview-editing" class="preview-editing" hidden>
+                <label for="preview-editor" class="sr-only">File text</label>
+                <textarea id="preview-editor" class="mono" spellcheck="false"></textarea>
+                <div class="row">
+                  <button type="button" id="preview-save" class="primary">Save</button>
+                  <button type="button" id="preview-cancel" class="ghost">Cancel</button>
+                </div>
+              </div>
               <div id="preview-answer" class="answer quiet" hidden></div>
             </aside>
           </div>
@@ -161,7 +191,7 @@
           </div>
           <div class="ide">
             <aside class="ide-explorer" aria-label="Explorer">
-              <h2>Explorer</h2>
+              <div class="row between"><h2>Explorer</h2><button type="button" id="ide-new" class="ghost icon" title="New file" aria-label="New file">＋</button></div>
               <label for="ide-filter" class="sr-only">Filter files</label>
               <input id="ide-filter" placeholder="Filter">
               <ul id="ide-files" class="ide-files"></ul>
@@ -193,9 +223,9 @@
               <h2 id="code-heading">Agent</h2>
               <form id="code-form">
                 <label for="code-task" class="sr-only">Describe the bug or change</label>
-                <textarea id="code-task" rows="3" required placeholder="Describe the bug or the change"></textarea>
+                <textarea id="code-task" rows="3" required placeholder="Describe a bug to fix, or code to write"></textarea>
                 <label class="inline small"><input type="checkbox" id="code-tests"> Write and run tests (Python, sandboxed)</label>
-                <button type="submit" id="code-run" class="primary wide">Find and fix</button>
+                <button type="submit" id="code-run" class="primary wide">Run agents</button>
               </form>
               <p id="code-style" class="muted small"></p>
               <h3>Agents</h3>
@@ -340,17 +370,17 @@
         </section>
 
         <!-- Office: org brain -->
-        <section id="view-org" class="view" data-title="Neel + Vak" hidden>
+        <section id="view-org" class="view" data-title="Team &amp; rules" hidden>
           <div class="split">
             <div class="pane">
-              <h2>Neel: team mood</h2>
+              <h2>Team mood</h2>
               <p class="muted small">From agent outcomes only. No employee's own emotions are read.</p>
               <table class="board"><thead><tr><th scope="col">Agent</th><th scope="col">Standing</th><th scope="col">Tone</th><th scope="col">Friction</th></tr></thead><tbody id="neel-body"></tbody></table>
               <h3>Conflicts</h3>
               <ul id="neel-conflicts" class="plain"></ul>
             </div>
             <div class="pane">
-              <h2>Vak: company rules</h2>
+              <h2>Company rules</h2>
               <ul id="vak-list" class="rules"></ul>
               <details>
                 <summary>Edit rules (JSON)</summary>
@@ -370,22 +400,6 @@
           </div>
         </section>
 
-        <!-- Both: leaderboard and privacy -->
-        <section id="view-board" class="view" data-title="Leaderboard" hidden>
-          <table class="board">
-            <thead><tr><th scope="col">Agent</th><th scope="col">Points</th><th scope="col">Tasks</th><th scope="col">Praised</th><th scope="col">Rejected</th><th scope="col">Bugs fixed</th><th scope="col">Innovative</th><th scope="col">False alarms</th></tr></thead>
-            <tbody id="board-body"></tbody>
-          </table>
-        </section>
-
-        <section id="view-egress" class="view narrow" data-title="Privacy" hidden>
-          <h2>What left this laptop</h2>
-          <p class="muted small">Every attempt to reach an outside AI is listed here: size and fingerprint only, never the content.</p>
-          <ul id="egress-list" class="plain"></ul>
-          <h2>Which models run here</h2>
-          <ul id="models" class="plain"></ul>
-          <p id="emotions" class="muted"></p>
-        </section>
       </main>
     </div>
 
@@ -395,11 +409,11 @@
         <ul id="insp-route" class="plain small"></ul>
       </section>
       <section class="personal-only">
-        <h2>Bhav</h2>
+        <h2>Your tone</h2>
         <p id="insp-bhav" class="small muted">Turn on “Read my mood” in Chat to let replies adapt. It stays on this laptop.</p>
       </section>
       <section class="office-only">
-        <h2>Neel + Vak</h2>
+        <h2>Team &amp; rules</h2>
         <p id="insp-org" class="small muted"></p>
       </section>
       <section>

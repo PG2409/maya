@@ -79,17 +79,17 @@ pub fn plan(kind: AccountKind, task: Task, bhav_on: bool, cloud: Option<&str>, p
 pub fn describe(kind: AccountKind) -> Vec<String> {
     match kind {
         AccountKind::Personal => vec![
-            "Chat: local model. With 'read my mood' on, Bhav reads your mood on this laptop only, and Varuna answers in a complementary tone (Shree calm or care steering).".into(),
-            "Fix my code: local model and code team, no emotions, mood-neutral review, matched to your measured coding style.".into(),
-            "Learn: local model plans a playlist from the learning profile you set (pace, depth, time budget).".into(),
-            "Voice: Whisper on this laptop's CPU; audio never leaves the machine.".into(),
+            "Chat: the model on this laptop. With 'Read my mood' on, your tone is read here only, never stored, and replies adapt to it.".into(),
+            "Code: the model on this laptop with two coders, a reviewer and a lead, matched to your coding style.".into(),
+            "Learn: the model on this laptop plans a playlist from your learning profile (pace, depth, time).".into(),
+            "Voice: speech is turned into text on this laptop; audio never leaves it.".into(),
         ],
         AccountKind::Office => vec![
-            "Chat: local model. Employee emotions are not read.".into(),
-            "Agent team: Leader, Auditor and Follower with moods (Shree steering), praise or anger, and a leaderboard. Grading stays mood-neutral.".into(),
-            "Code team: coders, Inspector and Leader with moods, sandboxed tests on request.".into(),
-            "Canvas and meeting digests: local model, no emotions; every task is checked against Vak rules first.".into(),
-            "Neel: team graph built from agent outcomes only, never from an employee's own emotions.".into(),
+            "Chat: the model on this laptop. Your own emotions are never read.".into(),
+            "Agent team: a lead, an auditor and a follower plan and check each task.".into(),
+            "Code: two coders, a reviewer and a lead; tests run in a sandbox when you ask.".into(),
+            "Canvas and meeting notes: the model on this laptop; every task is checked against company rules first.".into(),
+            "Team mood: built from agent work only, never from people's emotions.".into(),
         ],
     }
 }
