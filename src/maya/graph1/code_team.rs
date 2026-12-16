@@ -201,6 +201,17 @@ fn run_inner(
     }
     board.register("inspector");
     let among: Vec<&str> = names.iter().map(String::as_str).collect();
+    // The Inspector is ranked against the whole team, so a hallucinating Inspector gets coached too.
+    let mut team: Vec<&str> = among.clone();
+    team.push("inspector");
+    let inspector_coaching = board.coaching("inspector", &team, task);
+    if let Some(c) = &inspector_coaching {
+        trace.push(format!("[COACHING -> inspector] {c}"));
+    }
+    let inspector_sys = match &inspector_coaching {
+        Some(c) => format!("{INSPECTOR_SYS}\n{c}"),
+        None => INSPECTOR_SYS.to_string(),
+    };
     // Best-ranked coders go first.
     let mut order = names.clone();
     order.sort_by(|a, b| board.points(b).total_cmp(&board.points(a)).then(a.cmp(b)));
@@ -235,7 +246,7 @@ fn run_inner(
         loop {
             agent.set_persona(&steer(&inspector_mood))?;
             let inspection = agent.complete(
-                &with_mood(INSPECTOR_SYS, &words(&inspector_mood)),
+                &with_mood(&inspector_sys, &words(&inspector_mood)),
                 &if tests_on {
                     format!(
                         "Request: {task}\n\n{}\n\nList real bugs only, one per line, in exactly this form:\n\
@@ -663,6 +674,12 @@ mod tests {
         assert_eq!(board.points("coder-1"), 1.0, "accepted, no bug penalty");
         assert_eq!(board.points("inspector"), -1.0);
         assert!(res.outcomes[0].open_bugs.is_empty());
+
+        // Next run: the Inspector, now ranked last with negative points, is coached.
+        let mut fake2 = FakeAgent::new(vec!["```python\ndef p(s): return s == s[::-1]\n```", "NO BUGS", "YES", "NO", "Thanks."]);
+        let res2 = run_code_team(&mut fake2, "palindrome check", &opts(1), &mut board, &NoChecks).expect("run 2");
+        assert!(res2.trace.iter().any(|l| l.starts_with("[COACHING -> inspector]") && l.contains("not real")), "{:?}", res2.trace);
+        assert!(fake2.seen_prompts[1].0.contains("Coaching from your Leader"));
     }
 
     #[test]
