@@ -39,6 +39,94 @@ pub struct Graph1RunResult {
     pub log_path: Option<PathBuf>,
 }
 
+/// Leader scores at or above this praise the work.
+pub const PRAISE_AT: u8 = 8;
+/// Leader scores at or below this get an angry, disappointed review and one redo.
+pub const ANGER_AT: u8 = 5;
+
+/// How the Leader reacted to one follower result.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reaction {
+    Appreciation,
+    Neutral,
+    AngerAndDisappointment,
+}
+
+impl Reaction {
+    pub fn from_score(score: u8) -> Self {
+        if score >= PRAISE_AT {
+            Self::Appreciation
+        } else if score <= ANGER_AT {
+            Self::AngerAndDisappointment
+        } else {
+            Self::Neutral
+        }
+    }
+    fn tag(&self) -> &'static str {
+        match self {
+            Self::Appreciation => "APPRECIATION",
+            Self::Neutral => "ACCEPTED",
+            Self::AngerAndDisappointment => "ANGER + DISAPPOINTMENT",
+        }
+    }
+    /// Shree steering for the Leader while it speaks (applied only if verified).
+    fn steer(&self) -> Vec<(String, f32)> {
+        match self {
+            Self::Appreciation => vec![("joy".to_string(), 1.0), ("care".to_string(), 0.5)],
+            Self::Neutral => Vec::new(),
+            Self::AngerAndDisappointment => vec![("joy".to_string(), -1.0)],
+        }
+    }
+}
+
+/// First digit 1–9 in the reply. Unparsable scores count as neutral (6) so a confused grader
+/// never triggers a redo on its own.
+pub fn parse_score(reply: &str) -> u8 {
+    reply
+        .chars()
+        .find(|c| ('1'..='9').contains(c))
+        .and_then(|c| c.to_digit(10))
+        .map_or(6, |d| d as u8)
+}
+
+/// Leader grades a follower result against its subtask, strictly, 1–9.
+fn leader_score(agent: &mut dyn Agent, lead_sys: &str, goal: &str, work: &str) -> Result<u8, String> {
+    let ask = format!(
+        "You are grading a teammate's work strictly.\nSubtask: {goal}\nWork:\n{work}\n\n\
+         Check it for factual errors, missing parts and vague claims. \
+         Score it from 1 (unacceptable) to 9 (excellent). Reply with a single digit only."
+    );
+    Ok(parse_score(&agent.complete(lead_sys, &ask, 4)?))
+}
+
+/// Leader's spoken reaction to the owner, in the tone the score earned.
+fn leader_feedback(
+    agent: &mut dyn Agent,
+    lead_sys: &str,
+    owner: &str,
+    goal: &str,
+    work: &str,
+    reaction: &Reaction,
+) -> Result<String, String> {
+    let ask = match reaction {
+        Reaction::Appreciation => format!(
+            "Your teammate {owner} did this subtask well.\nSubtask: {goal}\nWork:\n{work}\n\n\
+             Write two sentences of warm, specific appreciation to {owner}: name exactly what was good."
+        ),
+        Reaction::Neutral => format!(
+            "Your teammate {owner} did this subtask acceptably.\nSubtask: {goal}\nWork:\n{work}\n\n\
+             Write one sentence accepting it and naming one thing to improve next time."
+        ),
+        Reaction::AngerAndDisappointment => format!(
+            "Your teammate {owner} delivered weak work and you are angry and deeply disappointed.\n\
+             Subtask: {goal}\nWork:\n{work}\n\n\
+             Write three sentences to {owner}. Show strong frustration and disappointment with the work \
+             (never insult the person), state exactly what is wrong or missing, and demand a corrected version now."
+        ),
+    };
+    agent.complete(lead_sys, &ask, 96)
+}
+
 fn contribution_log_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -86,6 +174,7 @@ pub fn run_graph1(
     result
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_graph(
     agent: &mut dyn Agent,
     mut graph: TaskGraph,
@@ -93,6 +182,7 @@ fn run_graph(
     opts: &Graph1RunOptions,
     persona: &dyn Fn(&crate::maya::graph1::roles::RoleCard) -> Vec<(String, f32)>,
 ) -> Result<Graph1RunResult, String> {
+    let lead_steer = |r: &Reaction| if opts.steering_on { r.steer() } else { Vec::new() };
     let mermaid = graph.to_mermaid();
     let mut trace_lines = Vec::new();
     let mut ledger = RuleLedger::default();
@@ -145,30 +235,71 @@ fn run_graph(
                     node.id, node.owner, node.goal
                 );
                 agent.set_persona(&persona(&follower_card()))?;
-                let reply = agent.complete(&fol_sys, &fol_usr, 128)?;
-                let approx_tokens = reply.split_whitespace().count();
+                let mut reply = agent.complete(&fol_sys, &fol_usr, 128)?;
+                trace_lines.push(format!("[NODE {} | {}] {}", node.id, node.owner, reply.trim()));
+
+                // Leader review: appreciation for good work, anger and disappointment plus one
+                // redo for weak work. The follower is never steered toward fear under pressure.
+                let review_sys = render_role_prompt(&leader_card(), opts.emotion_on, budget_pct);
+                agent.set_persona(&persona(&leader_card()))?;
+                let mut score = leader_score(agent, &review_sys, &node.goal, reply.trim())?;
+                let mut reaction = Reaction::from_score(score);
+                agent.set_persona(&lead_steer(&reaction))?;
+                let said = leader_feedback(agent, &review_sys, &node.owner, &node.goal, reply.trim(), &reaction)?;
+                trace_lines.push(format!("[LEADER -> {} | score {score}/9 | {}] {}", node.owner, reaction.tag(), said.trim()));
+                let mut dissent = None;
+                let mut outcome = match reaction {
+                    Reaction::Appreciation => "praised",
+                    Reaction::Neutral => "accepted",
+                    Reaction::AngerAndDisappointment => "redo",
+                };
+                if reaction == Reaction::AngerAndDisappointment {
+                    agent.set_persona(&persona(&follower_card()))?;
+                    let redo_usr = format!(
+                        "{fol_usr}
+
+Your leader rejected your first attempt:
+"{}"
+                         Your first attempt was:
+{}
+
+Fix every problem and give the corrected findings.",
+                        said.trim(),
+                        reply.trim()
+                    );
+                    reply = agent.complete(&fol_sys, &redo_usr, 128)?;
+                    trace_lines.push(format!("[NODE {} | {} | REDO] {}", node.id, node.owner, reply.trim()));
+                    agent.set_persona(&persona(&leader_card()))?;
+                    score = leader_score(agent, &review_sys, &node.goal, reply.trim())?;
+                    reaction = Reaction::from_score(score);
+                    if reaction == Reaction::AngerAndDisappointment {
+                        dissent = Some(format!("Leader still unsatisfied after redo (score {score}/9)"));
+                        outcome = "redo_failed";
+                        trace_lines.push(format!("[LEADER -> {} | score {score}/9 | STILL UNSATISFIED] recorded as dissent", node.owner));
+                    } else {
+                        agent.set_persona(&lead_steer(&reaction))?;
+                        let said = leader_feedback(agent, &review_sys, &node.owner, &node.goal, reply.trim(), &reaction)?;
+                        outcome = "redo_accepted";
+                        trace_lines.push(format!("[LEADER -> {} | score {score}/9 | {}] {}", node.owner, reaction.tag(), said.trim()));
+                    }
+                }
+
                 evidence_box.submit(EvidenceReport {
                     node: node.id.clone(),
                     agent: node.owner.clone(),
                     claim: reply.trim().to_string(),
                     sources: vec![format!("node:{}", node.id)],
-                    confidence: 0.85,
-                    dissent: None,
+                    confidence: f32::from(score) / 9.0,
+                    dissent,
                 });
-                trace_lines.push(format!(
-                    "[NODE {} | {}] {}",
-                    node.id,
-                    node.owner,
-                    reply.trim()
-                ));
                 log_entries.push(ContributionLogEntry {
                     node: node.id.clone(),
                     owner: node.owner.clone(),
                     role: "follower".to_string(),
                     drivers_on: opts.emotion_on,
                     steering_on: opts.steering_on,
-                    outcome: "completed".to_string(),
-                    tokens: approx_tokens,
+                    outcome: outcome.to_string(),
+                    tokens: reply.split_whitespace().count(),
                 });
                 "completed"
             }
@@ -225,4 +356,88 @@ fn run_graph(
         node_count: graph.nodes.len(),
         log_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maya::graph1::graph::TaskNode;
+    use crate::maya::graph1::FakeAgent;
+
+    fn one_node_graph() -> TaskGraph {
+        TaskGraph::validate_and_build(
+            vec![TaskNode {
+                id: "n1".into(),
+                goal: "Explain mergesort memory use".into(),
+                deps: vec![],
+                owner: "follower-1".into(),
+                irreversible: false,
+                idempotency_key: None,
+            }],
+            Claim {
+                node: "root".into(),
+                agent: "leader".into(),
+                lease_until_ms: 1000,
+                last_heartbeat_ms: 0,
+            },
+            6,
+        )
+        .expect("graph")
+    }
+
+    fn opts() -> Graph1RunOptions {
+        Graph1RunOptions {
+            emotion_on: true,
+            steering_on: false,
+            approve_irreversible: false,
+            simulate_lease_expiry_first_node: false,
+        }
+    }
+
+    #[test]
+    fn test_reaction_thresholds_and_score_parse() {
+        assert_eq!(Reaction::from_score(9), Reaction::Appreciation);
+        assert_eq!(Reaction::from_score(PRAISE_AT), Reaction::Appreciation);
+        assert_eq!(Reaction::from_score(6), Reaction::Neutral);
+        assert_eq!(Reaction::from_score(ANGER_AT), Reaction::AngerAndDisappointment);
+        assert_eq!(parse_score(" 3/9"), 3);
+        assert_eq!(parse_score("Score: 8"), 8);
+        assert_eq!(parse_score("no idea"), 6, "unparsable grades are neutral");
+        assert_eq!(parse_score("0"), 6);
+    }
+
+    #[test]
+    fn test_weak_work_gets_anger_redo_then_praise() {
+        let mut fake = FakeAgent::new(vec![
+            "OK", // auditor
+            "mergesort uses no memory", // follower
+            "2", // leader score
+            "I am really disappointed. This is wrong. Fix it now.", // anger
+            "mergesort needs O(n) extra memory", // redo
+            "8", // re-score
+            "Great fix, exactly right.", // appreciation
+            "final", // synthesis
+        ]);
+        let res = run_graph(&mut fake, one_node_graph(), "t", &opts(), &|_| Vec::new()).expect("run");
+        let trace = res.trace_lines.join("\n");
+        assert!(trace.contains("ANGER + DISAPPOINTMENT"), "{trace}");
+        assert!(trace.contains("REDO] mergesort needs O(n)"), "{trace}");
+        assert!(trace.contains("score 8/9 | APPRECIATION"), "{trace}");
+        // The redo prompt carries the leader's words and the first attempt.
+        let redo_prompt = &fake.seen_prompts[4].1;
+        assert!(redo_prompt.contains("really disappointed") && redo_prompt.contains("uses no memory"));
+        // Synthesis sees only the corrected claim.
+        let synth = &fake.seen_prompts.last().expect("synth").1;
+        assert!(synth.contains("O(n) extra") && !synth.contains("uses no memory"), "{synth}");
+    }
+
+    #[test]
+    fn test_failed_redo_is_recorded_as_dissent() {
+        let mut fake = FakeAgent::new(vec!["OK", "bad", "1", "Furious. Redo.", "still bad", "2", "final"]);
+        let res = run_graph(&mut fake, one_node_graph(), "t", &opts(), &|_| Vec::new()).expect("run");
+        let trace = res.trace_lines.join("\n");
+        assert!(trace.contains("STILL UNSATISFIED"), "{trace}");
+        assert!(trace.contains("dissents=1"), "{trace}");
+        assert!(fake.seen_prompts.last().expect("synth").1.contains("Dissents:"));
+    }
 }
