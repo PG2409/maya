@@ -125,7 +125,15 @@ impl Jobs {
         let mut v: Vec<(&String, &Job)> = self.map.iter().filter(|(_, j)| j.user_id == user_id).collect();
         v.sort_by_key(|(_, j)| std::cmp::Reverse(j.created));
         v.iter()
-            .map(|(id, j)| serde_json::json!({ "id": id, "kind": j.kind, "title": j.title, "status": j.status, "events": j.events.len(), "created": j.created }))
+            .map(|(id, j)| {
+                // Which agent holds the model right now, for the live "agents running" view.
+                let last = |key: &str| j.events.iter().rev().find_map(|e| e.get(key).cloned());
+                let live = matches!(j.status, JobStatus::Queued | JobStatus::Running);
+                serde_json::json!({
+                    "id": id, "kind": j.kind, "title": j.title, "status": j.status, "events": j.events.len(), "created": j.created,
+                    "agent": if live { last("agent") } else { None }, "calls": last("progress"),
+                })
+            })
             .collect()
     }
 

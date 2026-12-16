@@ -26,11 +26,13 @@ pub struct CodeTeamOptions {
     pub emotion_on: bool,
     /// Moods applied as Shree steering (needs a profile on the agent).
     pub steering_on: bool,
+    /// Language the team writes, e.g. "Python" or "JavaScript". Tests run only for Python.
+    pub language: &'static str,
 }
 
 impl Default for CodeTeamOptions {
     fn default() -> Self {
-        Self { coders: 2, max_fix_rounds: 2, emotion_on: true, steering_on: false }
+        Self { coders: 2, max_fix_rounds: 2, emotion_on: true, steering_on: false, language: "Python" }
     }
 }
 
@@ -143,8 +145,8 @@ fn yes(reply: &str) -> bool {
 const LEADER_SYS: &str = "You are the Leader of a small software team. You care about the user's request and about your team doing excellent work.";
 const INSPECTOR_SYS: &str = "You are the Inspector of a software team. You read code line by line and report only real bugs.";
 
-fn coder_sys(name: &str, coaching: Option<&str>, mood: &str) -> String {
-    let mut s = format!("You are {name}, a careful Python developer on a small team.");
+fn coder_sys(name: &str, coaching: Option<&str>, mood: &str, language: &str) -> String {
+    let mut s = format!("You are {name}, a careful {language} developer on a small team.");
     if let Some(c) = coaching {
         s.push('\n');
         s.push_str(c);
@@ -161,10 +163,6 @@ fn with_mood(base: &str, mood: &str) -> String {
     } else {
         format!("{base}\nYour current mood: {mood}.")
     }
-}
-
-fn fenced(code: &str) -> String {
-    format!("```python\n{code}\n```")
 }
 
 /// Runs the team on one request with the given mechanical checks.
@@ -191,6 +189,9 @@ fn run_inner(
     let tests_on = checks.run("", "None", "None").is_some();
     let steer = |m: &Mood| if opts.steering_on { m.steer() } else { Vec::new() };
     let words = |m: &Mood| if opts.emotion_on { m.describe() } else { String::new() };
+    let lang = opts.language;
+    let tag = lang.to_ascii_lowercase();
+    let fenced = |code: &str| format!("```{tag}\n{code}\n```");
     let mut trace = Vec::new();
     let mut leader_mood = Mood::new(&leader_card().persona.steer);
     let inspector_mood = Mood::new(&auditor_card().persona.steer);
@@ -231,10 +232,10 @@ fn run_inner(
         }
         agent.set_persona(&steer(&mood))?;
         let reply = agent.complete(
-            &coder_sys(name, coaching.as_deref(), &words(&mood)),
+            &coder_sys(name, coaching.as_deref(), &words(&mood), lang),
             &format!(
-                "Write Python code for this request: {task}\n\
-                 Return one complete ```python code block, then one sentence on your approach."
+                "Write {lang} code for this request: {task}\n\
+                 Return one complete ```{tag} code block, then one sentence on your approach."
             ),
             320,
         )?;
@@ -352,10 +353,10 @@ fn run_inner(
             trace.push(format!("[LEADER -> {name} | ANGER + DISAPPOINTMENT] {}", said.trim()));
             agent.set_persona(&steer(&mood))?;
             let fix = agent.complete(
-                &coder_sys(name, coaching.as_deref(), &words(&mood)),
+                &coder_sys(name, coaching.as_deref(), &words(&mood), lang),
                 &format!(
                     "Request: {task}\n\nThe Inspector found these bugs:\n{bug_list}\n\nYour Leader says: \"{}\"\n\n\
-                     Your code:\n{}\n\nFix every bug. Return the complete corrected ```python code block.",
+                     Your code:\n{}\n\nFix every bug. Return the complete corrected ```{tag} code block.",
                     said.trim(),
                     fenced(&code)
                 ),
@@ -587,7 +588,7 @@ mod tests {
     use crate::maya::graph1::FakeAgent;
 
     fn opts(coders: usize) -> CodeTeamOptions {
-        CodeTeamOptions { coders, max_fix_rounds: 1, emotion_on: true, steering_on: false }
+        CodeTeamOptions { coders, max_fix_rounds: 1, emotion_on: true, steering_on: false, language: "Python" }
     }
 
     /// Fake checks: "x +" is a syntax error; tests (when on) fail if the code contains "upper".

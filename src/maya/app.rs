@@ -16,7 +16,7 @@ use crate::maya::provider_router::{self, Plan, Provider, Task};
 use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
-use crate::maya::{hub, neel, scrub, vak};
+use crate::maya::{drive, hub, neel, scrub, vak};
 use crate::server::{format_chat_prompt, OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
@@ -333,6 +333,29 @@ pub fn handle<W: Write>(
         ("POST", "/api/passkey/register/begin") => passkey_register_begin(app, &ctx),
         ("POST", "/api/passkey/register/finish") => passkey_register_finish(app, &ctx, body),
         ("POST", "/api/scrub") => scrub_preview(app, &ctx, body),
+        ("GET", "/api/drive") => drive_base(app, &ctx, uri).and_then(|b| {
+            drive::list(&b, &arg(uri, "path")).map(|e| json!({ "entries": e })).map_err(|e| refuse("400 Bad Request", &e))
+        }),
+        ("GET", "/api/drive/file") => drive_base(app, &ctx, uri).and_then(|b| drive_file(&b, &arg(uri, "path"))),
+        ("GET", "/api/drive/raw") => {
+            return match drive_base(app, &ctx, uri).and_then(|b| drive::read_bytes(&b, &arg(uri, "path"), 50_000_000).map_err(|e| refuse("404 Not Found", &e))) {
+                Ok(bytes) => write_bytes(w, &bytes),
+                Err((status, v)) => write_json(w, status, &v),
+            };
+        }
+        ("POST", "/api/drive/upload") => drive_base(app, &ctx, uri).and_then(|b| {
+            drive::save(&b, &arg(uri, "path"), &arg(uri, "name"), body).map(|n| json!({ "name": n })).map_err(|e| refuse("400 Bad Request", &e))
+        }),
+        ("POST", "/api/drive/folder") => drive_base(app, &ctx, uri).and_then(|b| {
+            drive::mkdir(&b, &arg(uri, "path"), &arg(uri, "name")).map(|()| json!({ "ok": true })).map_err(|e| refuse("400 Bad Request", &e))
+        }),
+        ("POST", "/api/drive/trash") => drive_base(app, &ctx, uri).and_then(|b| {
+            drive::trash(&b, &arg(uri, "path")).map(|()| json!({ "ok": true })).map_err(|e| refuse("400 Bad Request", &e))
+        }),
+        ("GET", "/api/project/tree") => project_base(app, &ctx, &arg(uri, "root")).map(|b| json!({ "files": drive::tree(&b, 500) })),
+        ("GET", "/api/project/file") => project_base(app, &ctx, &arg(uri, "root")).and_then(|b| drive_file(&b, &arg(uri, "path"))),
+        ("POST", "/api/project/locate") => project_locate(app, &ctx, body),
+        ("POST", "/api/project/write") => project_write(app, &ctx, body),
         _ => Err(refuse("404 Not Found", "Not found")),
     };
     respond(w, res)
@@ -376,8 +399,8 @@ fn login<W: Write>(app: &AppState, body: &[u8], w: &mut W) -> Result<(), String>
 
 fn me(app: &AppState, ctx: &Ctx) -> Value {
     let features: &[&str] = match ctx.kind {
-        AccountKind::Office => &["chat", "canvas", "ide", "agents", "hub", "org", "board", "egress"],
-        AccountKind::Personal => &["home", "chat", "code", "learn", "profile", "board", "egress"],
+        AccountKind::Office => &["drive", "chat", "ide", "canvas", "agents", "hub", "org", "board", "egress"],
+        AccountKind::Personal => &["home", "chat", "code", "learn", "drive", "profile", "board", "egress"],
     };
     json!({
         "name": ctx.name,
@@ -406,6 +429,9 @@ struct ChatReq {
     router: String,
     #[serde(default)]
     cloud: bool,
+    /// Spoken conversation: the reply is read aloud, so it must be short.
+    #[serde(default)]
+    voice: bool,
 }
 
 fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8], w: &mut W) -> Result<(), String> {
@@ -445,7 +471,11 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         s.history.push(OpenAiChatMessage { role: "user".into(), content: message.clone() });
         let excess = s.history.len().saturating_sub(HISTORY_MESSAGES);
         s.history.drain(..excess);
-        let mut msgs = vec![OpenAiChatMessage { role: "system".into(), content: profile.system_preamble }];
+        let mut system = profile.system_preamble;
+        if req.voice {
+            system.push_str("\nThis is a spoken conversation: answer in one or two short sentences with only what matters most. No lists, no markdown.");
+        }
+        let mut msgs = vec![OpenAiChatMessage { role: "system".into(), content: system }];
         msgs.extend(s.history.iter().cloned());
         (msgs, steer, profile.temperature)
     };
@@ -554,6 +584,26 @@ struct JobReq {
     /// A human approved this task (Vak approval rules, Graph1 irreversible steps).
     #[serde(default)]
     approved: bool,
+    /// File the code came from (IDE); picks the language and is named in the prompt.
+    #[serde(default)]
+    path: String,
+}
+
+/// Language the code team writes, from the file extension. Unknown or empty means Python.
+fn language_of(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+        Some("js" | "mjs" | "jsx") => "JavaScript",
+        Some("ts" | "tsx") => "TypeScript",
+        Some("rs") => "Rust",
+        Some("html" | "htm") => "HTML",
+        Some("css" | "scss") => "CSS",
+        Some("go") => "Go",
+        Some("java") => "Java",
+        Some("cs") => "CSharp",
+        Some("php") => "PHP",
+        Some("rb") => "Ruby",
+        _ => "Python",
+    }
 }
 
 fn task_for(kind: JobKind) -> Task {
@@ -678,12 +728,31 @@ struct Tap<'a, 'b> {
     inner: &'a mut dyn Agent,
     emit: &'b dyn Fn(Value) -> bool,
     calls: usize,
+    /// Name shown for calls whose prompt names no role (single-model jobs).
+    fallback: &'static str,
+}
+
+/// The agent making a model call, read from its system prompt ("Role: LEADER", "You are coder-1, ...").
+fn agent_name(system: &str, fallback: &str) -> String {
+    if let Some(role) = system.split("Role: ").nth(1).and_then(|r| r.split_whitespace().next()) {
+        let lower = role.to_lowercase();
+        let mut c = lower.chars();
+        return c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+    }
+    if let Some(rest) = system.split("You are ").nth(1) {
+        let rest = rest.strip_prefix("the ").unwrap_or(rest);
+        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '-').collect();
+        if !name.is_empty() && name != "one" {
+            return name;
+        }
+    }
+    fallback.to_string()
 }
 
 impl Agent for Tap<'_, '_> {
     fn complete(&mut self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
         self.calls += 1;
-        if !(self.emit)(json!({ "progress": self.calls })) {
+        if !(self.emit)(json!({ "progress": self.calls, "agent": agent_name(system, self.fallback) })) {
             return Err("cancelled".into());
         }
         self.inner.complete(system, user, max_tokens)
@@ -714,7 +783,13 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
     };
     let steering_on = jc.plan.mood_steering && agent.steering_available(&AGENT_CONCEPTS);
     emit(json!({ "status": "running", "moods": jc.plan.agent_moods, "emotion_steering": steering_on }));
-    let mut tap = Tap { inner: &mut agent, emit: &emit, calls: 0 };
+    let fallback = match jc.kind {
+        JobKind::Learn => "Curator",
+        JobKind::Digest => "Scribe",
+        JobKind::Doc => "Analyst",
+        JobKind::Agents | JobKind::CodeFix => "Maya",
+    };
+    let mut tap = Tap { inner: &mut agent, emit: &emit, calls: 0, fallback };
 
     match jc.kind {
         JobKind::Agents | JobKind::CodeFix => {
@@ -730,22 +805,26 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
                 let r = run_graph1(&mut tap, &req.task, &BhavState::neutral(), &opts, &mut board)?;
                 (r.trace_lines, json!({ "answer": r.final_answer }))
             } else {
+                let language = language_of(&req.path);
                 let style_note = jc.profile.coding.as_ref().map(|c| format!("\n\n{}", c.summary())).unwrap_or_default();
                 let full_task = if req.code.trim().is_empty() {
                     format!("{}{style_note}", req.task)
                 } else {
                     format!(
-                        "{}\n\nThis is the user's current code. Fix it and keep the user's own style (names, formatting, comments):{style_note}\n```python\n{}\n```",
+                        "{}\n\nThis is the user's current code{}. Fix it and keep the user's own style (names, formatting, comments):{style_note}\n```{}\n{}\n```",
                         req.task,
+                        if req.path.is_empty() { String::new() } else { format!(" (file {})", req.path) },
+                        language.to_ascii_lowercase(),
                         req.code.trim()
                     )
                 };
-                let python_checks = jc.python.clone().map(|python| PythonChecks { python, run_tests: req.run_tests });
+                // The Python sandbox can only check Python.
+                let python_checks = jc.python.clone().filter(|_| language == "Python").map(|python| PythonChecks { python, run_tests: req.run_tests });
                 let checks: &dyn CodeChecks = match &python_checks {
                     Some(c) => c,
                     None => &NoChecks,
                 };
-                let opts = CodeTeamOptions { emotion_on: jc.plan.agent_moods, steering_on, ..CodeTeamOptions::default() };
+                let opts = CodeTeamOptions { emotion_on: jc.plan.agent_moods, steering_on, language, ..CodeTeamOptions::default() };
                 let r = run_code_team(&mut tap, &full_task, &opts, &mut board, checks)?;
                 let best = r.best.and_then(|i| r.outcomes.get(i)).map(|o| {
                     json!({ "coder": o.name, "code": o.code, "open_bugs": o.open_bugs, "on_intent": o.intent_ok, "innovative": o.innovative })
@@ -964,6 +1043,116 @@ fn neel_graph(app: &AppState) -> Result<Value, Refusal> {
         .filter_map(|(name, id)| Leaderboard::load(&space_dir(&app.root, AccountKind::Office, &id).join("leaderboard.json")).ok().map(|b| (name, b)))
         .collect();
     Ok(json!(neel::build(&boards)))
+}
+
+// ---------- drive and project files ----------
+
+/// A query parameter, percent-decoded ("+" is a space). Missing means empty.
+fn arg(uri: &str, key: &str) -> String {
+    let raw = query(uri, key).unwrap_or_default();
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn write_bytes<W: Write>(w: &mut W, body: &[u8]) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n",
+        body.len()
+    );
+    w.write_all(head.as_bytes()).and_then(|()| w.write_all(body)).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+/// Drive root for `area`: "my" is the account's own files, "team" the office's shared folders.
+fn drive_base(app: &AppState, ctx: &Ctx, uri: &str) -> Result<PathBuf, Refusal> {
+    let base = match arg(uri, "area").as_str() {
+        "team" if ctx.kind == AccountKind::Office => app.org_dir().join("drive"),
+        "team" => return Err(refuse("403 Forbidden", "Team folders are part of the office space")),
+        _ => ctx.space.join("drive"),
+    };
+    std::fs::create_dir_all(&base).map_err(|e| refuse("500 Internal Server Error", &format!("Cannot create drive: {e}")))?;
+    Ok(base)
+}
+
+fn drive_file(base: &Path, rel: &str) -> Result<Value, Refusal> {
+    match drive::read_bytes(base, rel, drive::MAX_TEXT_BYTES) {
+        Ok(b) => Ok(match String::from_utf8(b) {
+            Ok(text) => json!({ "text": text }),
+            Err(e) => json!({ "binary": true, "size": e.as_bytes().len() }),
+        }),
+        // Too large to preview, but it exists: the client offers a download instead.
+        Err(e) if e.starts_with("File is larger") => Ok(json!({ "binary": true, "detail": e })),
+        Err(e) => Err(refuse("404 Not Found", &e)),
+    }
+}
+
+/// Root folder of the IDE: the drive ("drive:my" / "drive:team") or, on a loopback server, any
+/// folder on this computer.
+fn project_base(app: &AppState, ctx: &Ctx, root: &str) -> Result<PathBuf, Refusal> {
+    match root {
+        "" | "drive:my" => drive_base(app, ctx, "?area=my"),
+        "drive:team" => drive_base(app, ctx, "?area=team"),
+        folder => {
+            if !app.local_files {
+                return Err(refuse("403 Forbidden", "Opening folders on this computer works only when Maya runs on this computer"));
+            }
+            let p = std::fs::canonicalize(folder).map_err(|_| refuse("404 Not Found", "Folder not found"))?;
+            if !p.is_dir() {
+                return Err(refuse("400 Bad Request", "Not a folder"));
+            }
+            Ok(p)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct LocateReq {
+    root: String,
+    query: String,
+}
+
+fn project_locate(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: LocateReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let base = project_base(app, ctx, &req.root)?;
+    let hits = drive::locate(&base, &req.query, 5);
+    Ok(json!({ "matches": hits.into_iter().map(|(path, score, terms)| json!({ "path": path, "score": score, "terms": terms })).collect::<Vec<_>>() }))
+}
+
+#[derive(Deserialize)]
+struct WriteReq {
+    root: String,
+    path: String,
+    text: String,
+    /// The content the user saw; the write is refused if the file changed since.
+    expect: String,
+}
+
+fn project_write(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: WriteReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if req.text.len() as u64 > drive::MAX_TEXT_BYTES {
+        return Err(refuse("400 Bad Request", "File too large"));
+    }
+    let base = project_base(app, ctx, &req.root)?;
+    drive::write_text(&base, &req.path, &req.text, &req.expect).map_err(|e| refuse("409 Conflict", &e))?;
+    Ok(json!({ "ok": true }))
 }
 
 // ---------- passkeys ----------
@@ -1225,6 +1414,45 @@ mod tests {
         let r = body_of(&call(&app, "POST", "/api/scrub", Some(&asha), r#"{"text":"mail me at a@b.co about C:\\site\\app.py"}"#));
         assert_eq!(r["replaced"], 2, "{r}");
         assert!(!r["text"].as_str().unwrap().contains("a@b.co"));
+    }
+
+    #[test]
+    fn test_helpers_args_agents_languages() {
+        assert_eq!(arg("/x?path=site%2Fmy+file.js&n=%zz", "path"), "site/my file.js");
+        assert_eq!(arg("/x?n=%zz%4", "n"), "%zz%4", "bad escapes stay as typed");
+        assert_eq!(arg("/x", "path"), "");
+        assert_eq!(agent_name("Role: LEADER\nDuties:", "Maya"), "Leader");
+        assert_eq!(agent_name("You are coder-2, a careful Python developer", "Maya"), "coder-2");
+        assert_eq!(agent_name("You are the Inspector of a software team.", "Maya"), "Inspector");
+        assert_eq!(agent_name("You plan short playlists.", "Curator"), "Curator");
+        assert_eq!(language_of("site/app.JS"), "JavaScript");
+        assert_eq!(language_of(""), "Python");
+    }
+
+    #[test]
+    fn test_drive_routes_and_isolation() {
+        let app = app("drive");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let up = |tok: &str, uri: &str, body: &str| call(&app, "POST", uri, Some(tok), body);
+        assert!(up(&asha, "/api/drive/folder?area=my&name=site", "").starts_with("HTTP/1.1 200"));
+        let r = up(&asha, "/api/drive/upload?area=my&path=site&name=app.js", "let cart = []");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(up(&asha, "/api/drive/upload?area=my&path=..&name=x.txt", "x").starts_with("HTTP/1.1 400"), "no escaping the drive");
+        assert!(call(&app, "GET", "/api/drive?area=team", Some(&asha), "").starts_with("HTTP/1.1 403"), "personal has no team folders");
+        let file = body_of(&call(&app, "GET", "/api/drive/file?area=my&path=site%2Fapp.js", Some(&asha), ""));
+        assert_eq!(file["text"], "let cart = []");
+        // Another account sees its own, empty drive.
+        assert_eq!(body_of(&call(&app, "GET", "/api/drive?area=my", Some(&ravi), ""))["entries"], json!([]));
+        assert!(up(&ravi, "/api/drive/upload?area=team&name=plan.md", "# Plan").starts_with("HTTP/1.1 200"));
+        // The IDE reads the same drive.
+        assert_eq!(body_of(&call(&app, "GET", "/api/project/tree?root=drive:my", Some(&asha), ""))["files"], json!(["site/app.js"]));
+        let hit = body_of(&up(&asha, "/api/project/locate", r#"{"root":"drive:my","query":"cart is empty"}"#));
+        assert_eq!(hit["matches"][0]["path"], "site/app.js");
+        let w = up(&asha, "/api/project/write", r#"{"root":"drive:my","path":"site/app.js","text":"let cart = [];","expect":"old"}"#);
+        assert!(w.starts_with("HTTP/1.1 409"), "{w}");
+        assert!(up(&asha, "/api/drive/trash?area=my&path=site", "").starts_with("HTTP/1.1 200"));
+        assert_eq!(body_of(&call(&app, "GET", "/api/drive?area=my", Some(&asha), ""))["entries"], json!([]));
     }
 
     #[test]

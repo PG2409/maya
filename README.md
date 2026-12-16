@@ -83,9 +83,9 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 - **Desktop shell** (`sri app`, or `serve --desktop`):
   - Maya opens at `http://localhost:11435` in its own window. Edge runs in app mode with a profile under `%LOCALAPPDATA%\maya\webview`, so no tabs, history or extensions are shared with your browser.
   - The tray icon reopens the window with a click; right-click it to quit.
-  - The layout follows the Ollama style:
-    - a collapsible left rail (Ctrl+B) holding the workspace and route pills and a live **Workers** drawer;
-    - a prompt bar with a voice orb;
+  - The layout follows the Ollama style, on a pure black background, with no example prompts:
+    - a collapsible left rail (Ctrl+B) with **New** (Ctrl+K), the pages, **Running now** (each live agent: who is working, on what, which step) and **Recent** (click to reopen a result);
+    - a round prompt bar with a voice orb (Enter sends, Shift+Enter adds a line);
     - a right **Inspector** (Ctrl+I) showing where requests run, your Bhav reading (personal), Neel and Vak (office), a privacy preview (what would leave the laptop after scrubbing; nothing is sent) and the agent log.
 - **Passkeys** (personal accounts):
   - Add one under My profile, then sign in with Windows Hello. Only the public key is stored.
@@ -97,15 +97,17 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - Talking over her interrupts her.
   - Esc stops listening and turns conversation mode off.
 - **Personal accounts** get:
-  - **Home**: one sentence can start several agents. For example, "find short videos that explain ML in 3 hours and also fix my code" starts a Learn job and a code job in the background, each with a job card and a Stop button.
+  - **Home**: one sentence can start several agents (for example a Learn job and a code job). They run in the background and show under Running now.
   - **Chat**, with an optional "read my mood".
-  - **Fix my code**: you see a diff of your code against the best fix, and the team log. Fixes follow your measured coding style.
+  - **Drive**: your files on this laptop (`spaces\<kind>\<id>\drive`). Upload or drag files in (up to 1 MB each), make folders, preview, download, ask Maya to summarise, or open code in the IDE. Delete moves to a `.trash` folder; uploads never overwrite.
+  - **Code**: an agent-first IDE (explorer | editor tabs | agent panel, with Changes and Team log below). Open your Drive or, on a loopback server, a folder. Describe the bug: the Indexer finds the file if none is open, coder-1 and coder-2 write fixes, the Inspector reviews, the Leader picks one, and you Apply or Undo. Saving refuses to overwrite a file that changed since you opened it. Fixes follow your measured coding style.
   - **Learn**: a YouTube search playlist sized to your time budget and your learning profile.
   - **My profile**: your pace, depth and formats, plus a style scan of your code. Scanning a folder works only on a loopback server.
 - **Office accounts** get:
+  - **Drive**, modelled on a team drive: My files plus shared **Team folders**. A CSV can go straight to a chart.
   - **Chat**.
   - **Canvas**: drop a CSV to get a bar chart, or ask the model about a document.
-  - **Code IDE**.
+  - **Code**: the same IDE, also on Team folders.
   - **Agent team**: Leader, Auditor and Follower, with moods.
   - **Hub**: channels, posts, and meeting notes turned into a digest that is posted to a channel.
   - **Neel + Vak**:
@@ -114,8 +116,8 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
     - Org terms are scrubbed out of anything sent to the cloud.
 - **Voice**:
   - Push-to-talk: click the mic button, or press Ctrl+M. Speech is transcribed on this laptop by Whisper on the CPU.
-  - "Speak replies" uses only voices installed on the computer.
-- **Keys**: Alt+1..9 switches pages, Ctrl+K jumps to the command box, Esc stops the mic or speech.
+  - "Voice replies" uses only voices installed on the computer, and says only what matters most: one or two sentences, no code or lists. Spoken questions also ask the model for a short answer.
+- **Keys**: Alt+1..9 switches pages, Ctrl+K starts something new, Esc stops the mic or speech.
 - Every request is checked on the server against the session; the UI only hides what the server already refuses.
 - Each account's leaderboard and egress log live in `%LOCALAPPDATA%\maya\spaces\<kind>\<id>\`. Bhav and chat history stay in memory only.
 - Passwords are stored as PBKDF2-HMAC-SHA256 (600k iterations, Windows CNG). Sessions last 12 h. Five failed sign-ins lock a name for a minute.

@@ -10,30 +10,18 @@
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="top">
-    <div class="brand"><span class="logo" aria-hidden="true">◆</span> Maya</div>
-    <div id="who" class="who" hidden>
-      <span id="voice-state" class="voice-state" role="status" aria-live="polite"></span>
-      <label class="toggle" title="Read replies aloud with this computer's own voices"><input type="checkbox" id="speak"> Speak replies</label>
-      <label class="toggle" id="converse-wrap" title="Hands-free: Maya listens again after each reply; talk over her to interrupt"><input type="checkbox" id="converse"> Conversation</label>
-      <button id="inspector-toggle" type="button" class="ghost" aria-controls="inspector" aria-expanded="false" title="Inspector (Ctrl+I)">Inspector</button>
-      <span id="who-name" class="who-name"></span>
-      <button id="logout" type="button" class="ghost">Sign out</button>
-    </div>
-  </header>
 
   <section id="login" class="login" aria-labelledby="login-title">
-    <form id="login-form" class="card">
-      <h1 id="login-title">Sign in to Maya</h1>
-      <p class="muted">Your account opens your space: <b>Office</b> for team agents, documents and the hub, or <b>Personal</b> for your own assistant.</p>
+    <form id="login-form" class="login-card">
+      <div class="brand big"><span class="logo" aria-hidden="true">◆</span> Maya</div>
+      <h1 id="login-title" class="sr-only">Sign in</h1>
       <label for="login-name">Name</label>
       <input id="login-name" autocomplete="username" required>
       <label for="login-pass">Password</label>
-      <input id="login-pass" type="password" autocomplete="current-password" required>
-      <button type="submit" class="primary">Sign in</button>
-      <button type="button" id="passkey-login" class="ghost" hidden>Sign in with a passkey (personal)</button>
+      <input id="login-pass" type="password" autocomplete="current-password">
+      <button type="submit" class="primary wide">Sign in</button>
+      <button type="button" id="passkey-login" class="ghost wide" hidden>Sign in with a passkey</button>
       <p id="passkey-hint" class="muted small" hidden>Passkeys work at <a id="passkey-link" href="/">localhost</a>.</p>
-      <p class="muted small">Office: company single sign-on is not set up on this install yet, so use your Maya password.</p>
       <p id="login-error" class="error" role="alert"></p>
     </form>
   </section>
@@ -41,272 +29,374 @@
   <div id="shell" class="shell" hidden>
     <aside id="rail" class="rail" aria-label="Workspace">
       <div class="rail-head">
+        <div class="brand"><span class="logo" aria-hidden="true">◆</span> <span class="brand-name">Maya</span></div>
         <button id="rail-toggle" type="button" class="ghost icon" aria-expanded="true" aria-controls="rail" title="Collapse sidebar (Ctrl+B)">⟨</button>
-        <span id="who-kind" class="badge"></span>
       </div>
-      <p id="route-pill" class="route-pill" title="Where your requests run"></p>
+      <button id="new-task" type="button" class="new-task" title="New (Ctrl+K)"><span aria-hidden="true">＋</span> <span class="label">New</span></button>
       <nav id="nav" class="nav"></nav>
+      <section class="live" aria-labelledby="live-title">
+        <h2 id="live-title">Running now <span id="running" class="pill" hidden></span></h2>
+        <ol id="live-agents" class="live-agents" aria-live="polite"></ol>
+      </section>
       <section class="workers" aria-labelledby="workers-title">
-        <h2 id="workers-title"><span>Workers</span> <span id="running" class="pill" hidden></span></h2>
-        <ol id="worker-list" class="worker-list" aria-live="polite"></ol>
+        <h2 id="workers-title">Recent</h2>
+        <ol id="worker-list" class="worker-list"></ol>
       </section>
+      <div class="rail-foot">
+        <p id="route-pill" class="route-pill" title="Where your requests run"></p>
+        <div class="account">
+          <span id="who-name" class="who-name"></span>
+          <span id="who-kind" class="badge"></span>
+        </div>
+      </div>
     </aside>
-    <main id="main" tabindex="-1">
-      <p id="flag" class="flag" role="alert" hidden></p>
 
-      <!-- Personal: home -->
-      <section id="view-home" class="view" data-title="Home">
-        <h1 id="greet" class="greet"></h1>
-        <form id="cmd-form" class="command">
-          <label for="cmd" class="sr-only">Tell Maya what to do</label>
-          <div class="prompt-bar">
-            <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
-            <textarea id="cmd" rows="2" placeholder="Tell Maya what to do… e.g. “Open YouTube and find short videos that explain ML in 3 hours, and also fix the bug in my count_vowels”"></textarea>
-            <button type="submit" class="primary">Go</button>
-          </div>
-          <p class="muted small">Ctrl+K to type · Ctrl+M to talk · one sentence can start several agents</p>
-        </form>
-        <div class="chips" id="examples">
-          <button type="button" class="chip">Open YouTube and find short videos that explain all of machine learning in 3 hours</button>
-          <button type="button" class="chip">Explain recursion like I am new to coding</button>
+    <div class="stage">
+      <header class="top">
+        <h1 id="view-title" class="view-title"></h1>
+        <div id="who" class="who">
+          <span id="voice-state" class="voice-state" role="status" aria-live="polite"></span>
+          <label class="toggle" title="Read short answers aloud with this computer's own voices"><input type="checkbox" id="speak"> Voice replies</label>
+          <label class="toggle" id="converse-wrap" title="Hands-free: Maya listens again after each answer; talk over her to interrupt"><input type="checkbox" id="converse"> Conversation</label>
+          <button id="inspector-toggle" type="button" class="ghost" aria-controls="inspector" aria-expanded="false" title="Inspector (Ctrl+I)">Inspector</button>
+          <button id="logout" type="button" class="ghost">Sign out</button>
         </div>
-        <div id="home-answer" class="answer" hidden aria-live="polite"></div>
-        <h2>Your agents</h2>
-        <div id="jobs" class="jobs" aria-live="polite"></div>
-      </section>
+      </header>
 
-      <!-- Chat (both) -->
-      <section id="view-chat" class="view" data-title="Chat" hidden>
-        <div id="chat-log" class="chat-log" aria-live="polite"></div>
-        <form id="chat-form" class="composer">
-          <div class="options">
-            <label class="personal-only"><input type="checkbox" id="chat-bhav"> Read my mood (stays on this laptop)</label>
-            <label class="personal-only">Reply style
-              <select id="chat-router">
-                <option value="varuna">Balance me (Varuna)</option>
-                <option value="indra">Match me (Indra)</option>
-              </select>
-            </label>
-            <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Use the cloud model (through the privacy gateway)</label>
-          </div>
-          <div class="prompt-bar">
-            <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
-            <label for="chat-input" class="sr-only">Message</label>
-            <textarea id="chat-input" rows="2" placeholder="Message Maya…"></textarea>
-            <button type="submit" id="chat-send" class="primary">Send</button>
-          </div>
-        </form>
-      </section>
+      <main id="main" tabindex="-1">
+        <p id="flag" class="flag" role="alert" hidden></p>
 
-      <!-- Code: personal "Fix my code" and office "IDE" share this view -->
-      <section id="view-code" class="view" data-title="Fix my code" hidden>
-        <div class="split">
-          <form id="code-form" class="pane">
-            <h2 id="code-heading">Fix my code</h2>
-            <label for="code-task">What is wrong, or what should it do?</label>
-            <textarea id="code-task" rows="2" required placeholder="count_vowels returns 0 for capital letters"></textarea>
-            <label for="code-src">Your code (Python, up to 8 KB)</label>
-            <textarea id="code-src" rows="14" class="mono" spellcheck="false"></textarea>
-            <label><input type="checkbox" id="code-tests"> Run the Inspector's tests (runs model-written code in the Python sandbox)</label>
-            <p id="code-style" class="muted small"></p>
-            <button type="submit" class="primary">Find and fix</button>
-          </form>
-          <div class="pane">
-            <div class="tabs" role="tablist" aria-label="Result">
-              <button type="button" role="tab" class="tab" data-pane="diff" aria-selected="true">Diff</button>
-              <button type="button" role="tab" class="tab" data-pane="trace" aria-selected="false">Team log</button>
+        <!-- Personal: home -->
+        <section id="view-home" class="view center-view" data-title="">
+          <h2 id="greet" class="greet"></h2>
+          <form id="cmd-form" class="command">
+            <div class="prompt-bar">
+              <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
+              <label for="cmd" class="sr-only">Tell Maya what to do</label>
+              <textarea id="cmd" rows="1" placeholder="Ask Maya"></textarea>
+              <button type="submit" class="send" title="Send (Enter)" aria-label="Send">↑</button>
             </div>
-            <p id="code-status" class="status" aria-live="polite"></p>
-            <div id="code-diff" class="diff mono" role="tabpanel" aria-label="Diff"></div>
-            <ol id="code-trace" class="trace" role="tabpanel" aria-label="Team log" hidden></ol>
-          </div>
-        </div>
-      </section>
-
-      <!-- Personal: learn -->
-      <section id="view-learn" class="view" data-title="Learn" hidden>
-        <form id="learn-form" class="card">
-          <h2>Build a learning playlist</h2>
-          <label for="learn-task">What do you want to learn?</label>
-          <input id="learn-task" required placeholder="All of machine learning in under 3 hours">
-          <p id="learn-profile" class="muted small"></p>
-          <button type="submit" class="primary">Make my playlist</button>
-        </form>
-        <p id="learn-status" class="status" aria-live="polite"></p>
-        <ol id="playlist" class="playlist"></ol>
-        <p id="learn-note" class="muted small"></p>
-      </section>
-
-      <!-- Personal: profile -->
-      <section id="view-profile" class="view" data-title="My profile" hidden>
-        <form id="learning-form" class="card">
-          <h2>How I like to learn</h2>
-          <div class="grid2">
-            <label>Pace <select id="lp-pace"><option value="fast">Fast</option><option value="steady">Steady</option><option value="step_by_step">Step by step</option></select></label>
-            <label>Depth <select id="lp-depth"><option value="intuition">Intuition</option><option value="first_principles">First principles</option><option value="formal">Formal</option></select></label>
-            <label>Max minutes per session <input id="lp-max" type="number" min="10" max="600" step="10"></label>
-            <label>Avoid (comma separated) <input id="lp-avoid" placeholder="fluff, long intros"></label>
-          </div>
-          <fieldset><legend>Formats</legend>
-            <label class="inline"><input type="checkbox" name="lp-format" value="video"> Video</label>
-            <label class="inline"><input type="checkbox" name="lp-format" value="text"> Text</label>
-            <label class="inline"><input type="checkbox" name="lp-format" value="diagram"> Diagrams</label>
-            <label class="inline"><input type="checkbox" name="lp-format" value="code"> Code</label>
-          </fieldset>
-          <button type="submit" class="primary">Save</button>
-          <span id="lp-saved" class="muted small" role="status"></span>
-        </form>
-        <form id="style-form" class="card">
-          <h2>My coding style</h2>
-          <p class="muted small">Maya measures naming, indentation, quotes and comments (statistics only) so fixes look like your code.</p>
-          <label for="style-folder" id="style-folder-label">Project folder on this computer</label>
-          <input id="style-folder" placeholder="C:\Users\you\projects\site">
-          <label for="style-code">…or paste some of your code</label>
-          <textarea id="style-code" rows="6" class="mono" spellcheck="false"></textarea>
-          <button type="submit" class="primary">Measure my style</button>
-          <p id="style-result" class="answer" role="status"></p>
-        </form>
-        <section class="card" aria-labelledby="passkey-title">
-          <h2 id="passkey-title">Passkey</h2>
-          <p class="muted small">Sign in with Windows Hello (face, fingerprint or PIN) instead of your password. Only the public key is stored, on this computer.</p>
-          <p id="passkey-count" class="small"></p>
-          <button type="button" id="passkey-add" class="primary">Add a passkey</button>
-          <span id="passkey-msg" class="muted small" role="status"></span>
+          </form>
+          <div id="home-answer" class="answer quiet" hidden aria-live="polite"></div>
+          <div id="jobs" class="jobs" aria-live="polite"></div>
         </section>
-      </section>
 
-      <!-- Office: canvas -->
-      <section id="view-canvas" class="view" data-title="Canvas" hidden>
-        <div class="split">
-          <form id="canvas-form" class="pane">
-            <h2>Document canvas</h2>
-            <label for="canvas-file">Upload a document (.txt, .md, .csv)</label>
-            <input id="canvas-file" type="file" accept=".txt,.md,.csv,text/plain,text/csv">
-            <label for="canvas-text">…or paste it</label>
-            <textarea id="canvas-text" rows="10" spellcheck="false"></textarea>
-            <label for="canvas-ask">What should Maya do with it?</label>
-            <input id="canvas-ask" value="Explain this for the team">
+        <!-- Chat (both) -->
+        <section id="view-chat" class="view chat-view" data-title="Chat" hidden>
+          <div id="chat-log" class="chat-log" aria-live="polite"></div>
+          <form id="chat-form" class="composer">
+            <div class="prompt-bar">
+              <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
+              <label for="chat-input" class="sr-only">Message</label>
+              <textarea id="chat-input" rows="1" placeholder="Message Maya"></textarea>
+              <button type="submit" id="chat-send" class="send" title="Send (Enter)" aria-label="Send">↑</button>
+            </div>
+            <div class="options">
+              <label class="personal-only"><input type="checkbox" id="chat-bhav"> Read my mood</label>
+              <label class="personal-only">Style
+                <select id="chat-router">
+                  <option value="varuna">Balance me</option>
+                  <option value="indra">Match me</option>
+                </select>
+              </label>
+              <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Cloud model (through the privacy gateway)</label>
+            </div>
+          </form>
+        </section>
+
+        <!-- Drive (both): files stay on this laptop -->
+        <section id="view-drive" class="view" data-title="Drive" hidden>
+          <div class="drive">
+            <nav class="drive-nav" aria-label="Drive areas">
+              <button type="button" class="drive-area" data-area="my" aria-current="true">My files</button>
+              <button type="button" class="drive-area office-only" data-area="team">Team folders</button>
+              <p class="muted small drive-note">Stored on this laptop. AI reads a file only when you ask.</p>
+            </nav>
+            <div class="drive-main" id="drive-drop">
+              <div class="drive-bar">
+                <ol id="drive-crumbs" class="crumbs" aria-label="Folder"></ol>
+                <div class="drive-actions">
+                  <button type="button" id="drive-new-folder" class="ghost">New folder</button>
+                  <label class="button primary-btn" for="drive-upload">Upload</label>
+                  <input id="drive-upload" type="file" multiple class="sr-only">
+                </div>
+              </div>
+              <table class="files">
+                <thead><tr><th scope="col">Name</th><th scope="col">Modified</th><th scope="col">Size</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+                <tbody id="drive-list"></tbody>
+              </table>
+              <p id="drive-empty" class="empty" hidden>Drop files here or use Upload.</p>
+              <p id="drive-status" class="status" role="status"></p>
+            </div>
+            <aside id="drive-preview" class="drive-preview" hidden aria-label="Preview">
+              <div class="row between">
+                <h2 id="preview-name"></h2>
+                <button type="button" id="preview-close" class="ghost icon" aria-label="Close preview">✕</button>
+              </div>
+              <div class="preview-actions">
+                <button type="button" id="preview-ask" class="ghost">Summarise</button>
+                <button type="button" id="preview-chart" class="ghost" hidden>Chart</button>
+                <button type="button" id="preview-ide" class="ghost" hidden>Open in code</button>
+                <button type="button" id="preview-download" class="ghost">Download</button>
+              </div>
+              <pre id="preview-text" class="preview-text"></pre>
+              <div id="preview-answer" class="answer quiet" hidden></div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- Code: personal "Fix my code" and office IDE share this view -->
+        <section id="view-code" class="view ide-view" data-title="Code" hidden>
+          <div class="ide-top">
+            <label for="ide-root" class="sr-only">Project</label>
+            <select id="ide-root">
+              <option value="drive:my">My files</option>
+              <option value="drive:team" class="office-only">Team folders</option>
+              <option value="folder" id="ide-root-folder">Folder on this computer</option>
+            </select>
+            <label for="ide-folder" class="sr-only">Folder path</label>
+            <input id="ide-folder" placeholder="Folder path" hidden>
+            <button type="button" id="ide-open" class="ghost">Open</button>
+            <span id="ide-project" class="muted small"></span>
+          </div>
+          <div class="ide">
+            <aside class="ide-explorer" aria-label="Explorer">
+              <h2>Explorer</h2>
+              <label for="ide-filter" class="sr-only">Filter files</label>
+              <input id="ide-filter" placeholder="Filter">
+              <ul id="ide-files" class="ide-files"></ul>
+            </aside>
+            <div class="ide-center">
+              <div class="ide-editor-pane">
+                <div id="ide-tabs" class="ide-tabs" role="tablist" aria-label="Open files"></div>
+                <div class="editor">
+                  <pre id="ide-gutter" class="gutter" aria-hidden="true"></pre>
+                  <label for="ide-editor" class="sr-only">Editor</label>
+                  <textarea id="ide-editor" class="code" spellcheck="false" wrap="off" placeholder="Open a file from the explorer, or paste code here"></textarea>
+                </div>
+                <div class="ide-statusbar">
+                  <span id="ide-path" class="muted"></span>
+                  <span id="ide-lang" class="muted"></span>
+                  <button type="button" id="ide-save" class="ghost" disabled>Save</button>
+                </div>
+              </div>
+              <div class="ide-bottom">
+                <div class="tabs" role="tablist" aria-label="Result">
+                  <button type="button" role="tab" class="tab" data-pane="diff" aria-selected="true">Changes</button>
+                  <button type="button" role="tab" class="tab" data-pane="trace" aria-selected="false">Team log</button>
+                </div>
+                <div id="code-diff" class="diff mono" role="tabpanel" aria-label="Changes"></div>
+                <ol id="code-trace" class="trace" role="tabpanel" aria-label="Team log" hidden></ol>
+              </div>
+            </div>
+            <aside class="ide-agent" aria-label="Agent">
+              <h2 id="code-heading">Agent</h2>
+              <form id="code-form">
+                <label for="code-task" class="sr-only">Describe the bug or change</label>
+                <textarea id="code-task" rows="3" required placeholder="Describe the bug or the change"></textarea>
+                <label class="inline small"><input type="checkbox" id="code-tests"> Write and run tests (Python, sandboxed)</label>
+                <button type="submit" id="code-run" class="primary wide">Find and fix</button>
+              </form>
+              <p id="code-style" class="muted small"></p>
+              <h3>Agents</h3>
+              <ul id="ide-agents" class="agent-list"></ul>
+              <h3>Steps</h3>
+              <ol id="ide-plan" class="plan"></ol>
+              <p id="code-status" class="status" aria-live="polite"></p>
+              <div class="row">
+                <button type="button" id="ide-apply" class="primary" hidden>Apply fix</button>
+                <button type="button" id="ide-undo" class="ghost" hidden>Undo</button>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- Personal: learn -->
+        <section id="view-learn" class="view narrow" data-title="Learn" hidden>
+          <form id="learn-form" class="prompt-line">
+            <label for="learn-task" class="sr-only">What do you want to learn?</label>
+            <input id="learn-task" required placeholder="What do you want to learn, and in how long?">
+            <button type="submit" class="primary">Plan</button>
+          </form>
+          <p id="learn-profile" class="muted small"></p>
+          <p id="learn-status" class="status" aria-live="polite"></p>
+          <ol id="playlist" class="playlist"></ol>
+          <p id="learn-note" class="muted small"></p>
+        </section>
+
+        <!-- Personal: profile -->
+        <section id="view-profile" class="view narrow" data-title="My profile" hidden>
+          <form id="learning-form" class="card">
+            <h2>How I learn</h2>
+            <div class="grid2">
+              <label>Pace <select id="lp-pace"><option value="fast">Fast</option><option value="steady">Steady</option><option value="step_by_step">Step by step</option></select></label>
+              <label>Depth <select id="lp-depth"><option value="intuition">Intuition</option><option value="first_principles">First principles</option><option value="formal">Formal</option></select></label>
+              <label>Minutes per session <input id="lp-max" type="number" min="10" max="600" step="10"></label>
+              <label>Avoid <input id="lp-avoid"></label>
+            </div>
+            <fieldset><legend>Formats</legend>
+              <label class="inline"><input type="checkbox" name="lp-format" value="video"> Video</label>
+              <label class="inline"><input type="checkbox" name="lp-format" value="text"> Text</label>
+              <label class="inline"><input type="checkbox" name="lp-format" value="diagram"> Diagrams</label>
+              <label class="inline"><input type="checkbox" name="lp-format" value="code"> Code</label>
+            </fieldset>
+            <button type="submit" class="primary">Save</button>
+            <span id="lp-saved" class="muted small" role="status"></span>
+          </form>
+          <form id="style-form" class="card">
+            <h2>My coding style</h2>
+            <p class="muted small">Naming, indentation, quotes and comments are measured so fixes look like your code.</p>
+            <label for="style-folder" id="style-folder-label">Project folder</label>
+            <input id="style-folder">
+            <label for="style-code">Or paste some of your code</label>
+            <textarea id="style-code" rows="5" class="mono" spellcheck="false"></textarea>
+            <button type="submit" class="primary">Measure</button>
+            <p id="style-result" class="answer quiet" role="status"></p>
+          </form>
+          <section class="card" aria-labelledby="passkey-title">
+            <h2 id="passkey-title">Passkey</h2>
+            <p class="muted small">Sign in with Windows Hello. Only the public key is stored, on this computer.</p>
+            <p id="passkey-count" class="small"></p>
+            <button type="button" id="passkey-add" class="primary">Add a passkey</button>
+            <span id="passkey-msg" class="muted small" role="status"></span>
+          </section>
+        </section>
+
+        <!-- Office: canvas -->
+        <section id="view-canvas" class="view" data-title="Canvas" hidden>
+          <div class="split">
+            <form id="canvas-form" class="pane">
+              <label for="canvas-file">Document (.txt, .md, .csv)</label>
+              <input id="canvas-file" type="file" accept=".txt,.md,.csv,text/plain,text/csv">
+              <label for="canvas-text">Or paste it</label>
+              <textarea id="canvas-text" rows="10" spellcheck="false"></textarea>
+              <label for="canvas-ask">What should Maya do with it?</label>
+              <input id="canvas-ask">
+              <button type="submit" class="primary">Run</button>
+            </form>
+            <div class="pane">
+              <div id="chart-wrap" hidden>
+                <label for="chart-col">Column</label>
+                <select id="chart-col"></select>
+                <div id="chart" class="chart"></div>
+              </div>
+              <p id="canvas-status" class="status" aria-live="polite"></p>
+              <div id="canvas-answer" class="answer quiet"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Office: agent team -->
+        <section id="view-agents" class="view narrow" data-title="Agent team" hidden>
+          <form id="agents-form" class="prompt-line">
+            <label for="agents-task" class="sr-only">Task for the team</label>
+            <input id="agents-task" required placeholder="Give the team a task">
             <button type="submit" class="primary">Run</button>
           </form>
-          <div class="pane">
-            <div id="chart-wrap" hidden>
-              <label for="chart-col">Chart column</label>
-              <select id="chart-col"></select>
-              <div id="chart" class="chart"></div>
-            </div>
-            <p id="canvas-status" class="status" aria-live="polite"></p>
-            <div id="canvas-answer" class="answer"></div>
-          </div>
-        </div>
-      </section>
+          <ul id="team-agents" class="agent-list row-list"></ul>
+          <p id="agents-status" class="status" aria-live="polite"></p>
+          <div id="agents-answer" class="answer quiet" hidden></div>
+          <details class="log-details">
+            <summary>Team log</summary>
+            <ol id="agents-trace" class="trace"></ol>
+          </details>
+        </section>
 
-      <!-- Office: agent team -->
-      <section id="view-agents" class="view" data-title="Agent team" hidden>
-        <form id="agents-form" class="card">
-          <h2>Agent team</h2>
-          <label for="agents-task">Task for Leader, Auditor and Follower</label>
-          <textarea id="agents-task" rows="2" required placeholder="Plan the rollout of our new billing page in 3 steps"></textarea>
-          <button type="submit" class="primary">Run the team</button>
-          <p class="muted small">Company rules (Vak) are checked first. Moods shape how agents talk; grading stays neutral.</p>
-        </form>
-        <p id="agents-status" class="status" aria-live="polite"></p>
-        <ol id="agents-trace" class="trace"></ol>
-        <h3>Answer</h3>
-        <div id="agents-answer" class="answer"></div>
-      </section>
-
-      <!-- Office: hub -->
-      <section id="view-hub" class="view" data-title="Hub" hidden>
-        <div class="hub">
-          <aside class="channels">
-            <h2>Channels</h2>
-            <ul id="channel-list" class="plain"></ul>
-            <form id="channel-form" class="row">
-              <label for="channel-name" class="sr-only">New channel</label>
-              <input id="channel-name" placeholder="new-channel">
-              <button type="submit" class="ghost">Add</button>
-            </form>
-          </aside>
-          <div class="messages">
-            <h2 id="channel-title"># general</h2>
-            <ol id="message-list" class="msgs" aria-live="polite"></ol>
-            <form id="post-form" class="composer">
-              <label for="post-text" class="sr-only">Message</label>
-              <textarea id="post-text" rows="2" placeholder="Write to the channel…"></textarea>
-              <button type="submit" class="primary">Post</button>
-            </form>
-            <details class="card">
-              <summary>Meeting digest</summary>
-              <form id="digest-form">
-                <label for="digest-title">Meeting</label>
-                <input id="digest-title" value="Weekly sync">
-                <label for="digest-text">Transcript</label>
-                <textarea id="digest-text" rows="6"></textarea>
-                <button type="submit" class="primary">Summarise and post here</button>
-                <span id="digest-status" class="muted small" role="status"></span>
+        <!-- Office: hub -->
+        <section id="view-hub" class="view" data-title="Hub" hidden>
+          <div class="hub">
+            <aside class="channels">
+              <h2>Channels</h2>
+              <ul id="channel-list" class="plain-list"></ul>
+              <form id="channel-form" class="row">
+                <label for="channel-name" class="sr-only">New channel</label>
+                <input id="channel-name" placeholder="New channel">
+                <button type="submit" class="ghost">Add</button>
               </form>
-            </details>
+            </aside>
+            <div class="messages">
+              <h2 id="channel-title"># general</h2>
+              <ol id="message-list" class="msgs" aria-live="polite"></ol>
+              <form id="post-form" class="composer">
+                <div class="prompt-bar">
+                  <label for="post-text" class="sr-only">Message</label>
+                  <textarea id="post-text" rows="1" placeholder="Write to the channel"></textarea>
+                  <button type="submit" class="send" aria-label="Post">↑</button>
+                </div>
+              </form>
+              <details class="card">
+                <summary>Meeting notes</summary>
+                <form id="digest-form">
+                  <label for="digest-title">Meeting</label>
+                  <input id="digest-title">
+                  <label for="digest-text">Transcript</label>
+                  <textarea id="digest-text" rows="6"></textarea>
+                  <button type="submit" class="primary">Summarise and post here</button>
+                  <span id="digest-status" class="muted small" role="status"></span>
+                </form>
+              </details>
+            </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <!-- Office: org brain -->
-      <section id="view-org" class="view" data-title="Neel + Vak" hidden>
-        <div class="split">
-          <div class="pane">
-            <h2>Neel: how the agent team is doing</h2>
-            <p class="muted small">Built from agent outcomes only. No employee's own emotions are read.</p>
-            <table class="board"><thead><tr><th scope="col">Agent</th><th scope="col">Standing</th><th scope="col">Tone</th><th scope="col">Friction</th></tr></thead><tbody id="neel-body"></tbody></table>
-            <h3>Conflicts</h3>
-            <ul id="neel-conflicts" class="plain"></ul>
+        <!-- Office: org brain -->
+        <section id="view-org" class="view" data-title="Neel + Vak" hidden>
+          <div class="split">
+            <div class="pane">
+              <h2>Neel: team mood</h2>
+              <p class="muted small">From agent outcomes only. No employee's own emotions are read.</p>
+              <table class="board"><thead><tr><th scope="col">Agent</th><th scope="col">Standing</th><th scope="col">Tone</th><th scope="col">Friction</th></tr></thead><tbody id="neel-body"></tbody></table>
+              <h3>Conflicts</h3>
+              <ul id="neel-conflicts" class="plain"></ul>
+            </div>
+            <div class="pane">
+              <h2>Vak: company rules</h2>
+              <ul id="vak-list" class="rules"></ul>
+              <details>
+                <summary>Edit rules (JSON)</summary>
+                <label for="vak-json" class="sr-only">Rules JSON</label>
+                <textarea id="vak-json" rows="12" class="mono" spellcheck="false"></textarea>
+                <button type="button" id="vak-save" class="primary">Save rules</button>
+                <span id="vak-msg" class="muted small" role="status"></span>
+              </details>
+              <h3>Human decisions</h3>
+              <ul id="vak-decisions" class="plain"></ul>
+              <h3>Private terms (never sent to a cloud model)</h3>
+              <label for="terms" class="sr-only">Terms, one per line</label>
+              <textarea id="terms" rows="4"></textarea>
+              <button type="button" id="terms-save" class="ghost">Save terms</button>
+              <span id="terms-msg" class="muted small" role="status"></span>
+            </div>
           </div>
-          <div class="pane">
-            <h2>Vak: company rules</h2>
-            <ul id="vak-list" class="rules"></ul>
-            <details>
-              <summary>Edit rules (JSON)</summary>
-              <label for="vak-json" class="sr-only">Rules JSON</label>
-              <textarea id="vak-json" rows="12" class="mono" spellcheck="false"></textarea>
-              <button type="button" id="vak-save" class="primary">Save rules</button>
-              <span id="vak-msg" class="muted small" role="status"></span>
-            </details>
-            <h3>Human decisions</h3>
-            <ul id="vak-decisions" class="plain"></ul>
-            <h3>Private terms (never sent to a cloud model)</h3>
-            <label for="terms" class="sr-only">Terms, one per line</label>
-            <textarea id="terms" rows="4" placeholder="Company, product and people names, one per line"></textarea>
-            <button type="button" id="terms-save" class="ghost">Save terms</button>
-            <span id="terms-msg" class="muted small" role="status"></span>
-          </div>
-        </div>
-      </section>
+        </section>
 
-      <!-- Both: leaderboard and egress -->
-      <section id="view-board" class="view" data-title="Leaderboard" hidden>
-        <table class="board">
-          <caption>Agents in your space, best first</caption>
-          <thead><tr><th scope="col">Agent</th><th scope="col">Points</th><th scope="col">Tasks</th><th scope="col">Praised</th><th scope="col">Rejected</th><th scope="col">Bugs fixed</th><th scope="col">Innovative</th><th scope="col">False alarms</th></tr></thead>
-          <tbody id="board-body"></tbody>
-        </table>
-      </section>
+        <!-- Both: leaderboard and privacy -->
+        <section id="view-board" class="view" data-title="Leaderboard" hidden>
+          <table class="board">
+            <thead><tr><th scope="col">Agent</th><th scope="col">Points</th><th scope="col">Tasks</th><th scope="col">Praised</th><th scope="col">Rejected</th><th scope="col">Bugs fixed</th><th scope="col">Innovative</th><th scope="col">False alarms</th></tr></thead>
+            <tbody id="board-body"></tbody>
+          </table>
+        </section>
 
-      <section id="view-egress" class="view" data-title="Privacy" hidden>
-        <h2>What left this laptop</h2>
-        <p class="muted">Every attempt to send data to an outside AI goes through the privacy gateway and is listed here (size and fingerprint only, never the content).</p>
-        <ul id="egress-list" class="plain"></ul>
-        <h2>Which models run here</h2>
-        <ul id="models" class="plain"></ul>
-        <p id="emotions" class="muted"></p>
-      </section>
-    </main>
+        <section id="view-egress" class="view narrow" data-title="Privacy" hidden>
+          <h2>What left this laptop</h2>
+          <p class="muted small">Every attempt to reach an outside AI is listed here: size and fingerprint only, never the content.</p>
+          <ul id="egress-list" class="plain"></ul>
+          <h2>Which models run here</h2>
+          <ul id="models" class="plain"></ul>
+          <p id="emotions" class="muted"></p>
+        </section>
+      </main>
+    </div>
+
     <aside id="inspector" class="inspector" aria-label="Inspector" hidden>
       <section>
         <h2>Where this runs</h2>
         <ul id="insp-route" class="plain small"></ul>
       </section>
       <section class="personal-only">
-        <h2>Bhav (your mood, this laptop only)</h2>
-        <p id="insp-bhav" class="small muted">Turn on “Read my mood” in Chat to let replies adapt.</p>
+        <h2>Bhav</h2>
+        <p id="insp-bhav" class="small muted">Turn on “Read my mood” in Chat to let replies adapt. It stays on this laptop.</p>
       </section>
       <section class="office-only">
         <h2>Neel + Vak</h2>
@@ -314,7 +404,7 @@
       </section>
       <section>
         <h2>Privacy preview</h2>
-        <p class="small muted">What would leave this laptop if your current message went to a cloud model.</p>
+        <p class="small muted">What would leave this laptop if your message went to a cloud model.</p>
         <p id="insp-scrub-count" class="small"></p>
         <pre id="insp-scrub" class="scrub"></pre>
       </section>
