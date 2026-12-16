@@ -70,6 +70,31 @@ curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type:
 .\target\release\sri.exe feel --model <pack-dir> --shree <pack-dir>\shree_profile.json --prompt "My manager moved the deadline to tomorrow. What should I do?" --force
 ```
 
+### 5b. Maya App (one app; your sign-in decides the space)
+```powershell
+.\target\release\sri.exe user add --kind personal --name <name>   # or --kind office; asks for the password
+$env:SRI_PYTHON = "<path to python.exe>"                           # optional: syntax checks and sandboxed tests
+.\target\release\sri.exe serve --model <pack-dir> --shree <pack-dir>\shree_profile.json --ui
+# then open http://127.0.0.1:11435/
+```
+- **Personal accounts** get chat (optional "read my mood"), and "Fix my code" with the code team.
+- **Office accounts** get chat, the agent team (Leader, Auditor, Follower with moods and a leaderboard), and the code team.
+- Every request is checked on the server against the session; the UI only hides what the server already refuses.
+- Each account's leaderboard and egress log live in `%LOCALAPPDATA%\maya\spaces\<kind>\<id>\`. Bhav and chat history stay in memory only.
+- Passwords are stored as PBKDF2-HMAC-SHA256 (600k iterations, Windows CNG). Sessions last 12 h. Five failed sign-ins lock a name for a minute.
+- **Privacy gateway** ([src/maya/gateway.rs](src/maya/gateway.rs)): anything bound for a cloud model is checked first. Tools, secrets, oversize payloads or internal Maya state block it and flag the session, after which nothing more may leave. The "What left this laptop" tab shows the log (size and hash only). Cloud sending itself is not enabled yet, because it needs an approved HTTPS client crate.
+
+**Which model and which emotion component runs where** ([src/maya/provider_router.rs](src/maya/provider_router.rs)):
+
+| Space / feature | Bhav (your emotions, laptop only) | Varuna/Indra + Shree on the reply | Agent moods + Shree steering | Model |
+|---|---|---|---|---|
+| Personal chat | when "read my mood" is on | yes (stressed → calm, low → care) | no | local |
+| Personal code-fix | no | no | no | local |
+| Office chat | no (employee emotions are never read) | no | no | local; cloud only through the gateway |
+| Office agent team / code team | no | no | **yes, the only place agent emotions run** | local |
+
+Grading is always mood-neutral, because [docs/review_bench.md](docs/review_bench.md) showed emotional grading catches fewer errors. Only Shree vectors that passed every gate are applied.
+
 ### 6. Hardware Used
 - **GPU:** NVIDIA GeForce RTX 5060 Laptop GPU (`8,123.4 MiB` total VRAM, `6,580 MiB` live WDDM ceiling)
 - **CPU & RAM:** 16 GB system RAM (`11,586 MiB` live OS ceiling) + Windows 11 `IoRing` (`FILE_FLAG_NO_BUFFERING`) NVMe SSD

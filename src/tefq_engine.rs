@@ -2382,6 +2382,26 @@ impl TefqMoeEngine {
         prompt: &str,
         cfg: &TefqGenerateConfig,
     ) -> Result<TefqGenerateResult, String> {
+        self.generate_streaming(prompt, cfg, None)
+    }
+
+    /// Like `generate`, but calls `on_text` with each new piece of decoded text; returning
+    /// `false` stops generation (e.g. the client went away).
+    pub fn generate_streaming(
+        &mut self,
+        prompt: &str,
+        cfg: &TefqGenerateConfig,
+        mut on_text: Option<&mut dyn FnMut(&str) -> bool>,
+    ) -> Result<TefqGenerateResult, String> {
+        let mut sent = String::new();
+        let mut emit = |tokenizer: &Tokenizer, generated: &[u32]| -> bool {
+            let Some(cb) = on_text.as_mut() else { return true };
+            let Ok(full) = tokenizer.decode(generated, true) else { return true };
+            match text_delta(&mut sent, &full) {
+                Some(d) => cb(&d),
+                None => true,
+            }
+        };
         let enc = self
             .tokenizer
             .encode(prompt, false)
@@ -2481,7 +2501,7 @@ impl TefqMoeEngine {
             for _ in 0..cfg.max_tokens {
                 let next_tok = sample_next_token(&logits, cfg, &mut rng_state);
                 generated.push(next_tok);
-                if Some(next_tok) == self.eos_token_id {
+                if Some(next_tok) == self.eos_token_id || !emit(&self.tokenizer, &generated) {
                     break;
                 }
                 self.forward_step_gpu_prof(
@@ -2548,7 +2568,7 @@ impl TefqMoeEngine {
             for _ in 0..cfg.max_tokens {
                 let next_tok = sample_next_token(&logits, cfg, &mut rng_state);
                 generated.push(next_tok);
-                if Some(next_tok) == self.eos_token_id {
+                if Some(next_tok) == self.eos_token_id || !emit(&self.tokenizer, &generated) {
                     break;
                 }
                 self.forward_step_cpu(next_tok, pos, &mut kv_caches, &mut logits)?;
@@ -2588,6 +2608,18 @@ impl TefqMoeEngine {
             generated_count: generated.len(),
             telemetry,
         })
+    }
+}
+
+/// Text decoded since the last call. Waits while the tail is a partial UTF-8 character (U+FFFD)
+/// or while decoding rewrote earlier text; callers get the full final text at the end anyway.
+fn text_delta(sent: &mut String, full: &str) -> Option<String> {
+    if full.len() > sent.len() && full.starts_with(sent.as_str()) && !full.ends_with('\u{FFFD}') {
+        let d = full[sent.len()..].to_string();
+        *sent = full.to_string();
+        Some(d)
+    } else {
+        None
     }
 }
 
@@ -2633,6 +2665,17 @@ pub fn f32_slice_to_ggml_q8_0_bytes(vals: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_text_delta_streams_pieces_and_waits_on_partial_chars() {
+        let mut sent = String::new();
+        assert_eq!(super::text_delta(&mut sent, "Hel").as_deref(), Some("Hel"));
+        assert_eq!(super::text_delta(&mut sent, "Hello").as_deref(), Some("lo"));
+        assert_eq!(super::text_delta(&mut sent, "Hello"), None, "no new text, no event");
+        assert_eq!(super::text_delta(&mut sent, "Hello \u{FFFD}"), None, "partial UTF-8 waits");
+        assert_eq!(super::text_delta(&mut sent, "Hello \u{e9}t\u{e9}").as_deref(), Some(" \u{e9}t\u{e9}"));
+        assert_eq!(sent, "Hello \u{e9}t\u{e9}");
+    }
+
     #[test]
     fn test_floor_steering_never_overshoots() {
         let s = SteeringDelta::floor(0, vec![1.0, 0.0], 2.0);

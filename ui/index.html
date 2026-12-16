@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Maya</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <h1 class="brand">Maya</h1>
+    <div id="who" class="who" hidden>
+      <span id="who-name"></span>
+      <span id="who-kind" class="badge"></span>
+      <button id="logout" type="button" class="link">Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="login" class="card narrow" aria-labelledby="login-title">
+      <h2 id="login-title">Sign in</h2>
+      <form id="login-form">
+        <label for="login-name">Name</label>
+        <input id="login-name" autocomplete="username" required>
+        <label for="login-pass">Password</label>
+        <input id="login-pass" type="password" autocomplete="current-password" required>
+        <button type="submit">Sign in</button>
+        <p id="login-error" class="error" role="alert"></p>
+      </form>
+      <p class="hint">Your account decides your space: office accounts get the team agents, personal accounts get a simple assistant.</p>
+    </section>
+
+    <section id="home" hidden>
+      <p id="flag" class="flag" role="alert" hidden></p>
+      <nav class="tabs" aria-label="Features">
+        <button type="button" data-tab="chat" class="tab">Chat</button>
+        <button type="button" data-tab="agents" class="tab" data-feature="agents">Agent team</button>
+        <button type="button" data-tab="code" class="tab">Fix my code</button>
+        <button type="button" data-tab="board" class="tab">Leaderboard</button>
+        <button type="button" data-tab="egress" class="tab">What left this laptop</button>
+      </nav>
+
+      <div id="tab-chat" class="card panel">
+        <div id="chat-log" class="chat-log" aria-live="polite"></div>
+        <form id="chat-form" class="chat-form">
+          <div class="options">
+            <label class="personal-only"><input type="checkbox" id="chat-bhav"> Read my mood (stays on this laptop)</label>
+            <label class="personal-only">Reply style
+              <select id="chat-router">
+                <option value="varuna">Balance me (Varuna)</option>
+                <option value="indra">Match me (Indra)</option>
+              </select>
+            </label>
+            <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Use the cloud model (through the privacy gateway)</label>
+          </div>
+          <label for="chat-input" class="sr-only">Message</label>
+          <textarea id="chat-input" rows="3" placeholder="Ask Maya anything…" required></textarea>
+          <button type="submit" id="chat-send">Send</button>
+        </form>
+      </div>
+
+      <div id="tab-agents" class="card panel" hidden>
+        <form id="agents-form">
+          <label for="agents-task">Task for the team</label>
+          <textarea id="agents-task" rows="3" required placeholder="e.g. Plan the rollout of our new billing page in 3 steps"></textarea>
+          <label><input type="checkbox" id="agents-approve"> Approve irreversible steps</label>
+          <button type="submit">Run the team</button>
+        </form>
+        <p id="agents-status" class="status" aria-live="polite"></p>
+        <ol id="agents-trace" class="trace"></ol>
+        <h3>Answer</h3>
+        <div id="agents-answer" class="answer"></div>
+      </div>
+
+      <div id="tab-code" class="card panel" hidden>
+        <form id="code-form">
+          <label for="code-task">What is wrong, or what should the code do?</label>
+          <textarea id="code-task" rows="2" required placeholder="e.g. count_vowels returns 0 for capital letters"></textarea>
+          <label for="code-src">Your code (optional, Python)</label>
+          <textarea id="code-src" rows="8" class="mono" spellcheck="false"></textarea>
+          <label><input type="checkbox" id="code-tests"> Run the Inspector's tests (runs model-written code in the Python sandbox)</label>
+          <button type="submit">Find and fix</button>
+        </form>
+        <p id="code-status" class="status" aria-live="polite"></p>
+        <ol id="code-trace" class="trace"></ol>
+        <h3>Best fix</h3>
+        <pre id="code-best" class="mono answer"></pre>
+      </div>
+
+      <div id="tab-board" class="card panel" hidden>
+        <table class="board">
+          <caption>Agents in your space, best first</caption>
+          <thead><tr><th scope="col">Agent</th><th scope="col">Points</th><th scope="col">Tasks</th><th scope="col">Praised</th><th scope="col">Rejected</th><th scope="col">Bugs fixed</th><th scope="col">Innovative</th><th scope="col">False alarms</th></tr></thead>
+          <tbody id="board-body"></tbody>
+        </table>
+      </div>
+
+      <div id="tab-egress" class="card panel" hidden>
+        <p>Every attempt to send data to an outside AI goes through the privacy gateway and is listed here (size and fingerprint only, never the content).</p>
+        <ul id="egress-list" class="plain"></ul>
+      </div>
+
+      <details class="card models">
+        <summary>Which models run here</summary>
+        <ul id="models" class="plain"></ul>
+        <p id="emotions" class="hint"></p>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

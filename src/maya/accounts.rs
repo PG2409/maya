@@ -1,0 +1,302 @@
+//! App accounts and sessions. The account kind (office or personal) decides which space, which
+//! features and which models a user gets (see `provider_router::plan`).
+
+use crate::maya::bhav::BhavState;
+use crate::maya::crypto::{ct_eq, hex, pbkdf2_sha256, random_bytes, unhex, PBKDF2_ITERS};
+use crate::server::OpenAiChatMessage;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+const MAX_FAILED_PER_MINUTE: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountKind {
+    Office,
+    Personal,
+}
+
+impl AccountKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "office" => Some(Self::Office),
+            "personal" => Some(Self::Personal),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Office => "office",
+            Self::Personal => "personal",
+        }
+    }
+}
+
+/// No `Debug`: the hash and salt must never end up in a log line.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    pub kind: AccountKind,
+    salt: String,
+    hash: String,
+    iters: u32,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct AccountStore {
+    pub accounts: Vec<Account>,
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+impl AccountStore {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("Invalid accounts file {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("Failed to read {}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        // Write then rename, so a crash never leaves a half-written accounts file.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("Failed to replace {}: {e}", path.display()))
+    }
+
+    pub fn add(&mut self, name: &str, kind: AccountKind, password: &str, iters: u32) -> Result<&Account, String> {
+        if !valid_name(name) {
+            return Err("Name must be 1-32 characters: letters, digits, '_', '.', '-'".into());
+        }
+        if password.chars().count() < 8 {
+            return Err("Password must be at least 8 characters".into());
+        }
+        if self.accounts.iter().any(|a| a.name.eq_ignore_ascii_case(name)) {
+            return Err(format!("An account named '{name}' already exists"));
+        }
+        let salt = random_bytes(16)?;
+        let hash = pbkdf2_sha256(password.as_bytes(), &salt, iters)?;
+        self.accounts.push(Account {
+            id: hex(&random_bytes(8)?),
+            name: name.to_string(),
+            kind,
+            salt: hex(&salt),
+            hash: hex(&hash),
+            iters,
+        });
+        self.accounts.last().ok_or_else(|| "account was not stored".to_string())
+    }
+
+    /// The account if the password matches.
+    pub fn verify(&self, name: &str, password: &str) -> Option<&Account> {
+        let Some(acc) = self.accounts.iter().find(|a| a.name.eq_ignore_ascii_case(name)) else {
+            // Same work for unknown names, so response time does not reveal which names exist.
+            let _ = pbkdf2_sha256(password.as_bytes(), b"maya-unknown-user", PBKDF2_ITERS);
+            return None;
+        };
+        let salt = unhex(&acc.salt)?;
+        let want = unhex(&acc.hash)?;
+        let got = pbkdf2_sha256(password.as_bytes(), &salt, acc.iters).ok()?;
+        ct_eq(&got, &want).then_some(acc)
+    }
+}
+
+/// One signed-in user. Lives in memory only: Bhav (B-5) and chat history are never written to disk.
+pub struct Session {
+    pub user_id: String,
+    pub name: String,
+    pub kind: AccountKind,
+    pub expires: Instant,
+    /// Set by the privacy gateway: a flagged session may not send anything off this machine.
+    pub flagged: Option<String>,
+    pub bhav: BhavState,
+    pub history: Vec<OpenAiChatMessage>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginError {
+    BadCredentials,
+    TooManyAttempts,
+    Internal(String),
+}
+
+#[derive(Default)]
+pub struct Sessions {
+    map: HashMap<String, Session>,
+    failures: HashMap<String, Vec<Instant>>,
+}
+
+impl Sessions {
+    pub fn login(&mut self, store: &AccountStore, name: &str, password: &str, now: Instant) -> Result<String, LoginError> {
+        let key = name.to_ascii_lowercase();
+        let recent = self.failures.entry(key.clone()).or_default();
+        recent.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if recent.len() >= MAX_FAILED_PER_MINUTE {
+            return Err(LoginError::TooManyAttempts);
+        }
+        let Some(acc) = store.verify(name, password) else {
+            recent.push(now);
+            return Err(LoginError::BadCredentials);
+        };
+        self.failures.remove(&key);
+        let token = hex(&random_bytes(32).map_err(LoginError::Internal)?);
+        self.map.insert(
+            token.clone(),
+            Session {
+                user_id: acc.id.clone(),
+                name: acc.name.clone(),
+                kind: acc.kind,
+                expires: now + SESSION_TTL,
+                flagged: None,
+                bhav: BhavState::neutral(),
+                history: Vec::new(),
+            },
+        );
+        Ok(token)
+    }
+
+    /// The live session for this token; expired sessions are removed.
+    pub fn get_mut(&mut self, token: &str, now: Instant) -> Option<&mut Session> {
+        self.map.retain(|_, s| s.expires > now);
+        let (_, s) = self.map.iter_mut().find(|(t, _)| ct_eq(t.as_bytes(), token.as_bytes()))?;
+        Some(s)
+    }
+
+    pub fn logout(&mut self, token: &str) {
+        self.map.retain(|t, _| !ct_eq(t.as_bytes(), token.as_bytes()));
+    }
+}
+
+/// Where one account's data lives. Built only from the session's kind and random id, never from
+/// request input, so no request can point at another account's files.
+pub fn space_dir(root: &Path, kind: AccountKind, user_id: &str) -> PathBuf {
+    root.join("spaces").join(kind.as_str()).join(user_id)
+}
+
+/// Reads a password from the console without echo (falls back to a plain line when piped).
+pub fn read_password(prompt: &str) -> Result<String, String> {
+    use std::io::Write;
+    print!("{prompt}");
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let restore = echo_off();
+    let mut line = String::new();
+    let res = std::io::stdin().read_line(&mut line);
+    if let Some(mode) = restore {
+        echo_restore(mode);
+        println!();
+    }
+    res.map_err(|e| e.to_string())?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+#[cfg(windows)]
+mod console {
+    pub const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    pub const ENABLE_ECHO_INPUT: u32 = 0x4;
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetStdHandle(which: u32) -> isize;
+        pub fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
+        pub fn SetConsoleMode(h: isize, mode: u32) -> i32;
+    }
+}
+
+#[cfg(windows)]
+fn echo_off() -> Option<u32> {
+    // SAFETY: plain Win32 console calls on the process's own stdin handle.
+    unsafe {
+        let h = console::GetStdHandle(console::STD_INPUT_HANDLE);
+        let mut mode = 0u32;
+        if console::GetConsoleMode(h, &mut mode) == 0 {
+            return None;
+        }
+        (console::SetConsoleMode(h, mode & !console::ENABLE_ECHO_INPUT) != 0).then_some(mode)
+    }
+}
+
+#[cfg(windows)]
+fn echo_restore(mode: u32) {
+    // SAFETY: restores the mode read in `echo_off`.
+    unsafe {
+        console::SetConsoleMode(console::GetStdHandle(console::STD_INPUT_HANDLE), mode);
+    }
+}
+
+#[cfg(not(windows))]
+fn echo_off() -> Option<u32> {
+    None
+}
+#[cfg(not(windows))]
+fn echo_restore(_mode: u32) {}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn store() -> AccountStore {
+        let mut s = AccountStore::default();
+        s.add("asha", AccountKind::Personal, "correct horse", 1_000).unwrap();
+        s.add("ravi", AccountKind::Office, "battery staple", 1_000).unwrap();
+        s
+    }
+
+    #[test]
+    fn test_add_validates_and_verify_checks_password() {
+        let mut s = store();
+        assert!(s.add("asha", AccountKind::Office, "another one", 1_000).is_err(), "duplicate name");
+        assert!(s.add("../evil", AccountKind::Office, "long enough", 1_000).is_err(), "path chars");
+        assert!(s.add("bob", AccountKind::Office, "short", 1_000).is_err(), "short password");
+        assert!(s.verify("asha", "correct horse").is_some());
+        assert!(s.verify("ASHA", "correct horse").is_some(), "names are case-insensitive");
+        assert!(s.verify("asha", "wrong horse").is_none());
+        assert!(s.verify("nobody", "correct horse").is_none());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("correct horse"), "plaintext password must never be stored");
+    }
+
+    #[test]
+    fn test_login_rate_limit_expiry_and_logout() {
+        let s = store();
+        let mut sess = Sessions::default();
+        let t0 = Instant::now();
+        for _ in 0..MAX_FAILED_PER_MINUTE {
+            assert_eq!(sess.login(&s, "asha", "nope", t0), Err(LoginError::BadCredentials));
+        }
+        // Even the right password is refused while the user is locked out...
+        assert_eq!(sess.login(&s, "asha", "correct horse", t0), Err(LoginError::TooManyAttempts));
+        // ...and accepted once the minute has passed.
+        let t1 = t0 + Duration::from_secs(61);
+        let tok = sess.login(&s, "asha", "correct horse", t1).unwrap();
+        assert_eq!(tok.len(), 64);
+        assert_eq!(sess.get_mut(&tok, t1).unwrap().kind, AccountKind::Personal);
+        assert!(sess.get_mut(&tok, t1 + SESSION_TTL).is_none(), "session expires after 12 h");
+
+        let tok = sess.login(&s, "ravi", "battery staple", t1).unwrap();
+        assert!(sess.get_mut(&tok, t1).is_some());
+        sess.logout(&tok);
+        assert!(sess.get_mut(&tok, t1).is_none(), "logout is server-side");
+    }
+
+    #[test]
+    fn test_space_dirs_are_separate_per_kind_and_user() {
+        let root = Path::new("root");
+        let s = store();
+        let a = &s.accounts[0];
+        let b = &s.accounts[1];
+        assert_ne!(space_dir(root, a.kind, &a.id), space_dir(root, b.kind, &b.id));
+        assert!(space_dir(root, AccountKind::Office, "x").to_string_lossy().contains("office"));
+        assert!(space_dir(root, AccountKind::Personal, "x").to_string_lossy().contains("personal"));
+    }
+}

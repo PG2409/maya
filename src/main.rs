@@ -2361,6 +2361,42 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "user" {
+        let usage = "Usage: sri user add --kind office|personal --name <name>   (asks for the password)";
+        let mut kind = None;
+        let mut name = None;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--kind" && i + 1 < raw_args.len() {
+                kind = sri::maya::accounts::AccountKind::parse(&raw_args[i + 1]);
+                i += 2;
+            } else if raw_args[i] == "--name" && i + 1 < raw_args.len() {
+                name = Some(raw_args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if raw_args.first().map(String::as_str) != Some("add") {
+            return Err(usage.into());
+        }
+        let (Some(kind), Some(name)) = (kind, name) else {
+            return Err(usage.into());
+        };
+        let root = sri::maya::app::AppState::default_root();
+        let path = sri::maya::app::AppState::accounts_path(&root);
+        let mut store = sri::maya::accounts::AccountStore::load(&path)?;
+        let pw = sri::maya::accounts::read_password("Password (8+ characters): ")?;
+        let again = sri::maya::accounts::read_password("Repeat password: ")?;
+        if pw != again {
+            return Err("Passwords do not match".into());
+        }
+        store.add(&name, kind, &pw, sri::maya::crypto::PBKDF2_ITERS)?;
+        store.save(&path)?;
+        println!("Created {} account '{name}' in {}", kind.as_str(), path.display());
+        return Ok(());
+    }
+
     if command == "serve" {
         let mut port = 11435u16;
         let mut host = "127.0.0.1".to_string();
@@ -2370,9 +2406,13 @@ fn run() -> Result<(), String> {
         let mut ram_cap_mb: Option<usize> = None;
         let mut force_cpu = false;
         let mut manifest_opt: Option<std::path::PathBuf> = None;
+        let mut ui = false;
         let mut i = 0;
         while i < raw_args.len() {
-            if (raw_args[i] == "--port" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
+            if raw_args[i] == "--ui" {
+                ui = true;
+                i += 1;
+            } else if (raw_args[i] == "--port" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
                 if let Ok(p) = raw_args[i + 1].parse::<u16>() {
                     port = p;
                 }
@@ -2430,8 +2470,24 @@ fn run() -> Result<(), String> {
                 println!("Shree steering: {passing}/{} verified emotion vectors", profile.vectors.len());
                 loaded.shree = Some(profile);
             }
+            let app = if ui {
+                let mut app = sri::maya::app::AppState::open(sri::maya::app::AppState::default_root())?;
+                app.python = std::env::var_os("SRI_PYTHON").map(std::path::PathBuf::from);
+                app.cloud = std::env::var("MAYA_CLOUD_PROVIDER").ok().filter(|s| !s.trim().is_empty());
+                app.verified_emotions = loaded
+                    .shree
+                    .iter()
+                    .flat_map(|p| p.vectors.iter().filter(|v| v.passed).map(|v| v.concept.clone()))
+                    .collect();
+                if app.account_count() == 0 {
+                    println!("No accounts yet. Create one with: sri user add --kind personal --name <name>");
+                }
+                Some(std::sync::Arc::new(app))
+            } else {
+                None
+            };
             let state = std::sync::Arc::new(std::sync::Mutex::new(loaded));
-            sri::server::serve_tefq(state, &host, port)?;
+            sri::server::serve_tefq(state, app, &host, port)?;
             return Ok(());
         }
 
@@ -2453,7 +2509,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(feature = "research"))]
         {
             let _ = manifest_opt;
-            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY)".into());
+            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY)".into());
         }
     }
 

@@ -2356,6 +2356,7 @@ pub fn validate_tefq_request_limits(
 /// Handles one HTTP/1.1 connection for the default-build `TefqMoeEngine` OpenAI server.
 pub fn handle_tefq_http_connection<R: Read, W: Write>(
     state: Arc<Mutex<TefqServerState>>,
+    app: Option<&crate::maya::app::AppState>,
     reader: R,
     mut writer: W,
 ) -> Result<(), String> {
@@ -2407,6 +2408,16 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
 
     if let Err((status, err_json)) = validate_tefq_request_limits(content_length, None) {
         return write_http_json(&mut writer, status, err_json);
+    }
+
+    // App routes carry their own session sign-in, and are checked before taking the engine lock,
+    // so a long agent run never blocks sign-in.
+    if let Some(app) = app.filter(|_| crate::maya::app::is_app_route(uri)) {
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            buf_reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+        }
+        return crate::maya::app::handle(app, Some(&state), method, uri, authorization.as_deref(), &body, &mut writer);
     }
 
     let api_key = state.lock().map_err(|e| e.to_string())?.api_key.clone();
@@ -2622,7 +2633,12 @@ pub fn check_bind_policy(host: &str, api_key: Option<&str>) -> Result<(), String
 }
 
 /// Starts the default-build OpenAI-compatible HTTP server on `host:port` (default host 127.0.0.1).
-pub fn serve_tefq(state: Arc<Mutex<TefqServerState>>, host: &str, port: u16) -> Result<(), String> {
+pub fn serve_tefq(
+    state: Arc<Mutex<TefqServerState>>,
+    app: Option<Arc<crate::maya::app::AppState>>,
+    host: &str,
+    port: u16,
+) -> Result<(), String> {
     let (model_id, api_key) = {
         let guard = state.lock().map_err(|e| e.to_string())?;
         (guard.model_id.clone(), guard.api_key.clone())
@@ -2636,6 +2652,9 @@ pub fn serve_tefq(state: Arc<Mutex<TefqServerState>>, host: &str, port: u16) -> 
     println!("  - POST /v1/chat/completions");
     println!("  - GET  /v1/models");
     println!("  - GET  /health");
+    if app.is_some() {
+        println!("Maya app: open http://{host}:{port}/ in your browser");
+    }
 
     for stream in listener.incoming() {
         match stream {
@@ -2644,9 +2663,10 @@ pub fn serve_tefq(state: Arc<Mutex<TefqServerState>>, host: &str, port: u16) -> 
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
                 let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
                 let state_clone = Arc::clone(&state);
+                let app_clone = app.clone();
                 std::thread::spawn(move || {
                     if let Ok(reader_clone) = stream.try_clone() {
-                        let _ = handle_tefq_http_connection(state_clone, reader_clone, stream);
+                        let _ = handle_tefq_http_connection(state_clone, app_clone.as_deref(), reader_clone, stream);
                     }
                 });
             }
@@ -2743,6 +2763,7 @@ mod tefq_server_tests {
         let mut out = Vec::new();
         handle_tefq_http_connection(
             Arc::clone(&state),
+            None,
             Cursor::new(b"GET /health HTTP/1.1\r\n\r\n".as_slice()),
             &mut out,
         )
@@ -2757,6 +2778,7 @@ mod tefq_server_tests {
         );
         handle_tefq_http_connection(
             Arc::clone(&state),
+            None,
             Cursor::new(req_413.as_bytes()),
             &mut out_413,
         )
@@ -2773,6 +2795,7 @@ mod tefq_server_tests {
         let mut out_400 = Vec::new();
         handle_tefq_http_connection(
             Arc::clone(&state),
+            None,
             Cursor::new(req_400.as_bytes()),
             &mut out_400,
         )
@@ -2789,6 +2812,7 @@ mod tefq_server_tests {
         let mut out_ok = Vec::new();
         handle_tefq_http_connection(
             Arc::clone(&state),
+            None,
             Cursor::new(req_ok.as_bytes()),
             &mut out_ok,
         )
@@ -2808,6 +2832,7 @@ mod tefq_server_tests {
         let mut out_401 = Vec::new();
         handle_tefq_http_connection(
             Arc::clone(&state),
+            None,
             Cursor::new(b"GET /v1/models HTTP/1.1\r\n\r\n".as_slice()),
             &mut out_401,
         )
@@ -2816,6 +2841,7 @@ mod tefq_server_tests {
         let mut out_ok_auth = Vec::new();
         handle_tefq_http_connection(
             Arc::clone(&state),
+            None,
             Cursor::new(b"GET /v1/models HTTP/1.1\r\nAuthorization: Bearer 0123456789abcdef\r\n\r\n".as_slice()),
             &mut out_ok_auth,
         )
@@ -2824,6 +2850,7 @@ mod tefq_server_tests {
         let mut out_health = Vec::new();
         handle_tefq_http_connection(
             Arc::clone(&state),
+            None,
             Cursor::new(b"GET /health HTTP/1.1\r\n\r\n".as_slice()),
             &mut out_health,
         )
