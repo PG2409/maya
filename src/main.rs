@@ -2407,11 +2407,15 @@ fn run() -> Result<(), String> {
         let mut force_cpu = false;
         let mut manifest_opt: Option<std::path::PathBuf> = None;
         let mut ui = false;
+        let mut whisper: Option<std::path::PathBuf> = None;
         let mut i = 0;
         while i < raw_args.len() {
             if raw_args[i] == "--ui" {
                 ui = true;
                 i += 1;
+            } else if raw_args[i] == "--whisper" && i + 1 < raw_args.len() {
+                whisper = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
             } else if (raw_args[i] == "--port" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
                 if let Ok(p) = raw_args[i + 1].parse::<u16>() {
                     port = p;
@@ -2473,6 +2477,15 @@ fn run() -> Result<(), String> {
             let app = if ui {
                 let mut app = sri::maya::app::AppState::open(sri::maya::app::AppState::default_root())?;
                 app.python = std::env::var_os("SRI_PYTHON").map(std::path::PathBuf::from);
+                app.local_files = sri::server::check_bind_policy(&host, None).is_ok();
+                match (&app.python, whisper) {
+                    (Some(py), Some(model)) => {
+                        println!("Voice: Whisper on the CPU from {} (loads on first use)", model.display());
+                        app.enable_voice(py.clone(), model);
+                    }
+                    (None, Some(_)) => println!("Voice needs SRI_PYTHON (a Python with torch + transformers); voice is off."),
+                    _ => {}
+                }
                 app.cloud = std::env::var("MAYA_CLOUD_PROVIDER").ok().filter(|s| !s.trim().is_empty());
                 app.verified_emotions = loaded
                     .shree
@@ -2509,7 +2522,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(feature = "research"))]
         {
             let _ = manifest_opt;
-            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY)".into());
+            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--whisper <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY)".into());
         }
     }
 

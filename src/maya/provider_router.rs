@@ -6,6 +6,8 @@
 //! | personal code-fix     | no                     | no                            | no                    | local |
 //! | office chat           | no (staff emotions are not read at work) | no          | no                    | local, or cloud via the gateway |
 //! | office agents / code  | no                     | no                            | yes (only place agent emotions run) | local |
+//! | personal learn (videos) | no (uses the stated LearningProfile) | no             | no                    | local |
+//! | office doc / meeting digest | no               | no                            | no                    | local |
 //!
 //! Grading is always mood-neutral (docs/review_bench.md: emotional grading catches fewer errors).
 //! Bhav and Shree run on the local engine only (B-5), so a task that uses them never goes to a cloud.
@@ -19,6 +21,12 @@ pub enum Task {
     AgentTeam,
     /// Code team on the user's request or pasted code.
     CodeFix,
+    /// Personal: learning playlist built from the stated LearningProfile.
+    Learn,
+    /// Office: meeting transcript digest posted to a hub channel.
+    Digest,
+    /// Office canvas: document summary for non-coders.
+    Doc,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +63,10 @@ pub fn plan(kind: AccountKind, task: Task, bhav_on: bool, cloud: Option<&str>, p
         (AccountKind::Personal, Task::Chat) => local(bhav_on, false),
         (AccountKind::Personal, Task::CodeFix) => local(false, false),
         (AccountKind::Personal, Task::AgentTeam) => return Err("Agent teams are part of the office space"),
+        (AccountKind::Personal, Task::Learn) => local(false, false),
+        (AccountKind::Personal, Task::Digest | Task::Doc) => return Err("Meeting digests and the document canvas are part of the office space"),
+        (AccountKind::Office, Task::Learn) => return Err("Learning playlists are part of the personal space"),
+        (AccountKind::Office, Task::Digest | Task::Doc) => local(false, false),
         (AccountKind::Office, Task::Chat) => match cloud {
             Some(name) if prefer_cloud => Plan { provider: Provider::Cloud(name.to_string()), ..local(false, false) },
             _ => local(false, false),
@@ -68,12 +80,16 @@ pub fn describe(kind: AccountKind) -> Vec<String> {
     match kind {
         AccountKind::Personal => vec![
             "Chat: local model. With 'read my mood' on, Bhav reads your mood on this laptop only, and Varuna answers in a complementary tone (Shree calm or care steering).".into(),
-            "Fix my code: local model and code team, no emotions, mood-neutral review.".into(),
+            "Fix my code: local model and code team, no emotions, mood-neutral review, matched to your measured coding style.".into(),
+            "Learn: local model plans a playlist from the learning profile you set (pace, depth, time budget).".into(),
+            "Voice: Whisper on this laptop's CPU; audio never leaves the machine.".into(),
         ],
         AccountKind::Office => vec![
             "Chat: local model. Employee emotions are not read.".into(),
             "Agent team: Leader, Auditor and Follower with moods (Shree steering), praise or anger, and a leaderboard. Grading stays mood-neutral.".into(),
             "Code team: coders, Inspector and Leader with moods, sandboxed tests on request.".into(),
+            "Canvas and meeting digests: local model, no emotions; every task is checked against Vak rules first.".into(),
+            "Neel: team graph built from agent outcomes only, never from an employee's own emotions.".into(),
         ],
     }
 }
@@ -91,6 +107,10 @@ mod tests {
         let p = plan(AccountKind::Personal, Task::CodeFix, true, None, false).unwrap();
         assert!(!p.bhav && !p.agent_moods && !p.mood_steering);
         assert!(plan(AccountKind::Personal, Task::AgentTeam, false, None, false).is_err());
+        assert!(plan(AccountKind::Personal, Task::Doc, false, None, false).is_err());
+        assert!(plan(AccountKind::Office, Task::Learn, false, None, false).is_err());
+        let p = plan(AccountKind::Personal, Task::Learn, true, Some("cloud-x"), true).unwrap();
+        assert!(!p.bhav && p.provider == Provider::Local);
 
         let p = plan(AccountKind::Office, Task::Chat, true, None, false).unwrap();
         assert!(!p.bhav, "office never reads employee emotions");

@@ -74,11 +74,29 @@ curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type:
 ```powershell
 .\target\release\sri.exe user add --kind personal --name <name>   # or --kind office; asks for the password
 $env:SRI_PYTHON = "<path to python.exe>"                           # optional: syntax checks and sandboxed tests
-.\target\release\sri.exe serve --model <pack-dir> --shree <pack-dir>\shree_profile.json --ui
-# then open http://127.0.0.1:11435/
+.\target\release\sri.exe serve --model <pack-dir> --shree <pack-dir>\shree_profile.json --ui --whisper <whisper-model-dir>
+# then open http://127.0.0.1:11435/   (--whisper is optional; it turns on the mic, needs SRI_PYTHON with torch + transformers)
 ```
-- **Personal accounts** get chat (optional "read my mood"), and "Fix my code" with the code team.
-- **Office accounts** get chat, the agent team (Leader, Auditor, Follower with moods and a leaderboard), and the code team.
+- **Personal accounts** get:
+  - **Home**: one sentence can start several agents. For example, "find short videos that explain ML in 3 hours and also fix my code" starts a Learn job and a code job in the background, each with a job card and a Stop button.
+  - **Chat**, with an optional "read my mood".
+  - **Fix my code**: you see a diff of your code against the best fix, and the team log. Fixes follow your measured coding style.
+  - **Learn**: a YouTube search playlist sized to your time budget and your learning profile.
+  - **My profile**: your pace, depth and formats, plus a style scan of your code. Scanning a folder works only on a loopback server.
+- **Office accounts** get:
+  - **Chat**.
+  - **Canvas**: drop a CSV to get a bar chart, or ask the model about a document.
+  - **Code IDE**.
+  - **Agent team**: Leader, Auditor and Follower, with moods.
+  - **Hub**: channels, posts, and meeting notes turned into a digest that is posted to a channel.
+  - **Neel + Vak**:
+    - Neel is a team mood map built from the agents' leaderboards.
+    - Vak holds the company rules. Some rules block a task; others need a named person's approval before it runs, and that approval is logged.
+    - Org terms are scrubbed out of anything sent to the cloud.
+- **Voice**:
+  - Push-to-talk: click the mic button, or press Ctrl+M. Speech is transcribed on this laptop by Whisper on the CPU.
+  - "Speak replies" uses only voices installed on the computer.
+- **Keys**: Alt+1..9 switches pages, Ctrl+K jumps to the command box, Esc stops the mic or speech.
 - Every request is checked on the server against the session; the UI only hides what the server already refuses.
 - Each account's leaderboard and egress log live in `%LOCALAPPDATA%\maya\spaces\<kind>\<id>\`. Bhav and chat history stay in memory only.
 - Passwords are stored as PBKDF2-HMAC-SHA256 (600k iterations, Windows CNG). Sessions last 12 h. Five failed sign-ins lock a name for a minute.
@@ -90,8 +108,10 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 |---|---|---|---|---|
 | Personal chat | when "read my mood" is on | yes (stressed → calm, low → care) | no | local |
 | Personal code-fix | no | no | no | local |
+| Personal learn | no (uses your stated learning profile instead) | no | no | local |
 | Office chat | no (employee emotions are never read) | no | no | local; cloud only through the gateway |
 | Office agent team / code team | no | no | **yes, the only place agent emotions run** | local |
+| Office canvas doc / meeting digest | no | no | no | local |
 
 Grading is always mood-neutral, because [docs/review_bench.md](docs/review_bench.md) showed emotional grading catches fewer errors. Only Shree vectors that passed every gate are applied.
 

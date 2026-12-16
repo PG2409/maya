@@ -1,16 +1,21 @@
 //! Maya App: one local web app. Sign-in decides the space (office or personal). Every request is
-//! checked on the server against the session and the model plan in `provider_router`; the UI only
-//! shows what the server allows.
+//! checked on the server against the session, the model plan in `provider_router` and, in the
+//! office, the Vak rules; the UI only shows what the server allows.
 
 use crate::maya::accounts::{space_dir, AccountKind, AccountStore, LoginError, Sessions};
 use crate::maya::bhav::{AffectVector, BhavMode, BhavState};
+use crate::maya::crypto::{hex, random_bytes};
 use crate::maya::gateway::{self, EgressEntry, Outbound};
 use crate::maya::graph1::code_team::{run_code_team, CodeChecks, CodeTeamOptions, NoChecks, PythonChecks};
 use crate::maya::graph1::reputation::Leaderboard;
 use crate::maya::graph1::run::{run_graph1, Graph1RunOptions};
 use crate::maya::graph1::{Agent, EngineAgent};
+use crate::maya::jobs::{self, Intent, JobKind, JobStatus, Jobs};
 use crate::maya::profile::{runtime_profile, runtime_steer, Router};
 use crate::maya::provider_router::{self, Plan, Provider, Task};
+use crate::maya::style::{self, LearningProfile, UserStyleProfile};
+use crate::maya::voice::{check_wav, Voice};
+use crate::maya::{hub, neel, scrub, vak};
 use crate::server::{format_chat_prompt, OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
@@ -28,9 +33,12 @@ const APP_CSS: &str = include_str!("../../ui/app.css");
 const HISTORY_MESSAGES: usize = 12;
 const MAX_MESSAGE_CHARS: usize = 8_000;
 const MAX_TASK_CHARS: usize = 4_000;
-const MAX_CODE_BYTES: usize = 20_000;
+/// OLMoE has a 4k-token context: larger inputs would be cut off mid-document.
+const MAX_CODE_BYTES: usize = 8_000;
+const MAX_DOC_CHARS: usize = 12_000;
 /// Emotion concepts the agent roles steer (roles.rs); steering is on only if one is verified.
 const AGENT_CONCEPTS: [&str; 3] = ["calm", "care", "vigilance"];
+const IRREVERSIBLE_WORDS: [&str; 6] = ["delete", "drop table", "rm -rf", "wipe", "force push", "migrate"];
 
 type Engine = Arc<Mutex<TefqServerState>>;
 
@@ -39,12 +47,17 @@ pub struct AppState {
     accounts: Mutex<AccountStore>,
     sessions: Mutex<Sessions>,
     waiting: AtomicUsize,
-    /// Python for code-team checks (`SRI_PYTHON`). Tests run only when the user confirms.
+    jobs: Arc<Mutex<Jobs>>,
+    hub_lock: Arc<Mutex<()>>,
+    voice: Mutex<Option<Voice>>,
+    /// Python for code-team checks and the speech sidecar (`SRI_PYTHON`).
     pub python: Option<PathBuf>,
     /// Cloud provider name if one is configured. Every cloud call goes through `gateway`.
     pub cloud: Option<String>,
     /// Shree concepts that passed every gate on the loaded model (names only, for the UI).
     pub verified_emotions: Vec<String>,
+    /// Folder scans read local files, so they are allowed only when bound to this machine.
+    pub local_files: bool,
 }
 
 impl AppState {
@@ -66,14 +79,28 @@ impl AppState {
             accounts: Mutex::new(accounts),
             sessions: Mutex::new(Sessions::default()),
             waiting: AtomicUsize::new(0),
+            jobs: Arc::new(Mutex::new(Jobs::default())),
+            hub_lock: Arc::new(Mutex::new(())),
+            voice: Mutex::new(None),
             python: None,
             cloud: None,
             verified_emotions: Vec::new(),
+            local_files: false,
         })
+    }
+
+    /// Turns on speech-to-text with a local Whisper model (loaded on first use).
+    pub fn enable_voice(&mut self, python: PathBuf, model: PathBuf) {
+        self.voice = Mutex::new(Some(Voice { python, model, sidecar: None }));
     }
 
     pub fn account_count(&self) -> usize {
         self.accounts.lock().map(|a| a.accounts.len()).unwrap_or(0)
+    }
+
+    /// Shared folder of the office accounts on this install (hub, Vak, org terms).
+    fn org_dir(&self) -> PathBuf {
+        self.root.join("spaces").join("office").join("_org")
     }
 }
 
@@ -81,9 +108,25 @@ fn path_of(uri: &str) -> &str {
     uri.split('?').next().unwrap_or(uri)
 }
 
+fn query(uri: &str, key: &str) -> Option<String> {
+    uri.split_once('?')?.1.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then(|| v.to_string())
+    })
+}
+
 pub fn is_app_route(uri: &str) -> bool {
     let p = path_of(uri);
     matches!(p, "/" | "/index.html" | "/app.js" | "/app.css") || p.starts_with("/api/")
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// UTC weekday name (1970-01-01 was a Thursday).
+fn weekday(unix: u64) -> &'static str {
+    ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][((unix / 86_400 + 4) % 7) as usize]
 }
 
 // ---------- HTTP helpers ----------
@@ -91,9 +134,10 @@ pub fn is_app_route(uri: &str) -> bool {
 const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n";
 
 fn write_static<W: Write>(w: &mut W, content_type: &str, body: &str) -> Result<(), String> {
-    // Strict CSP: only this app's own script and style, no inline code, no framing.
+    // Strict CSP: only this app's own script and style, no inline code, no framing. The mic is
+    // allowed for push-to-talk on this page only.
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nPermissions-Policy: microphone=(self), camera=()\r\nConnection: close\r\n\r\n",
         body.len()
     );
     w.write_all(head.as_bytes()).and_then(|()| w.write_all(body.as_bytes())).map_err(|e| e.to_string())?;
@@ -128,10 +172,18 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
     serde_json::from_slice(body).map_err(|e| format!("Invalid request: {e}"))
 }
 
+/// A refusal: HTTP status and JSON body.
+type Refusal = (&'static str, Value);
+
+fn refuse(status: &'static str, msg: &str) -> Refusal {
+    (status, json!({ "error": msg }))
+}
+
 // ---------- sessions ----------
 
 struct Ctx {
     token: String,
+    user_id: String,
     kind: AccountKind,
     name: String,
     flagged: Option<String>,
@@ -153,6 +205,7 @@ fn authorize(app: &AppState, auth: Option<&str>) -> Result<Ctx, (&'static str, &
         .ok_or(("401 Unauthorized", "Your session has ended. Please sign in again"))?;
     Ok(Ctx {
         token: token.to_string(),
+        user_id: s.user_id.clone(),
         kind: s.kind,
         name: s.name.clone(),
         flagged: s.flagged.clone(),
@@ -210,21 +263,64 @@ pub fn handle<W: Write>(
         Ok(c) => c,
         Err((status, msg)) => return json_err(w, status, msg),
     };
-    match (method, p) {
+    let office_only = matches!(p, "/api/neel" | "/api/vak" | "/api/org/terms") || p.starts_with("/api/hub/");
+    if office_only && ctx.kind != AccountKind::Office {
+        return json_err(w, "403 Forbidden", "This is part of the office space");
+    }
+    let res: Result<Value, Refusal> = match (method, p) {
         ("POST", "/api/logout") => {
             lock(&app.sessions)?.logout(&ctx.token);
-            write_json(w, "200 OK", &json!({ "ok": true }))
+            Ok(json!({ "ok": true }))
         }
-        ("GET", "/api/me") => me(app, &ctx, w),
+        ("GET", "/api/me") => Ok(me(app, &ctx)),
         ("GET", "/api/leaderboard") => {
-            let board = Leaderboard::load(&ctx.space.join("leaderboard.json"))?;
-            write_json(w, "200 OK", &json!({ "agents": board.ranked() }))
+            Leaderboard::load(&ctx.space.join("leaderboard.json")).map(|b| json!({ "agents": b.ranked() })).map_err(|e| refuse("500 Internal Server Error", &e))
         }
-        ("GET", "/api/egress") => write_json(w, "200 OK", &json!({ "entries": gateway::read_egress(&ctx.space, 50) })),
-        ("POST", "/api/chat") => chat(app, engine, &ctx, body, w),
-        ("POST", "/api/agents") => team(app, engine, &ctx, Task::AgentTeam, body, w),
-        ("POST", "/api/code-fix") => team(app, engine, &ctx, Task::CodeFix, body, w),
-        _ => json_err(w, "404 Not Found", "Not found"),
+        ("GET", "/api/egress") => Ok(json!({ "entries": gateway::read_egress(&ctx.space, 50) })),
+        ("POST", "/api/chat") => return chat(app, engine, &ctx, body, w),
+        ("POST", "/api/voice") => voice(app, body),
+        ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
+        ("POST", "/api/jobs") => parse::<JobReq>(body)
+            .map_err(|e| refuse("400 Bad Request", &e))
+            .and_then(|req| start_job(app, engine, &ctx, req))
+            .map(|id| json!({ "job": id })),
+        ("GET", "/api/jobs") => Ok(json!({ "jobs": lock(&app.jobs)?.list(&ctx.user_id) })),
+        ("GET", _) if p.starts_with("/api/jobs/") => {
+            let id = &p["/api/jobs/".len()..];
+            let after = query(uri, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
+            lock(&app.jobs)?.events(&ctx.user_id, id, after).ok_or_else(|| refuse("404 Not Found", "No such job"))
+        }
+        ("POST", _) if p.starts_with("/api/jobs/") && p.ends_with("/cancel") => {
+            let id = &p["/api/jobs/".len()..p.len() - "/cancel".len()];
+            if lock(&app.jobs)?.cancel(&ctx.user_id, id) {
+                Ok(json!({ "ok": true }))
+            } else {
+                Err(refuse("404 Not Found", "No such job"))
+            }
+        }
+        ("GET", "/api/profile") => Ok(json!(style::load(&ctx.space))),
+        ("POST", "/api/profile") => save_learning(&ctx, body),
+        ("POST", "/api/profile/scan") => scan_style(app, &ctx, body),
+        ("GET", "/api/hub/channels") => Ok(json!({ "channels": hub::channels(&app.org_dir()) })),
+        ("POST", "/api/hub/channels") => hub_create(app, body),
+        ("GET", "/api/hub/messages") => {
+            let channel = query(uri, "channel").unwrap_or_default();
+            let after = query(uri, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
+            hub::messages(&app.org_dir(), &channel, after).map(|m| json!({ "messages": m })).map_err(|e| refuse("400 Bad Request", &e))
+        }
+        ("POST", "/api/hub/messages") => hub_post(app, &ctx, body),
+        ("GET", "/api/vak") => vak::load(&app.org_dir())
+            .map(|rules| json!({ "rules": rules, "decisions": vak::read_decisions(&app.org_dir(), 30) }))
+            .map_err(|e| refuse("500 Internal Server Error", &e)),
+        ("POST", "/api/vak") => vak_save(app, body),
+        ("GET", "/api/org/terms") => Ok(json!({ "terms": org_terms(app) })),
+        ("POST", "/api/org/terms") => terms_save(app, body),
+        ("GET", "/api/neel") => neel_graph(app),
+        _ => Err(refuse("404 Not Found", "Not found")),
+    };
+    match res {
+        Ok(v) => write_json(w, "200 OK", &v),
+        Err((status, v)) => write_json(w, status, &v),
     }
 }
 
@@ -257,26 +353,26 @@ fn login<W: Write>(app: &AppState, body: &[u8], w: &mut W) -> Result<(), String>
     }
 }
 
-fn me<W: Write>(app: &AppState, ctx: &Ctx, w: &mut W) -> Result<(), String> {
+fn me(app: &AppState, ctx: &Ctx) -> Value {
     let features: &[&str] = match ctx.kind {
-        AccountKind::Office => &["chat", "agents", "code-fix"],
-        AccountKind::Personal => &["chat", "code-fix"],
+        AccountKind::Office => &["chat", "canvas", "ide", "agents", "hub", "org", "board", "egress"],
+        AccountKind::Personal => &["home", "chat", "code", "learn", "profile", "board", "egress"],
     };
-    write_json(
-        w,
-        "200 OK",
-        &json!({
-            "name": ctx.name,
-            "kind": ctx.kind.as_str(),
-            "flagged": ctx.flagged,
-            "features": features,
-            "models": provider_router::describe(ctx.kind),
-            "verified_emotions": app.verified_emotions,
-            "python": app.python.is_some(),
-            "cloud": app.cloud,
-        }),
-    )
+    json!({
+        "name": ctx.name,
+        "kind": ctx.kind.as_str(),
+        "flagged": ctx.flagged,
+        "features": features,
+        "models": provider_router::describe(ctx.kind),
+        "verified_emotions": app.verified_emotions,
+        "python": app.python.is_some(),
+        "voice": app.voice.lock().map(|v| v.is_some()).unwrap_or(false),
+        "local_files": app.local_files,
+        "cloud": app.cloud,
+    })
 }
+
+// ---------- chat ----------
 
 #[derive(Deserialize)]
 struct ChatReq {
@@ -347,12 +443,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         sse(w, &json!({ "steer": names }));
     }
     let prompt = format_chat_prompt(&msgs, &st.model_type);
-    let cfg = TefqGenerateConfig {
-        max_tokens: 400,
-        greedy: temperature <= 1e-6,
-        temperature: temperature.max(0.0),
-        seed: 42,
-    };
+    let cfg = TefqGenerateConfig { max_tokens: 400, greedy: temperature <= 1e-6, temperature: temperature.max(0.0), seed: 42 };
     let res = st.engine.set_steering(steering).and_then(|()| {
         let mut on_text = |d: &str| sse(w, &json!({ "delta": d }));
         st.engine.generate_streaming(&prompt, &cfg, Some(&mut on_text))
@@ -377,18 +468,26 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     Ok(())
 }
 
-/// Office chat routed to a cloud model: only through the gateway, which flags the session on
-/// any violation. Sending itself is not enabled yet, so nothing leaves the machine.
+fn org_terms(app: &AppState) -> Vec<String> {
+    std::fs::read_to_string(app.org_dir().join("terms.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Office chat routed to a cloud model: scrubbed, then checked by the gateway, which flags the
+/// session on any violation. Sending itself is not enabled yet, so nothing leaves the machine.
 fn cloud_chat<W: Write>(app: &AppState, ctx: &Ctx, provider: &str, message: &str, w: &mut W) -> Result<(), String> {
-    let out = Outbound { task: message.to_string(), context: Vec::new(), tools: Vec::new() };
+    let scrubbed = scrub::scrub(message, &org_terms(app));
+    let out = Outbound { task: scrubbed.text.clone(), context: Vec::new(), tools: Vec::new() };
     match gateway::check(&out, ctx.flagged.is_some()) {
         Err(reason) => {
             flag_session(app, &ctx.token, &reason.to_string());
-            gateway::log_egress(&ctx.space, &EgressEntry::new(provider, message, Some(&reason))?)?;
+            gateway::log_egress(&ctx.space, &EgressEntry::new(provider, &scrubbed.text, Some(&reason))?)?;
             json_err(w, "403 Forbidden", &format!("Blocked, and this session is now flagged: {reason}"))
         }
         // shortcut: no HTTPS client crate is approved yet, so cloud sending stops here. Add one
-        // (with the user's OK), send the checked payload, then log_egress(allowed).
+        // (with the user's OK), send the checked payload, then restore it with `scrubbed.restore`.
         Ok(_payload) => json_err(
             w,
             "501 Not Implemented",
@@ -397,32 +496,172 @@ fn cloud_chat<W: Write>(app: &AppState, ctx: &Ctx, provider: &str, message: &str
     }
 }
 
-#[derive(Deserialize)]
-struct TeamReq {
+// ---------- voice ----------
+
+fn voice(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    check_wav(body).map_err(|e| refuse("400 Bad Request", e))?;
+    let mut guard = app.voice.lock().map_err(|_| refuse("500 Internal Server Error", "voice lock poisoned"))?;
+    let v = guard
+        .as_mut()
+        .ok_or_else(|| refuse("503 Service Unavailable", "Voice is not set up. Start Maya with --whisper <model dir>"))?;
+    v.transcribe(body).map(|text| json!({ "text": text })).map_err(|e| {
+        eprintln!("voice failed: {e}");
+        refuse("500 Internal Server Error", "Speech recognition failed; see server log")
+    })
+}
+
+// ---------- jobs ----------
+
+#[derive(Deserialize, Clone, Default)]
+struct JobReq {
+    kind: String,
     task: String,
     /// Code the user pasted for the code team to fix.
     #[serde(default)]
     code: String,
+    /// Document or meeting transcript.
+    #[serde(default)]
+    text: String,
+    /// Hub channel for a meeting digest.
+    #[serde(default)]
+    channel: String,
     /// Run Inspector tests in the Python sandbox (executes model-written code).
     #[serde(default)]
     run_tests: bool,
-    /// Graph1: approve irreversible steps.
+    /// A human approved this task (Vak approval rules, Graph1 irreversible steps).
     #[serde(default)]
-    approve: bool,
+    approved: bool,
 }
 
-/// Streams each model call so the user sees the team working; stops when the client leaves.
-struct Tap<'a, 'b, W: Write> {
+fn task_for(kind: JobKind) -> Task {
+    match kind {
+        JobKind::Agents => Task::AgentTeam,
+        JobKind::CodeFix => Task::CodeFix,
+        JobKind::Learn => Task::Learn,
+        JobKind::Digest => Task::Digest,
+        JobKind::Doc => Task::Doc,
+    }
+}
+
+/// Checks the request and starts it in the background; returns the job id.
+fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq) -> Result<String, Refusal> {
+    let kind = JobKind::parse(&req.kind).ok_or_else(|| refuse("400 Bad Request", "Unknown job kind"))?;
+    let task = req.task.trim().to_string();
+    if task.is_empty() || task.chars().count() > MAX_TASK_CHARS {
+        return Err(refuse("400 Bad Request", "Task must be 1-4000 characters"));
+    }
+    if req.code.len() > MAX_CODE_BYTES {
+        return Err(refuse("400 Bad Request", "Code must be at most 8 KB (the model's context is 4k tokens)"));
+    }
+    if req.text.chars().count() > MAX_DOC_CHARS {
+        return Err(refuse("400 Bad Request", "Documents must be at most 12,000 characters; split longer ones"));
+    }
+    if matches!(kind, JobKind::Digest | JobKind::Doc) && req.text.trim().is_empty() {
+        return Err(refuse("400 Bad Request", "Paste or upload the document or transcript first"));
+    }
+    let plan = provider_router::plan(ctx.kind, task_for(kind), false, None, false).map_err(|e| refuse("403 Forbidden", e))?;
+    let org = app.org_dir();
+    if kind == JobKind::Digest {
+        if req.channel.is_empty() {
+            req.channel = "meetings".into();
+        }
+        if !hub::channels(&org).contains(&req.channel) {
+            return Err(refuse("400 Bad Request", "Unknown channel"));
+        }
+    }
+
+    // Vak: the company's rules are checked before any agent acts.
+    if ctx.kind == AccountKind::Office {
+        let rules = vak::load(&org).map_err(|e| refuse("500 Internal Server Error", &e))?;
+        let text = format!("{task}\n{}\n{}", req.text, req.code);
+        let lower = text.to_ascii_lowercase();
+        let facts = vak::Facts {
+            task_kind: kind.as_str(),
+            day_of_week: weekday(now_unix()),
+            text: &text,
+            irreversible: IRREVERSIBLE_WORDS.iter().any(|w| lower.contains(w)),
+        };
+        let verdict = vak::evaluate(&rules, &facts);
+        match verdict.action {
+            vak::Action::Deny => {
+                return Err(("403 Forbidden", json!({ "error": format!("Blocked by company rule: {}", verdict.title.unwrap_or_default()), "rule": verdict.rule_id })))
+            }
+            vak::Action::RequireApproval if !req.approved => {
+                return Err(("409 Conflict", json!({ "error": "This task needs a human's approval first", "approval_needed": verdict })))
+            }
+            _ if req.approved => {
+                // Every human approval is audited: a Vak rule, or an agent step the planner marked irreversible (G-3).
+                let rule = verdict.rule_id.unwrap_or_else(|| "G-3 irreversible step".into());
+                let entry = json!({ "task": task, "rule": rule, "decided_by": "human", "approver": ctx.name, "unix_time": now_unix() });
+                vak::record_decision(&org, &entry).map_err(|e| refuse("500 Internal Server Error", &e))?;
+            }
+            _ => {}
+        }
+    }
+
+    let engine = Arc::clone(engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?);
+    let id = hex(&random_bytes(8).map_err(|e| refuse("500 Internal Server Error", &e))?);
+    lock(&app.jobs).map_err(|e| refuse("500 Internal Server Error", &e))?.create(&id, &ctx.user_id, kind, &task, now_unix());
+    let jc = JobCtx {
+        id: id.clone(),
+        kind,
+        space: ctx.space.clone(),
+        org,
+        python: app.python.clone(),
+        plan,
+        profile: style::load(&ctx.space),
+        jobs: Arc::clone(&app.jobs),
+        hub_lock: Arc::clone(&app.hub_lock),
+    };
+    req.task = task;
+    std::thread::spawn(move || {
+        let res = run_job(&jc, &engine, &req);
+        let status = match &res {
+            Ok(()) => JobStatus::Done,
+            Err(e) => {
+                if let Ok(mut j) = jc.jobs.lock() {
+                    j.push(&jc.id, json!({ "error": e }));
+                }
+                JobStatus::Failed
+            }
+        };
+        if let Ok(mut j) = jc.jobs.lock() {
+            j.set_status(&jc.id, status);
+        }
+    });
+    Ok(id)
+}
+
+struct JobCtx {
+    id: String,
+    kind: JobKind,
+    space: PathBuf,
+    org: PathBuf,
+    python: Option<PathBuf>,
+    plan: Plan,
+    profile: UserStyleProfile,
+    jobs: Arc<Mutex<Jobs>>,
+    hub_lock: Arc<Mutex<()>>,
+}
+
+impl JobCtx {
+    fn emit(&self, v: Value) -> bool {
+        self.jobs.lock().map(|mut j| j.push(&self.id, v)).unwrap_or(false)
+    }
+}
+
+/// Reports each model call so the user sees the team working; stops when the job is cancelled.
+struct Tap<'a, 'b> {
     inner: &'a mut dyn Agent,
-    w: &'b mut W,
+    emit: &'b dyn Fn(Value) -> bool,
     calls: usize,
 }
 
-impl<W: Write> Agent for Tap<'_, '_, W> {
+impl Agent for Tap<'_, '_> {
     fn complete(&mut self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
         self.calls += 1;
-        if !sse(self.w, &json!({ "progress": self.calls })) {
-            return Err("client disconnected".into());
+        if !(self.emit)(json!({ "progress": self.calls })) {
+            return Err("cancelled".into());
         }
         self.inner.complete(system, user, max_tokens)
     }
@@ -436,41 +675,13 @@ impl<W: Write> Agent for Tap<'_, '_, W> {
     }
 }
 
-fn team<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, task_kind: Task, body: &[u8], w: &mut W) -> Result<(), String> {
-    let req: TeamReq = match parse(body) {
-        Ok(r) => r,
-        Err(e) => return json_err(w, "400 Bad Request", &e),
-    };
-    let task = req.task.trim();
-    if task.is_empty() || task.chars().count() > MAX_TASK_CHARS || req.code.len() > MAX_CODE_BYTES {
-        return json_err(w, "400 Bad Request", "Task must be 1-4000 characters and code at most 20 KB");
+fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
+    let emit = |v: Value| jc.emit(v);
+    emit(json!({ "status": "waiting for the model" }));
+    let mut guard = engine.lock().map_err(|_| "engine lock poisoned".to_string())?;
+    if let Ok(mut j) = jc.jobs.lock() {
+        j.set_status(&jc.id, JobStatus::Running);
     }
-    let plan = match provider_router::plan(ctx.kind, task_kind, false, None, false) {
-        Ok(p) => p,
-        Err(e) => return json_err(w, "403 Forbidden", e),
-    };
-    sse_start(w)?;
-    if req.run_tests && app.python.is_none() {
-        sse(w, &json!({ "note": "Python is not configured (SRI_PYTHON), so tests are skipped." }));
-    }
-    if let Err(e) = run_team(app, engine, ctx, task_kind, &plan, task, &req, w) {
-        sse(w, &json!({ "error": e }));
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_team<W: Write>(
-    app: &AppState,
-    engine: Option<&Engine>,
-    ctx: &Ctx,
-    task_kind: Task,
-    plan: &Plan,
-    task: &str,
-    req: &TeamReq,
-    w: &mut W,
-) -> Result<(), String> {
-    let mut guard = lock_engine(app, engine, w)?;
     let st = &mut *guard;
     let profile = st.shree.clone();
     let base = EngineAgent::new(&mut st.engine, 0.0);
@@ -478,54 +689,258 @@ fn run_team<W: Write>(
         Some(p) => base.with_profile(p)?,
         None => base,
     };
-    let steering_on = plan.mood_steering && agent.steering_available(&AGENT_CONCEPTS);
-    sse(w, &json!({ "moods": plan.agent_moods, "emotion_steering": steering_on }));
-    let board_path = ctx.space.join("leaderboard.json");
-    let mut board = Leaderboard::load(&board_path)?;
+    let steering_on = jc.plan.mood_steering && agent.steering_available(&AGENT_CONCEPTS);
+    emit(json!({ "status": "running", "moods": jc.plan.agent_moods, "emotion_steering": steering_on }));
+    let mut tap = Tap { inner: &mut agent, emit: &emit, calls: 0 };
 
-    let mut tap = Tap { inner: &mut agent, w, calls: 0 };
-    let (trace, result) = if task_kind == Task::AgentTeam {
-        let opts = Graph1RunOptions {
-            emotion_on: plan.agent_moods,
-            steering_on,
-            approve_irreversible: req.approve,
-            simulate_lease_expiry_first_node: false,
-        };
-        let r = run_graph1(&mut tap, task, &BhavState::neutral(), &opts, &mut board)?;
-        (r.trace_lines, json!({ "answer": r.final_answer }))
-    } else {
-        let full_task = if req.code.trim().is_empty() {
-            task.to_string()
-        } else {
-            format!(
-                "{task}\n\nThis is the user's current code. Fix it and keep the user's own style (names, formatting, comments):\n```python\n{}\n```",
-                req.code.trim()
-            )
-        };
-        let python_checks = app.python.clone().map(|python| PythonChecks { python, run_tests: req.run_tests });
-        let checks: &dyn CodeChecks = match &python_checks {
-            Some(c) => c,
-            None => &NoChecks,
-        };
-        let opts = CodeTeamOptions { emotion_on: plan.agent_moods, steering_on, ..CodeTeamOptions::default() };
-        let r = run_code_team(&mut tap, &full_task, &opts, &mut board, checks)?;
-        let best = r.best.and_then(|i| r.outcomes.get(i)).map(|o| {
-            json!({ "coder": o.name, "code": o.code, "open_bugs": o.open_bugs, "on_intent": o.intent_ok, "innovative": o.innovative })
-        });
-        (r.trace, json!({ "best": best }))
-    };
-    let w = tap.w;
-    drop(guard);
-    board.save(&board_path)?;
-    // Without agent moods in this space, the internal mood bookkeeping is not shown either.
-    for line in trace.iter().filter(|l| plan.agent_moods || !l.starts_with("[MOOD")) {
-        sse(w, &json!({ "trace": line }));
+    match jc.kind {
+        JobKind::Agents | JobKind::CodeFix => {
+            let board_path = jc.space.join("leaderboard.json");
+            let mut board = Leaderboard::load(&board_path)?;
+            let (trace, mut done) = if jc.kind == JobKind::Agents {
+                let opts = Graph1RunOptions {
+                    emotion_on: jc.plan.agent_moods,
+                    steering_on,
+                    approve_irreversible: req.approved,
+                    simulate_lease_expiry_first_node: false,
+                };
+                let r = run_graph1(&mut tap, &req.task, &BhavState::neutral(), &opts, &mut board)?;
+                (r.trace_lines, json!({ "answer": r.final_answer }))
+            } else {
+                let style_note = jc.profile.coding.as_ref().map(|c| format!("\n\n{}", c.summary())).unwrap_or_default();
+                let full_task = if req.code.trim().is_empty() {
+                    format!("{}{style_note}", req.task)
+                } else {
+                    format!(
+                        "{}\n\nThis is the user's current code. Fix it and keep the user's own style (names, formatting, comments):{style_note}\n```python\n{}\n```",
+                        req.task,
+                        req.code.trim()
+                    )
+                };
+                let python_checks = jc.python.clone().map(|python| PythonChecks { python, run_tests: req.run_tests });
+                let checks: &dyn CodeChecks = match &python_checks {
+                    Some(c) => c,
+                    None => &NoChecks,
+                };
+                let opts = CodeTeamOptions { emotion_on: jc.plan.agent_moods, steering_on, ..CodeTeamOptions::default() };
+                let r = run_code_team(&mut tap, &full_task, &opts, &mut board, checks)?;
+                let best = r.best.and_then(|i| r.outcomes.get(i)).map(|o| {
+                    json!({ "coder": o.name, "code": o.code, "open_bugs": o.open_bugs, "on_intent": o.intent_ok, "innovative": o.innovative })
+                });
+                (r.trace, json!({ "best": best, "original": req.code.trim() }))
+            };
+            drop(agent);
+            drop(guard);
+            board.save(&board_path)?;
+            // Without agent moods in this space, the internal mood bookkeeping is not shown either.
+            for line in trace.iter().filter(|l| jc.plan.agent_moods || !l.starts_with("[MOOD")) {
+                emit(json!({ "trace": line }));
+            }
+            done["done"] = json!(true);
+            // The planner can mark a step irreversible on its own (G-3); the UI then asks the user and reruns approved.
+            done["needs_approval"] = json!(!req.approved && trace.iter().any(|l| l.contains("(G-3)")));
+            done["leaderboard"] = json!(board.ranked());
+            emit(done);
+        }
+        JobKind::Learn => {
+            let budget = jobs::time_budget(&req.task).unwrap_or(jc.profile.learning.max_session_minutes);
+            // Short videos: about 20 minutes each, so a 3-hour budget becomes about 9 topics.
+            let count = (budget / 20).clamp(3, 12);
+            let user = format!(
+                "Make a learning playlist for this request: {}\nLearner: {}.\nWrite exactly {count} lines and nothing else, from basics to advanced. Each line is one short video of 10 to 30 minutes, written like this example:\n1. What is machine learning | 15 | machine learning explained simply",
+                req.task,
+                jc.profile.learning.describe()
+            );
+            let reply = tap.complete("You plan short, high-signal learning playlists.", &user, 600)?;
+            let items = jobs::parse_playlist(&reply, budget);
+            if items.is_empty() {
+                return Err("The model did not produce a usable playlist; try rephrasing".into());
+            }
+            let total: u32 = items.iter().map(|i| i.minutes).sum();
+            emit(json!({
+                "done": true,
+                "playlist": items,
+                "total_minutes": total,
+                "budget_minutes": budget,
+                "note": "Minutes are targets. Each item opens a YouTube search; videos are not checked without a YouTube API key.",
+            }));
+        }
+        JobKind::Digest => {
+            let user = format!(
+                "Meeting transcript:\n{}\n\nWrite exactly these sections, using only what the transcript says:\nSummary: <two sentences>\nDecisions:\n- ...\nAction items:\n- <owner>: <task> (<due date if said>)",
+                req.text.trim()
+            );
+            let reply = tap.complete("You turn meeting transcripts into clear, short notes.", &user, 500)?;
+            drop(agent);
+            drop(guard);
+            let posted = {
+                let _g = jc.hub_lock.lock().map_err(|_| "hub lock poisoned".to_string())?;
+                hub::post(&jc.org, &req.channel, "maya", &format!("Meeting digest: {}\n\n{}", req.task, reply.trim()))?
+            };
+            emit(json!({ "done": true, "answer": reply, "posted_to": req.channel, "message_id": posted.id }));
+        }
+        JobKind::Doc => {
+            let user = format!(
+                "{}\n\nDocument:\n{}\n\nWrite a short summary in plain words for a non-technical reader, then 'Key numbers:' as a bullet list, then 'Next steps:' as a bullet list.",
+                req.task,
+                req.text.trim()
+            );
+            let reply = tap.complete("You explain documents to people who do not code.", &user, 500)?;
+            emit(json!({ "done": true, "answer": reply }));
+        }
     }
-    let mut done = result;
-    done["done"] = json!(true);
-    done["leaderboard"] = json!(board.ranked());
-    sse(w, &done);
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct DispatchReq {
+    text: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    approved: bool,
+}
+
+/// One typed or spoken command can start several agents at once; plain questions go to chat.
+fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: DispatchReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if req.text.trim().is_empty() || req.text.chars().count() > MAX_TASK_CHARS {
+        return Err(refuse("400 Bad Request", "Say or type 1-4000 characters"));
+    }
+    let (mut started, mut chat, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+    for intent in jobs::classify(&req.text) {
+        match intent {
+            Intent::Job(kind, task) if provider_router::plan(ctx.kind, task_for(kind), false, None, false).is_ok() && kind != JobKind::Digest => {
+                let jr = JobReq { kind: kind.as_str().into(), task: task.clone(), code: req.code.clone(), approved: req.approved, ..JobReq::default() };
+                match start_job(app, engine, ctx, jr) {
+                    Ok(id) => started.push(json!({ "id": id, "kind": kind, "title": task })),
+                    Err((status, v)) => problems.push(json!({ "task": task, "status": status, "detail": v })),
+                }
+            }
+            // Not available in this space (or needs a pasted transcript): answer in chat instead.
+            Intent::Job(_, t) | Intent::Chat(t) => chat.push(t),
+        }
+    }
+    Ok(json!({ "jobs": started, "chat": chat, "problems": problems }))
+}
+
+// ---------- profile ----------
+
+#[derive(Deserialize)]
+struct LearningReq {
+    learning: LearningProfile,
+}
+
+fn save_learning(ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: LearningReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    req.learning.validate().map_err(|e| refuse("400 Bad Request", &e))?;
+    let mut p = style::load(&ctx.space);
+    p.learning = req.learning;
+    style::save(&ctx.space, &p).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    Ok(json!(p))
+}
+
+#[derive(Deserialize)]
+struct ScanReq {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    folder: String,
+}
+
+fn scan_style(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: ScanReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let mut sources = Vec::new();
+    if !req.code.trim().is_empty() {
+        sources.push(req.code.clone());
+    }
+    if !req.folder.trim().is_empty() {
+        if !app.local_files {
+            return Err(refuse("403 Forbidden", "Folder scans are only allowed when Maya runs on this computer only"));
+        }
+        sources.extend(style::collect_sources(Path::new(req.folder.trim()), 200).map_err(|e| refuse("400 Bad Request", &e))?);
+    }
+    if sources.is_empty() {
+        return Err(refuse("400 Bad Request", "Paste some of your code or choose a folder with source files"));
+    }
+    let coding = style::analyze(&sources);
+    let mut p = style::load(&ctx.space);
+    p.coding = Some(coding.clone());
+    style::save(&ctx.space, &p).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    Ok(json!({ "coding": coding, "summary": coding.summary() }))
+}
+
+// ---------- office: hub, Vak, Neel ----------
+
+#[derive(Deserialize)]
+struct ChannelReq {
+    name: String,
+}
+
+fn hub_create(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    let req: ChannelReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let _g = app.hub_lock.lock().map_err(|_| refuse("500 Internal Server Error", "hub lock poisoned"))?;
+    hub::create_channel(&app.org_dir(), req.name.trim()).map(|c| json!({ "channels": c })).map_err(|e| refuse("400 Bad Request", &e))
+}
+
+#[derive(Deserialize)]
+struct PostReq {
+    channel: String,
+    text: String,
+}
+
+fn hub_post(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: PostReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let _g = app.hub_lock.lock().map_err(|_| refuse("500 Internal Server Error", "hub lock poisoned"))?;
+    hub::post(&app.org_dir(), &req.channel, &ctx.name, &req.text).map(|m| json!(m)).map_err(|e| refuse("400 Bad Request", &e))
+}
+
+#[derive(Deserialize)]
+struct VakReq {
+    rules: Vec<vak::VakRule>,
+}
+
+fn vak_save(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    let req: VakReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let bad = |s: &str| s.trim().is_empty() || s.len() > 120;
+    if req.rules.len() > 100 || req.rules.iter().any(|r| bad(&r.id) || bad(&r.title) || r.source.len() > 200) {
+        return Err(refuse("400 Bad Request", "Up to 100 rules, each with an id and a title (max 120 characters)"));
+    }
+    vak::save(&app.org_dir(), &req.rules).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    Ok(json!({ "rules": req.rules }))
+}
+
+#[derive(Deserialize)]
+struct TermsReq {
+    terms: Vec<String>,
+}
+
+fn terms_save(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    let req: TermsReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let terms: Vec<String> = req.terms.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    if terms.len() > 200 || terms.iter().any(|t| t.len() > 60) {
+        return Err(refuse("400 Bad Request", "Up to 200 terms of at most 60 characters"));
+    }
+    let org = app.org_dir();
+    std::fs::create_dir_all(&org).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    let json = serde_json::to_string(&terms).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    std::fs::write(org.join("terms.json"), json).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    Ok(json!({ "terms": terms }))
+}
+
+fn neel_graph(app: &AppState) -> Result<Value, Refusal> {
+    let office: Vec<(String, String)> = lock(&app.accounts)
+        .map_err(|e| refuse("500 Internal Server Error", &e))?
+        .accounts
+        .iter()
+        .filter(|a| a.kind == AccountKind::Office)
+        .map(|a| (a.name.clone(), a.id.clone()))
+        .collect();
+    let boards: Vec<(String, Leaderboard)> = office
+        .into_iter()
+        .filter_map(|(name, id)| Leaderboard::load(&space_dir(&app.root, AccountKind::Office, &id).join("leaderboard.json")).ok().map(|b| (name, b)))
+        .collect();
+    Ok(json!(neel::build(&boards)))
 }
 
 #[cfg(all(test, windows))]
@@ -549,11 +964,14 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    fn body_of(r: &str) -> Value {
+        serde_json::from_str(&r[r.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+    }
+
     fn sign_in(app: &AppState, name: &str, pw: &str) -> String {
         let r = call(app, "POST", "/api/login", None, &json!({ "name": name, "password": pw }).to_string());
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        let body = &r[r.find("\r\n\r\n").unwrap() + 4..];
-        serde_json::from_str::<Value>(body).unwrap()["token"].as_str().unwrap().to_string()
+        body_of(&r)["token"].as_str().unwrap().to_string()
     }
 
     #[test]
@@ -564,20 +982,43 @@ mod tests {
         assert!(bad.starts_with("HTTP/1.1 401"));
 
         let asha = sign_in(&app, "asha", "correct horse");
-        let me = call(&app, "GET", "/api/me", Some(&asha), "");
-        assert!(me.contains(r#""kind":"personal""#) && !me.contains(r#""agents""#), "{me}");
+        let me = body_of(&call(&app, "GET", "/api/me", Some(&asha), ""));
+        assert_eq!(me["kind"], "personal");
+        assert!(!me["features"].as_array().unwrap().contains(&json!("agents")));
         // The server, not the UI, refuses office features to a personal account.
-        let r = call(&app, "POST", "/api/agents", Some(&asha), r#"{"task":"plan a launch"}"#);
+        let r = call(&app, "POST", "/api/jobs", Some(&asha), r#"{"kind":"agents","task":"plan a launch"}"#);
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        for uri in ["/api/hub/channels", "/api/vak", "/api/neel", "/api/org/terms"] {
+            assert!(call(&app, "GET", uri, Some(&asha), "").starts_with("HTTP/1.1 403"), "{uri}");
+        }
 
         let ravi = sign_in(&app, "ravi", "battery staple");
-        assert!(call(&app, "GET", "/api/me", Some(&ravi), "").contains(r#""agents""#));
-        // An office account passes the check and only then needs the model.
-        let r = call(&app, "POST", "/api/agents", Some(&ravi), r#"{"task":"plan a launch"}"#);
-        assert!(r.contains("text/event-stream") && r.contains("No model is loaded"), "{r}");
+        let me = body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""));
+        assert!(me["features"].as_array().unwrap().contains(&json!("agents")));
+        assert!(call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"learn","task":"ml in 3 hours"}"#).starts_with("HTTP/1.1 403"));
+        // An office account passes the checks and only then needs the model.
+        let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"plan a launch"}"#);
+        assert!(r.starts_with("HTTP/1.1 503") && r.contains("No model is loaded"), "{r}");
 
         call(&app, "POST", "/api/logout", Some(&ravi), "");
         assert!(call(&app, "GET", "/api/me", Some(&ravi), "").starts_with("HTTP/1.1 401"));
+    }
+
+    #[test]
+    fn test_vak_gates_office_jobs() {
+        let app = app("vak");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"rotate the api key on the server"}"#);
+        assert!(r.starts_with("HTTP/1.1 403") && r.contains("company rule"), "{r}");
+        let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"delete stale rows in production"}"#);
+        assert!(r.starts_with("HTTP/1.1 409") && r.contains("R-prod-delete"), "{r}");
+        // Approved: Vak records the human decision, then the job needs the model.
+        let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"delete stale rows in production","approved":true}"#);
+        assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+        let v = body_of(&call(&app, "GET", "/api/vak", Some(&ravi), ""));
+        assert_eq!(v["decisions"][0]["approver"], "ravi");
+        assert!(v["rules"].as_array().unwrap().len() >= 4);
+        let _ = std::fs::remove_dir_all(&app.root);
     }
 
     #[test]
@@ -585,16 +1026,20 @@ mod tests {
         let app = app("iso");
         let asha = sign_in(&app, "asha", "correct horse");
         let ravi = sign_in(&app, "ravi", "battery staple");
-        // Something blocked in Asha's space...
         let accounts = app.accounts.lock().unwrap();
         let a = accounts.accounts.iter().find(|a| a.name == "asha").unwrap();
         let space = space_dir(&app.root, a.kind, &a.id);
         drop(accounts);
         gateway::log_egress(&space, &EgressEntry::new("cloud-x", "hello", None).unwrap()).unwrap();
-        // ...is visible to Asha and never to Ravi (office), whatever the request says.
         assert!(call(&app, "GET", "/api/egress", Some(&asha), "").contains("cloud-x"));
         let r = call(&app, "GET", "/api/egress?user=asha&space=personal", Some(&ravi), "");
         assert!(!r.contains("cloud-x"), "{r}");
+        // Profiles are per account too.
+        let r = call(&app, "POST", "/api/profile/scan", Some(&asha), &json!({ "code": "def add_two(a_val):\n    return a_val + 2\n" }).to_string());
+        assert!(r.contains("functions snake"), "{r}");
+        assert!(body_of(&call(&app, "GET", "/api/profile", Some(&ravi), ""))["coding"].is_null());
+        let r = call(&app, "POST", "/api/profile/scan", Some(&asha), r#"{"folder":"C:\\Windows"}"#);
+        assert!(r.starts_with("HTTP/1.1 403"), "folder scans need local_files: {r}");
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
@@ -614,6 +1059,28 @@ mod tests {
     }
 
     #[test]
+    fn test_hub_dispatch_and_jobs() {
+        let app = app("hub");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let asha = sign_in(&app, "asha", "correct horse");
+        assert!(call(&app, "POST", "/api/hub/channels", Some(&ravi), r#"{"name":"billing"}"#).contains("billing"));
+        assert!(call(&app, "POST", "/api/hub/messages", Some(&ravi), r#"{"channel":"billing","text":"Invoice fix shipped"}"#).starts_with("HTTP/1.1 200"));
+        let m = body_of(&call(&app, "GET", "/api/hub/messages?channel=billing&after=0", Some(&ravi), ""));
+        assert_eq!(m["messages"][0]["author"], "ravi");
+        // Digest needs a transcript; without one it is refused before any model work.
+        assert!(call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"digest","task":"standup"}"#).starts_with("HTTP/1.1 400"));
+
+        // Personal: one sentence, two intents. Without a model the job cannot start, the chat part still routes.
+        let d = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"open youtube and find ML videos for 3 hours and also how are you?"}"#));
+        assert_eq!(d["chat"][0], "how are you?");
+        assert_eq!(d["problems"][0]["status"], "503 Service Unavailable");
+        assert!(body_of(&call(&app, "GET", "/api/jobs", Some(&asha), ""))["jobs"].as_array().unwrap().is_empty());
+        assert!(call(&app, "GET", "/api/jobs/nope", Some(&asha), "").starts_with("HTTP/1.1 404"));
+        assert!(call(&app, "POST", "/api/voice", Some(&asha), "not audio").starts_with("HTTP/1.1 400"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
     fn test_static_pages_have_strict_csp() {
         let app = app("csp");
         let r = call(&app, "GET", "/", None, "");
@@ -621,5 +1088,7 @@ mod tests {
         assert!(!r.contains("Access-Control-Allow-Origin"));
         assert!(call(&app, "GET", "/app.js", None, "").contains("text/javascript"));
         assert!(is_app_route("/api/me") && is_app_route("/") && !is_app_route("/v1/chat/completions"));
+        assert_eq!(weekday(0), "thursday");
+        assert_eq!(query("/x?a=1&b=two", "b").as_deref(), Some("two"));
     }
 }

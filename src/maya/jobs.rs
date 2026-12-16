@@ -1,0 +1,291 @@
+//! Background agent jobs (the UI never blocks on a long run), the intent dispatcher for typed or
+//! spoken commands, and the learning-playlist parser.
+
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    /// Office: Graph1 Leader / Auditor / Follower.
+    Agents,
+    /// Code team (both spaces).
+    CodeFix,
+    /// Personal: learning playlist (YouTube).
+    Learn,
+    /// Office: meeting transcript -> decisions + action items, posted to a channel.
+    Digest,
+    /// Office canvas: document summary for non-coders.
+    Doc,
+}
+
+impl JobKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "agents" => Self::Agents,
+            "code_fix" => Self::CodeFix,
+            "learn" => Self::Learn,
+            "digest" => Self::Digest,
+            "doc" => Self::Doc,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::CodeFix => "code_fix",
+            Self::Learn => "learn",
+            Self::Digest => "digest",
+            Self::Doc => "doc",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+pub struct Job {
+    pub user_id: String,
+    pub kind: JobKind,
+    pub title: String,
+    pub status: JobStatus,
+    pub events: Vec<Value>,
+    pub created: u64,
+    cancel: bool,
+}
+
+const MAX_EVENTS: usize = 2_000;
+const KEEP_PER_USER: usize = 30;
+
+#[derive(Default)]
+pub struct Jobs {
+    map: HashMap<String, Job>,
+}
+
+impl Jobs {
+    pub fn create(&mut self, id: &str, user_id: &str, kind: JobKind, title: &str, created: u64) {
+        // Forget the oldest finished jobs of this user beyond the limit.
+        let mut mine: Vec<(u64, String)> = self
+            .map
+            .iter()
+            .filter(|(_, j)| j.user_id == user_id && !matches!(j.status, JobStatus::Queued | JobStatus::Running))
+            .map(|(k, j)| (j.created, k.clone()))
+            .collect();
+        mine.sort();
+        for (_, k) in mine.iter().take(mine.len().saturating_sub(KEEP_PER_USER)) {
+            self.map.remove(k);
+        }
+        let title: String = title.chars().take(80).collect();
+        self.map.insert(
+            id.to_string(),
+            Job { user_id: user_id.to_string(), kind, title, status: JobStatus::Queued, events: Vec::new(), created, cancel: false },
+        );
+    }
+
+    /// Adds an event; `false` tells the runner to stop (job cancelled or gone).
+    pub fn push(&mut self, id: &str, ev: Value) -> bool {
+        match self.map.get_mut(id) {
+            Some(j) if !j.cancel => {
+                if j.events.len() < MAX_EVENTS {
+                    j.events.push(ev);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set_status(&mut self, id: &str, status: JobStatus) {
+        if let Some(j) = self.map.get_mut(id) {
+            j.status = if j.cancel { JobStatus::Cancelled } else { status };
+        }
+    }
+
+    pub fn cancel(&mut self, user_id: &str, id: &str) -> bool {
+        match self.map.get_mut(id) {
+            Some(j) if j.user_id == user_id => {
+                j.cancel = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// This user's jobs, newest first, without their events.
+    pub fn list(&self, user_id: &str) -> Vec<Value> {
+        let mut v: Vec<(&String, &Job)> = self.map.iter().filter(|(_, j)| j.user_id == user_id).collect();
+        v.sort_by_key(|(_, j)| std::cmp::Reverse(j.created));
+        v.iter()
+            .map(|(id, j)| serde_json::json!({ "id": id, "kind": j.kind, "title": j.title, "status": j.status, "events": j.events.len(), "created": j.created }))
+            .collect()
+    }
+
+    /// Events after index `after` of one of this user's jobs.
+    pub fn events(&self, user_id: &str, id: &str, after: usize) -> Option<Value> {
+        let j = self.map.get(id).filter(|j| j.user_id == user_id)?;
+        Some(serde_json::json!({ "status": j.status, "kind": j.kind, "next": j.events.len(), "events": j.events.get(after..).unwrap_or(&[]) }))
+    }
+}
+
+/// What a typed or spoken command asks for. Several requests in one sentence become several jobs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Intent {
+    Job(JobKind, String),
+    Chat(String),
+}
+
+pub fn classify(text: &str) -> Vec<Intent> {
+    let lower = text.to_ascii_lowercase();
+    let mut parts: Vec<String> = vec![lower.clone()];
+    for sep in [" and also ", " and then ", " also ", ". then ", "; "] {
+        parts = parts.iter().flat_map(|p| p.split(sep).map(str::to_string).collect::<Vec<_>>()).collect();
+    }
+    // Keep the user's original casing for each part.
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    for p in parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        let start = lower[cursor..].find(p).map(|i| i + cursor).unwrap_or(cursor);
+        let end = (start + p.len()).min(text.len());
+        let original = text.get(start..end).unwrap_or(p).trim().to_string();
+        cursor = end;
+        let has = |words: &[&str]| words.iter().any(|w| p.contains(w));
+        out.push(if has(&["youtube", "video", "playlist", "course", "teach me", "learn"]) {
+            Intent::Job(JobKind::Learn, original)
+        } else if has(&["bug", "fix", "error", "crash", "broken", "failing test", "traceback"]) {
+            Intent::Job(JobKind::CodeFix, original)
+        } else if has(&["meeting", "transcript", "minutes", "standup notes"]) {
+            Intent::Job(JobKind::Digest, original)
+        } else if has(&["agent team", "team plan", "plan the", "break down"]) {
+            Intent::Job(JobKind::Agents, original)
+        } else {
+            Intent::Chat(original)
+        });
+    }
+    out
+}
+
+/// A time budget stated in the request ("in 3 hours", "90 min", "2hr"), in minutes.
+pub fn time_budget(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    for (i, w) in words.iter().enumerate() {
+        let digits: String = w.chars().take_while(char::is_ascii_digit).collect();
+        let Ok(n) = digits.parse::<u32>() else { continue };
+        let rest = &w[digits.len()..];
+        let unit = if rest.is_empty() { words.get(i + 1).copied().unwrap_or("") } else { rest };
+        let unit = unit.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        if unit.starts_with("hour") || matches!(unit, "h" | "hr" | "hrs") {
+            return Some((n * 60).clamp(10, 600));
+        }
+        if unit.starts_with("min") {
+            return Some(n.clamp(10, 600));
+        }
+    }
+    None
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct PlaylistItem {
+    pub topic: String,
+    pub minutes: u32,
+    pub query: String,
+    pub url: String,
+}
+
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b' ' => "+".into(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Parses "N. topic | minutes | search query" lines and keeps the total within `max_minutes`.
+pub fn parse_playlist(reply: &str, max_minutes: u32) -> Vec<PlaylistItem> {
+    let mut items = Vec::new();
+    let mut total = 0;
+    for line in reply.lines() {
+        let line = line.trim().trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == '-' || c == '*').trim();
+        // Small models sometimes copy the "N." placeholder from the format line.
+        let line = line.strip_prefix("N.").map_or(line, str::trim);
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cols.len() < 2 || cols[0].is_empty() {
+            continue;
+        }
+        let Some(minutes) = cols[1].split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        // The user asked for short videos; one long item must not eat the whole budget.
+        let minutes = minutes.clamp(3, 30);
+        // Skip what does not fit; a shorter later item may still fit the budget.
+        if total + minutes > max_minutes {
+            continue;
+        }
+        total += minutes;
+        let topic: String = cols[0].chars().take(100).collect();
+        let query: String = cols.get(2).filter(|q| !q.is_empty()).map_or(topic.as_str(), |q| q).chars().take(120).collect();
+        let url = format!("https://www.youtube.com/results?search_query={}", url_encode(&query));
+        items.push(PlaylistItem { topic, minutes, query, url });
+        if items.len() == 12 {
+            break;
+        }
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_splits_and_routes() {
+        let v = classify("Open YouTube and find me short videos that explain ML in 3 hours and also fix the login bug on my site");
+        assert_eq!(v.len(), 2);
+        assert!(matches!(&v[0], Intent::Job(JobKind::Learn, t) if t.starts_with("Open YouTube")));
+        assert!(matches!(&v[1], Intent::Job(JobKind::CodeFix, t) if t == "fix the login bug on my site"));
+        assert_eq!(classify("How are you today?"), vec![Intent::Chat("How are you today?".into())]);
+        assert!(matches!(&classify("Summarise this meeting transcript")[0], Intent::Job(JobKind::Digest, _)));
+    }
+
+    #[test]
+    fn test_playlist_parse_and_budget() {
+        let reply = "Here is your plan:\n1. What is ML | 12 min | machine learning explained\n2. Linear regression | 20 | linear regression intuition\n3) Neural nets | 200 minutes | neural networks from scratch\nnot a line\n4. Transformers | 60 | transformers & attention";
+        let p = parse_playlist(reply, 100);
+        assert_eq!(p.iter().map(|i| i.minutes).collect::<Vec<_>>(), vec![12, 20, 30, 30]);
+        assert_eq!(p[0].topic, "What is ML");
+        assert_eq!(p[0].url, "https://www.youtube.com/results?search_query=machine+learning+explained");
+        assert!(p.iter().map(|i| i.minutes).sum::<u32>() <= 100);
+        assert!(parse_playlist(reply, 20).len() == 1);
+        assert_eq!(parse_playlist("N. Basics | 15 | ml basics", 60)[0].topic, "Basics");
+        assert_eq!(time_budget("explain all of ML in under 3 hours"), Some(180));
+        assert_eq!(time_budget("a 2hr course"), Some(120));
+        assert_eq!(time_budget("in 45 minutes"), Some(45));
+        assert_eq!(time_budget("top 5 videos"), None);
+    }
+
+    #[test]
+    fn test_jobs_are_private_and_cancellable() {
+        let mut j = Jobs::default();
+        j.create("a", "u1", JobKind::Learn, "learn ml", 1);
+        assert!(j.push("a", serde_json::json!({"x": 1})));
+        assert!(j.events("u2", "a", 0).is_none(), "another user cannot read the job");
+        assert_eq!(j.events("u1", "a", 0).unwrap()["events"].as_array().unwrap().len(), 1);
+        assert!(!j.cancel("u2", "a"));
+        assert!(j.cancel("u1", "a"));
+        assert!(!j.push("a", serde_json::json!({})), "runner is told to stop");
+        j.set_status("a", JobStatus::Done);
+        assert_eq!(j.list("u1")[0]["status"], "cancelled");
+        assert!(j.list("u2").is_empty());
+    }
+}
