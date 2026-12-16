@@ -292,11 +292,13 @@ fn run_graph(
                 let mut reply = agent.complete(&fol_sys, &fol_usr, 128)?;
                 trace_lines.push(format!("[NODE {} | {}] {}", node.id, node.owner, reply.trim()));
 
+                // Grading is mood-neutral: on review-bench a 'disappointed' Leader caught 92% of
+                // wrong answers but also rejected 54% of correct ones. Emotion shapes the message only.
                 // Leader review: appreciation for good work, anger and disappointment plus one
                 // redo for weak work. The follower is never steered toward fear under pressure.
                 let review_sys = render_role_prompt(&leader_card(), opts.emotion_on, budget_pct);
                 agent.set_persona(&mood_steer(&leader_mood))?;
-                let mut score = leader_score(agent, &mood_words(&leader_mood), &node.goal, reply.trim())?;
+                let mut score = leader_score(agent, "", &node.goal, reply.trim())?;
                 let mut reaction = Reaction::from_score(score);
                 board.record(
                     &node.owner,
@@ -346,7 +348,7 @@ fn run_graph(
                     reply = agent.complete(&fol_sys, &redo_usr, 128)?;
                     trace_lines.push(format!("[NODE {} | {} | REDO] {}", node.id, node.owner, reply.trim()));
                     agent.set_persona(&mood_steer(&leader_mood))?;
-                    score = leader_score(agent, &mood_words(&leader_mood), &node.goal, reply.trim())?;
+                    score = leader_score(agent, "", &node.goal, reply.trim())?;
                     reaction = Reaction::from_score(score);
                     if reaction == Reaction::AngerAndDisappointment {
                         leader_mood.appraise(MoodEvent::RedoFailed);

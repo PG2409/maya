@@ -23,6 +23,10 @@ pub enum WorkEvent {
     BugFixed,
     /// The Leader judged the solution clean and innovative.
     Innovative,
+    /// Inspector: a reported bug was confirmed by the Leader.
+    BugConfirmed,
+    /// Inspector: a reported bug was dismissed as false.
+    FalseAlarm,
 }
 
 impl WorkEvent {
@@ -37,6 +41,8 @@ impl WorkEvent {
             Self::BugReported => -1.0,
             Self::BugFixed => 1.0,
             Self::Innovative => 2.0,
+            Self::BugConfirmed => 1.0,
+            Self::FalseAlarm => -1.0,
         }
     }
 }
@@ -52,6 +58,8 @@ pub struct AgentRecord {
     pub bugs_reported: u32,
     pub bugs_fixed: u32,
     pub innovative: u32,
+    #[serde(default)]
+    pub false_alarms: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -111,7 +119,8 @@ impl Leaderboard {
             WorkEvent::BugReported => a.bugs_reported += 1,
             WorkEvent::BugFixed => a.bugs_fixed += 1,
             WorkEvent::Innovative => a.innovative += 1,
-            WorkEvent::Accepted | WorkEvent::RedoAccepted => {}
+            WorkEvent::FalseAlarm => a.false_alarms += 1,
+            WorkEvent::Accepted | WorkEvent::RedoAccepted | WorkEvent::BugConfirmed => {}
         }
     }
 
@@ -160,6 +169,9 @@ impl Leaderboard {
         if a.rejected > 0 {
             why.push(format!("had {} piece(s) of work rejected", a.rejected));
         }
+        if a.false_alarms > 0 {
+            why.push(format!("reported {} bug(s) that were not real", a.false_alarms));
+        }
         let why = if why.is_empty() { "scored low in review".to_string() } else { why.join(", ") };
         Some(format!(
             "Coaching from your Leader: you are ranked {rank} of {} ({points:+.0} points) because you {why}. \
@@ -171,11 +183,11 @@ impl Leaderboard {
 
     pub fn table(&self) -> String {
         let mut md = String::from(
-            "| Rank | Agent | Points | Tasks | Praised | Rejected | Missed intent | Bugs reported / fixed | Innovative |\n|---|---|---|---|---|---|---|---|---|\n",
+            "| Rank | Agent | Points | Tasks | Praised | Rejected | Missed intent | Bugs reported / fixed | Innovative | False alarms |\n|---|---|---|---|---|---|---|---|---|---|\n",
         );
         for (i, a) in self.ranked().iter().enumerate() {
             md.push_str(&format!(
-                "| {} | {} | {:+.0} | {} | {} | {} | {} | {} / {} | {} |\n",
+                "| {} | {} | {:+.0} | {} | {} | {} | {} | {} / {} | {} | {} |\n",
                 i + 1,
                 a.name,
                 a.points,
@@ -185,7 +197,8 @@ impl Leaderboard {
                 a.missed_intent,
                 a.bugs_reported,
                 a.bugs_fixed,
-                a.innovative
+                a.innovative,
+                a.false_alarms
             ));
         }
         md

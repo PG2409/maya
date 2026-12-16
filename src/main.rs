@@ -2027,11 +2027,15 @@ fn run() -> Result<(), String> {
         let mut shree_opt: Option<std::path::PathBuf> = None;
         let mut opts = sri::maya::graph1::code_team::CodeTeamOptions::default();
         let mut force_emotions = false;
+        let mut run_tests = false;
         let mut i = 0;
         while i < raw_args.len() {
             if raw_args[i] == "--model" && i + 1 < raw_args.len() {
                 model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
                 i += 2;
+            } else if raw_args[i] == "--run-tests" {
+                run_tests = true;
+                i += 1;
             } else if raw_args[i] == "--task" && i + 1 < raw_args.len() {
                 task_opt = Some(raw_args[i + 1].clone());
                 i += 2;
@@ -2054,7 +2058,7 @@ fn run() -> Result<(), String> {
                 i += 1;
             }
         }
-        let usage = "Usage: sri code-team --model <dir> --task \"<request>\" [--coders 2] [--fix-rounds 2] [--shree <profile.json>] [--force-emotions] [--no-emotion]";
+        let usage = "Usage: sri code-team --model <dir> --task \"<request>\" [--coders 2] [--fix-rounds 2] [--run-tests] [--shree <profile.json>] [--force-emotions] [--no-emotion]";
         let (Some(model_dir), Some(task)) = (model_opt, task_opt) else {
             return Err(usage.to_string());
         };
@@ -2068,6 +2072,13 @@ fn run() -> Result<(), String> {
             "Syntax check: {}",
             if python_ok { format!("on ({}, parse only, never executed)", python.display()) } else { "off (set SRI_PYTHON to a python.exe)".to_string() }
         );
+        let run_tests = run_tests && python_ok;
+        if run_tests {
+            println!(
+                "Inspector tests: ON. Model-written code runs in an isolated python process (temp dir, no env, 5 s timeout, \
+                 audit hooks block file access, processes, network and new imports). This reduces risk but is not a full sandbox."
+            );
+        }
         let mut engine = sri::tefq_engine::TefqMoeEngine::load(
             &model_dir,
             sri::tefq_engine::TefqLoadOptions::default(),
@@ -2083,14 +2094,12 @@ fn run() -> Result<(), String> {
         }
         let board_path = sri::maya::graph1::reputation::Leaderboard::default_path();
         let mut board = sri::maya::graph1::reputation::Leaderboard::load(&board_path)?;
-        let check = |code: &str| {
-            if python_ok {
-                sri::maya::graph1::code_team::python_syntax_check(&python, code)
-            } else {
-                None
-            }
+        let res = if python_ok {
+            let checks = sri::maya::graph1::code_team::PythonChecks { python: python.clone(), run_tests };
+            sri::maya::graph1::code_team::run_code_team(&mut agent, &task, &opts, &mut board, &checks)?
+        } else {
+            sri::maya::graph1::code_team::run_code_team(&mut agent, &task, &opts, &mut board, &sri::maya::graph1::code_team::NoChecks)?
         };
-        let res = sri::maya::graph1::code_team::run_code_team(&mut agent, &task, &opts, &mut board, &check)?;
         board.save(&board_path)?;
         for line in &res.trace {
             println!("{line}");
