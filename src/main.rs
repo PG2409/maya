@@ -2021,6 +2021,98 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "code-team" {
+        let mut model_opt: Option<std::path::PathBuf> = None;
+        let mut task_opt: Option<String> = None;
+        let mut shree_opt: Option<std::path::PathBuf> = None;
+        let mut opts = sri::maya::graph1::code_team::CodeTeamOptions::default();
+        let mut force_emotions = false;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
+                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--task" && i + 1 < raw_args.len() {
+                task_opt = Some(raw_args[i + 1].clone());
+                i += 2;
+            } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
+                shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--coders" && i + 1 < raw_args.len() {
+                opts.coders = raw_args[i + 1].parse().map_err(|_| "--coders must be a number".to_string())?;
+                i += 2;
+            } else if raw_args[i] == "--fix-rounds" && i + 1 < raw_args.len() {
+                opts.max_fix_rounds = raw_args[i + 1].parse().map_err(|_| "--fix-rounds must be a number".to_string())?;
+                i += 2;
+            } else if raw_args[i] == "--no-emotion" {
+                opts.emotion_on = false;
+                i += 1;
+            } else if raw_args[i] == "--force-emotions" {
+                force_emotions = true;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        let usage = "Usage: sri code-team --model <dir> --task \"<request>\" [--coders 2] [--fix-rounds 2] [--shree <profile.json>] [--force-emotions] [--no-emotion]";
+        let (Some(model_dir), Some(task)) = (model_opt, task_opt) else {
+            return Err(usage.to_string());
+        };
+        // The syntax check only parses the code (ast.parse); generated code is never executed.
+        let python = std::path::PathBuf::from(std::env::var("SRI_PYTHON").unwrap_or_else(|_| "python".to_string()));
+        let python_ok = std::process::Command::new(&python)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        println!(
+            "Syntax check: {}",
+            if python_ok { format!("on ({}, parse only, never executed)", python.display()) } else { "off (set SRI_PYTHON to a python.exe)".to_string() }
+        );
+        let mut engine = sri::tefq_engine::TefqMoeEngine::load(
+            &model_dir,
+            sri::tefq_engine::TefqLoadOptions::default(),
+        )?;
+        let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.0);
+        if let Some(path) = &shree_opt {
+            agent = agent.with_profile(sri::maya::shree::ShreeProfile::load(path)?)?;
+            if force_emotions {
+                println!("WARNING: --force-emotions applies Shree vectors that did not pass every gate (research/demo only).");
+                agent.allow_unverified = true;
+            }
+            opts.steering_on = sri::maya::graph1::Agent::steering_available(&agent, &["calm", "care", "joy", "vigilance"]);
+        }
+        let board_path = sri::maya::graph1::reputation::Leaderboard::default_path();
+        let mut board = sri::maya::graph1::reputation::Leaderboard::load(&board_path)?;
+        let check = |code: &str| {
+            if python_ok {
+                sri::maya::graph1::code_team::python_syntax_check(&python, code)
+            } else {
+                None
+            }
+        };
+        let res = sri::maya::graph1::code_team::run_code_team(&mut agent, &task, &opts, &mut board, &check)?;
+        board.save(&board_path)?;
+        for line in &res.trace {
+            println!("{line}");
+        }
+        match res.best {
+            Some(b) => {
+                let o = &res.outcomes[b];
+                println!(
+                    "\n--- Chosen solution: {} (open bugs {}, on intent {}, innovative {}) ---\n```python\n{}\n```",
+                    o.name,
+                    o.open_bugs.len(),
+                    o.intent_ok,
+                    o.innovative,
+                    o.code
+                );
+            }
+            None => println!("No solution produced."),
+        }
+        println!("Leaderboard saved to {}", board_path.display());
+        return Ok(());
+    }
+
     if command == "review-bench" {
         let mut model_opt: Option<std::path::PathBuf> = None;
         let mut shree_opt: Option<std::path::PathBuf> = None;
@@ -2230,6 +2322,8 @@ fn run() -> Result<(), String> {
             agent.allow_unverified = true;
         }
         let steering_on = steering_on && sri::maya::graph1::Agent::steering_available(&agent, &["calm", "care", "vigilance"]);
+        let board_path = sri::maya::graph1::reputation::Leaderboard::default_path();
+        let mut board = sri::maya::graph1::reputation::Leaderboard::load(&board_path)?;
         let res = sri::maya::graph1::run::run_graph1(
             &mut agent,
             &task,
@@ -2240,7 +2334,9 @@ fn run() -> Result<(), String> {
                 approve_irreversible: approve,
                 simulate_lease_expiry_first_node: false,
             },
+            &mut board,
         )?;
+        board.save(&board_path)?;
         println!("```mermaid\n{}```", res.mermaid);
         println!(
             "\n--- Trace ({} nodes, emotion framing={}, Shree steering={}) ---",

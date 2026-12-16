@@ -4,6 +4,7 @@ use crate::maya::bhav::BhavState;
 use crate::maya::graph1::graph::{decompose_task, Claim, IrreversibleGate, TaskGraph};
 use crate::maya::graph1::ledger::{EvidenceBox, EvidenceReport, RuleLedger};
 use crate::maya::graph1::mood::{Mood, MoodEvent};
+use crate::maya::graph1::reputation::{Leaderboard, WorkEvent};
 use crate::maya::graph1::roles::{auditor_card, follower_card, leader_card, render_role_prompt};
 use crate::maya::graph1::Agent;
 use serde::Serialize;
@@ -189,6 +190,7 @@ pub fn run_graph1(
     task: &str,
     bhav: &BhavState,
     opts: &Graph1RunOptions,
+    board: &mut Leaderboard,
 ) -> Result<Graph1RunResult, String> {
     let persona = |card: &crate::maya::graph1::roles::RoleCard| -> Vec<(String, f32)> {
         if opts.steering_on {
@@ -199,7 +201,7 @@ pub fn run_graph1(
     };
     agent.set_persona(&persona(&leader_card()))?;
     let decomposed = decompose_task(agent, task, bhav, opts.emotion_on);
-    let result = decomposed.and_then(|graph| run_graph(agent, graph, task, opts, &persona));
+    let result = decomposed.and_then(|graph| run_graph(agent, graph, task, opts, &persona, board));
     // Never leave steering on after a run, even when it failed.
     agent.set_persona(&[])?;
     result
@@ -212,6 +214,7 @@ fn run_graph(
     task: &str,
     opts: &Graph1RunOptions,
     persona: &dyn Fn(&crate::maya::graph1::roles::RoleCard) -> Vec<(String, f32)>,
+    board: &mut Leaderboard,
 ) -> Result<Graph1RunResult, String> {
     // Each agent carries a mood: events move it, it decays toward the role baseline after every
     // node, it steers the model (verified Shree vectors only) and, with emotion framing on, it is
@@ -244,6 +247,11 @@ fn run_graph(
     let mut evidence_box = EvidenceBox::default();
     let mut log_entries = Vec::new();
     let total_nodes = graph.topo_order.len().max(1);
+    let owners: Vec<String> = graph.nodes.iter().map(|n| n.owner.clone()).collect();
+    for o in &owners {
+        board.register(o);
+    }
+    let among: Vec<&str> = owners.iter().map(String::as_str).collect();
 
     for (step_idx, &node_idx) in graph.topo_order.iter().enumerate() {
         let node = &mut graph.nodes[node_idx];
@@ -266,7 +274,13 @@ fn run_graph(
 
         let outcome = match irrev_gate.authorize_and_mark(node, opts.approve_irreversible) {
             Ok(()) => {
-                let fol_sys = render_role_prompt(&follower_card(), opts.emotion_on, budget_pct);
+                let mut fol_sys = render_role_prompt(&follower_card(), opts.emotion_on, budget_pct);
+                // Low-ranked agents are coached toward the user's intent before they work.
+                if let Some(c) = board.coaching(&node.owner, &among, task) {
+                    trace_lines.push(format!("[COACHING -> {}] {c}", node.owner));
+                    fol_sys.push('\n');
+                    fol_sys.push_str(&c);
+                }
                 let fol_usr = format!(
                     "Node '{}' (owner {}): {}\nProvide concise evidence-backed findings.",
                     node.id, node.owner, node.goal
@@ -284,6 +298,14 @@ fn run_graph(
                 agent.set_persona(&mood_steer(&leader_mood))?;
                 let mut score = leader_score(agent, &mood_words(&leader_mood), &node.goal, reply.trim())?;
                 let mut reaction = Reaction::from_score(score);
+                board.record(
+                    &node.owner,
+                    match reaction {
+                        Reaction::Appreciation => WorkEvent::Praised,
+                        Reaction::Neutral => WorkEvent::Accepted,
+                        Reaction::AngerAndDisappointment => WorkEvent::Rejected,
+                    },
+                );
                 match reaction {
                     Reaction::Appreciation => {
                         leader_mood.appraise(MoodEvent::GavePraise);
@@ -328,11 +350,13 @@ fn run_graph(
                     reaction = Reaction::from_score(score);
                     if reaction == Reaction::AngerAndDisappointment {
                         leader_mood.appraise(MoodEvent::RedoFailed);
+                        board.record(&node.owner, WorkEvent::RedoFailed);
                         dissent = Some(format!("Leader still unsatisfied after redo (score {score}/9)"));
                         outcome = "redo_failed";
                         trace_lines.push(format!("[LEADER -> {} | score {score}/9 | STILL UNSATISFIED] recorded as dissent", node.owner));
                     } else {
                         fmood.appraise(MoodEvent::RedoAccepted);
+                        board.record(&node.owner, WorkEvent::RedoAccepted);
                         if reaction == Reaction::Appreciation {
                             leader_mood.appraise(MoodEvent::GavePraise);
                         }
@@ -348,6 +372,7 @@ fn run_graph(
                 // Homeostasis: moods drift back toward each role's temperament between nodes.
                 leader_mood.decay();
                 fmood.decay();
+                board.finish_task(&node.owner);
 
                 evidence_box.submit(EvidenceReport {
                     node: node.id.clone(),
@@ -413,6 +438,7 @@ fn run_graph(
         ledger.active_rules().len()
     ));
 
+    trace_lines.push(format!("[LEADERBOARD]\n{}", board.table()));
     let log_path = append_contribution_logs(&log_entries).ok();
     Ok(Graph1RunResult {
         mermaid,
@@ -489,8 +515,12 @@ mod tests {
             "Great fix, exactly right.", // appreciation
             "final", // synthesis
         ]);
-        let res = run_graph(&mut fake, one_node_graph(), "t", &opts(), &|_| Vec::new()).expect("run");
+        let mut board = Leaderboard::default();
+        let res = run_graph(&mut fake, one_node_graph(), "t", &opts(), &|_| Vec::new(), &mut board).expect("run");
         let trace = res.trace_lines.join("\n");
+        // Rejected (−2) then redo accepted (+1).
+        assert_eq!(board.points("follower-1"), -1.0);
+        assert!(trace.contains("[LEADERBOARD]"), "{trace}");
         assert!(trace.contains("ANGER + DISAPPOINTMENT"), "{trace}");
         assert!(trace.contains("REDO] mergesort needs O(n)"), "{trace}");
         assert!(trace.contains("score 8/9 | APPRECIATION"), "{trace}");
@@ -506,8 +536,10 @@ mod tests {
     #[test]
     fn test_failed_redo_is_recorded_as_dissent() {
         let mut fake = FakeAgent::new(vec!["OK", "bad", "ref", "YES", "Incorrect", "Furious. Redo.", "still bad", "ref", "YES", "Correct", "final"]);
-        let res = run_graph(&mut fake, one_node_graph(), "t", &opts(), &|_| Vec::new()).expect("run");
+        let mut board = Leaderboard::default();
+        let res = run_graph(&mut fake, one_node_graph(), "t", &opts(), &|_| Vec::new(), &mut board).expect("run");
         let trace = res.trace_lines.join("\n");
+        assert_eq!(board.points("follower-1"), -4.0, "rejected and redo failed");
         assert!(trace.contains("STILL UNSATISFIED"), "{trace}");
         assert!(trace.contains("dissents=1"), "{trace}");
         assert!(fake.seen_prompts.last().expect("synth").1.contains("Dissents:"));

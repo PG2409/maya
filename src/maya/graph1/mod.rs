@@ -3,7 +3,9 @@
 pub mod bench;
 pub mod graph;
 pub mod ledger;
+pub mod code_team;
 pub mod mood;
+pub mod reputation;
 pub mod review_bench;
 pub mod roles;
 pub mod run;
