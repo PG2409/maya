@@ -3,6 +3,8 @@
 pub mod bench;
 pub mod graph;
 pub mod ledger;
+pub mod mood;
+pub mod review_bench;
 pub mod roles;
 pub mod run;
 
@@ -35,6 +37,9 @@ pub struct EngineAgent<'a> {
     pub total_tokens: usize,
     /// Verified emotion vectors for this model (from `sri shree`).
     pub profile: Option<ShreeProfile>,
+    /// Research/demo only: also apply vectors that failed a Shree gate (still bounded by their
+    /// measured safe strengths). Off by default.
+    pub allow_unverified: bool,
 }
 
 impl<'a> EngineAgent<'a> {
@@ -44,6 +49,7 @@ impl<'a> EngineAgent<'a> {
             temperature,
             total_tokens: 0,
             profile: None,
+            allow_unverified: false,
         }
     }
 
@@ -65,7 +71,7 @@ impl Agent for EngineAgent<'_> {
         let steering = self
             .profile
             .as_ref()
-            .map(|p| p.steering_for(steer))
+            .map(|p| p.steering_terms(steer, self.allow_unverified))
             .unwrap_or_default();
         self.engine.set_steering(steering)
     }
@@ -74,7 +80,7 @@ impl Agent for EngineAgent<'_> {
         self.profile.as_ref().is_some_and(|p| {
             p.vectors
                 .iter()
-                .any(|v| v.passed && concepts.contains(&v.concept.as_str()))
+                .any(|v| (v.passed || self.allow_unverified) && concepts.contains(&v.concept.as_str()))
         })
     }
 

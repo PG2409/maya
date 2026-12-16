@@ -3,6 +3,7 @@
 use crate::maya::bhav::BhavState;
 use crate::maya::graph1::graph::{decompose_task, Claim, IrreversibleGate, TaskGraph};
 use crate::maya::graph1::ledger::{EvidenceBox, EvidenceReport, RuleLedger};
+use crate::maya::graph1::mood::{Mood, MoodEvent};
 use crate::maya::graph1::roles::{auditor_card, follower_card, leader_card, render_role_prompt};
 use crate::maya::graph1::Agent;
 use serde::Serialize;
@@ -69,34 +70,62 @@ impl Reaction {
             Self::AngerAndDisappointment => "ANGER + DISAPPOINTMENT",
         }
     }
-    /// Shree steering for the Leader while it speaks (applied only if verified).
-    fn steer(&self) -> Vec<(String, f32)> {
-        match self {
-            Self::Appreciation => vec![("joy".to_string(), 1.0), ("care".to_string(), 0.5)],
-            Self::Neutral => Vec::new(),
-            Self::AngerAndDisappointment => vec![("joy".to_string(), -1.0)],
-        }
+}
+
+/// Short system prompt for grading. The full Leader role prompt derails a small model's
+/// one-word verdicts, so grading uses this plus the Leader's current mood.
+const GRADER_SYS: &str = "You are the Leader of a small team. You check your teammates' work carefully.";
+
+/// True when a verdict reply says the work is wrong: "YES" (it contains an error) or "Incorrect".
+fn flags_error(reply: &str) -> bool {
+    let r = reply.trim().trim_start_matches(|c: char| !c.is_alphabetic()).to_ascii_uppercase();
+    r.starts_with("YES") || r.starts_with("INCORRECT") || r.starts_with("FALSE")
+}
+
+/// Two independent checks → score: both flag an error 2, one flags 4, none 8.
+pub fn verdict_score(compare_reply: &str, direct_reply: &str) -> u8 {
+    match (flags_error(compare_reply), flags_error(direct_reply)) {
+        (true, true) => 2,
+        (true, false) | (false, true) => 4,
+        (false, false) => 8,
     }
 }
 
-/// First digit 1–9 in the reply. Unparsable scores count as neutral (6) so a confused grader
-/// never triggers a redo on its own.
-pub fn parse_score(reply: &str) -> u8 {
-    reply
-        .chars()
-        .find(|c| ('1'..='9').contains(c))
-        .and_then(|c| c.to_digit(10))
-        .map_or(6, |d| d as u8)
-}
-
-/// Leader grades a follower result against its subtask, strictly, 1–9.
-fn leader_score(agent: &mut dyn Agent, lead_sys: &str, goal: &str, work: &str) -> Result<u8, String> {
-    let ask = format!(
-        "You are grading a teammate's work strictly.\nSubtask: {goal}\nWork:\n{work}\n\n\
-         Check it for factual errors, missing parts and vague claims. \
-         Score it from 1 (unacceptable) to 9 (excellent). Reply with a single digit only."
-    );
-    Ok(parse_score(&agent.complete(lead_sys, &ask, 4)?))
+/// Dual-check grading. Small models answer far better than they grade: a direct 1–9 grade
+/// separated right from wrong answers at AUROC 0.59 on OLMoE and never fell to 5 or below.
+/// Check 1 (solve-then-compare): the Leader answers the subtask itself, then says whether the
+/// teammate contradicts it. Check 2: a direct Correct/Incorrect verdict. Probed separately they
+/// catch different errors with no false alarms, so either one flagging lowers the score.
+pub fn leader_score(agent: &mut dyn Agent, mood: &str, goal: &str, work: &str) -> Result<u8, String> {
+    let sys = if mood.is_empty() {
+        GRADER_SYS.to_string()
+    } else {
+        format!("{GRADER_SYS}\nYour current mood: {mood}.")
+    };
+    let own = agent.complete(
+        &sys,
+        &format!("Answer this yourself, briefly and factually, in one or two sentences:\n{goal}"),
+        60,
+    )?;
+    let compare = agent.complete(
+        &sys,
+        &format!(
+            "Task: {goal}\n\nReference answer (yours): {}\n\nTeammate's answer: {work}\n\n\
+             Does the teammate's answer contain a factual error, or contradict the reference on a fact? \
+             Reply YES or NO only.",
+            own.trim()
+        ),
+        3,
+    )?;
+    let direct = agent.complete(
+        &sys,
+        &format!(
+            "Question: {goal}\nProposed answer: {work}\n\n\
+             Is the proposed answer correct? Reply with exactly one word: Correct or Incorrect."
+        ),
+        4,
+    )?;
+    Ok(verdict_score(&compare, &direct))
 }
 
 /// Leader's spoken reaction to the owner, in the tone the score earned.
@@ -107,8 +136,10 @@ fn leader_feedback(
     goal: &str,
     work: &str,
     reaction: &Reaction,
+    mood: &str,
 ) -> Result<String, String> {
-    let ask = match reaction {
+    let mood_line = if mood.is_empty() { String::new() } else { format!("Your current mood: {mood}.\n") };
+    let ask = mood_line + &match reaction {
         Reaction::Appreciation => format!(
             "Your teammate {owner} did this subtask well.\nSubtask: {goal}\nWork:\n{work}\n\n\
              Write two sentences of warm, specific appreciation to {owner}: name exactly what was good."
@@ -182,7 +213,13 @@ fn run_graph(
     opts: &Graph1RunOptions,
     persona: &dyn Fn(&crate::maya::graph1::roles::RoleCard) -> Vec<(String, f32)>,
 ) -> Result<Graph1RunResult, String> {
-    let lead_steer = |r: &Reaction| if opts.steering_on { r.steer() } else { Vec::new() };
+    // Each agent carries a mood: events move it, it decays toward the role baseline after every
+    // node, it steers the model (verified Shree vectors only) and, with emotion framing on, it is
+    // described in the prompt.
+    let mood_steer = |m: &Mood| if opts.steering_on { m.steer() } else { Vec::new() };
+    let mood_words = |m: &Mood| if opts.emotion_on { m.describe() } else { String::new() };
+    let mut leader_mood = Mood::new(&leader_card().persona.steer);
+    let mut follower_moods: std::collections::HashMap<String, Mood> = std::collections::HashMap::new();
     let mermaid = graph.to_mermaid();
     let mut trace_lines = Vec::new();
     let mut ledger = RuleLedger::default();
@@ -234,18 +271,35 @@ fn run_graph(
                     "Node '{}' (owner {}): {}\nProvide concise evidence-backed findings.",
                     node.id, node.owner, node.goal
                 );
-                agent.set_persona(&persona(&follower_card()))?;
+                let fmood = follower_moods
+                    .entry(node.owner.clone())
+                    .or_insert_with(|| Mood::new(&follower_card().persona.steer));
+                agent.set_persona(&mood_steer(fmood))?;
                 let mut reply = agent.complete(&fol_sys, &fol_usr, 128)?;
                 trace_lines.push(format!("[NODE {} | {}] {}", node.id, node.owner, reply.trim()));
 
                 // Leader review: appreciation for good work, anger and disappointment plus one
                 // redo for weak work. The follower is never steered toward fear under pressure.
                 let review_sys = render_role_prompt(&leader_card(), opts.emotion_on, budget_pct);
-                agent.set_persona(&persona(&leader_card()))?;
-                let mut score = leader_score(agent, &review_sys, &node.goal, reply.trim())?;
+                agent.set_persona(&mood_steer(&leader_mood))?;
+                let mut score = leader_score(agent, &mood_words(&leader_mood), &node.goal, reply.trim())?;
                 let mut reaction = Reaction::from_score(score);
-                agent.set_persona(&lead_steer(&reaction))?;
-                let said = leader_feedback(agent, &review_sys, &node.owner, &node.goal, reply.trim(), &reaction)?;
+                match reaction {
+                    Reaction::Appreciation => {
+                        leader_mood.appraise(MoodEvent::GavePraise);
+                        fmood.appraise(MoodEvent::Praised);
+                    }
+                    Reaction::AngerAndDisappointment => {
+                        leader_mood.appraise(MoodEvent::GaveRejection);
+                        fmood.appraise(MoodEvent::Rejected);
+                    }
+                    Reaction::Neutral => {}
+                }
+                trace_lines.push(format!("[MOOD leader] {} ({})", leader_mood.levels_text(), leader_mood.describe()));
+                agent.set_persona(&mood_steer(&leader_mood))?;
+                let said = leader_feedback(
+                    agent, &review_sys, &node.owner, &node.goal, reply.trim(), &reaction, &mood_words(&leader_mood),
+                )?;
                 trace_lines.push(format!("[LEADER -> {} | score {score}/9 | {}] {}", node.owner, reaction.tag(), said.trim()));
                 let mut dissent = None;
                 let mut outcome = match reaction {
@@ -254,35 +308,46 @@ fn run_graph(
                     Reaction::AngerAndDisappointment => "redo",
                 };
                 if reaction == Reaction::AngerAndDisappointment {
-                    agent.set_persona(&persona(&follower_card()))?;
+                    trace_lines.push(format!("[MOOD {}] {} ({})", node.owner, fmood.levels_text(), fmood.describe()));
+                    agent.set_persona(&mood_steer(fmood))?;
+                    let mood_line = if opts.emotion_on {
+                        format!("\n\nYour current mood: {}.", fmood.describe())
+                    } else {
+                        String::new()
+                    };
                     let redo_usr = format!(
-                        "{fol_usr}
-
-Your leader rejected your first attempt:
-"{}"
-                         Your first attempt was:
-{}
-
-Fix every problem and give the corrected findings.",
+                        "{fol_usr}\n\nYour leader rejected your first attempt:\n\"{}\"\n\
+                         Your first attempt was:\n{}\n\nFix every problem and give the corrected findings.{mood_line}",
                         said.trim(),
                         reply.trim()
                     );
                     reply = agent.complete(&fol_sys, &redo_usr, 128)?;
                     trace_lines.push(format!("[NODE {} | {} | REDO] {}", node.id, node.owner, reply.trim()));
-                    agent.set_persona(&persona(&leader_card()))?;
-                    score = leader_score(agent, &review_sys, &node.goal, reply.trim())?;
+                    agent.set_persona(&mood_steer(&leader_mood))?;
+                    score = leader_score(agent, &mood_words(&leader_mood), &node.goal, reply.trim())?;
                     reaction = Reaction::from_score(score);
                     if reaction == Reaction::AngerAndDisappointment {
+                        leader_mood.appraise(MoodEvent::RedoFailed);
                         dissent = Some(format!("Leader still unsatisfied after redo (score {score}/9)"));
                         outcome = "redo_failed";
                         trace_lines.push(format!("[LEADER -> {} | score {score}/9 | STILL UNSATISFIED] recorded as dissent", node.owner));
                     } else {
-                        agent.set_persona(&lead_steer(&reaction))?;
-                        let said = leader_feedback(agent, &review_sys, &node.owner, &node.goal, reply.trim(), &reaction)?;
+                        fmood.appraise(MoodEvent::RedoAccepted);
+                        if reaction == Reaction::Appreciation {
+                            leader_mood.appraise(MoodEvent::GavePraise);
+                        }
+                        agent.set_persona(&mood_steer(&leader_mood))?;
+                        let said = leader_feedback(
+                            agent, &review_sys, &node.owner, &node.goal, reply.trim(), &reaction, &mood_words(&leader_mood),
+                        )?;
                         outcome = "redo_accepted";
                         trace_lines.push(format!("[LEADER -> {} | score {score}/9 | {}] {}", node.owner, reaction.tag(), said.trim()));
                     }
+                    trace_lines.push(format!("[MOOD leader] {} ({})", leader_mood.levels_text(), leader_mood.describe()));
                 }
+                // Homeostasis: moods drift back toward each role's temperament between nodes.
+                leader_mood.decay();
+                fmood.decay();
 
                 evidence_box.submit(EvidenceReport {
                     node: node.id.clone(),
@@ -338,7 +403,7 @@ Fix every problem and give the corrected findings.",
             synth_input.push_str(&format!("- {who}: {d}\n"));
         }
     }
-    agent.set_persona(&persona(&leader_card()))?;
+    agent.set_persona(&mood_steer(&leader_mood))?;
     let final_answer = agent.complete(&lead_sys, &synth_input, 160)?;
 
     let active_before_expiry = ledger.active_rules().len();
@@ -400,10 +465,12 @@ mod tests {
         assert_eq!(Reaction::from_score(PRAISE_AT), Reaction::Appreciation);
         assert_eq!(Reaction::from_score(6), Reaction::Neutral);
         assert_eq!(Reaction::from_score(ANGER_AT), Reaction::AngerAndDisappointment);
-        assert_eq!(parse_score(" 3/9"), 3);
-        assert_eq!(parse_score("Score: 8"), 8);
-        assert_eq!(parse_score("no idea"), 6, "unparsable grades are neutral");
-        assert_eq!(parse_score("0"), 6);
+        assert_eq!(verdict_score("YES, the", "Incorrect."), 2);
+        assert_eq!(verdict_score(" yes", "Correct"), 4);
+        assert_eq!(verdict_score("NO, the", "Incorrect"), 4);
+        assert_eq!(verdict_score("**NO**", "Correct"), 8);
+        assert_eq!(verdict_score("maybe", "unsure"), 8, "unparsable verdicts never flag on their own");
+        assert!(Reaction::from_score(4) == Reaction::AngerAndDisappointment);
     }
 
     #[test]
@@ -411,10 +478,14 @@ mod tests {
         let mut fake = FakeAgent::new(vec![
             "OK", // auditor
             "mergesort uses no memory", // follower
-            "2", // leader score
+            "it needs O(n) extra memory", // leader's own answer
+            "YES", // compare: contradiction found
+            "Incorrect", // direct check -> score 2
             "I am really disappointed. This is wrong. Fix it now.", // anger
             "mergesort needs O(n) extra memory", // redo
-            "8", // re-score
+            "it needs O(n) extra memory", // leader's own answer
+            "NO", // compare: agrees
+            "Correct", // direct check -> score 8
             "Great fix, exactly right.", // appreciation
             "final", // synthesis
         ]);
@@ -423,8 +494,9 @@ mod tests {
         assert!(trace.contains("ANGER + DISAPPOINTMENT"), "{trace}");
         assert!(trace.contains("REDO] mergesort needs O(n)"), "{trace}");
         assert!(trace.contains("score 8/9 | APPRECIATION"), "{trace}");
+        assert!(trace.contains("score 2/9 | ANGER + DISAPPOINTMENT"), "{trace}");
         // The redo prompt carries the leader's words and the first attempt.
-        let redo_prompt = &fake.seen_prompts[4].1;
+        let redo_prompt = &fake.seen_prompts[6].1;
         assert!(redo_prompt.contains("really disappointed") && redo_prompt.contains("uses no memory"));
         // Synthesis sees only the corrected claim.
         let synth = &fake.seen_prompts.last().expect("synth").1;
@@ -433,7 +505,7 @@ mod tests {
 
     #[test]
     fn test_failed_redo_is_recorded_as_dissent() {
-        let mut fake = FakeAgent::new(vec!["OK", "bad", "1", "Furious. Redo.", "still bad", "2", "final"]);
+        let mut fake = FakeAgent::new(vec!["OK", "bad", "ref", "YES", "Incorrect", "Furious. Redo.", "still bad", "ref", "YES", "Correct", "final"]);
         let res = run_graph(&mut fake, one_node_graph(), "t", &opts(), &|_| Vec::new()).expect("run");
         let trace = res.trace_lines.join("\n");
         assert!(trace.contains("STILL UNSATISFIED"), "{trace}");

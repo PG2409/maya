@@ -1913,12 +1913,18 @@ fn run() -> Result<(), String> {
             } else if raw_args[i] == "--no-judge" {
                 opts.judge = false;
                 i += 1;
+            } else if raw_args[i] == "--no-denoise" {
+                opts.denoise = false;
+                i += 1;
+            } else if raw_args[i] == "--no-clamp" {
+                opts.clamp = false;
+                i += 1;
             } else {
                 i += 1;
             }
         }
         let model_dir = model_opt.ok_or_else(|| {
-            "Usage: sri shree --model <dir> [--concepts calm,care,joy,vigilance] [--out <dir>/shree_profile.json] [--report docs/shree_report.md] [--no-synth] [--no-judge]".to_string()
+            "Usage: sri shree --model <dir> [--concepts calm,care,joy,vigilance] [--out <dir>/shree_profile.json] [--report docs/shree_report.md] [--no-synth] [--no-judge] [--no-denoise] [--no-clamp]".to_string()
         })?;
         let out = out_opt.unwrap_or_else(|| model_dir.join("shree_profile.json"));
         let mut engine = sri::tefq_engine::TefqMoeEngine::load(
@@ -2015,6 +2021,74 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "review-bench" {
+        let mut model_opt: Option<std::path::PathBuf> = None;
+        let mut shree_opt: Option<std::path::PathBuf> = None;
+        let mut out_md = std::path::PathBuf::from("docs/review_bench.md");
+        let mut force = false;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
+                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
+                shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--out" && i + 1 < raw_args.len() {
+                out_md = std::path::PathBuf::from(&raw_args[i + 1]);
+                i += 2;
+            } else if raw_args[i] == "--force" {
+                force = true;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        let model_dir = model_opt.ok_or_else(|| {
+            "Usage: sri review-bench --model <dir> [--shree <profile.json>] [--force] [--out docs/review_bench.md]".to_string()
+        })?;
+        let mut engine = sri::tefq_engine::TefqMoeEngine::load(
+            &model_dir,
+            sri::tefq_engine::TefqLoadOptions::default(),
+        )?;
+        let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.0);
+        let mut note = "none (no Shree profile given)".to_string();
+        if let Some(path) = &shree_opt {
+            let profile = sri::maya::shree::ShreeProfile::load(path)?;
+            note = profile
+                .vectors
+                .iter()
+                .map(|v| {
+                    format!(
+                        "`{}` {} (layer {}, {} mode)",
+                        v.concept,
+                        if v.passed { "verified" } else { "UNVERIFIED" },
+                        v.layer,
+                        v.steer_mode
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if force {
+                note.push_str(". Forced: unverified vectors applied at their measured safe strengths.");
+            } else {
+                note.push_str(". Unverified vectors were not applied (their conditions ran unsteered).");
+            }
+            agent = agent.with_profile(profile)?;
+            agent.allow_unverified = force;
+        }
+        let with_steering = shree_opt.is_some();
+        let (_, md) = sri::maya::graph1::review_bench::run_review_bench(
+            &mut agent,
+            with_steering,
+            &note,
+            &mut |l: &str| println!("{l}"),
+        )?;
+        std::fs::write(&out_md, &md).map_err(|e| format!("Failed to write {}: {e}", out_md.display()))?;
+        println!("\n{md}\nWritten to {}", out_md.display());
+        return Ok(());
+    }
+
     if command == "graph1-bench" {
         let mut model_opt: Option<std::path::PathBuf> = None;
         let mut n_per_cell = 20usize;
@@ -2086,6 +2160,7 @@ fn run() -> Result<(), String> {
         let mut task_opt: Option<String> = None;
         let mut emotion_on = true;
         let mut steering_on = true;
+        let mut force_emotions = false;
         let mut shree_opt: Option<std::path::PathBuf> = None;
         let mut approve = false;
         let mut vram_cap_mb: Option<usize> = None;
@@ -2104,6 +2179,9 @@ fn run() -> Result<(), String> {
             } else if raw_args[i] == "--no-steer" {
                 steering_on = false;
                 i += 1;
+            } else if raw_args[i] == "--force-emotions" {
+                force_emotions = true;
+                i += 1;
             } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
                 shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
                 i += 2;
@@ -2121,11 +2199,11 @@ fn run() -> Result<(), String> {
             }
         }
         let model_dir = model_opt.ok_or_else(|| {
-            "Usage: sri graph1 --model <dir> --task \"<text>\" [--shree <profile.json>] [--no-emotion] [--no-steer] [--approve]"
+            "Usage: sri graph1 --model <dir> --task \"<text>\" [--shree <profile.json>] [--force-emotions] [--no-emotion] [--no-steer] [--approve]"
                 .to_string()
         })?;
         let task = task_opt.ok_or_else(|| {
-            "Usage: sri graph1 --model <dir> --task \"<text>\" [--shree <profile.json>] [--no-emotion] [--no-steer] [--approve]"
+            "Usage: sri graph1 --model <dir> --task \"<text>\" [--shree <profile.json>] [--force-emotions] [--no-emotion] [--no-steer] [--approve]"
                 .to_string()
         })?;
         let mut engine = sri::tefq_engine::TefqMoeEngine::load(
@@ -2146,6 +2224,10 @@ fn run() -> Result<(), String> {
         let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.0);
         if let Some(path) = &shree_opt {
             agent = agent.with_profile(sri::maya::shree::ShreeProfile::load(path)?)?;
+        }
+        if force_emotions {
+            println!("WARNING: --force-emotions applies Shree vectors that did not pass every gate (research/demo only).");
+            agent.allow_unverified = true;
         }
         let steering_on = steering_on && sri::maya::graph1::Agent::steering_available(&agent, &["calm", "care", "vigilance"]);
         let res = sri::maya::graph1::run::run_graph1(

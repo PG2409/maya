@@ -542,11 +542,39 @@ pub struct TefqMoeEngine {
     capture: Option<Vec<Vec<f32>>>,
 }
 
-/// One activation-steering term: added to the residual stream at the output of decoder layer `layer`.
+/// One activation-steering term at the output of decoder layer `layer`.
+///
+/// - `floor: None` (additive): `h += delta` on every token.
+/// - `floor: Some(t)` (self-limiting clamp): `delta` is a unit direction `u` and the residual is
+///   pushed only as far as needed so that `h·u ≥ t`: `h += max(0, t − h·u)·u`. Tokens already past
+///   the target get no push, so the steering cannot overshoot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SteeringDelta {
     pub layer: usize,
     pub delta: Vec<f32>,
+    pub floor: Option<f32>,
+}
+
+impl SteeringDelta {
+    pub fn add(layer: usize, delta: Vec<f32>) -> Self {
+        Self { layer, delta, floor: None }
+    }
+
+    /// Self-limiting term: keep the projection on unit direction `dir` at or above `target`.
+    pub fn floor(layer: usize, dir: Vec<f32>, target: f32) -> Self {
+        Self { layer, delta: dir, floor: Some(target) }
+    }
+
+    /// The push for one token's residual `h` (CPU reference, also used by the GPU path).
+    pub fn push_scale(&self, h: &[f32]) -> f32 {
+        match self.floor {
+            None => 1.0,
+            Some(t) => {
+                let c: f32 = h.iter().zip(&self.delta).map(|(a, b)| a * b).sum();
+                (t - c).max(0.0)
+            }
+        }
+    }
 }
 
 /// Result of [`TefqMoeEngine::analyze_text`]: what the model represents while reading a text.
@@ -1426,8 +1454,14 @@ impl TefqMoeEngine {
                     self.hidden_size
                 ));
             }
-            if s.delta.iter().any(|x| !x.is_finite()) {
+            if s.delta.iter().any(|x| !x.is_finite()) || s.floor.is_some_and(|f| !f.is_finite()) {
                 return Err("steering vector contains non-finite values".into());
+            }
+            if s.floor.is_some() {
+                let n: f32 = s.delta.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if (n - 1.0).abs() > 1e-2 {
+                    return Err(format!("clamp steering at layer {} needs a unit direction (norm {n})", s.layer));
+                }
             }
         }
         self.steering = steering;
@@ -2150,8 +2184,17 @@ impl TefqMoeEngine {
             rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_ffn_accum, 1.0, self.hidden_size)?;
             // Shree steering: d_o is free again here (attention output was already added).
             for s in self.steering.iter().filter(|s| s.layer == l) {
-                rt.upload_f32_into(&s.delta, &mut scratch.d_o)?;
-                rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, 1.0, self.hidden_size)?;
+                let scale = if s.floor.is_some() {
+                    let mut h_host = vec![0.0f32; self.hidden_size];
+                    rt.download_f32_into(&scratch.d_h, &mut h_host)?;
+                    s.push_scale(&h_host)
+                } else {
+                    1.0
+                };
+                if scale > 0.0 {
+                    rt.upload_f32_into(&s.delta, &mut scratch.d_o)?;
+                    rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, scale, self.hidden_size)?;
+                }
             }
             if let Some(capture) = self.capture.as_mut() {
                 let mut h_host = vec![0.0f32; self.hidden_size];
@@ -2318,8 +2361,9 @@ impl TefqMoeEngine {
                 h[d] += ffn_out[d];
             }
             for s in self.steering.iter().filter(|s| s.layer == l) {
+                let scale = s.push_scale(&h);
                 for (x, d) in h.iter_mut().zip(&s.delta) {
-                    *x += d;
+                    *x += scale * d;
                 }
             }
             if let Some(capture) = self.capture.as_mut() {
@@ -2589,6 +2633,14 @@ pub fn f32_slice_to_ggml_q8_0_bytes(vals: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_floor_steering_never_overshoots() {
+        let s = SteeringDelta::floor(0, vec![1.0, 0.0], 2.0);
+        assert_eq!(s.push_scale(&[0.5, 9.0]), 1.5, "below target: push exactly to it");
+        assert_eq!(s.push_scale(&[3.0, 0.0]), 0.0, "already past target: no push");
+        assert_eq!(SteeringDelta::add(0, vec![0.3, 0.0]).push_scale(&[100.0, 0.0]), 1.0);
+    }
+
     use super::*;
     use crate::convert::{
         pad_to_4096_page_boundary, BaseWeightDescriptor, GgufArchMetadata, GgufTokenizerMetadata,
