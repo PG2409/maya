@@ -513,6 +513,7 @@ async function runCommand(text, fromVoice) {
   const out = $("home-answer");
   out.hidden = false;
   out.textContent = "";
+  out.classList.remove("action-card", "settled", "ok");
   if (!r.ok) { out.textContent = r.data.error || "Could not start"; return; }
   if (r.data.desktop) {
     out.textContent = r.data.desktop.summary + "?";
@@ -543,27 +544,41 @@ async function runCommand(text, fromVoice) {
 // most once, before it expires. A newer request replaces it (the server enforces all of this too).
 const pendingCards = new Set();
 function desktopCard(parent, d) {
+  const secs = d.expires_in || 60;
+  const end = Date.now() + secs * 1000;
+  parent.classList.add("action-card");
+  parent.prepend(el("span", "Maya wants to use your computer", "action-head"));
   const row = el("div", null, "confirm");
   const yes = el("button", "Allow once", "primary");
   const no = el("button", "Cancel", "ghost");
   yes.type = no.type = "button";
-  const note = el("span", "", "muted small");
+  const note = el("span", "Expires in " + secs + " s", "muted small");
+  const bar = el("span", null, "action-bar");
+  const fill = el("i");
+  fill.style.animationDuration = secs + "s";
+  bar.append(fill);
+  const tick = setInterval(() => { note.textContent = "Expires in " + Math.max(0, Math.ceil((end - Date.now()) / 1000)) + " s"; }, 1000);
   const card = {
-    settle(msg) { yes.remove(); no.remove(); note.textContent = msg; pendingCards.delete(card); clearTimeout(card.timer); },
+    settle(msg, ok) {
+      yes.remove(); no.remove(); note.textContent = msg;
+      parent.classList.add("settled");
+      parent.classList.toggle("ok", !!ok);
+      pendingCards.delete(card); clearTimeout(card.timer); clearInterval(tick);
+    },
   };
   const decide = async (allow) => {
     yes.disabled = no.disabled = true;
     const r = await api("POST", "/api/desktop/decide", { proposal: d.proposal, allow });
-    card.settle(r.ok ? r.data.message : r.data.error || "Could not do that");
+    card.settle(r.ok ? r.data.message : r.data.error || "Could not do that", r.ok && r.data.status === "done");
     if (/flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
   };
   yes.addEventListener("click", () => decide(true));
   no.addEventListener("click", () => decide(false));
-  card.timer = setTimeout(() => card.settle("Expired. Ask again if you still want it."), (d.expires_in || 60) * 1000);
+  card.timer = setTimeout(() => card.settle("Expired. Ask again if you still want it."), secs * 1000);
   pendingCards.add(card);
   row.append(yes, no, note);
   // No auto-focus: an Enter meant for the next message must never approve an action.
-  parent.append(row);
+  parent.append(row, bar);
 }
 function supersedeCards() {
   for (const c of [...pendingCards]) c.settle("Replaced by your newer request. Nothing was opened.");
@@ -943,7 +958,14 @@ async function saveTab() {
 
 document.querySelectorAll("#view-code .tab").forEach((t) => t.addEventListener("click", () => codePane(t.dataset.pane)));
 
+function bottomPanel(open) {
+  $("ide-bottom").classList.toggle("collapsed", !open);
+  $("ide-panel").setAttribute("aria-expanded", String(open));
+}
+$("ide-panel").addEventListener("click", () => bottomPanel($("ide-bottom").classList.contains("collapsed")));
+
 function codePane(name) {
+  bottomPanel(true);
   document.querySelectorAll("#view-code .tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.pane === name)));
   $("code-diff").hidden = name !== "diff";
   $("code-trace").hidden = name !== "trace";
@@ -971,6 +993,8 @@ function resetRun() {
   codeActive = null;
   renderAgentList($("ide-agents"), CODE_AGENTS, null, codeDone);
   renderPlan(-1);
+  $("ide-idle").hidden = true;
+  $("ide-run-view").hidden = false;
 }
 
 function setCodeAgent(name) {

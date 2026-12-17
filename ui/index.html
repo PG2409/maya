@@ -177,21 +177,20 @@
 
         <!-- Code: personal "Fix my code" and office IDE share this view -->
         <section id="view-code" class="view ide-view" data-title="Code" hidden>
-          <div class="ide-top">
-            <label for="ide-root" class="sr-only">Project</label>
-            <select id="ide-root">
-              <option value="drive:my">My files</option>
-              <option value="drive:team" class="office-only">Team folders</option>
-              <option value="folder" id="ide-root-folder">Folder on this computer</option>
-            </select>
-            <label for="ide-folder" class="sr-only">Folder path</label>
-            <input id="ide-folder" placeholder="Folder path" hidden>
-            <button type="button" id="ide-open" class="ghost">Open</button>
-            <span id="ide-project" class="muted small"></span>
-          </div>
           <div class="ide">
             <aside class="ide-explorer" aria-label="Explorer">
-              <div class="row between"><h2>Explorer</h2><button type="button" id="ide-new" class="ghost icon" title="New file" aria-label="New file">＋</button></div>
+              <div class="row between"><h2>Explorer <span id="ide-project" class="count"></span></h2><button type="button" id="ide-new" class="ghost icon" title="New file" aria-label="New file">＋</button></div>
+              <div class="ide-project">
+                <label for="ide-root" class="sr-only">Project</label>
+                <select id="ide-root">
+                  <option value="drive:my">My files</option>
+                  <option value="drive:team" class="office-only">Team folders</option>
+                  <option value="folder" id="ide-root-folder">Folder on this computer</option>
+                </select>
+                <button type="button" id="ide-open" class="ghost icon" title="Reload the project" aria-label="Reload the project">↻</button>
+              </div>
+              <label for="ide-folder" class="sr-only">Folder path</label>
+              <input id="ide-folder" placeholder="Folder path, then Enter" hidden>
               <label for="ide-filter" class="sr-only">Filter files</label>
               <input id="ide-filter" placeholder="Filter files">
               <label for="ide-search" class="sr-only">Search in files</label>
@@ -215,8 +214,9 @@
                   <button type="button" id="ide-save" class="ghost" disabled>Save</button>
                 </div>
               </div>
-              <div class="ide-bottom">
+              <div class="ide-bottom collapsed" id="ide-bottom">
                 <div class="tabs" role="tablist" aria-label="Result">
+                  <button type="button" id="ide-panel" class="ghost icon panel-toggle" aria-expanded="false" aria-controls="ide-bottom" title="Show or hide the panel" aria-label="Show or hide the panel">▴</button>
                   <button type="button" role="tab" class="tab" data-pane="diff" aria-selected="true">Changes</button>
                   <button type="button" role="tab" class="tab" data-pane="plan" aria-selected="false">Plan</button>
                   <button type="button" role="tab" class="tab" data-pane="trace" aria-selected="false">Team log</button>
@@ -245,10 +245,13 @@
                 <button type="submit" id="code-run" class="primary wide">Run agents</button>
               </form>
               <p id="code-style" class="muted small"></p>
-              <h3>Agents</h3>
-              <ul id="ide-agents" class="agent-list"></ul>
-              <h3>Steps</h3>
-              <ol id="ide-plan" class="plan"></ol>
+              <p id="ide-idle" class="ide-idle muted small">Open a file, or just describe the change below. Two coders write fixes, the Inspector reviews them and the Leader picks the best. Nothing changes until you press Apply.</p>
+              <div id="ide-run-view" hidden>
+                <h3>Team</h3>
+                <ul id="ide-agents" class="agent-list"></ul>
+                <h3>Steps</h3>
+                <ol id="ide-plan" class="plan"></ol>
+              </div>
               <p id="code-status" class="status" aria-live="polite"></p>
               <div class="row">
                 <button type="button" id="ide-apply" class="primary" hidden>Apply fix</button>
