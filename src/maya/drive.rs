@@ -206,14 +206,44 @@ pub fn set_confidential(base: &Path, rel: &str, conf: bool) -> Result<(), String
     std::fs::rename(&tmp, base.join(META)).map_err(|e| format!("Cannot save: {e}"))
 }
 
-pub fn is_pdf(rel: &str) -> bool {
-    rel.to_ascii_lowercase().ends_with(".pdf")
+/// PDF, Word and Excel files: their text is read by Python, not as raw bytes.
+pub fn is_document(rel: &str) -> bool {
+    let l = rel.to_ascii_lowercase();
+    [".pdf", ".docx", ".xlsx"].iter().any(|e| l.ends_with(e))
 }
 
-/// Plain text of a PDF, up to `max_chars`, read by PyMuPDF in an isolated Python (`-I`, file path
-/// as an argument, never as code).
-pub fn pdf_text(python: &Path, file: &Path, max_chars: usize) -> Result<String, String> {
-    const SCRIPT: &str = "import sys\nimport fitz\nn = int(sys.argv[2]); out = []; total = 0\nwith fitz.open(sys.argv[1]) as d:\n    for page in d:\n        t = page.get_text()\n        out.append(t); total += len(t)\n        if total >= n: break\nsys.stdout.buffer.write(''.join(out)[:n].encode('utf-8', 'replace'))\n";
+/// Plain text of a PDF (PyMuPDF), Word (python-docx) or Excel (openpyxl, one tab-separated line per
+/// row) file, up to `max_chars`, read in an isolated Python (`-I`, file path as an argument, never
+/// as code).
+pub fn document_text(python: &Path, file: &Path, max_chars: usize) -> Result<String, String> {
+    const SCRIPT: &str = r#"import sys
+p, n = sys.argv[1], int(sys.argv[2]); low = p.lower(); out = []
+def full():
+    return sum(map(len, out)) >= n
+if low.endswith('.pdf'):
+    import fitz
+    with fitz.open(p) as d:
+        for page in d:
+            out.append(page.get_text())
+            if full(): break
+elif low.endswith('.docx'):
+    import docx
+    d = docx.Document(p)
+    lines = [x.text for x in d.paragraphs] + ['\t'.join(c.text for c in r.cells) for t in d.tables for r in t.rows]
+    for x in lines:
+        out.append(x + '\n')
+        if full(): break
+elif low.endswith('.xlsx'):
+    import openpyxl
+    wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
+    for ws in wb.worksheets:
+        out.append('Sheet: ' + ws.title + '\n')
+        for row in ws.iter_rows(values_only=True):
+            out.append('\t'.join('' if v is None else str(v) for v in row).rstrip('\t') + '\n')
+            if full(): break
+        if full(): break
+sys.stdout.buffer.write(''.join(out)[:n].encode('utf-8', 'replace'))
+"#;
     let mut child = std::process::Command::new(python)
         .args(["-I", "-c", SCRIPT])
         .arg(file)
@@ -223,8 +253,8 @@ pub fn pdf_text(python: &Path, file: &Path, max_chars: usize) -> Result<String, 
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("Cannot start the PDF reader: {e}"))?;
-    let mut out = child.stdout.take().ok_or("PDF reader has no output")?;
+        .map_err(|e| format!("Cannot start the document reader: {e}"))?;
+    let mut out = child.stdout.take().ok_or("Document reader has no output")?;
     // Read on a thread so a full pipe can never stall the reader.
     let reader = std::thread::spawn(move || {
         let mut v = Vec::new();
@@ -237,18 +267,19 @@ pub fn pdf_text(python: &Path, file: &Path, max_chars: usize) -> Result<String, 
             Some(st) => break st,
             None if std::time::Instant::now() > deadline => {
                 let _ = child.kill();
-                return Err("Reading this PDF took too long".into());
+                return Err("Reading this file took too long".into());
             }
             None => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     };
-    let bytes = reader.join().map_err(|_| "PDF reader failed")?;
+    let bytes = reader.join().map_err(|_| "Document reader failed")?;
     if !status.success() {
-        return Err("This PDF could not be read".into());
+        return Err("This file could not be read".into());
     }
     let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    let is_pdf = file.to_string_lossy().to_ascii_lowercase().ends_with(".pdf");
     if text.is_empty() {
-        return Err("This PDF has no text layer (it may be scanned images)".into());
+        return Err(if is_pdf { "This PDF has no text layer (it may be scanned images)" } else { "This file has no text" }.into());
     }
     Ok(text)
 }
@@ -378,6 +409,28 @@ mod tests {
         write_text(&base, "site/new.cpp", "int main() {}", "").unwrap();
         assert!(write_text(&base, "site/new.cpp", "y", "").is_err(), "an existing file is never replaced as new");
         assert!(write_text(&base, "nofolder/x.py", "y", "").is_err());
+    }
+
+    /// Reads real Word, Excel and PDF files when SRI_PYTHON points at a Python with python-docx,
+    /// openpyxl and PyMuPDF; skipped otherwise.
+    #[test]
+    fn test_document_text_reads_word_excel_pdf() {
+        let Some(python) = std::env::var_os("SRI_PYTHON").map(PathBuf::from) else {
+            return;
+        };
+        let dir = tmp("docs");
+        std::fs::create_dir_all(&dir).unwrap();
+        const MAKE: &str = "import sys, os, docx, openpyxl, fitz\nd = sys.argv[1]\nw = docx.Document(); w.add_paragraph('Quarterly plan for Maya'); t = w.add_table(rows=1, cols=2); t.rows[0].cells[0].text = 'Budget'; t.rows[0].cells[1].text = '42'; w.save(os.path.join(d, 'plan.docx'))\nb = openpyxl.Workbook(); s = b.active; s.title = 'Sales'; s.append(['Region', 'Units']); s.append(['North', 17]); b.save(os.path.join(d, 'sales.xlsx'))\np = fitz.open(); p.new_page().insert_text((72, 72), 'Lab seven observers'); p.save(os.path.join(d, 'lab.pdf'))\n";
+        let made = std::process::Command::new(&python).args(["-I", "-c", MAKE]).arg(&dir).status().unwrap();
+        assert!(made.success(), "test files could not be created");
+        let word = document_text(&python, &dir.join("plan.docx"), 1000).unwrap();
+        assert!(word.contains("Quarterly plan for Maya") && word.contains("Budget\t42"), "{word}");
+        let sheet = document_text(&python, &dir.join("sales.xlsx"), 1000).unwrap();
+        assert!(sheet.contains("Sheet: Sales") && sheet.contains("North\t17"), "{sheet}");
+        assert!(document_text(&python, &dir.join("lab.pdf"), 1000).unwrap().contains("Lab seven observers"));
+        assert_eq!(document_text(&python, &dir.join("sales.xlsx"), 8).unwrap().chars().count(), 8, "max_chars is honoured");
+        assert!(is_document("A/B.XLSX") && is_document("x.docx") && !is_document("x.doc") && !is_document("notes.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

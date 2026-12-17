@@ -17,7 +17,7 @@ use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
 use crate::maya::otp::{self, Mail, Otp, OtpError};
-use crate::maya::{drive, hub, neel, scrub, vak};
+use crate::maya::{computer, drive, hub, neel, scrub, vak};
 use crate::server::{format_chat_prompt, OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
@@ -323,6 +323,7 @@ pub fn handle<W: Write>(
         ("POST", "/api/chat") => return chat(app, engine, &ctx, body, w),
         ("POST", "/api/voice") => voice(app, body),
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
+        ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
         ("POST", "/api/jobs") => parse::<JobReq>(body)
             .map_err(|e| refuse("400 Bad Request", &e))
             .and_then(|req| start_job(app, engine, &ctx, req))
@@ -602,6 +603,13 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         sse(w, &json!({ "done": true, "text": text, "truncated": false, "tok_per_sec": 0.0 }));
         return Ok(());
     }
+    // "open downloads": a desktop action the user must allow; the model is not involved.
+    if let Some(summary) = desktop_offer(app, doc.is_none(), &message) {
+        sse_start(w)?;
+        sse(w, &json!({ "desktop": { "text": message, "summary": summary } }));
+        sse(w, &json!({ "done": true, "text": format!("{summary}?"), "truncated": false, "tok_per_sec": 0.0 }));
+        return Ok(());
+    }
 
     // Bhav and history live in the session (memory only, B-5).
     let (msgs, steer, temperature) = {
@@ -741,15 +749,15 @@ fn mentioned_file(app: &AppState, ctx: &Ctx, message: &str) -> Option<(String, R
     }
     let (_, base, rel) = best?;
     let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-    let text = if drive::is_pdf(&rel) {
+    let text = if drive::is_document(&rel) {
         match &app.python {
-            Some(py) => drive::resolve(&base, &rel).and_then(|p| drive::pdf_text(py, &p, DOC_CHARS_IN_CHAT)),
-            None => Err("reading PDFs needs Python on this computer".into()),
+            Some(py) => drive::resolve(&base, &rel).and_then(|p| drive::document_text(py, &p, DOC_CHARS_IN_CHAT)),
+            None => Err("reading PDF, Word and Excel files needs Python on this computer".into()),
         }
     } else if drive::is_text_path(&rel) {
         drive::read_text(&base, &rel).and_then(|t| t.ok_or_else(|| "it is not a text file".to_string()))
     } else {
-        Err("only text and PDF files can be read".into())
+        Err("only text, PDF, Word (.docx) and Excel (.xlsx) files can be read".into())
     };
     Some((name, text))
 }
@@ -1064,7 +1072,12 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
                 let best = r.best.and_then(|i| r.outcomes.get(i)).map(|o| {
                     json!({ "coder": o.name, "code": o.code, "open_bugs": o.open_bugs, "on_intent": o.intent_ok, "innovative": o.innovative })
                 });
-                (r.trace, json!({ "best": best, "original": req.code.trim() }))
+                let checked = match &python_checks {
+                    Some(c) if c.run_tests => "Inspector review, Python syntax check and tests run in the sandbox",
+                    Some(_) => "Inspector review and Python syntax check (tests were not run)",
+                    None => "Inspector review only (no automatic checks for this language)",
+                };
+                (r.trace, json!({ "best": best, "original": req.code.trim(), "checks": checked, "coders": r.outcomes.len() }))
             };
             drop(agent);
             drop(guard);
@@ -1144,6 +1157,9 @@ fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> 
     if req.text.trim().is_empty() || req.text.chars().count() > MAX_TASK_CHARS {
         return Err(refuse("400 Bad Request", "Say or type 1-4000 characters"));
     }
+    if let Some(summary) = desktop_offer(app, true, &req.text) {
+        return Ok(json!({ "jobs": [], "chat": [], "problems": [], "desktop": { "text": req.text.trim(), "summary": summary } }));
+    }
     let (mut started, mut chat, mut problems) = (Vec::new(), Vec::new(), Vec::new());
     for intent in jobs::classify(&req.text) {
         match intent {
@@ -1159,6 +1175,54 @@ fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> 
         }
     }
     Ok(json!({ "jobs": started, "chat": chat, "problems": problems }))
+}
+
+// ---------- desktop actions ----------
+
+/// What a desktop request would do, when the whole text is one (and Maya runs on this laptop).
+fn desktop_offer(app: &AppState, no_file_named: bool, text: &str) -> Option<String> {
+    (app.local_files && no_file_named).then(|| computer::parse(text)).flatten().map(|a| computer::describe(&a))
+}
+
+#[derive(Deserialize)]
+struct DesktopReq {
+    text: String,
+    /// The user clicked "Allow once" on the summary they were shown.
+    #[serde(default)]
+    run: bool,
+}
+
+/// Previews (run = false) or runs one allowlisted desktop action. The text is parsed again here, so
+/// what runs is exactly what the user was shown; anything else is refused.
+fn desktop_action(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: DesktopReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "Desktop actions work only when Maya runs on this laptop"));
+    }
+    if ctx.flagged.is_some() {
+        return Err(refuse("403 Forbidden", "This session is flagged, so desktop actions are off"));
+    }
+    if req.text.chars().count() > MAX_TASK_CHARS {
+        return Err(refuse("400 Bad Request", "Request is too long"));
+    }
+    let Some(action) = computer::parse(&req.text) else {
+        // The app only asks to run what it previewed; a run request for anything else did not come from it.
+        if req.run {
+            flag_session(app, &ctx.token, "unauthorized desktop action");
+        }
+        return Err(refuse("400 Bad Request", computer::HELP));
+    };
+    let summary = computer::describe(&action);
+    if !req.run {
+        return Ok(json!({ "summary": summary }));
+    }
+    // The browser sends the address out: record it like any other data leaving this laptop.
+    if let Some(url) = computer::address(&action) {
+        let entry = EgressEntry::new("browser (you allowed)", &url, None).map_err(|e| refuse("500 Internal Server Error", &e))?;
+        gateway::log_egress(&ctx.space, &entry).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    }
+    computer::run(&action).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    Ok(json!({ "done": summary }))
 }
 
 // ---------- profile ----------
@@ -1328,13 +1392,13 @@ fn drive_base(app: &AppState, ctx: &Ctx, uri: &str) -> Result<PathBuf, Refusal> 
 }
 
 fn drive_file(app: &AppState, base: &Path, rel: &str) -> Result<Value, Refusal> {
-    if let (true, Some(py)) = (drive::is_pdf(rel), &app.python) {
+    if let (true, Some(py)) = (drive::is_document(rel), &app.python) {
         let p = drive::resolve(base, rel).map_err(|e| refuse("400 Bad Request", &e))?;
         if !p.is_file() {
             return Err(refuse("404 Not Found", "File not found"));
         }
-        return Ok(match drive::pdf_text(py, &p, 20_000) {
-            Ok(text) => json!({ "text": text, "pdf": true }),
+        return Ok(match drive::document_text(py, &p, 20_000) {
+            Ok(text) => json!({ "text": text, "extracted": true }),
             Err(e) => json!({ "binary": true, "detail": e }),
         });
     }
@@ -1582,6 +1646,33 @@ mod tests {
         let r = call(app, "POST", "/api/login", None, &json!({ "name": name, "password": pw }).to_string());
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         body_of(&r)["token"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn test_desktop_actions_are_previewed_and_unknown_runs_flag_the_session() {
+        let mut app = app("desktop");
+        let asha = sign_in(&app, "asha", "correct horse");
+        // A server reachable from other machines never controls this desktop.
+        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open downloads"}"#);
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        app.local_files = true;
+        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open downloads"}"#);
+        assert_eq!(body_of(&r)["summary"], "Open your Downloads folder");
+        let r = call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"open notepad"}"#);
+        assert_eq!(body_of(&r)["desktop"]["summary"], "Open Notepad");
+        // Chat offers the action without the model (no engine is loaded here).
+        let r = call(&app, "POST", "/api/chat", Some(&asha), r#"{"message":"search the web for rust","bhav":false}"#);
+        assert!(r.contains(r#""desktop":{"#) && r.contains("Search the web for"), "{r}");
+        // Previewing something outside the allowlist is just refused...
+        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open cmd"}"#);
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        assert!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["flagged"].is_null());
+        // ...but asking to run it did not come from the app: the session is flagged and actions stop.
+        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open cmd","run":true}"#);
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        assert!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["flagged"].is_string());
+        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open downloads"}"#);
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
     }
 
     #[test]

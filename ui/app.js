@@ -513,6 +513,13 @@ async function runCommand(text, fromVoice) {
   out.hidden = false;
   out.textContent = "";
   if (!r.ok) { out.textContent = r.data.error || "Could not start"; return; }
+  if (r.data.desktop) {
+    out.textContent = r.data.desktop.summary + "?";
+    desktopCard(out, r.data.desktop);
+    speak(r.data.desktop.summary + "?");
+    if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+    return;
+  }
   for (const j of r.data.jobs) watch(j.id, handlersFor(j.kind));
   for (const p of r.data.problems) out.textContent += "Could not start “" + p.task + "”: " + (p.detail.error || p.status) + "\n";
   refreshJobs();
@@ -529,6 +536,26 @@ async function runCommand(text, fromVoice) {
     speak(r.data.jobs.length === 1 ? "On it." : "On it. " + r.data.jobs.length + " agents started.");
   }
   if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+}
+
+// A desktop action runs only after the user allows exactly what is shown, once.
+function desktopCard(parent, d) {
+  const row = el("div", null, "confirm");
+  const yes = el("button", "Allow once", "primary");
+  const no = el("button", "Cancel", "ghost");
+  yes.type = no.type = "button";
+  const note = el("span", "", "muted small");
+  yes.addEventListener("click", async () => {
+    yes.disabled = no.disabled = true;
+    const r = await api("POST", "/api/desktop", { text: d.text, run: true });
+    note.textContent = r.ok ? "Done." : r.data.error || "Could not do that";
+    yes.remove(); no.remove();
+    if (!r.ok && /flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+  });
+  no.addEventListener("click", () => { yes.remove(); no.remove(); note.textContent = "Cancelled. Nothing was opened."; });
+  row.append(yes, no, note);
+  // No auto-focus: an Enter meant for the next message must never approve an action.
+  parent.append(row);
 }
 
 function handlersFor(kind) {
@@ -585,6 +612,7 @@ async function sendChat(text, fromVoice) {
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     if (e.queue) meta.textContent = "Waiting for the model (" + e.queue + " ahead)…";
     if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
+    if (e.desktop) desktopCard(bot, e.desktop);
     if (e.steer) {
       meta.textContent = "Reply shaped by: " + e.steer.join(", ");
       $("insp-bhav").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
@@ -821,11 +849,22 @@ function codePane(name) {
   document.querySelectorAll("#view-code .tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.pane === name)));
   $("code-diff").hidden = name !== "diff";
   $("code-trace").hidden = name !== "trace";
+  $("code-walk").hidden = name !== "walk";
+}
+
+// Proof of work after a run (plan, who did what, how it was checked, what changed), like a walkthrough.
+const walk = {};
+function renderWalk(update) {
+  Object.assign(walk, update);
+  const rows = Object.entries(walk).filter(([, v]) => v);
+  $("code-walk").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", k), el("dd", v)]));
 }
 
 function resetRun() {
   $("code-trace").replaceChildren();
   $("code-diff").replaceChildren();
+  for (const k of Object.keys(walk)) delete walk[k];
+  renderWalk({});
   $("code-status").textContent = "";
   $("ide-apply").hidden = $("ide-undo").hidden = true;
   codeDone.clear();
@@ -870,6 +909,7 @@ $("code-form").addEventListener("submit", async (ev) => {
     renderPlan(1);
     const jobPath = tab ? tab.path : creating ? "untitled." + guessExt(task) : "";
     ide.fix = { tab, original: code, best: null, path: jobPath };
+    renderWalk({ Task: task, File: (jobPath || "Scratch") + (creating ? " (new code)" : ""), Plan: PLAN.join(" → ") });
     await startJob({ kind: "code_fix", task, code, path: jobPath, run_tests: $("code-tests").checked }, { onEvent: codeEvent });
   } finally {
     $("code-run").disabled = false;
@@ -885,9 +925,21 @@ function codeEvent(ev) {
   codeActive = null;
   renderAgentList($("ide-agents"), CODE_AGENTS, null, codeDone);
   const b = ev.best;
-  if (!b) { renderPlan(4); $("code-status").textContent = "No fix passed review. See the team log."; return; }
+  if (!b) {
+    renderPlan(4);
+    renderWalk({ Checks: ev.checks, Result: "No fix passed review. Nothing was changed." });
+    $("code-status").textContent = "No fix passed review. See the team log.";
+    return;
+  }
   renderPlan(5);
-  renderDiff(ev.original || "", b.code);
+  const stats = renderDiff(ev.original || "", b.code);
+  renderWalk({
+    Agents: (ev.coders || 2) + " coders wrote versions; the Inspector reviewed them; the Leader picked " + b.coder,
+    Checks: ev.checks,
+    "Open issues": b.open_bugs.length ? b.open_bugs.join("; ") : "None found",
+    Changes: "+" + stats.add + " / −" + stats.del + " lines",
+    Status: "Ready. Not applied yet.",
+  });
   codePane("diff");
   if (!ide.fix) ide.fix = { tab: null, original: ev.original || "" };
   // The model drops the file's final newline; keep it so Apply changes only what was fixed.
@@ -910,10 +962,12 @@ $("ide-apply").addEventListener("click", async () => {
     renderTabs();
     showEditor(f.tab);
     $("code-status").textContent = "Applied to " + f.tab.path + ". Undo puts your version back.";
+    renderWalk({ Status: "Applied to " + f.tab.path + " and saved." });
   } else {
     $("ide-editor").value = f.best;
     updateGutter();
     $("code-status").textContent = "Applied to the editor. Save to keep it as a file.";
+    renderWalk({ Status: "Applied to the editor (not saved yet)." });
     $("ide-save").disabled = false;
   }
   $("ide-apply").hidden = true;
@@ -932,6 +986,7 @@ $("ide-undo").addEventListener("click", async () => {
     updateGutter();
   }
   $("code-status").textContent = "Your version is back.";
+  renderWalk({ Status: "Undone. Your version is back." });
   $("ide-undo").hidden = true;
   $("ide-apply").hidden = false;
 });
@@ -951,6 +1006,7 @@ function renderDiff(a, b) {
     else { rows.push(["del", "- " + x[i]]); i++; }
   }
   $("code-diff").replaceChildren(...rows.map(([cls, text]) => el("div", text, cls)));
+  return { add: rows.filter((r) => r[0] === "add").length, del: rows.filter((r) => r[0] === "del").length };
 }
 
 // ---------- drive (files on this laptop, WorkDrive-style) ----------
@@ -1040,14 +1096,14 @@ async function previewFile(e, row) {
   const r = await api("GET", driveUrl("/file", path));
   const text = r.ok && !r.data.binary ? r.data.text : null;
   const conf = r.data.confidential;
-  Object.assign(drive.file, { text, saved: text, pdf: !!r.data.pdf, confidential: conf === true });
+  Object.assign(drive.file, { text, saved: text, extracted: !!r.data.extracted, confidential: conf === true });
   stopEditing();
   $("preview-text").textContent = text === null ? (r.data.detail || "No preview for this file.") + (conf ? "" : " Download it to open it.") : text.slice(0, 20000);
   $("preview-badge").hidden = conf === undefined;
   $("preview-badge").className = "badge-line" + (conf ? "" : " open");
   $("preview-badge").textContent = conf ? "Confidential: view only. It cannot be downloaded or edited." : "Not confidential: you can edit and download it.";
   $("preview-download").hidden = conf === true;
-  $("preview-edit").hidden = text === null || r.data.pdf || conf === true;
+  $("preview-edit").hidden = text === null || r.data.extracted || conf === true;
   $("preview-flag").hidden = !(me.admin && drive.area === "team");
   $("preview-flag").textContent = conf ? "Mark not confidential" : "Mark confidential";
   $("preview-ask").hidden = text === null;

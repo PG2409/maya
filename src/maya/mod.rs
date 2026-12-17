@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod app;
 pub mod bhav;
+pub mod computer;
 pub mod crypto;
 pub mod desktop;
 pub mod drive;
