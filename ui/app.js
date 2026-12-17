@@ -508,6 +508,7 @@ async function runCommand(text, fromVoice) {
   text = text.trim();
   if (!text) return;
   $("cmd").value = "";
+  supersedeCards();
   const r = await api("POST", "/api/dispatch", { text });
   const out = $("home-answer");
   out.hidden = false;
@@ -538,24 +539,34 @@ async function runCommand(text, fromVoice) {
   if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
 }
 
-// A desktop action runs only after the user allows exactly what is shown, once.
+// A desktop action is a proposal: it runs only after the user allows exactly what is shown, at
+// most once, before it expires. A newer request replaces it (the server enforces all of this too).
+const pendingCards = new Set();
 function desktopCard(parent, d) {
   const row = el("div", null, "confirm");
   const yes = el("button", "Allow once", "primary");
   const no = el("button", "Cancel", "ghost");
   yes.type = no.type = "button";
   const note = el("span", "", "muted small");
-  yes.addEventListener("click", async () => {
+  const card = {
+    settle(msg) { yes.remove(); no.remove(); note.textContent = msg; pendingCards.delete(card); clearTimeout(card.timer); },
+  };
+  const decide = async (allow) => {
     yes.disabled = no.disabled = true;
-    const r = await api("POST", "/api/desktop", { text: d.text, run: true });
-    note.textContent = r.ok ? "Done." : r.data.error || "Could not do that";
-    yes.remove(); no.remove();
-    if (!r.ok && /flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
-  });
-  no.addEventListener("click", () => { yes.remove(); no.remove(); note.textContent = "Cancelled. Nothing was opened."; });
+    const r = await api("POST", "/api/desktop/decide", { proposal: d.proposal, allow });
+    card.settle(r.ok ? r.data.message : r.data.error || "Could not do that");
+    if (/flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+  };
+  yes.addEventListener("click", () => decide(true));
+  no.addEventListener("click", () => decide(false));
+  card.timer = setTimeout(() => card.settle("Expired. Ask again if you still want it."), (d.expires_in || 60) * 1000);
+  pendingCards.add(card);
   row.append(yes, no, note);
   // No auto-focus: an Enter meant for the next message must never approve an action.
   parent.append(row);
+}
+function supersedeCards() {
+  for (const c of [...pendingCards]) c.settle("Replaced by your newer request. Nothing was opened.");
 }
 
 function handlersFor(kind) {
@@ -593,6 +604,7 @@ async function sendChat(text, fromVoice) {
   text = text.trim();
   if (!text) return;
   $("chat-input").value = "";
+  supersedeCards();
   $("chat-send").disabled = true;
   const log = $("chat-log");
   const mine = el("div", text, "msg user");
@@ -642,7 +654,7 @@ async function sendChat(text, fromVoice) {
 
 // ---------- code: agent-first IDE (explorer | editor | agent, changes below) ----------
 
-const ide = { root: "drive:my", files: [], tabs: [], active: null, fix: null, opened: false };
+const ide = { root: "drive:my", files: [], tabs: [], active: null, fix: null, opened: false, search: null, pending: null, outlineTimer: 0 };
 const CODE_AGENTS = ["Indexer", "coder-1", "coder-2", "Inspector", "Leader"];
 const PLAN = ["Find the file", "Read your code and style", "Coders write fixes", "Inspector reviews", "Leader picks the best", "Ready to apply"];
 const codeDone = new Set();
@@ -671,7 +683,8 @@ async function openProject() {
   if (!root) return;
   const r = await api("GET", "/api/project/tree?root=" + encodeURIComponent(root));
   if (!r.ok) { $("ide-project").textContent = r.data.error || "Could not open"; return; }
-  Object.assign(ide, { root, files: r.data.files, tabs: [], active: null });
+  Object.assign(ide, { root, files: r.data.files, tabs: [], active: null, search: null });
+  $("ide-search").value = "";
   countFiles();
   renderFiles();
   renderTabs();
@@ -682,7 +695,87 @@ function countFiles() {
   $("ide-project").textContent = ide.files.length + (ide.files.length === 1 ? " file" : " files");
 }
 
+function renderSearch() {
+  const items = ide.search.hits.map((h) => {
+    const li = el("li");
+    const b = el("button");
+    b.type = "button";
+    b.title = h.path + ":" + h.line + "  " + h.text;
+    b.append(el("span", h.path.split("/").pop() + ":" + h.line, "ln"), document.createTextNode(h.text));
+    b.addEventListener("click", async () => { if (await openFile(h.path)) goToLine(h.line); });
+    li.append(b);
+    return li;
+  });
+  $("ide-files").replaceChildren(...(items.length ? items : [el("li", "No matches for “" + ide.search.q + "”.", "muted small")]));
+}
+
+$("ide-search").addEventListener("keydown", async (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  const q = $("ide-search").value.trim();
+  if (!q) { ide.search = null; renderFiles(); return; }
+  if (q.length < 2) return;
+  const r = await api("GET", "/api/project/search?root=" + encodeURIComponent(ide.root) + "&q=" + encodeURIComponent(q));
+  if (!r.ok) { $("code-status").textContent = r.data.error || "Search failed"; return; }
+  ide.search = { q, hits: r.data.hits };
+  renderSearch();
+});
+$("ide-search").addEventListener("input", () => { if (!$("ide-search").value && ide.search) { ide.search = null; renderFiles(); } });
+
+// Selects line n (1-based) in the editor and scrolls it into view.
+function goToLine(n) {
+  const ed = $("ide-editor");
+  const lines = ed.value.split("\n");
+  n = Math.min(Math.max(1, n), lines.length);
+  const start = lines.slice(0, n - 1).reduce((a, l) => a + l.length + 1, 0);
+  ed.focus();
+  ed.setSelectionRange(start, start + lines[n - 1].length);
+  ed.scrollTop = Math.max(0, (n - 4) * (parseFloat(getComputedStyle(ed).lineHeight) || 18));
+  updateGutter();
+}
+
+// Functions and types in the open file, found by per-language patterns (no parser, no model).
+const NOT_NAMES = new Set(["if", "for", "while", "switch", "return", "else", "catch", "sizeof", "new", "delete"]);
+const OUTLINE_RE = {
+  py: /^\s*(?:async\s+def|def|class)\s+([A-Za-z_]\w*)/,
+  rs: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*(?:fn|struct|enum|trait|impl|mod)\s+([A-Za-z_][\w<>, :]*?)\s*(?:[({<;]|for\b|where\b|$)/,
+  js: /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)/,
+  c: /^\s*(?:func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(|(?:class|struct|interface|enum)\s+([A-Za-z_]\w*)|[\w:<>,*&\s]+?[\s*&]([A-Za-z_]\w*(?:::~?\w+)?)\s*\([^;]*$)/,
+};
+const OUTLINE_LANG = { py: "py", rs: "rs", js: "js", mjs: "js", jsx: "js", ts: "js", tsx: "js", c: "c", h: "c", cc: "c", cpp: "c", cxx: "c", hpp: "c", java: "c", cs: "c", go: "c", php: "c" };
+function outlineOf(text, ext) {
+  const re = OUTLINE_RE[OUTLINE_LANG[ext]];
+  if (!re) return [];
+  const out = [];
+  text.split("\n").forEach((l, i) => {
+    const m = re.exec(l);
+    const name = m && m.slice(1).find(Boolean);
+    if (name && !NOT_NAMES.has(name.trim())) out.push({ name: name.trim(), line: i + 1 });
+  });
+  return out.slice(0, 300);
+}
+console.assert(JSON.stringify(outlineOf("class A:\n    def run(self):\n        pass", "py")) === '[{"name":"A","line":1},{"name":"run","line":2}]', "outline py");
+console.assert(outlineOf("int main() {\n  if (x) {\n  return f(x);\n}", "cpp").map((o) => o.name).join() === "main", "outline c");
+console.assert(outlineOf("pub struct Unit;\nimpl Foo for Bar {\nfn main() {", "rs").map((o) => o.name).join() === "Unit,Foo,main", "outline rs");
+console.assert(outlineOf("export const add = (a, b) => a + b;\nfunction go() {}", "js").map((o) => o.name).join() === "add,go", "outline js");
+
+function renderOutline() {
+  const t = activeTab();
+  const ext = t ? t.path.split(".").pop().toLowerCase() : "py";
+  const items = outlineOf($("ide-editor").value, ext).map((o) => {
+    const li = el("li");
+    const b = el("button", o.name);
+    b.type = "button";
+    b.prepend(el("span", String(o.line), "ln"));
+    b.addEventListener("click", () => goToLine(o.line));
+    li.append(b);
+    return li;
+  });
+  $("ide-outline").replaceChildren(...(items.length ? items : [el("li", "Nothing to outline.", "muted small")]));
+}
+
 function renderFiles(hits) {
+  if (ide.search && !hits) { renderSearch(); return; }
   const f = $("ide-filter").value.toLowerCase();
   const hot = new Set(hits || []);
   const items = ide.files.filter((p) => p.toLowerCase().includes(f)).slice(0, 400).map((p) => {
@@ -747,7 +840,9 @@ function showEditor(tab) {
   const ext = tab ? tab.path.split(".").pop().toLowerCase() : "py";
   $("ide-lang").textContent = LANG[ext] || ext.toUpperCase();
   $("ide-save").disabled = tab ? tab.text === tab.saved : !$("ide-editor").value.trim();
+  $("ide-run").hidden = ext !== "py";
   updateGutter();
+  renderOutline();
 }
 
 function updateGutter() {
@@ -767,6 +862,8 @@ $("ide-editor").addEventListener("input", () => {
     $("ide-save").disabled = !$("ide-editor").value.trim();
   }
   updateGutter();
+  clearTimeout(ide.outlineTimer);
+  ide.outlineTimer = setTimeout(renderOutline, 400);
 });
 $("ide-editor").addEventListener("scroll", () => { $("ide-gutter").scrollTop = $("ide-editor").scrollTop; });
 $("ide-editor").addEventListener("keydown", (e) => {
@@ -850,6 +947,8 @@ function codePane(name) {
   $("code-diff").hidden = name !== "diff";
   $("code-trace").hidden = name !== "trace";
   $("code-walk").hidden = name !== "walk";
+  $("code-plan").hidden = name !== "plan";
+  $("code-term").hidden = name !== "term";
 }
 
 // Proof of work after a run (plan, who did what, how it was checked, what changed), like a walkthrough.
@@ -908,12 +1007,73 @@ $("code-form").addEventListener("submit", async (ev) => {
     codeDone.add("Indexer");
     renderPlan(1);
     const jobPath = tab ? tab.path : creating ? "untitled." + guessExt(task) : "";
+    if ($("code-planfirst").checked) {
+      // Plan first: the planner writes steps; the user edits or approves them before any code is written.
+      ide.pending = { task, code, path: jobPath, tab, creating, run_tests: $("code-tests").checked };
+      $("plan-empty").hidden = false;
+      $("plan-empty").textContent = "The planner is writing the plan…";
+      $("plan-text").hidden = $("plan-run").hidden = true;
+      codePane("plan");
+      await startJob({ kind: "code_fix", task, code, path: jobPath, plan_only: true }, { onEvent: planEvent });
+      return;
+    }
     ide.fix = { tab, original: code, best: null, path: jobPath };
     renderWalk({ Task: task, File: (jobPath || "Scratch") + (creating ? " (new code)" : ""), Plan: PLAN.join(" → ") });
     await startJob({ kind: "code_fix", task, code, path: jobPath, run_tests: $("code-tests").checked }, { onEvent: codeEvent });
   } finally {
     $("code-run").disabled = false;
   }
+});
+
+function planEvent(ev) {
+  statusText(ev, $("code-status"));
+  if (ev.error) { $("plan-empty").textContent = "No plan: " + ev.error; return; }
+  if (!ev.done) return;
+  $("plan-empty").textContent = "Review or edit the plan, then run it. The coders follow it.";
+  $("plan-text").value = ev.plan || "";
+  $("plan-text").hidden = $("plan-run").hidden = false;
+  $("code-status").textContent = "Plan ready for your review.";
+  $("plan-text").focus();
+}
+
+$("plan-run").addEventListener("click", async () => {
+  const p = ide.pending;
+  const plan = $("plan-text").value.trim();
+  if (!p || !plan) return;
+  const task = (p.task + "\n\nFollow this plan:\n" + plan).slice(0, 4000);
+  resetRun();
+  codePane("trace");
+  renderPlan(1);
+  $("plan-run").hidden = true;
+  ide.fix = { tab: p.tab, original: p.code, best: null, path: p.path };
+  renderWalk({ Task: p.task, File: (p.path || "Scratch") + (p.creating ? " (new code)" : ""), Plan: "Your reviewed plan (" + plan.split("\n").filter((l) => l.trim()).length + " steps)" });
+  $("code-run").disabled = true;
+  try {
+    await startJob({ kind: "code_fix", task, code: p.code, path: p.path, run_tests: p.run_tests }, { onEvent: codeEvent });
+  } finally {
+    $("code-run").disabled = false;
+  }
+});
+
+// Run: the user's own Python, in the same sandbox as the tests (no files, network or programs; 5 s).
+$("ide-run").addEventListener("click", async () => {
+  const t = activeTab();
+  const code = $("ide-editor").value;
+  if (!code.trim()) return;
+  const name = t ? t.path : "scratch.py";
+  if (!confirm("Run " + name + " in the Python sandbox?\n\nFiles, network and other programs are blocked, and it stops after 5 seconds.")) return;
+  codePane("term");
+  const term = $("code-term");
+  term.append(el("div", "$ python " + name + "   (sandbox)", "note"));
+  const r = await api("POST", "/api/project/run", { code });
+  if (!r.ok) term.append(el("div", r.data.error || "Could not run", "err"));
+  else {
+    if (r.data.stdout) term.append(el("div", r.data.stdout));
+    if (r.data.status !== "ok") term.append(el("div", r.data.error + (r.data.line ? " (line " + r.data.line + ")" : ""), "err"));
+    term.append(el("div", r.data.status === "ok" ? "Finished." : r.data.status === "timeout" ? "Stopped after 5 s." : "Failed.", "note"));
+    if (r.data.status === "error" && r.data.line) goToLine(r.data.line);
+  }
+  term.scrollTop = term.scrollHeight;
 });
 
 function codeEvent(ev) {

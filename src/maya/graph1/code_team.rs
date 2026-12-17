@@ -544,6 +544,50 @@ impl PythonChecks {
     }
 }
 
+/// Runs a whole Python program in the same sandbox as the tests: preloaded standard modules only,
+/// no files, network or other programs, 5 s limit. Prints are captured and returned.
+const PROGRAM_RUNNER: &str = r#"
+import sys, json, io, traceback, ast, re, math, string, collections, itertools, functools, unicodedata, heapq, bisect, typing, dataclasses, statistics, random, decimal, fractions, datetime, operator
+BLOCKED_PREFIXES = ("os.", "subprocess", "socket", "shutil", "ctypes", "winreg", "_winapi", "webbrowser", "urllib", "http", "ftplib", "smtplib", "sqlite3", "msvcrt", "nt.", "signal")
+def hook(event, args):
+    if event == "open":
+        raise PermissionError("sandbox: file access is blocked")
+    if event == "import" and args[0] not in sys.modules:
+        raise PermissionError("sandbox: import of " + str(args[0]) + " is blocked")
+    if event.startswith(BLOCKED_PREFIXES):
+        raise PermissionError("sandbox: " + event + " is blocked")
+code = sys.stdin.read()
+real = sys.stdout
+buf = io.StringIO()
+sys.addaudithook(hook)
+status, error, line = "ok", "", None
+sys.stdout = buf
+try:
+    exec(compile(code, "<program>", "exec"), {"__name__": "__main__"})
+except SystemExit:
+    pass
+except BaseException as e:
+    status, error = "error", type(e).__name__ + ": " + str(e)[:300]
+    # walk_tb reads no source files (the sandbox blocks file access); extract_tb would.
+    lines = [n for f, n in traceback.walk_tb(e.__traceback__) if f.f_code.co_filename == "<program>"]
+    line = lines[-1] if lines else getattr(e, "lineno", None)
+sys.stdout = real
+real.write(json.dumps({"status": status, "stdout": buf.getvalue()[:20000], "error": error, "line": line}))
+"#;
+
+impl PythonChecks {
+    /// `{status: ok|error|timeout, stdout, error, line}` for a sandboxed run of `code`.
+    pub fn run_program(&self, code: &str) -> Result<serde_json::Value, String> {
+        let dir = std::env::temp_dir().join(format!("sri_coderun_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("could not create the sandbox folder: {e}"))?;
+        let (_, out, err) = self.spawn(&["-I", "-S", "-c", PROGRAM_RUNNER], code, Some(&dir)).ok_or("Python could not be started")?;
+        if err.contains("timed out after 5 s") {
+            return Ok(serde_json::json!({ "status": "timeout", "stdout": "", "error": "Stopped after 5 seconds", "line": null }));
+        }
+        serde_json::from_str(&out).map_err(|_| format!("the sandbox gave no result: {}", err.lines().last().unwrap_or("").trim()))
+    }
+}
+
 impl CodeChecks for PythonChecks {
     /// Parses the code with `ast.parse`; never runs it. `None` when it parses or Python is missing.
     fn syntax(&self, code: &str) -> Option<String> {
@@ -727,6 +771,17 @@ mod tests {
         assert!(matches!(pc.run(code, "rev('a')", "not a literal"), Some(TestOutcome::Inconclusive { .. })));
         assert!(matches!(pc.run("while True:\n    pass", "1", "1"), Some(TestOutcome::Inconclusive { .. })), "timeout");
         assert_eq!(PythonChecks { python: "python".into(), run_tests: false }.run(code, "1", "1"), None);
+        let ran = pc.run_program("import math\nprint('hi', math.sqrt(16))").unwrap();
+        assert_eq!((ran["status"].as_str(), ran["stdout"].as_str()), (Some("ok"), Some("hi 4.0\n")));
+        let crashed = pc.run_program("x = 1\nprint(x)\n1 / 0").unwrap();
+        assert_eq!((crashed["status"].as_str(), crashed["line"].as_u64(), crashed["stdout"].as_str()), (Some("error"), Some(3), Some("1\n")));
+        let deep = pc.run_program("import json\njson.loads('not json')").unwrap();
+        assert_eq!((deep["status"].as_str(), deep["line"].as_u64()), (Some("error"), Some(2)), "errors inside the standard library still report: {deep}");
+        for escape in ["open('pwned.txt', 'w')", "import subprocess", "__import__('socket')"] {
+            let r = pc.run_program(escape).unwrap();
+            assert_eq!(r["status"], "error", "{escape}: {r}");
+        }
+        assert_eq!(pc.run_program("while True:\n    pass").unwrap()["status"], "timeout");
     }
 
     #[test]

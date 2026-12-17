@@ -193,8 +193,12 @@
             <aside class="ide-explorer" aria-label="Explorer">
               <div class="row between"><h2>Explorer</h2><button type="button" id="ide-new" class="ghost icon" title="New file" aria-label="New file">＋</button></div>
               <label for="ide-filter" class="sr-only">Filter files</label>
-              <input id="ide-filter" placeholder="Filter">
+              <input id="ide-filter" placeholder="Filter files">
+              <label for="ide-search" class="sr-only">Search in files</label>
+              <input id="ide-search" type="search" placeholder="Search in files (Enter)">
               <ul id="ide-files" class="ide-files"></ul>
+              <h2>Outline</h2>
+              <ul id="ide-outline" class="ide-files outline" aria-label="Outline of the open file"></ul>
             </aside>
             <div class="ide-center">
               <div class="ide-editor-pane">
@@ -207,18 +211,28 @@
                 <div class="ide-statusbar">
                   <span id="ide-path" class="muted"></span>
                   <span id="ide-lang" class="muted"></span>
+                  <button type="button" id="ide-run" class="ghost" title="Run this Python code in a sandbox">Run</button>
                   <button type="button" id="ide-save" class="ghost" disabled>Save</button>
                 </div>
               </div>
               <div class="ide-bottom">
                 <div class="tabs" role="tablist" aria-label="Result">
                   <button type="button" role="tab" class="tab" data-pane="diff" aria-selected="true">Changes</button>
+                  <button type="button" role="tab" class="tab" data-pane="plan" aria-selected="false">Plan</button>
                   <button type="button" role="tab" class="tab" data-pane="trace" aria-selected="false">Team log</button>
                   <button type="button" role="tab" class="tab" data-pane="walk" aria-selected="false">Walkthrough</button>
+                  <button type="button" role="tab" class="tab" data-pane="term" aria-selected="false">Terminal</button>
                 </div>
                 <div id="code-diff" class="diff mono" role="tabpanel" aria-label="Changes"></div>
                 <ol id="code-trace" class="trace" role="tabpanel" aria-label="Team log" hidden></ol>
                 <dl id="code-walk" class="walk" role="tabpanel" aria-label="Walkthrough" hidden></dl>
+                <div id="code-plan" class="plan-pane" role="tabpanel" aria-label="Plan" hidden>
+                  <p id="plan-empty" class="muted small">Tick “Plan first” to review the plan before the agents write code.</p>
+                  <label for="plan-text" class="sr-only">Plan (you can edit it)</label>
+                  <textarea id="plan-text" class="code" spellcheck="false" hidden></textarea>
+                  <div class="row"><button type="button" id="plan-run" class="primary" hidden>Run this plan</button></div>
+                </div>
+                <pre id="code-term" class="term mono" role="tabpanel" aria-label="Terminal" hidden></pre>
               </div>
             </div>
             <aside class="ide-agent" aria-label="Agent">
@@ -226,6 +240,7 @@
               <form id="code-form">
                 <label for="code-task" class="sr-only">Describe the bug or change</label>
                 <textarea id="code-task" rows="3" required placeholder="Describe a bug to fix, or code to write"></textarea>
+                <label class="inline small"><input type="checkbox" id="code-planfirst"> Plan first (review the plan before any code is written)</label>
                 <label class="inline small"><input type="checkbox" id="code-tests"> Write and run tests (Python, sandboxed)</label>
                 <button type="submit" id="code-run" class="primary wide">Run agents</button>
               </form>

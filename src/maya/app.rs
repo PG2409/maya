@@ -81,6 +81,7 @@ pub struct AppState {
     /// Sends sign-in codes to accounts that have an email address.
     pub mail: Option<Mail>,
     otp: Mutex<Otp>,
+    proposals: Mutex<std::collections::HashMap<String, Proposal>>,
 }
 
 impl AppState {
@@ -113,6 +114,7 @@ impl AppState {
             challenges: Mutex::new(Challenges::default()),
             mail: None,
             otp: Mutex::new(Otp::default()),
+            proposals: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -324,6 +326,7 @@ pub fn handle<W: Write>(
         ("POST", "/api/voice") => voice(app, body),
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
         ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
+        ("POST", "/api/desktop/decide") => desktop_decide(app, &ctx, body),
         ("POST", "/api/jobs") => parse::<JobReq>(body)
             .map_err(|e| refuse("400 Bad Request", &e))
             .and_then(|req| start_job(app, engine, &ctx, req))
@@ -427,6 +430,15 @@ pub fn handle<W: Write>(
         }),
         ("POST", "/api/project/locate") => project_locate(app, &ctx, body),
         ("POST", "/api/project/write") => project_write(app, &ctx, body),
+        ("GET", "/api/project/search") => {
+            let q = arg(uri, "q");
+            if !(2..=100).contains(&q.chars().count()) {
+                Err(refuse("400 Bad Request", "Search for 2-100 characters"))
+            } else {
+                project_base(app, &ctx, &arg(uri, "root")).map(|b| json!({ "hits": drive::search(&b, &q, 200) }))
+            }
+        }
+        ("POST", "/api/project/run") => project_run(app, body),
         _ => Err(refuse("404 Not Found", "Not found")),
     };
     respond(w, res)
@@ -604,10 +616,12 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         return Ok(());
     }
     // "open downloads": a desktop action the user must allow; the model is not involved.
-    if let Some(summary) = desktop_offer(app, doc.is_none(), &message) {
+    supersede(app, ctx);
+    if let Some(offer) = desktop_offer(app, ctx, doc.is_none(), &message) {
         sse_start(w)?;
-        sse(w, &json!({ "desktop": { "text": message, "summary": summary } }));
-        sse(w, &json!({ "done": true, "text": format!("{summary}?"), "truncated": false, "tok_per_sec": 0.0 }));
+        let text = format!("{}?", offer["summary"].as_str().unwrap_or_default());
+        sse(w, &json!({ "desktop": offer }));
+        sse(w, &json!({ "done": true, "text": text, "truncated": false, "tok_per_sec": 0.0 }));
         return Ok(());
     }
 
@@ -828,6 +842,9 @@ struct JobReq {
     /// File the code came from (IDE); picks the language and is named in the prompt.
     #[serde(default)]
     path: String,
+    /// Code team: write a plan for the user to review instead of code.
+    #[serde(default)]
+    plan_only: bool,
 }
 
 /// Language the code team writes, from the file extension. Unknown or empty means Python.
@@ -875,6 +892,15 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
     if matches!(kind, JobKind::Digest | JobKind::Doc) && req.text.trim().is_empty() {
         return Err(refuse("400 Bad Request", "Paste or upload the document or transcript first"));
     }
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (kind.as_str(), &task, &req.code, &req.text, &req.channel, &req.path, req.run_tests, req.approved, req.plan_only).hash(&mut h);
+        h.finish()
+    };
+    if let Some(id) = lock(&app.jobs).map_err(|e| refuse("500 Internal Server Error", &e))?.active_with_key(&ctx.user_id, key) {
+        return Ok(id);
+    }
     let plan = provider_router::plan(ctx.kind, task_for(kind), false, None, false).map_err(|e| refuse("403 Forbidden", e))?;
     let org = app.org_dir();
     if kind == JobKind::Digest {
@@ -917,7 +943,7 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
 
     let engine = Arc::clone(engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?);
     let id = hex(&random_bytes(8).map_err(|e| refuse("500 Internal Server Error", &e))?);
-    lock(&app.jobs).map_err(|e| refuse("500 Internal Server Error", &e))?.create(&id, &ctx.user_id, kind, &task, now_unix());
+    lock(&app.jobs).map_err(|e| refuse("500 Internal Server Error", &e))?.create(&id, &ctx.user_id, kind, &task, now_unix(), key);
     let jc = JobCtx {
         id: id.clone(),
         kind,
@@ -1035,6 +1061,20 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
     let mut tap = Tap { inner: &mut agent, emit: &emit, calls: 0, fallback };
 
     match jc.kind {
+        // Plan first: the user reviews (and may edit) the plan before any code is written.
+        JobKind::CodeFix if req.plan_only => {
+            let code = if req.code.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n\nCurrent code{}:\n```\n{}\n```", if req.path.is_empty() { String::new() } else { format!(" ({})", req.path) }, req.code.trim())
+            };
+            let user = format!(
+                "Task: {}{code}\n\nWrite the implementation plan for a coder: at most 6 numbered steps, one line each, naming the functions or parts of the file to change and how to check the result. No code.",
+                req.task
+            );
+            let reply = tap.complete("You plan code changes before anyone writes code. Role: PLANNER", &user, 300)?;
+            emit(json!({ "done": true, "plan": reply.trim() }));
+        }
         JobKind::Agents | JobKind::CodeFix => {
             let board_path = jc.space.join("leaderboard.json");
             let mut board = Leaderboard::load(&board_path)?;
@@ -1157,8 +1197,9 @@ fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> 
     if req.text.trim().is_empty() || req.text.chars().count() > MAX_TASK_CHARS {
         return Err(refuse("400 Bad Request", "Say or type 1-4000 characters"));
     }
-    if let Some(summary) = desktop_offer(app, true, &req.text) {
-        return Ok(json!({ "jobs": [], "chat": [], "problems": [], "desktop": { "text": req.text.trim(), "summary": summary } }));
+    supersede(app, ctx);
+    if let Some(offer) = desktop_offer(app, ctx, true, &req.text) {
+        return Ok(json!({ "jobs": [], "chat": [], "problems": [], "desktop": offer }));
     }
     let (mut started, mut chat, mut problems) = (Vec::new(), Vec::new(), Vec::new());
     for intent in jobs::classify(&req.text) {
@@ -1178,51 +1219,126 @@ fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> 
 }
 
 // ---------- desktop actions ----------
+//
+// Each offered action is a proposal with an id, tied to the session and the instruction that asked
+// for it. It runs at most once: a repeated "Allow" returns the stored outcome. It expires after a
+// review deadline, and a newer instruction from the same session supersedes it.
 
-/// What a desktop request would do, when the whole text is one (and Maya runs on this laptop).
-fn desktop_offer(app: &AppState, no_file_named: bool, text: &str) -> Option<String> {
-    (app.local_files && no_file_named).then(|| computer::parse(text)).flatten().map(|a| computer::describe(&a))
+/// How long the user has to allow an action before it must be asked for again.
+const PROPOSAL_SECS: u64 = 60;
+/// Decided proposals are kept this long, so a retried "Allow" still finds its outcome.
+const PROPOSAL_KEEP_SECS: u64 = 600;
+
+struct Proposal {
+    token: String,
+    action: computer::Action,
+    summary: String,
+    created: Instant,
+    outcome: Option<Value>,
+}
+
+/// Offers the desktop action this whole text asks for (when Maya runs on this laptop), as a new proposal.
+fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> Option<Value> {
+    if !app.local_files || !no_file_named {
+        return None;
+    }
+    let action = computer::parse(text)?;
+    let summary = computer::describe(&action);
+    let id = match random_bytes(8) {
+        Ok(b) => hex(&b),
+        Err(e) => {
+            eprintln!("desktop proposal id: {e}");
+            return None;
+        }
+    };
+    let mut map = app.proposals.lock().ok()?;
+    map.retain(|_, p| p.created.elapsed().as_secs() < PROPOSAL_KEEP_SECS);
+    map.insert(id.clone(), Proposal { token: ctx.token.clone(), action, summary: summary.clone(), created: Instant::now(), outcome: None });
+    Some(json!({ "proposal": id, "summary": summary, "expires_in": PROPOSAL_SECS }))
+}
+
+/// A new instruction makes this session's undecided proposals stale: they were asked for in an older context.
+fn supersede(app: &AppState, ctx: &Ctx) {
+    let Ok(mut map) = app.proposals.lock() else { return };
+    for (id, p) in map.iter_mut().filter(|(_, p)| p.token == ctx.token && p.outcome.is_none()) {
+        let o = json!({ "status": "stale", "message": "Replaced by your newer request. Nothing was opened." });
+        audit_action(ctx, id, &p.summary, &o);
+        p.outcome = Some(o);
+    }
+}
+
+/// One line per decision in this space (allowed, declined, stale, expired, blocked, failed). Stays on this laptop.
+fn audit_action(ctx: &Ctx, id: &str, summary: &str, outcome: &Value) {
+    let line = json!({ "unix_time": now_unix(), "proposal": id, "summary": summary, "status": outcome["status"] });
+    let path = ctx.space.join("actions.jsonl");
+    let res = std::fs::create_dir_all(&ctx.space).and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&path)).and_then(|mut f| writeln!(f, "{line}"));
+    if let Err(e) = res {
+        eprintln!("action log {}: {e}", path.display());
+    }
 }
 
 #[derive(Deserialize)]
 struct DesktopReq {
     text: String,
-    /// The user clicked "Allow once" on the summary they were shown.
-    #[serde(default)]
-    run: bool,
 }
 
-/// Previews (run = false) or runs one allowlisted desktop action. The text is parsed again here, so
-/// what runs is exactly what the user was shown; anything else is refused.
+/// Preview: what this text would do, as a proposal to allow or decline.
 fn desktop_action(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     let req: DesktopReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     if !app.local_files {
         return Err(refuse("403 Forbidden", "Desktop actions work only when Maya runs on this laptop"));
     }
-    if ctx.flagged.is_some() {
-        return Err(refuse("403 Forbidden", "This session is flagged, so desktop actions are off"));
-    }
     if req.text.chars().count() > MAX_TASK_CHARS {
         return Err(refuse("400 Bad Request", "Request is too long"));
     }
-    let Some(action) = computer::parse(&req.text) else {
-        // The app only asks to run what it previewed; a run request for anything else did not come from it.
-        if req.run {
-            flag_session(app, &ctx.token, "unauthorized desktop action");
-        }
-        return Err(refuse("400 Bad Request", computer::HELP));
+    supersede(app, ctx);
+    desktop_offer(app, ctx, true, &req.text).ok_or_else(|| refuse("400 Bad Request", computer::HELP))
+}
+
+#[derive(Deserialize)]
+struct DecideReq {
+    proposal: String,
+    allow: bool,
+}
+
+/// The user's decision on one proposal. Runs the action at most once.
+fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: DecideReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let mut map = locked(&app.proposals)?;
+    let Some(p) = map.get_mut(&req.proposal) else {
+        return Err(refuse("410 Gone", "This request has expired. Ask again."));
     };
-    let summary = computer::describe(&action);
-    if !req.run {
-        return Ok(json!({ "summary": summary }));
+    if p.token != ctx.token {
+        // Proposal ids are only ever shown to the session that asked; using another's is not from the app.
+        drop(map);
+        flag_session(app, &ctx.token, "desktop action from another session");
+        return Err(refuse("403 Forbidden", "This action belongs to another session. The session is flagged."));
     }
-    // The browser sends the address out: record it like any other data leaving this laptop.
-    if let Some(url) = computer::address(&action) {
-        let entry = EgressEntry::new("browser (you allowed)", &url, None).map_err(|e| refuse("500 Internal Server Error", &e))?;
-        gateway::log_egress(&ctx.space, &entry).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    if let Some(o) = &p.outcome {
+        let mut o = o.clone();
+        o["repeat"] = json!(true);
+        return Ok(o);
     }
-    computer::run(&action).map_err(|e| refuse("500 Internal Server Error", &e))?;
-    Ok(json!({ "done": summary }))
+    let outcome = if ctx.flagged.is_some() {
+        json!({ "status": "blocked", "message": "This session is flagged, so desktop actions are off." })
+    } else if p.created.elapsed().as_secs() >= PROPOSAL_SECS {
+        json!({ "status": "expired", "message": "This request expired before it was allowed. Ask again." })
+    } else if !req.allow {
+        json!({ "status": "declined", "message": "Cancelled. Nothing was opened." })
+    } else {
+        // The browser sends the address out: record it like any other data leaving this laptop.
+        let logged = match computer::address(&p.action) {
+            Some(url) => EgressEntry::new("browser (you allowed)", &url, None).and_then(|e| gateway::log_egress(&ctx.space, &e)),
+            None => Ok(()),
+        };
+        match logged.and_then(|()| computer::run(&p.action)) {
+            Ok(()) => json!({ "status": "done", "message": "Done." }),
+            Err(e) => json!({ "status": "failed", "message": e }),
+        }
+    };
+    audit_action(ctx, &req.proposal, &p.summary, &outcome);
+    p.outcome = Some(outcome.clone());
+    Ok(outcome)
 }
 
 // ---------- profile ----------
@@ -1454,6 +1570,22 @@ struct WriteReq {
     expect: String,
 }
 
+#[derive(Deserialize)]
+struct RunReq {
+    code: String,
+}
+
+/// Runs a Python program in the test sandbox (no files, network or other programs; 5 s). The user
+/// confirmed the run; the model never starts one.
+fn project_run(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    let req: RunReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if req.code.len() > drive::MAX_TEXT_BYTES as usize {
+        return Err(refuse("400 Bad Request", "The program is too large to run here"));
+    }
+    let python = app.python.clone().ok_or_else(|| refuse("503 Service Unavailable", "Running code needs Python (start Maya with SRI_PYTHON)"))?;
+    PythonChecks { python, run_tests: true }.run_program(&req.code).map_err(|e| refuse("500 Internal Server Error", &e))
+}
+
 fn project_write(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     let req: WriteReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     if req.text.len() as u64 > drive::MAX_TEXT_BYTES {
@@ -1649,30 +1781,54 @@ mod tests {
     }
 
     #[test]
-    fn test_desktop_actions_are_previewed_and_unknown_runs_flag_the_session() {
+    fn test_desktop_proposals_run_once_expire_and_stay_in_their_session() {
+        // No proposal here is ever allowed while fresh, so nothing opens on the test machine.
         let mut app = app("desktop");
         let asha = sign_in(&app, "asha", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
         // A server reachable from other machines never controls this desktop.
-        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open downloads"}"#);
-        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        assert!(call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open downloads"}"#).starts_with("HTTP/1.1 403"));
         app.local_files = true;
-        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open downloads"}"#);
-        assert_eq!(body_of(&r)["summary"], "Open your Downloads folder");
-        let r = call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"open notepad"}"#);
-        assert_eq!(body_of(&r)["desktop"]["summary"], "Open Notepad");
-        // Chat offers the action without the model (no engine is loaded here).
-        let r = call(&app, "POST", "/api/chat", Some(&asha), r#"{"message":"search the web for rust","bhav":false}"#);
-        assert!(r.contains(r#""desktop":{"#) && r.contains("Search the web for"), "{r}");
-        // Previewing something outside the allowlist is just refused...
-        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open cmd"}"#);
-        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        let app = app;
+        let offer = |tok: &str, text: &str| body_of(&call(&app, "POST", "/api/desktop", Some(tok), &json!({ "text": text }).to_string()));
+        let decide = |tok: &str, id: &Value, allow: bool| call(&app, "POST", "/api/desktop/decide", Some(tok), &json!({ "proposal": id, "allow": allow }).to_string());
+
+        // Declined is final: a later "allow" on the same proposal returns the stored outcome.
+        let o = offer(&asha, "open downloads");
+        assert_eq!((o["summary"].as_str(), o["expires_in"].as_u64()), (Some("Open your Downloads folder"), Some(PROPOSAL_SECS)));
+        assert!(call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open cmd"}"#).starts_with("HTTP/1.1 400"));
+        let o = offer(&asha, "open downloads");
+        assert_eq!(body_of(&decide(&asha, &o["proposal"], false))["status"], "declined");
+        let again = body_of(&decide(&asha, &o["proposal"], true));
+        assert_eq!((again["status"].as_str(), again["repeat"].as_bool()), (Some("declined"), Some(true)));
+
+        // A newer instruction (here a chat message, answered without the model) makes older offers stale.
+        let older = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"open notepad"}"#))["desktop"]["proposal"].clone();
+        let r = call(&app, "POST", "/api/chat", Some(&asha), r#"{"message":"search the web for rust"}"#);
+        assert!(r.contains(r#""desktop":{"#) && r.contains(r#""proposal":"#), "{r}");
+        assert_eq!(body_of(&decide(&asha, &older, true))["status"], "stale");
+
+        // Past the review deadline it cannot run.
+        let o = offer(&asha, "open notepad");
+        let id = o["proposal"].as_str().unwrap().to_string();
+        app.proposals.lock().unwrap().get_mut(&id).unwrap().created = Instant::now().checked_sub(std::time::Duration::from_secs(PROPOSAL_SECS + 1)).unwrap();
+        assert_eq!(body_of(&decide(&asha, &o["proposal"], true))["status"], "expired");
+        assert!(decide(&asha, &json!("no-such-id"), true).starts_with("HTTP/1.1 410"));
+
+        // Another session cannot use this session's proposal: refused, and that session is flagged.
+        let o = offer(&asha, "open paint");
+        assert!(decide(&ravi, &o["proposal"], true).starts_with("HTTP/1.1 403"));
+        assert!(body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""))["flagged"].is_string());
         assert!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["flagged"].is_null());
-        // ...but asking to run it did not come from the app: the session is flagged and actions stop.
-        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open cmd","run":true}"#);
-        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
-        assert!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["flagged"].is_string());
-        let r = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open downloads"}"#);
-        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        assert_eq!(body_of(&decide(&asha, &o["proposal"], false))["status"], "declined");
+
+        let log = std::fs::read_to_string(space_dir(&app.root, AccountKind::Personal, &asha_id(&app)).join("actions.jsonl")).unwrap();
+        let statuses: Vec<String> = log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["status"].as_str().unwrap().to_string()).collect();
+        assert_eq!(statuses, ["stale", "declined", "stale", "stale", "expired", "declined"]);
+    }
+
+    fn asha_id(app: &AppState) -> String {
+        app.accounts.lock().unwrap().find_mut("asha").unwrap().id.clone()
     }
 
     #[test]

@@ -241,6 +241,13 @@ main:has(.ide-view:not([hidden])) { padding: 12px 14px; }
 .ide-files button:hover { color: var(--ink); }
 .ide-files button[aria-current=true] { color: var(--ink); background: var(--raise-2); }
 .ide-files .hit { color: var(--warn); }
+.ide-files .ln { color: var(--faint); margin-right: 6px; }
+.ide-files.outline { flex: 0 1 30%; }
+.plan-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+.plan-pane textarea { flex: 1; min-height: 0; resize: none; }
+.plan-pane button.primary { margin-top: 0; }
+.term { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; margin: 0; padding: 6px 10px; font-size: .82rem; white-space: pre-wrap; }
+.term .err { color: var(--bad); } .term .note { color: var(--muted); }
 .ide-center { display: grid; grid-template-rows: minmax(0, 1fr) 34%; min-width: 0; min-height: 0; }
 .ide-editor-pane { display: flex; flex-direction: column; min-height: 0; }
 .ide-tabs { display: flex; overflow-x: auto; border-bottom: 1px solid var(--line); min-height: 36px; }

@@ -61,6 +61,8 @@ pub struct Job {
     pub events: Vec<Value>,
     pub created: u64,
     cancel: bool,
+    /// Same request (kind, task and inputs): a repeat while it runs joins this job instead.
+    key: u64,
 }
 
 const MAX_EVENTS: usize = 2_000;
@@ -72,7 +74,16 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    pub fn create(&mut self, id: &str, user_id: &str, kind: JobKind, title: &str, created: u64) {
+    /// This user's queued or running job for the same request, if any. A double submit (Enter
+    /// twice, voice plus typing, a client retry) then returns the existing job, never a second run.
+    pub fn active_with_key(&self, user_id: &str, key: u64) -> Option<String> {
+        self.map
+            .iter()
+            .find(|(_, j)| j.user_id == user_id && j.key == key && !j.cancel && matches!(j.status, JobStatus::Queued | JobStatus::Running))
+            .map(|(id, _)| id.clone())
+    }
+
+    pub fn create(&mut self, id: &str, user_id: &str, kind: JobKind, title: &str, created: u64, key: u64) {
         // Forget the oldest finished jobs of this user beyond the limit.
         let mut mine: Vec<(u64, String)> = self
             .map
@@ -87,7 +98,7 @@ impl Jobs {
         let title: String = title.chars().take(80).collect();
         self.map.insert(
             id.to_string(),
-            Job { user_id: user_id.to_string(), kind, title, status: JobStatus::Queued, events: Vec::new(), created, cancel: false },
+            Job { user_id: user_id.to_string(), kind, title, status: JobStatus::Queued, events: Vec::new(), created, cancel: false, key },
         );
     }
 
@@ -285,13 +296,16 @@ mod tests {
     #[test]
     fn test_jobs_are_private_and_cancellable() {
         let mut j = Jobs::default();
-        j.create("a", "u1", JobKind::Learn, "learn ml", 1);
+        j.create("a", "u1", JobKind::Learn, "learn ml", 1, 7);
+        assert_eq!(j.active_with_key("u1", 7).as_deref(), Some("a"), "a repeat joins the running job");
+        assert!(j.active_with_key("u2", 7).is_none() && j.active_with_key("u1", 8).is_none());
         assert!(j.push("a", serde_json::json!({"x": 1})));
         assert!(j.events("u2", "a", 0).is_none(), "another user cannot read the job");
         assert_eq!(j.events("u1", "a", 0).unwrap()["events"].as_array().unwrap().len(), 1);
         assert!(!j.cancel("u2", "a"));
         assert!(j.cancel("u1", "a"));
         assert!(!j.push("a", serde_json::json!({})), "runner is told to stop");
+        assert!(j.active_with_key("u1", 7).is_none(), "a cancelled job is not joined");
         j.set_status("a", JobStatus::Done);
         assert_eq!(j.list("u1")[0]["status"], "cancelled");
         assert!(j.list("u2").is_empty());

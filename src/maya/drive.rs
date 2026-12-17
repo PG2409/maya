@@ -284,6 +284,32 @@ sys.stdout.buffer.write(''.join(out)[:n].encode('utf-8', 'replace'))
     Ok(text)
 }
 
+/// One line of a project search: file, 1-based line number, the line (trimmed, at most 200 chars).
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct Hit {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// Case-insensitive text search over the project's text files, in file order, up to `max_hits`.
+pub fn search(base: &Path, query: &str, max_hits: usize) -> Vec<Hit> {
+    let q = query.to_lowercase();
+    let mut hits = Vec::new();
+    for rel in tree(base, 2000) {
+        let Ok(Some(text)) = read_text(base, &rel) else { continue };
+        for (i, l) in text.lines().enumerate() {
+            if l.to_lowercase().contains(&q) {
+                hits.push(Hit { path: rel.clone(), line: i + 1, text: l.trim().chars().take(200).collect() });
+                if hits.len() >= max_hits {
+                    return hits;
+                }
+            }
+        }
+    }
+    hits
+}
+
 /// Text and code files under `base` (relative, `/`-separated), for the IDE explorer.
 pub fn tree(base: &Path, max_files: usize) -> Vec<String> {
     walk(base, max_files, is_text_path)
@@ -397,6 +423,9 @@ mod tests {
         assert_eq!(tree(&base, 10), ["notes (2).md", "notes.md", "site/app.js"]);
         let hits = locate(&base, "the add to cart button does nothing", 3);
         assert_eq!(hits[0].0, "site/app.js");
+        let found = search(&base, "ADDTOCART", 10);
+        assert_eq!(found, [Hit { path: "site/app.js".into(), line: 1, text: "function addToCart(item) { cart.push(item) }".into() }]);
+        assert_eq!(search(&base, "e", 1).len(), 1, "stops at max_hits");
 
         assert!(write_text(&base, "site/app.js", "x", "stale content").is_err(), "refuses when the file changed");
         write_text(&base, "site/app.js", "fixed", "function addToCart(item) { cart.push(item) }").unwrap();
