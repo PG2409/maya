@@ -1,0 +1,11 @@
+{
+  "id": "cf-unique",
+  "kind": "code_fix",
+  "language": "Python",
+  "prompt": "unique() removes duplicates but scrambles the order. It should keep the first time each item appears, in order.",
+  "fixture": "dedupe.py",
+  "tests": "tests.py",
+  "siblings": [
+    "cf-words"
+  ]
+}

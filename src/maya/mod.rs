@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod desktop;
 pub mod drive;
 pub mod gateway;
+pub mod harness;
 pub mod graph1;
 pub mod hub;
 pub mod jobs;

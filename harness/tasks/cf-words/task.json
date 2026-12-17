@@ -1,0 +1,11 @@
+{
+  "id": "cf-words",
+  "kind": "code_fix",
+  "language": "Python",
+  "prompt": "word_count() treats 'The' and 'the.' as different words. It should ignore case and the punctuation . , ! ? around words.",
+  "fixture": "words.py",
+  "tests": "tests.py",
+  "siblings": [
+    "cf-unique"
+  ]
+}

@@ -157,6 +157,41 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 
 Grading is always mood-neutral, because [docs/review_bench.md](docs/review_bench.md) showed emotional grading catches fewer errors. Only Shree vectors that passed every gate are applied.
 
+### 5c. Harness² (improve the harness, not the model)
+
+Design: [HARNESS2_SRI_PLAN.md](HARNESS2_SRI_PLAN.md). Code: [src/maya/harness/](src/maya/harness/). Data: [harness/](harness/).
+
+- **Offline only.** `sri evolve` refuses to run while Maya is serving on port 11435, or when less than 3 GB of RAM is free. It never sees live user prompts.
+- **Stored tasks with deterministic verifiers** in `harness/tasks/<id>/`:
+  - code fixes are checked by hidden asserts in the Python sandbox;
+  - document questions are checked against exact answers.
+  - The model never grades itself, and the editors never see the tests.
+- **One round** (Propose → Probe → Compose):
+  1. Run the task on the current harness and pull failures out of the trace by rule (context overflow, loop stall, missing code block, budget, wrong output).
+  2. A rule-based mechanic proposes hooks or a reader sub-agent. A local "expert" call writes a short checklist (skill). Every edit must cite a failure.
+  3. Run each candidate on the same task with greedy decoding and the same budget.
+  4. An edit is kept only if:
+     - its cited failure is gone;
+     - the verifier is no worse;
+     - no new failure kind appears;
+     - cost grows by at most 20% (unless the task now passes);
+     - no sibling task regresses.
+  5. Neutral edits are dropped by ablation.
+- **Experience Library** (`harness/experience_library/`): kept edits are data only (hook settings, playbook text, reader settings), never code.
+  - They start as **candidates**.
+  - `sri evolve --promote <id>` needs wins on at least 2 tasks, records the model they were proven on, and pins a hash in `lock.json`. An edited file is deprecated on load.
+- **Runtime.** `sri app` loads `harness/` when it exists (or `--harness <dir>`).
+  - Jobs run with the base hooks (a step, time and token watchdog) plus promoted artifacts that match the request and were validated on the loaded model.
+  - In chat, a promoted reader reads a long file in parts. Only its notes reach the prompt.
+  - With nothing promoted, behaviour is unchanged.
+
+```powershell
+sri evolve --model C:\onep\models\olmoe_tefq --task dq-launch            # one round; report in harness\runs\dq-launch\<time>\compose_report.md
+sri evolve --model C:\onep\models\olmoe_tefq --task cf-average --dry-run # baseline and failure table only
+sri evolve --list                                                         # library contents, wins, models
+sri evolve --promote doc-reader                                           # needs wins on 2+ tasks
+```
+
 ### 6. Hardware Used
 - **GPU:** NVIDIA GeForce RTX 5060 Laptop GPU (`8,123.4 MiB` total VRAM, `6,580 MiB` live WDDM ceiling)
 - **CPU & RAM:** 16 GB system RAM (`11,586 MiB` live OS ceiling) + Windows 11 `IoRing` (`FILE_FLAG_NO_BUFFERING`) NVMe SSD

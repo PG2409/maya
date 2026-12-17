@@ -1,0 +1,12 @@
+{
+  "id": "dq-launch",
+  "kind": "doc_qa",
+  "prompt": "When is the public launch?",
+  "fixture": "launch_notes.txt",
+  "answers": [
+    "14 March"
+  ],
+  "siblings": [
+    "dq-owner"
+  ]
+}

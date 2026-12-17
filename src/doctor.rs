@@ -391,7 +391,7 @@ impl DoctorEngine {
     }
 
     #[cfg(target_os = "windows")]
-    fn probe_system_ram() -> (usize, usize) {
+    pub fn probe_system_ram() -> (usize, usize) {
         #[repr(C)]
         struct MemoryStatusEx {
             dw_length: u32,
@@ -431,7 +431,7 @@ impl DoctorEngine {
     }
 
     #[cfg(not(target_os = "windows"))]
-    fn probe_system_ram() -> (usize, usize) {
+    pub fn probe_system_ram() -> (usize, usize) {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
             let mut total_kb = 0;
             let mut avail_kb = 0;

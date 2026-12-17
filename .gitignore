@@ -44,3 +44,6 @@ data/
 demo-moe-schur/
 sri-prefix-storage/
 graphify-out/
+
+# Harness² evolution runs (local traces)
+/harness/runs/

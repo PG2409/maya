@@ -1,0 +1,14 @@
+{
+  "hooks": [
+    {
+      "kind": "step_watchdog",
+      "max_steps": 60,
+      "max_wall_s": 1800,
+      "max_total_tokens": 40000
+    },
+    {
+      "kind": "context_guard",
+      "context_tokens": 4096
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "id": "dq-venue",
+  "kind": "doc_qa",
+  "prompt": "Which city is the team offsite in?",
+  "fixture": "offsite_notes.txt",
+  "answers": [
+    "Pune"
+  ],
+  "siblings": [
+    "dq-launch"
+  ]
+}

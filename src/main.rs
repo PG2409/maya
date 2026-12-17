@@ -2444,6 +2444,89 @@ fn run() -> Result<(), String> {
     }
 
     // `sri app` = `sri serve --ui --desktop`: Maya in its own window with a tray icon.
+    if command == "evolve" {
+        let mut model_opt: Option<std::path::PathBuf> = None;
+        let mut task_opt: Option<String> = None;
+        let mut promote_opt: Option<String> = None;
+        let mut root = std::path::PathBuf::from("harness");
+        let mut rounds = 1usize;
+        let mut dry_run = false;
+        let mut list = false;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
+                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--task" && i + 1 < raw_args.len() {
+                task_opt = Some(raw_args[i + 1].clone());
+                i += 2;
+            } else if raw_args[i] == "--promote" && i + 1 < raw_args.len() {
+                promote_opt = Some(raw_args[i + 1].clone());
+                i += 2;
+            } else if raw_args[i] == "--harness" && i + 1 < raw_args.len() {
+                root = std::path::PathBuf::from(&raw_args[i + 1]);
+                i += 2;
+            } else if raw_args[i] == "--rounds" && i + 1 < raw_args.len() {
+                rounds = raw_args[i + 1].parse::<usize>().map_err(|_| "--rounds must be a number".to_string())?.clamp(1, 3);
+                i += 2;
+            } else if raw_args[i] == "--dry-run" {
+                dry_run = true;
+                i += 1;
+            } else if raw_args[i] == "--list" {
+                list = true;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        let usage = "Usage: sri evolve --model <dir> --task <id> [--rounds 1..3] [--dry-run] [--harness harness]\n       sri evolve --promote <id> [--harness harness]\n       sri evolve --list [--harness harness]";
+        if let Some(id) = promote_opt {
+            println!("{}", sri::maya::harness::evolve::promote(&root, &id)?);
+            return Ok(());
+        }
+        if list {
+            let lib = sri::maya::harness::library::Library::load(&root.join("experience_library"))?;
+            if lib.artifacts.is_empty() {
+                println!("The Experience Library is empty.");
+            }
+            for a in &lib.artifacts {
+                println!("{:<28} v{:<3} {:<9} {:<10} wins: {} | models: {}", a.id, a.version, format!("{:?}", a.layer), format!("{:?}", a.status), a.winning_tasks().join(", "), a.validated_on.join(", "));
+            }
+            return Ok(());
+        }
+        let (Some(model_dir), Some(task)) = (model_opt, task_opt) else {
+            return Err(usage.to_string());
+        };
+        // Offline only: never while the app serves users, and never when the laptop is short on RAM.
+        let busy = std::net::SocketAddr::from(([127, 0, 0, 1], 11435));
+        if std::net::TcpStream::connect_timeout(&busy, std::time::Duration::from_millis(300)).is_ok() {
+            return Err("Maya is running on port 11435. Quit it first: evolution runs offline, never on live requests.".into());
+        }
+        let (_, free_ram) = sri::doctor::DoctorEngine::probe_system_ram();
+        if free_ram > 0 && free_ram < 3 << 30 {
+            return Err(format!("Only {} MB of RAM is free; evolution needs at least 3 GB. Close other programs and retry.", free_ram >> 20));
+        }
+        let python = std::path::PathBuf::from(std::env::var("SRI_PYTHON").unwrap_or_else(|_| "python".to_string()));
+        let env = sri::maya::harness::evolve::Env {
+            root: root.clone(),
+            python,
+            model: sri::maya::harness::model_id(&model_dir)?,
+            base: sri::maya::harness::Base::load(&root)?.hooks,
+        };
+        println!("Harness evolution on {task} (model {}, {rounds} round(s){})", env.model, if dry_run { ", dry run" } else { "" });
+        let mut engine = sri::tefq_engine::TefqMoeEngine::load(&model_dir, sri::tefq_engine::TefqLoadOptions::default())?;
+        let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.0);
+        let out = sri::maya::harness::evolve::evolve_task(&mut agent, &env, &task, rounds, dry_run, &mut |l| println!("  {l}"))?;
+        println!(
+            "Baseline: {}. Final: {}. Kept: {}.\nReport: {}",
+            if out.baseline_pass { "pass" } else { "fail" },
+            if out.final_pass { "pass" } else { "fail" },
+            if out.kept.is_empty() { "nothing".to_string() } else { out.kept.join(", ") },
+            out.report.display()
+        );
+        return Ok(());
+    }
+
     if command == "serve" || command == "app" {
         let mut port = 11435u16;
         let mut host = "127.0.0.1".to_string();
@@ -2456,6 +2539,7 @@ fn run() -> Result<(), String> {
         let mut ui = command == "app";
         let mut desktop = command == "app";
         let mut whisper: Option<std::path::PathBuf> = None;
+        let mut harness_dir: Option<std::path::PathBuf> = Some(std::path::PathBuf::from("harness")).filter(|p| p.join("base").join("base.json").is_file());
         let mut i = 0;
         while i < raw_args.len() {
             if raw_args[i] == "--ui" {
@@ -2467,6 +2551,9 @@ fn run() -> Result<(), String> {
                 i += 1;
             } else if raw_args[i] == "--whisper" && i + 1 < raw_args.len() {
                 whisper = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--harness" && i + 1 < raw_args.len() {
+                harness_dir = Some(std::path::PathBuf::from(&raw_args[i + 1]));
                 i += 2;
             } else if (raw_args[i] == "--port" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
                 if let Ok(p) = raw_args[i + 1].parse::<u16>() {
@@ -2540,6 +2627,11 @@ fn run() -> Result<(), String> {
                     (None, Some(_)) => println!("Voice needs SRI_PYTHON (a Python with torch + transformers); voice is off."),
                     _ => {}
                 }
+                if let Some(dir) = &harness_dir {
+                    let rt = sri::maya::harness::Runtime::load(dir, &model_dir)?;
+                    println!("Harness: base hooks on, {} promoted artifact(s) for this model ({})", rt.promoted_count(), dir.display());
+                    app.harness = Some(rt);
+                }
                 app.cloud = std::env::var("MAYA_CLOUD_PROVIDER").ok().filter(|s| !s.trim().is_empty());
                 app.mail = sri::maya::otp::Mail::from_env();
                 println!(
@@ -2607,7 +2699,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(feature = "research"))]
         {
             let _ = manifest_opt;
-            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--desktop] [--whisper <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY). `sri app --model <dir> ...` = serve --ui --desktop".into());
+            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--desktop] [--whisper <dir>] [--harness <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY). `sri app --model <dir> ...` = serve --ui --desktop".into());
         }
     }
 

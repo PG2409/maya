@@ -1,0 +1,12 @@
+{
+  "id": "dq-owner",
+  "kind": "doc_qa",
+  "prompt": "Who owns the vendor review?",
+  "fixture": "vendor_notes.txt",
+  "answers": [
+    "Meera"
+  ],
+  "siblings": [
+    "dq-venue"
+  ]
+}

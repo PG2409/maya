@@ -578,9 +578,13 @@ real.write(json.dumps({"status": status, "stdout": buf.getvalue()[:20000], "erro
 impl PythonChecks {
     /// `{status: ok|error|timeout, stdout, error, line}` for a sandboxed run of `code`.
     pub fn run_program(&self, code: &str) -> Result<serde_json::Value, String> {
-        let dir = std::env::temp_dir().join(format!("sri_coderun_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("could not create the sandbox folder: {e}"))?;
-        let (_, out, err) = self.spawn(&["-I", "-S", "-c", PROGRAM_RUNNER], code, Some(&dir)).ok_or("Python could not be started")?;
+        self.run_program_at(code, &std::env::temp_dir().join(format!("sri_coderun_{}", std::process::id())))
+    }
+
+    /// Same, with the sandbox's working folder at `dir` (evolution keeps it inside the workspace).
+    pub fn run_program_at(&self, code: &str, dir: &std::path::Path) -> Result<serde_json::Value, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create the sandbox folder: {e}"))?;
+        let (_, out, err) = self.spawn(&["-I", "-S", "-c", PROGRAM_RUNNER], code, Some(dir)).ok_or("Python could not be started")?;
         if err.contains("timed out after 5 s") {
             return Ok(serde_json::json!({ "status": "timeout", "stdout": "", "error": "Stopped after 5 seconds", "line": null }));
         }

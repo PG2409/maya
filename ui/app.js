@@ -624,6 +624,7 @@ async function sendChat(text, fromVoice) {
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     if (e.queue) meta.textContent = "Waiting for the model (" + e.queue + " ahead)…";
     if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
+    if (e.reading) meta.textContent = "Reading " + e.reading + " in parts…";
     if (e.desktop) desktopCard(bot, e.desktop);
     if (e.steer) {
       meta.textContent = "Reply shaped by: " + e.steer.join(", ");

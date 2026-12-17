@@ -10,6 +10,8 @@ use crate::maya::graph1::code_team::{run_code_team, CodeChecks, CodeTeamOptions,
 use crate::maya::graph1::reputation::Leaderboard;
 use crate::maya::graph1::run::{run_graph1, Graph1RunOptions};
 use crate::maya::graph1::{Agent, EngineAgent};
+use crate::maya::harness::hooks::{HookSpec, HookedAgent};
+use crate::maya::harness::{library::Selection, subagent, Runtime};
 use crate::maya::jobs::{self, Intent, JobKind, JobStatus, Jobs};
 use crate::maya::profile::{runtime_profile, runtime_steer, Router};
 use crate::maya::provider_router::{self, Plan, Provider, Task};
@@ -45,6 +47,10 @@ const CHARS_PER_TOKEN: usize = 3;
 const CHAT_MAX_TOKENS: usize = 1200;
 const VOICE_MAX_TOKENS: usize = 160;
 const DOC_CHARS_IN_CHAT: usize = 4_500;
+/// Most characters of a PDF/Word/Excel file read for chat; a promoted reader sub-agent can use them all.
+const DOC_READ_CHARS: usize = 36_000;
+/// Where the reader's notes go in the system prompt once the engine is free to write them.
+const DIGEST_SLOT: &str = "\u{1}reader-notes\u{1}";
 /// Who the model is and what it cannot do: without this a small local model invents file
 /// contents and expands "LLM" as a law degree.
 const IDENTITY: &str = "You are Maya, a private assistant running as a local language model (an LLM, a large language model) on the user's own laptop. \
@@ -82,6 +88,8 @@ pub struct AppState {
     pub mail: Option<Mail>,
     otp: Mutex<Otp>,
     proposals: Mutex<std::collections::HashMap<String, Proposal>>,
+    /// Harness² runtime: base hooks plus promoted artifacts for the loaded model (`--harness`).
+    pub harness: Option<Runtime>,
 }
 
 impl AppState {
@@ -115,6 +123,7 @@ impl AppState {
             mail: None,
             otp: Mutex::new(Otp::default()),
             proposals: Mutex::new(std::collections::HashMap::new()),
+            harness: None,
         })
     }
 
@@ -607,6 +616,11 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     let router = Router::parse(&req.router);
     let max_tokens = if req.voice { VOICE_MAX_TOKENS } else { CHAT_MAX_TOKENS };
     let doc = mentioned_file(app, ctx, &message);
+    // A promoted reader sub-agent reads a long file in parts; only its short notes reach the prompt.
+    let reader = match &doc {
+        Some((_, Ok(text))) if text.chars().count() > DOC_CHARS_IN_CHAT => app.harness.as_ref().and_then(|h| h.select("doc_qa", "", &message).subagent),
+        _ => None,
+    };
     // A small model invents a summary of a file it never saw; answer this case without it.
     if doc.is_none() && asks_about_missing_doc(&message) {
         let text = "I can't find that file in your Drive, so I can't read it. Upload it in Drive, then ask again.";
@@ -626,7 +640,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     }
 
     // Bhav and history live in the session (memory only, B-5).
-    let (msgs, steer, temperature) = {
+    let (mut msgs, steer, temperature) = {
         let mut sessions = lock(&app.sessions)?;
         let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) else {
             return json_err(w, "401 Unauthorized", "Your session has ended. Please sign in again");
@@ -662,6 +676,9 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             return json_err(w, "413 Payload Too Large", "That message is too long for the local model. Shorten it or split it");
         }
         match &doc {
+            Some((name, Ok(_))) if reader.is_some() => system.push_str(&format!(
+                "\n\nNotes from the user's file \"{name}\" (read on this laptop in parts):\n{DIGEST_SLOT}\nAnswer from these notes. If the answer is not in them, say so."
+            )),
             Some((name, Ok(text))) => {
                 let room = (budget - used).saturating_sub(200).min(DOC_CHARS_IN_CHAT);
                 let part: String = text.chars().take(room).collect();
@@ -690,6 +707,12 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         }
     };
     let st = &mut *guard;
+    if let (Some(spec), Some((name, Ok(text)))) = (&reader, &doc) {
+        sse(w, &json!({ "reading": name }));
+        let mut agent = EngineAgent::new(&mut st.engine, 0.0);
+        let notes = subagent::digest(&mut agent, spec, name, text, &message).map_or_else(|e| format!("(The file could not be read in parts: {e})"), |d| d.text);
+        msgs[0].content = msgs[0].content.replace(DIGEST_SLOT, &notes);
+    }
     // Show which emotion shapes this reply; only verified vectors are applied.
     let steering = st.shree.as_ref().map(|p| p.steering_for(&steer)).unwrap_or_default();
     if !steering.is_empty() {
@@ -765,7 +788,7 @@ fn mentioned_file(app: &AppState, ctx: &Ctx, message: &str) -> Option<(String, R
     let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
     let text = if drive::is_document(&rel) {
         match &app.python {
-            Some(py) => drive::resolve(&base, &rel).and_then(|p| drive::document_text(py, &p, DOC_CHARS_IN_CHAT)),
+            Some(py) => drive::resolve(&base, &rel).and_then(|p| drive::document_text(py, &p, DOC_READ_CHARS)),
             None => Err("reading PDF, Word and Excel files needs Python on this computer".into()),
         }
     } else if drive::is_text_path(&rel) {
@@ -954,6 +977,7 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
         profile: style::load(&ctx.space),
         jobs: Arc::clone(&app.jobs),
         hub_lock: Arc::clone(&app.hub_lock),
+        harness: app.harness.as_ref().map(|h| h.select(kind.as_str(), language_of(&req.path), &task)).unwrap_or_default(),
     };
     req.task = task;
     std::thread::spawn(move || {
@@ -984,6 +1008,7 @@ struct JobCtx {
     profile: UserStyleProfile,
     jobs: Arc<Mutex<Jobs>>,
     hub_lock: Arc<Mutex<()>>,
+    harness: Selection,
 }
 
 impl JobCtx {
@@ -1052,13 +1077,19 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
     };
     let steering_on = jc.plan.mood_steering && agent.steering_available(&AGENT_CONCEPTS);
     emit(json!({ "status": "running", "moods": jc.plan.agent_moods, "emotion_steering": steering_on }));
+    if !jc.harness.used.is_empty() {
+        emit(json!({ "harness": jc.harness.used }));
+    }
+    // The engine enforces the real context limit; the chars/3 guard is for offline failure reports.
+    let hooks = jc.harness.hooks.iter().filter(|h| !matches!(h, HookSpec::ContextGuard { .. })).cloned().collect();
+    let mut hooked = HookedAgent::new(&mut agent, hooks, jc.harness.skills.clone());
     let fallback = match jc.kind {
         JobKind::Learn => "Curator",
         JobKind::Digest => "Scribe",
         JobKind::Doc => "Analyst",
         JobKind::Agents | JobKind::CodeFix => "Maya",
     };
-    let mut tap = Tap { inner: &mut agent, emit: &emit, calls: 0, fallback };
+    let mut tap = Tap { inner: &mut hooked, emit: &emit, calls: 0, fallback };
 
     match jc.kind {
         // Plan first: the user reviews (and may edit) the plan before any code is written.

@@ -1,0 +1,11 @@
+{
+  "id": "cf-average",
+  "kind": "code_fix",
+  "language": "Python",
+  "prompt": "average() crashes on an empty list. It should return 0.0 for an empty list and keep working for other lists.",
+  "fixture": "average.py",
+  "tests": "tests.py",
+  "siblings": [
+    "cf-clamp"
+  ]
+}

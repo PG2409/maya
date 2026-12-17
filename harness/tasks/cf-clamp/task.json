@@ -1,0 +1,11 @@
+{
+  "id": "cf-clamp",
+  "kind": "code_fix",
+  "language": "Python",
+  "prompt": "clamp() returns the wrong value when x is above the upper bound. It should keep x between lo and hi.",
+  "fixture": "limits.py",
+  "tests": "tests.py",
+  "siblings": [
+    "cf-average"
+  ]
+}
