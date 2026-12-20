@@ -56,7 +56,7 @@ pub struct Account {
     pub admin: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct AccountStore {
     pub accounts: Vec<Account>,
 }
@@ -83,6 +83,62 @@ impl AccountStore {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("Failed to replace {}: {e}", path.display()))
+    }
+
+    /// Acquires a cross-process lock file, re-reads `accounts.json`, runs `f`, and saves atomically.
+    pub fn update_file<R>(
+        path: &Path,
+        f: impl FnOnce(&mut AccountStore) -> Result<R, String>,
+    ) -> Result<R, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+        let lock_path = path.with_extension("json.lock");
+        struct LockGuard(PathBuf);
+        impl Drop for LockGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(m) = std::fs::metadata(&lock_path) {
+                        if m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(30)) {
+                            let _ = std::fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("Accounts file is busy; try again".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("Cannot lock accounts file: {e}")),
+            }
+        }
+        let _guard = LockGuard(lock_path);
+        let mut disk = Self::load(path)?;
+        let out = f(&mut disk)?;
+        disk.save(path)?;
+        Ok(out)
+    }
+
+    /// Re-reads `path` under the file lock, applies `f`, saves to disk, and syncs `mem`.
+    pub fn update_locked<R>(
+        path: &Path,
+        mem: &std::sync::Mutex<AccountStore>,
+        f: impl FnOnce(&mut AccountStore) -> Result<R, String>,
+    ) -> Result<R, String> {
+        Self::update_file(path, |disk| {
+            let out = f(disk)?;
+            if let Ok(mut guard) = mem.lock() {
+                *guard = disk.clone();
+            }
+            Ok(out)
+        })
     }
 
     pub fn add(&mut self, name: &str, kind: AccountKind, password: &str, iters: u32) -> Result<&Account, String> {

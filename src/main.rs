@@ -2406,40 +2406,47 @@ fn run() -> Result<(), String> {
         };
         let root = sri::maya::app::AppState::default_root();
         let path = sri::maya::app::AppState::accounts_path(&root);
-        let mut store = sri::maya::accounts::AccountStore::load(&path)?;
-        match raw_args.first().map(String::as_str) {
+        let cmd = raw_args.first().map(String::as_str);
+        let pw = match cmd {
             Some("add") => {
-                let Some(kind) = kind else {
+                if kind.is_none() {
                     return Err(usage.into());
-                };
+                }
                 let pw = sri::maya::accounts::read_password("Password (8+ characters): ")?;
                 let again = sri::maya::accounts::read_password("Repeat password: ")?;
                 if pw != again {
                     return Err("Passwords do not match".into());
                 }
-                store.add(&name, kind, &pw, sri::maya::crypto::PBKDF2_ITERS)?;
-                println!("Created {} account '{name}' in {}", kind.as_str(), path.display());
+                Some(pw)
             }
-            Some("set") if email.is_some() || admin.is_some() => {}
+            Some("set") if email.is_some() || admin.is_some() => None,
             _ => return Err(usage.into()),
-        }
-        let acc = store.find_mut(&name).ok_or_else(|| format!("No account named '{name}'"))?;
-        if let Some(e) = email {
-            acc.email = e;
-        }
-        if let Some(a) = admin {
-            if a && acc.kind != sri::maya::accounts::AccountKind::Office {
-                return Err("Only office accounts can be administrators".into());
+        };
+        sri::maya::accounts::AccountStore::update_file(&path, |store| {
+            if cmd == Some("add") {
+                let Some(k) = kind else { return Err(usage.into()); };
+                let Some(p) = pw.as_deref() else { return Err(usage.into()); };
+                store.add(&name, k, p, sri::maya::crypto::PBKDF2_ITERS)?;
+                println!("Created {} account '{name}' in {}", k.as_str(), path.display());
             }
-            acc.admin = a;
-        }
-        println!(
-            "'{}': email {}, {}",
-            acc.name,
-            acc.email.as_deref().map_or("not set (no sign-in code)".to_string(), sri::maya::otp::mask),
-            if acc.admin { "administrator" } else { "not an administrator" }
-        );
-        store.save(&path)?;
+            let acc = store.find_mut(&name).ok_or_else(|| format!("No account named '{name}'"))?;
+            if let Some(e) = email {
+                acc.email = e;
+            }
+            if let Some(a) = admin {
+                if a && acc.kind != sri::maya::accounts::AccountKind::Office {
+                    return Err("Only office accounts can be administrators".into());
+                }
+                acc.admin = a;
+            }
+            println!(
+                "'{}': email {}, {}",
+                acc.name,
+                acc.email.as_deref().map_or("not set (no sign-in code)".to_string(), sri::maya::otp::mask),
+                if acc.admin { "administrator" } else { "not an administrator" }
+            );
+            Ok(())
+        })?;
         return Ok(());
     }
 

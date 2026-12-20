@@ -258,15 +258,21 @@ pub fn trash_is_confidential(base: &Path, id: &str) -> bool {
     load_trash_manifest(base).get(id).map(|t| t.confidential).unwrap_or(true)
 }
 
+/// True if the trashed item or any of its children was confidential.
+pub fn trash_has_confidential(base: &Path, id: &str) -> bool {
+    let manifest = load_trash_manifest(base);
+    let Some(tm) = manifest.get(id) else {
+        return true;
+    };
+    tm.confidential || tm.child_marks.values().any(|&v| v)
+}
+
 pub fn restore_from_trash(base: &Path, id: &str) -> Result<String, String> {
-    if id.is_empty() || id.starts_with('.') || id.contains('/') || id.contains('\\') || id.contains("..") {
-        return Err("Invalid trash item".into());
+    if !list_trash(base)?.iter().any(|t| t.id == id) {
+        return Err("Trash item not found".into());
     }
     let bin = base.join(TRASH);
     let src = bin.join(id);
-    if !src.exists() {
-        return Err("Trash item not found".into());
-    }
     let mut manifest = load_trash_manifest(base);
     let tm = manifest.remove(id);
     let orig_rel = tm.as_ref().map(|t| t.orig_rel.clone()).unwrap_or_else(|| id.split_once('-').map(|(_, n)| n.to_string()).unwrap_or_else(|| id.to_string()));
@@ -303,12 +309,14 @@ pub fn move_item(base: &Path, from_rel: &str, to_rel: &str) -> Result<(), String
         return Err("Not found".into());
     }
     let dst = resolve(base, &to_norm)?;
-    if dst.exists() {
+    let case_only_rename = from_norm.eq_ignore_ascii_case(&to_norm)
+        && std::fs::canonicalize(&src).ok() == std::fs::canonicalize(&dst).ok();
+    if dst.exists() && !case_only_rename {
         return Err("A file or folder with that name already exists there".into());
     }
     let old_key = canonical_meta_key(base, &from_norm);
     let to_lower = to_norm.to_lowercase();
-    if to_lower == old_key || to_lower.starts_with(&format!("{old_key}/")) {
+    if !case_only_rename && (to_lower == old_key || to_lower.starts_with(&format!("{old_key}/"))) {
         return Err("Cannot move a folder into itself".into());
     }
     let was_conf = confidential(base, &from_norm);

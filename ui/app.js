@@ -268,56 +268,36 @@ function otpBack() {
 }
 $("otp-back").addEventListener("click", otpBack);
 
-$("logout").addEventListener("click", async () => {
-  await api("POST", "/api/logout").catch(() => {});
-  pendingUnsent = null;
-  signedOut();
-});
+const INITIAL_SHELL_HTML = $("shell").innerHTML;
+let globalBound = false;
+let shellEnter = null;
+let shellCleanup = null;
 
 function signedOut(reason) {
   token = null;
   me = null;
   sessionStorage.removeItem("maya_token");
+  if (shellCleanup) shellCleanup();
+  $("shell").innerHTML = INITIAL_SHELL_HTML;
+  initShell();
   $("shell").hidden = true;
   $("who").hidden = true;
   $("login").hidden = false;
   $("login-error").textContent = reason || "";
-  $("flag").hidden = true;
-  $("flag").textContent = "";
-  $("reset-error").hidden = true;
-  $("reset-error").textContent = "";
-  document.querySelectorAll("#shell input:not([type=checkbox]):not([type=radio]), #shell textarea").forEach((el) => { el.value = ""; });
-  ["chat-bhav", "chat-cloud"].forEach((id) => { const cb = $(id); if (cb) cb.checked = false; });
-  $("chat-log").replaceChildren();
-  $("prompt-nav").replaceChildren();
-  $("prompt-nav").hidden = true;
-  $("jobs").replaceChildren();
-  $("worker-list").replaceChildren();
-  $("live-agents").replaceChildren();
-  $("home-answer").hidden = true;
-  $("home-answer").textContent = "";
-  $("drive-list").replaceChildren();
-  $("drive-preview").hidden = true;
-  $("preview-name").textContent = "";
-  $("preview-badge").hidden = true;
-  $("preview-badge").textContent = "";
-  $("preview-text").textContent = "";
-  $("preview-editing").hidden = true;
-  $("preview-answer").hidden = true;
-  $("preview-answer").textContent = "";
-  $("ide-files").replaceChildren();
-  $("ide-outline").replaceChildren();
-  $("channel-list").replaceChildren();
-  $("message-list").replaceChildren();
-  $("insp-log").replaceChildren();
-  watched.clear();
-  liveAgent.clear();
-  Object.assign(ide, { opened: false, files: [], tabs: [], active: null, fix: null });
-  stopListening();
-  speechSynthesis.cancel();
 }
 
 async function enter() {
+  if (shellEnter) return shellEnter();
+}
+
+function initShell() {
+  $("logout").addEventListener("click", async () => {
+    await api("POST", "/api/logout").catch(() => {});
+    pendingUnsent = null;
+    signedOut();
+  });
+
+  async function enter() {
   const r = await api("GET", "/api/me");
   if (!r.ok) return;
   me = r.data;
@@ -336,6 +316,14 @@ async function enter() {
   document.querySelectorAll(".orb").forEach((o) => { o.hidden = !me.voice; });
   $("converse-wrap").hidden = !me.voice;
   document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
+  $("route-pill").textContent = me.kind === "office" ? (me.cloud ? "Auto-route · local first, cloud via gateway" : "Local · OLMoE on this laptop") : "Local · OLMoE on this laptop";
+  $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
+  setupPasskeyCard();
+  $("style-folder").hidden = $("style-folder-label").hidden = !me.local_files;
+  $("ide-root-folder").hidden = !me.local_files;
+  setupVoices();
+  showFlag(me.flagged);
+  show(me.features[0]);
   if (pendingUnsent) {
     const saved = pendingUnsent;
     pendingUnsent = null;
@@ -347,14 +335,6 @@ async function enter() {
       box.focus();
     }
   }
-  $("route-pill").textContent = me.kind === "office" ? (me.cloud ? "Auto-route · local first, cloud via gateway" : "Local · OLMoE on this laptop") : "Local · OLMoE on this laptop";
-  $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
-  setupPasskeyCard();
-  $("style-folder").hidden = $("style-folder-label").hidden = !me.local_files;
-  $("ide-root-folder").hidden = !me.local_files;
-  setupVoices();
-  showFlag(me.flagged);
-  show(me.features[0]);
   refreshJobs();
 }
 
@@ -402,6 +382,7 @@ function show(feature) {
   $("main").focus({ preventScroll: true });
 }
 
+if (!globalBound) {
 document.addEventListener("keydown", (e) => {
   if (!me) return;
   if (e.altKey && /^[1-9]$/.test(e.key)) {
@@ -426,6 +407,7 @@ document.addEventListener("keydown", (e) => {
     setVoice("idle");
   }
 });
+}
 
 async function newTask() {
   if (!me) return;
@@ -492,27 +474,29 @@ function closeOverlayRail(returnFocus) {
   return true;
 }
 
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && closeOverlayRail(true)) e.stopPropagation();
-});
-document.addEventListener("click", (e) => {
-  if (document.documentElement.getAttribute("data-rail") !== "overlay") return;
-  const t = e.target;
-  if ($("rail").contains(t) || $("rail-open").contains(t)) return;
-  closeOverlayRail(true);
-});
-if (window.matchMedia) {
-  const mq = window.matchMedia("(max-width: 860px)");
-  const syncRailToWidth = (e) => {
-    if (e.matches) {
-      setRailMode("closed");
-    } else {
-      let saved = null;
-      try { saved = localStorage.getItem("maya_rail"); } catch (_) {}
-      setRailMode(saved === "closed" || saved === "collapsed" ? "closed" : "open");
-    }
-  };
-  mq.addEventListener("change", syncRailToWidth);
+if (!globalBound) {
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && closeOverlayRail(true)) e.stopPropagation();
+  });
+  document.addEventListener("click", (e) => {
+    if (document.documentElement.getAttribute("data-rail") !== "overlay") return;
+    const t = e.target;
+    if ($("rail").contains(t) || $("rail-open").contains(t)) return;
+    closeOverlayRail(true);
+  });
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(max-width: 860px)");
+    const syncRailToWidth = (e) => {
+      if (e.matches) {
+        setRailMode("closed");
+      } else {
+        let saved = null;
+        try { saved = localStorage.getItem("maya_rail"); } catch (_) {}
+        setRailMode(saved === "closed" || saved === "collapsed" ? "closed" : "open");
+      }
+    };
+    mq.addEventListener("change", syncRailToWidth);
+  }
 }
 
 function toggleInspector() {
@@ -1524,7 +1508,9 @@ const isTrashArea = () => drive.area === "trash-my" || drive.area === "trash-tea
 const driveUrl = (route, extra) => "/api/drive" + route + "?area=" + driveBaseArea() + "&path=" + encodeURIComponent(extra === undefined ? drive.path : extra);
 const joinPath = (dir, name) => (dir ? dir + "/" : "") + name;
 
+let driveSearchSeq = 0;
 async function loadDrive() {
+  const seq = ++driveSearchSeq;
   revokePreviewMedia();
   $("drive-preview").hidden = true;
   const q = $("drive-search").value.trim();
@@ -1533,6 +1519,7 @@ async function loadDrive() {
   document.querySelector("label[for=drive-upload]").hidden = inTrash;
   if (inTrash) {
     const r = await api("GET", driveUrl("/trash"));
+    if (seq !== driveSearchSeq) return;
     if (!r.ok) { $("drive-status").textContent = r.data.error || "Could not open trash"; return; }
     $("drive-crumbs").replaceChildren(el("li", drive.area === "trash-team" ? "Team trash" : "Trash"));
     const rows = r.data.items.map(trashRow);
@@ -1542,6 +1529,7 @@ async function loadDrive() {
   }
   if (q) {
     const r = await api("GET", driveUrl("/search") + "&q=" + encodeURIComponent(q));
+    if (seq !== driveSearchSeq) return;
     if (!r.ok) { $("drive-status").textContent = r.data.error || "Search failed"; return; }
     $("drive-crumbs").replaceChildren(el("li", "Search: " + q));
     const rows = r.data.items.map((it) => driveRow({ name: it.path, dir: false, size: 0, modified: 0, confidential: it.confidential, fullPath: it.path }));
@@ -1550,6 +1538,7 @@ async function loadDrive() {
     return;
   }
   const r = await api("GET", driveUrl(""));
+  if (seq !== driveSearchSeq) return;
   if (!r.ok) { $("drive-status").textContent = r.data.error || "Could not open the folder"; return; }
   renderCrumbs();
   const rows = r.data.entries.map(driveRow);
@@ -1662,7 +1651,7 @@ async function previewFile(e, row, fullPath) {
   const isImg = IMAGE_EXT.test(e.name);
   const isPdf = /\.pdf$/i.test(e.name);
   $("preview-text").hidden = false;
-  if (isImg || (isPdf && text === null)) {
+  if (isImg || (isPdf && text === null && !blocked)) {
     const mediaRes = await fetch(driveUrl("/preview", path), { headers: auth() });
     if (mediaRes.ok) {
       const url = URL.createObjectURL(await mediaRes.blob());
@@ -1671,7 +1660,9 @@ async function previewFile(e, row, fullPath) {
       else { $("preview-pdf").src = url; $("preview-pdf").hidden = false; $("preview-text").hidden = true; }
     }
   }
-  $("preview-text").textContent = text === null ? (r.data.detail || "No preview for this file.") + (blocked ? "" : " Download it to open it.") : text.slice(0, 20000);
+  $("preview-text").textContent = text === null
+    ? (isPdf && blocked ? "This confidential PDF has no extracted text. Ask an administrator to open it." : (r.data.detail || "No preview for this file.") + (blocked ? "" : " Download it to open it."))
+    : text.slice(0, 20000);
   $("preview-badge").hidden = conf === undefined;
   $("preview-badge").className = "badge-line" + (conf ? "" : " open");
   $("preview-badge").textContent = blocked
@@ -2375,6 +2366,18 @@ $("pw-form").addEventListener("submit", async (ev) => {
   $("pw-next").value = "";
   $("pw-status").textContent = r.ok ? "Password updated. Other sessions signed out." : (r.data.error || "Could not update password");
 });
+
+  globalBound = true;
+  shellEnter = enter;
+  shellCleanup = () => {
+    clearTimeout(jobsTimer);
+    clearTimeout(hubTimer);
+    stopListening();
+    speechSynthesis.cancel();
+  };
+}
+
+initShell();
 
 async function checkSetup() {
   const r = await api("GET", "/api/setup").catch(() => ({ ok: false }));

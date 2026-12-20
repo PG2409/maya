@@ -2358,6 +2358,15 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
     state: Arc<Mutex<TefqServerState>>,
     app: Option<&crate::maya::app::AppState>,
     reader: R,
+    writer: W,
+) -> Result<(), String> {
+    handle_http_connection_opt(Some(state), app, reader, writer)
+}
+
+pub fn handle_http_connection_opt<R: Read, W: Write>(
+    state: Option<Arc<Mutex<TefqServerState>>>,
+    app: Option<&crate::maya::app::AppState>,
+    reader: R,
     mut writer: W,
 ) -> Result<(), String> {
     // Hard cap on everything read from one connection: headers can't grow memory without bound.
@@ -2376,6 +2385,8 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
     let mut content_length = 0usize;
     let mut router = Router::default();
     let mut authorization: Option<String> = None;
+    let mut host_hdr: Option<String> = None;
+    let mut origin_hdr: Option<String> = None;
     let mut header_bytes = req_line.len();
     loop {
         let mut header_line = String::new();
@@ -2402,6 +2413,10 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
                 router = Router::parse(v);
             } else if key.eq_ignore_ascii_case("authorization") {
                 authorization = Some(v.trim().to_string());
+            } else if key.eq_ignore_ascii_case("host") {
+                host_hdr = Some(v.trim().to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(v.trim().to_string());
             }
         }
     }
@@ -2413,13 +2428,19 @@ pub fn handle_tefq_http_connection<R: Read, W: Write>(
     // App routes carry their own session sign-in, and are checked before taking the engine lock,
     // so a long agent run never blocks sign-in.
     if let Some(app) = app.filter(|_| crate::maya::app::is_app_route(uri)) {
+        if let Err((status, msg)) = crate::maya::app::check_request_origin_host(app, method, host_hdr.as_deref(), origin_hdr.as_deref()) {
+            return write_http_json(&mut writer, status, &serde_json::json!({ "error": msg }).to_string());
+        }
         let mut body = vec![0u8; content_length];
         if content_length > 0 {
             buf_reader.read_exact(&mut body).map_err(|e| e.to_string())?;
         }
-        return crate::maya::app::handle(app, Some(&state), method, uri, authorization.as_deref(), &body, &mut writer);
+        return crate::maya::app::handle(app, state.as_ref(), method, uri, authorization.as_deref(), &body, &mut writer);
     }
 
+    let Some(state) = state else {
+        return write_http_json(&mut writer, "503 Service Unavailable", r#"{"error":"No model loaded"}"#);
+    };
     let api_key = state.lock().map_err(|e| e.to_string())?.api_key.clone();
     if let Some(key) = api_key {
         if !uri.starts_with("/health") && !bearer_matches(authorization.as_deref(), &key) {

@@ -70,6 +70,7 @@ type Engine = Arc<Mutex<TefqServerState>>;
 pub struct AppState {
     root: PathBuf,
     accounts: Mutex<AccountStore>,
+    accounts_mtime: Mutex<Option<std::time::SystemTime>>,
     sessions: Mutex<Sessions>,
     waiting: AtomicUsize,
     jobs: Arc<Mutex<Jobs>>,
@@ -108,10 +109,13 @@ impl AppState {
     }
 
     pub fn open(root: PathBuf) -> Result<Self, String> {
-        let accounts = AccountStore::load(&Self::accounts_path(&root))?;
+        let path = Self::accounts_path(&root);
+        let accounts = AccountStore::load(&path)?;
+        let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
         Ok(Self {
             root,
             accounts: Mutex::new(accounts),
+            accounts_mtime: Mutex::new(mtime),
             sessions: Mutex::new(Sessions::default()),
             waiting: AtomicUsize::new(0),
             jobs: Arc::new(Mutex::new(Jobs::default())),
@@ -137,7 +141,31 @@ impl AppState {
     }
 
     pub fn account_count(&self) -> usize {
+        self.sync_accounts_from_disk();
         self.accounts.lock().map(|a| a.accounts.len()).unwrap_or(0)
+    }
+
+    fn sync_accounts_from_disk(&self) {
+        let path = Self::accounts_path(&self.root);
+        let disk_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let Ok(mut known) = self.accounts_mtime.lock() else { return };
+        if disk_mtime == *known {
+            return;
+        }
+        if let Ok(disk) = AccountStore::load(&path) {
+            if let Ok(mut guard) = self.accounts.lock() {
+                *guard = disk;
+                *known = disk_mtime;
+            }
+        }
+    }
+
+    fn record_accounts_mtime(&self) {
+        let path = Self::accounts_path(&self.root);
+        let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        if let Ok(mut known) = self.accounts_mtime.lock() {
+            *known = mtime;
+        }
     }
 
     /// Shared folder of the office accounts on this install (hub, Vak, org terms).
@@ -160,6 +188,76 @@ fn query(uri: &str, key: &str) -> Option<String> {
 pub fn is_app_route(uri: &str) -> bool {
     let p = path_of(uri);
     matches!(p, "/" | "/index.html" | "/init.js" | "/app.js" | "/app.css") || p.starts_with("/api/")
+}
+
+fn host_only(host_port: &str) -> &str {
+    let s = host_port.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(s)
+    } else {
+        s.split(':').next().unwrap_or(s)
+    }
+}
+
+fn host_port_part(host_port: &str) -> Option<&str> {
+    let s = host_port.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        rest.split_once("]:").map(|(_, p)| p)
+    } else {
+        s.split_once(':').map(|(_, p)| p)
+    }
+}
+
+pub fn check_request_origin_host(
+    app: &AppState,
+    method: &str,
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> Result<(), (&'static str, &'static str)> {
+    let configured_host = app
+        .origin
+        .as_deref()
+        .and_then(|o| o.split("://").nth(1))
+        .map(host_only);
+    if app.local_files {
+        if let Some(h) = host {
+            let hn = host_only(h);
+            let ok = hn.eq_ignore_ascii_case("127.0.0.1")
+                || hn.eq_ignore_ascii_case("localhost")
+                || hn == "::1"
+                || configured_host.is_some_and(|ch| hn.eq_ignore_ascii_case(ch));
+            if !ok {
+                return Err(("403 Forbidden", "Unexpected Host header"));
+            }
+        }
+    }
+    if method.eq_ignore_ascii_case("POST") {
+        if let Some(orig) = origin {
+            if app.origin.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(orig)) {
+                return Ok(());
+            }
+            let Some((scheme, rest)) = orig.split_once("://") else {
+                return Err(("403 Forbidden", "Cross-origin POST refused"));
+            };
+            let rest = rest.trim_end_matches('/');
+            let orig_host = host_only(rest);
+            let orig_port = host_port_part(rest);
+            let host_port = host.and_then(host_port_part);
+            let is_loopback = orig_host.eq_ignore_ascii_case("127.0.0.1")
+                || orig_host.eq_ignore_ascii_case("localhost")
+                || orig_host == "::1";
+            let port_ok = match (host_port, orig_port) {
+                (Some(hp), Some(op)) => hp == op,
+                (None, _) => true,
+                _ => false,
+            };
+            if app.local_files && scheme.eq_ignore_ascii_case("http") && is_loopback && port_ok {
+                return Ok(());
+            }
+            return Err(("403 Forbidden", "Cross-origin POST refused"));
+        }
+    }
+    Ok(())
 }
 
 fn now_unix() -> u64 {
@@ -521,6 +619,9 @@ pub fn handle<W: Write>(
         ("GET", "/api/drive/preview") => {
             let rel = arg(uri, "path");
             let res = drive_base(app, &ctx, uri).and_then(|b| {
+                if is_team(uri) && drive::confidential(&b, &rel) && !is_admin(app, &ctx) && rel.to_ascii_lowercase().ends_with(".pdf") {
+                    return Err(refuse("403 Forbidden", "Confidential PDFs can be viewed only as extracted text. Ask an administrator to open the original file."));
+                }
                 let ct = preview_content_type(&rel).ok_or_else(|| refuse("415 Unsupported Media Type", "Preview not available for this file type"))?;
                 let bytes = drive::read_bytes(&b, &rel, 20_000_000).map_err(|e| refuse("404 Not Found", &e))?;
                 Ok((ct, bytes))
@@ -537,7 +638,7 @@ pub fn handle<W: Write>(
                     if !is_admin(app, &ctx) {
                         return Err(refuse("403 Forbidden", CONFIDENTIAL_DOWNLOAD));
                     }
-                    record_confidential_download(app, &ctx, &rel);
+                    record_confidential_download(app, &ctx, &rel)?;
                 }
                 drive::read_bytes(&b, &rel, 50_000_000).map_err(|e| refuse("404 Not Found", &e))
             });
@@ -589,7 +690,7 @@ pub fn handle<W: Write>(
                 id: String,
             }
             let req: RestoreReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
-            if is_team(uri) && !is_admin(app, &ctx) && drive::trash_is_confidential(&b, &req.id) {
+            if is_team(uri) && !is_admin(app, &ctx) && drive::trash_has_confidential(&b, &req.id) {
                 return Err(refuse("403 Forbidden", "Only an administrator can restore confidential files"));
             }
             drive::restore_from_trash(&b, &req.id).map(|path| json!({ "path": path })).map_err(|e| refuse("400 Bad Request", &e))
@@ -666,6 +767,7 @@ fn login<W: Write>(app: &AppState, body: &[u8], w: &mut W) -> Result<(), String>
         Err(e) => return json_err(w, "400 Bad Request", &e),
     };
     let now = Instant::now();
+    app.sync_accounts_from_disk();
     let checked = (|| {
         let accounts = locked(&app.accounts)?;
         let mut sessions = locked(&app.sessions)?;
@@ -707,25 +809,30 @@ fn setup_first_account(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
     }
     let req: SetupReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     let kind = AccountKind::parse(&req.kind).ok_or_else(|| refuse("400 Bad Request", "Account type must be office or personal"))?;
-    let acc = {
-        let mut accounts = locked(&app.accounts)?;
+    let path = AppState::accounts_path(&app.root);
+    let acc = AccountStore::update_locked(&path, &app.accounts, |accounts| {
         if !accounts.accounts.is_empty() {
-            return Err(refuse("403 Forbidden", "An account already exists"));
+            return Err("ALREADY_EXISTS".into());
         }
-        accounts
-            .add(&req.name, kind, &req.password, 600_000)
-            .map_err(|e| refuse("400 Bad Request", &e))?;
+        accounts.add(&req.name, kind, &req.password, 600_000)?;
         if kind == AccountKind::Office {
             if let Some(a) = accounts.find_mut(&req.name) {
                 a.admin = true;
             }
         }
-        accounts.save(&AppState::accounts_path(&app.root)).map_err(|e| refuse("500 Internal Server Error", &e))?;
         accounts
             .find(&req.name)
             .cloned()
-            .ok_or_else(|| refuse("500 Internal Server Error", "Account was not stored"))?
-    };
+            .ok_or_else(|| "Account was not stored".to_string())
+    })
+    .map_err(|e| {
+        if e == "ALREADY_EXISTS" {
+            refuse("403 Forbidden", "An account already exists")
+        } else {
+            refuse("400 Bad Request", &e)
+        }
+    })?;
+    app.record_accounts_mtime();
     start_session(app, &acc)
 }
 
@@ -736,13 +843,20 @@ fn change_password_route(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value
         next: String,
     }
     let req: PwReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
-    {
-        let mut accounts = locked(&app.accounts)?;
-        accounts
-            .change_password(&ctx.user_id, &req.current, &req.next)
-            .map_err(|e| refuse("400 Bad Request", &e))?;
-        accounts.save(&AppState::accounts_path(&app.root)).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    let now = Instant::now();
+    locked(&app.sessions)?
+        .check_rate(&ctx.name, now)
+        .map_err(|_| refuse("429 Too Many Requests", "Too many attempts. Wait a minute and try again"))?;
+    let path = AppState::accounts_path(&app.root);
+    if let Err(e) = AccountStore::update_locked(&path, &app.accounts, |accounts| {
+        accounts.change_password(&ctx.user_id, &req.current, &req.next)
+    }) {
+        if e == "Current password is wrong" {
+            locked(&app.sessions)?.fail(&ctx.name, now);
+        }
+        return Err(refuse("400 Bad Request", &e));
     }
+    app.record_accounts_mtime();
     locked(&app.sessions)?.revoke_other_sessions(&ctx.user_id, &ctx.token);
     Ok(json!({ "ok": true }))
 }
@@ -765,13 +879,16 @@ fn write_bytes_ct<W: Write>(w: &mut W, ct: &str, bytes: &[u8]) -> Result<(), Str
     w.flush().map_err(|e| e.to_string())
 }
 
-fn record_confidential_download(app: &AppState, ctx: &Ctx, rel: &str) {
+fn record_confidential_download(app: &AppState, ctx: &Ctx, rel: &str) -> Result<(), Refusal> {
     let dir = app.org_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|_| refuse("500 Internal Server Error", "Download blocked: could not record audit log"))?;
     let entry = json!({ "unix_time": now_unix(), "user": ctx.name, "path": rel });
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("confidential_downloads.jsonl")) {
-        let _ = writeln!(f, "{entry}");
-    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("confidential_downloads.jsonl"))
+        .map_err(|_| refuse("500 Internal Server Error", "Download blocked: could not record audit log"))?;
+    writeln!(f, "{entry}").map_err(|_| refuse("500 Internal Server Error", "Download blocked: could not record audit log"))
 }
 
 fn start_session(app: &AppState, acc: &Account) -> Result<Value, Refusal> {
@@ -825,6 +942,7 @@ fn otp_resend(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
 }
 
 fn is_admin(app: &AppState, ctx: &Ctx) -> bool {
+    app.sync_accounts_from_disk();
     ctx.kind == AccountKind::Office && app.accounts.lock().ok().and_then(|a| a.find(&ctx.name).map(|acc| acc.admin)).unwrap_or(false)
 }
 
@@ -1975,13 +2093,6 @@ fn b64(field: &str, v: &str) -> Result<Vec<u8>, Refusal> {
     passkey::unb64url(v).ok_or_else(|| refuse("400 Bad Request", &format!("{field} is not base64url")))
 }
 
-fn save_accounts(app: &AppState, accounts: &AccountStore) -> Result<(), Refusal> {
-    accounts.save(&AppState::accounts_path(&app.root)).map_err(|e| {
-        eprintln!("saving accounts failed: {e}");
-        refuse("500 Internal Server Error", "Could not save; see server log")
-    })
-}
-
 fn passkey_register_begin(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     passkey_origin(app)?;
     if ctx.kind != AccountKind::Personal {
@@ -2011,17 +2122,19 @@ fn passkey_register_finish(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Val
     }
     passkey::check_auth_data(&b64("authenticator_data", &req.authenticator_data)?).map_err(bad)?;
     let pk = passkey::new_passkey(&req.id, &b64("public_key", &req.public_key)?, req.alg).map_err(bad)?;
-    let mut accounts = locked(&app.accounts)?;
-    let acc = accounts.by_id_mut(&ctx.user_id).ok_or_else(|| refuse("404 Not Found", "Account not found"))?;
-    if acc.passkeys.iter().any(|p| p.id == pk.id) {
-        return Err(bad("this passkey is already added".into()));
-    }
-    if acc.passkeys.len() >= passkey::MAX_PER_ACCOUNT {
-        return Err(bad(format!("at most {} passkeys per account", passkey::MAX_PER_ACCOUNT)));
-    }
-    acc.passkeys.push(pk);
-    let n = acc.passkeys.len();
-    save_accounts(app, &accounts)?;
+    let path = AppState::accounts_path(&app.root);
+    let n = AccountStore::update_locked(&path, &app.accounts, |accounts| {
+        let acc = accounts.by_id_mut(&ctx.user_id).ok_or_else(|| "Account not found".to_string())?;
+        if acc.passkeys.iter().any(|p| p.id == pk.id) {
+            return Err("this passkey is already added".into());
+        }
+        if acc.passkeys.len() >= passkey::MAX_PER_ACCOUNT {
+            return Err(format!("at most {} passkeys per account", passkey::MAX_PER_ACCOUNT));
+        }
+        acc.passkeys.push(pk);
+        Ok(acc.passkeys.len())
+    })
+    .map_err(bad)?;
     Ok(json!({ "passkeys": n }))
 }
 
@@ -2032,6 +2145,7 @@ struct PasskeyBeginReq {
 
 fn passkey_login_begin(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
     passkey_origin(app)?;
+    app.sync_accounts_from_disk();
     let req: PasskeyBeginReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     let name = req.name.trim().to_ascii_lowercase();
     locked(&app.sessions)?.check_rate(&name, Instant::now()).map_err(|_| refuse("429 Too Many Requests", "Too many attempts. Wait a minute and try again"))?;
@@ -2063,32 +2177,37 @@ fn passkey_login_finish(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
     locked(&app.sessions)?.check_rate(&name, now).map_err(|_| refuse("429 Too Many Requests", "Too many attempts. Wait a minute and try again"))?;
     let (client, auth, sig) = (b64("client_data", &req.client_data)?, b64("authenticator_data", &req.authenticator_data)?, b64("signature", &req.signature)?);
 
-    let mut accounts = locked(&app.accounts)?;
-    let checked = (|| -> Result<(String, u32), String> {
-        let challenge = passkey::client_challenge(&client, "webauthn.get", origin)?;
-        if locked(&app.challenges).map_err(|(_, v)| v.to_string())?.take(&challenge, now) != Some(Purpose::Login(name.clone())) {
-            return Err("challenge expired or not for this name".into());
-        }
-        let acc = accounts.find(&name).filter(|a| a.kind == AccountKind::Personal).ok_or("no such personal account")?;
-        let pk = acc.passkeys.iter().find(|p| p.id == req.id).ok_or("unknown passkey")?;
-        let count = passkey::verify_assertion(pk, &auth, &client, &sig)?;
-        Ok((acc.id.clone(), count))
-    })();
-    let (user_id, count) = match checked {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("passkey sign-in refused: {e}");
-            locked(&app.sessions)?.fail(&name, now);
-            return Err(refuse("401 Unauthorized", "Passkey sign-in failed"));
+    app.sync_accounts_from_disk();
+    let (user_id, count) = {
+        let accounts = locked(&app.accounts)?;
+        let checked = (|| -> Result<(String, u32), String> {
+            let challenge = passkey::client_challenge(&client, "webauthn.get", origin)?;
+            if locked(&app.challenges).map_err(|(_, v)| v.to_string())?.take(&challenge, now) != Some(Purpose::Login(name.clone())) {
+                return Err("challenge expired or not for this name".into());
+            }
+            let acc = accounts.find(&name).filter(|a| a.kind == AccountKind::Personal).ok_or("no such personal account")?;
+            let pk = acc.passkeys.iter().find(|p| p.id == req.id).ok_or("unknown passkey")?;
+            let count = passkey::verify_assertion(pk, &auth, &client, &sig)?;
+            Ok((acc.id.clone(), count))
+        })();
+        match checked {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("passkey sign-in refused: {e}");
+                locked(&app.sessions)?.fail(&name, now);
+                return Err(refuse("401 Unauthorized", "Passkey sign-in failed"));
+            }
         }
     };
-    let acc = accounts.by_id_mut(&user_id).ok_or_else(|| refuse("404 Not Found", "Account not found"))?;
-    if let Some(pk) = acc.passkeys.iter_mut().find(|p| p.id == req.id) {
-        pk.sign_count = count;
-    }
-    let acc = acc.clone();
-    save_accounts(app, &accounts)?;
-    drop(accounts);
+    let path = AppState::accounts_path(&app.root);
+    let acc = AccountStore::update_locked(&path, &app.accounts, |accounts| {
+        let acc = accounts.by_id_mut(&user_id).ok_or_else(|| "Account not found".to_string())?;
+        if let Some(pk) = acc.passkeys.iter_mut().find(|p| p.id == req.id) {
+            pk.sign_count = count;
+        }
+        Ok(acc.clone())
+    })
+    .map_err(|e| refuse("500 Internal Server Error", &e))?;
     finish_sign_in(app, &acc)
 }
 
@@ -2969,6 +3088,7 @@ mod tests {
             let mut a = app.accounts.lock().unwrap();
             a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
             a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
         }
         let emp = sign_in(&app, "ravi", "battery staple");
         let boss = sign_in(&app, "boss", "battery staple");
@@ -3018,6 +3138,132 @@ mod tests {
         assert!(call(&app, "POST", "/api/drive/restore?area=team", Some(&boss), &json!({"id":tid}).to_string()).starts_with("HTTP/1.1 200"));
         assert!(call(&app, "GET", "/api/drive/raw?area=team&path=renamed.txt", Some(&emp), "").starts_with("HTTP/1.1 403"), "confidential mark lost on restore");
 
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step2_accounts_disk_sync_preserves_cli_add_on_password_change_and_setup() {
+        let dir = std::env::temp_dir().join("maya_s2_disk_sync");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = AppState::open(dir.clone()).unwrap();
+        app.local_files = true;
+
+        // 1. Setup creates boss.
+        assert!(call(&app, "POST", "/api/setup", None, &json!({"name":"boss","password":"battery staple","kind":"office"}).to_string()).starts_with("HTTP/1.1 200"));
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        // 2. External process (CLI) adds 'cliuser' directly to accounts.json while server is running.
+        let path = AppState::accounts_path(&dir);
+        AccountStore::update_file(&path, |s| {
+            s.add("cliuser", AccountKind::Personal, "cli-password-1", 1_000)?;
+            Ok(())
+        }).unwrap();
+
+        // 3. Setup must now refuse even if in-memory store didn't have cliuser, and password change must keep cliuser!
+        assert!(call(&app, "POST", "/api/setup", None, &json!({"name":"hacker","password":"battery staple","kind":"office"}).to_string()).starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "POST", "/api/password", Some(&boss), &json!({"current":"battery staple","next":"new-boss-pw1"}).to_string()).starts_with("HTTP/1.1 200"));
+        let disk = AccountStore::load(&path).unwrap();
+        assert!(disk.find("cliuser").is_some(), "cliuser was erased by password change");
+
+        // 4. cliuser can sign in immediately without server restart!
+        let cli_login = call(&app, "POST", "/api/login", None, &json!({"name":"cliuser","password":"cli-password-1"}).to_string());
+        assert!(cli_login.starts_with("HTTP/1.1 200"), "cliuser login failed without restart: {cli_login}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_step2_http_origin_and_host_enforced() {
+        let dir = std::env::temp_dir().join("maya_s2_origin");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = AppState::open(dir.clone()).unwrap();
+        app.local_files = true;
+        app.origin = Some("http://localhost:11436".into());
+
+        let send_raw = |raw_req: &str| -> String {
+            let mut out = Vec::new();
+            crate::server::handle_http_connection_opt(
+                None,
+                Some(&app),
+                std::io::Cursor::new(raw_req.as_bytes()),
+                &mut out,
+            ).unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        };
+
+        // Evil Origin on POST /api/setup -> 403
+        let body = r#"{"name":"evil","password":"battery staple","kind":"office"}"#;
+        let evil_req = format!("POST /api/setup HTTP/1.1\r\nHost: 127.0.0.1:11436\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+        let r_evil = send_raw(&evil_req);
+        assert!(r_evil.starts_with("HTTP/1.1 403"), "evil Origin allowed: {r_evil}");
+
+        // Unexpected Host (DNS rebinding) -> 403
+        let rebind_req = "GET /api/setup HTTP/1.1\r\nHost: evil.example:11436\r\n\r\n";
+        let r_rebind = send_raw(rebind_req);
+        assert!(r_rebind.starts_with("HTTP/1.1 403"), "unexpected Host allowed: {r_rebind}");
+
+        // Valid localhost Origin -> 200
+        let ok_req = format!("POST /api/setup HTTP/1.1\r\nHost: localhost:11436\r\nOrigin: http://localhost:11436\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+        let r_ok = send_raw(&ok_req);
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "valid localhost Origin refused: {r_ok}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_step2_confidential_pdf_preview_refused_for_employee() {
+        let app = app("s2_pdf_prev");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
+        let emp = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&name=secret.pdf", Some(&boss), "%PDF-1.4\nsecret").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", "/api/drive/preview?area=team&path=secret.pdf", Some(&emp), "").starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "GET", "/api/drive/preview?area=team&path=secret.pdf", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step2_change_password_rate_limited() {
+        let app = app("s2_pw_rate");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        for _ in 0..5 {
+            let r = call(&app, "POST", "/api/password", Some(&ravi), &json!({"current":"wrong-pw","next":"new-pass-123"}).to_string());
+            assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        }
+        let blocked = call(&app, "POST", "/api/password", Some(&ravi), &json!({"current":"battery staple","next":"new-pass-123"}).to_string());
+        assert!(blocked.starts_with("HTTP/1.1 429"), "rate limit did not trigger: {blocked}");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step2_trash_folder_with_confidential_and_manifest_id_refused_and_case_rename() {
+        let app = app("s2_trash_case");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
+        let emp = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        // Folder marked non-confidential holds one confidential file; admin deletes folder; emp cannot restore it!
+        assert!(call(&app, "POST", "/api/drive/folder?area=team&name=pub", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=pub&confidential=false", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&path=pub&name=inner.txt", Some(&boss), "secret").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=pub/inner.txt&confidential=true", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/trash?area=team&path=pub", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        let trash = body_of(&call(&app, "GET", "/api/drive/trash?area=team", Some(&boss), ""));
+        let tid = trash["items"][0]["id"].as_str().unwrap().to_string();
+        assert!(call(&app, "POST", "/api/drive/restore?area=team", Some(&emp), &json!({"id":tid}).to_string()).starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "POST", "/api/drive/restore?area=team", Some(&boss), &json!({"id":"MANIFE~1.JSO"}).to_string()).starts_with("HTTP/1.1 400"));
+
+        // Case-only rename dup.txt -> Dup.txt succeeds
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&name=dup.txt", Some(&boss), "v1").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/move?area=team", Some(&boss), &json!({"from":"dup.txt","to":"Dup.txt"}).to_string()).starts_with("HTTP/1.1 200"));
         let _ = std::fs::remove_dir_all(&app.root);
     }
 }
