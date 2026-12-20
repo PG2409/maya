@@ -2396,6 +2396,9 @@ impl TefqMoeEngine {
         let mut sent = String::new();
         let mut emit = |tokenizer: &Tokenizer, generated: &[u32]| -> bool {
             let Some(cb) = on_text.as_mut() else { return true };
+            if generated.is_empty() {
+                return cb("");
+            }
             let Ok(full) = tokenizer.decode(generated, true) else { return true };
             match text_delta(&mut sent, &full) {
                 Some(d) => cb(&d),
@@ -2454,6 +2457,9 @@ impl TefqMoeEngine {
                 }
             }
             for &tok in &prompt_tokens {
+                if !emit(&self.tokenizer, &[]) {
+                    return Err("Generation cancelled by client".into());
+                }
                 self.forward_step_gpu_prof(
                     tok,
                     pos,
@@ -2559,6 +2565,9 @@ impl TefqMoeEngine {
 
             let prefill_start = Instant::now();
             for &tok in &prompt_tokens {
+                if !emit(&self.tokenizer, &[]) {
+                    return Err("Generation cancelled by client".into());
+                }
                 self.forward_step_cpu(tok, pos, &mut kv_caches, &mut logits)?;
                 pos += 1;
             }

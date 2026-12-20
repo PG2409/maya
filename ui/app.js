@@ -41,30 +41,51 @@ async function api(method, url, body) {
   return { ok: res.ok, status: res.status, data };
 }
 
-// POST answered with server-sent events.
-async function stream(url, body, onEvent) {
-  const res = await fetch(url, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify(body) });
-  if (res.status === 401) { signedOut(); return; }
-  if (!(res.headers.get("content-type") || "").includes("event-stream")) {
-    const j = await res.json().catch(() => ({ error: res.statusText }));
-    onEvent({ error: j.error || res.statusText });
-    return;
-  }
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let i;
-    while ((i = buf.indexOf("\n\n")) >= 0) {
-      const chunk = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      if (chunk.startsWith("data: ")) {
-        try { onEvent(JSON.parse(chunk.slice(6))); } catch (_) { /* skip a malformed event */ }
+// POST answered with server-sent events. Returns { completed, aborted, error }.
+async function stream(url, body, onEvent, signal) {
+  let completed = false;
+  let streamError = null;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: auth({ "Content-Type": "application/json" }),
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (res.status === 401) { signedOut(); return { completed: false, aborted: false, error: "unauthorized" }; }
+    if (!(res.headers.get("content-type") || "").includes("event-stream")) {
+      const j = await res.json().catch(() => ({ error: res.statusText }));
+      const msg = j.error || res.statusText || "Request failed";
+      onEvent({ error: msg });
+      return { completed: true, aborted: false, error: msg };
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        if (chunk.startsWith("data: ")) {
+          try {
+            const ev = JSON.parse(chunk.slice(6));
+            if (ev.done || ev.error) completed = true;
+            if (ev.error) streamError = ev.error;
+            onEvent(ev);
+          } catch (_) { /* skip a malformed event */ }
+        }
       }
     }
+    return { completed, aborted: false, error: streamError };
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      return { completed: false, aborted: true, error: null };
+    }
+    return { completed: false, aborted: false, error: (err && err.message) || "Connection lost" };
   }
 }
 
@@ -299,8 +320,10 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-function newTask() {
+async function newTask() {
   if (!me) return;
+  if (chatAbort) { chatAbort.abort(); }
+  await api("POST", "/api/chat/reset").catch(() => {});
   // On the chat page "New" means a fresh conversation; elsewhere it goes to the start page.
   const f = current === "chat" || !me.features.includes("home") ? "chat" : "home";
   show(f);
@@ -308,25 +331,45 @@ function newTask() {
 }
 $("new-task").addEventListener("click", newTask);
 
-// Enter sends, Shift+Enter adds a line; the box grows with the text.
+// Enter sends, Shift+Enter adds a line; blocked while a reply is running.
 document.querySelectorAll(".prompt-bar textarea").forEach((t) => {
-  t.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); t.form.requestSubmit(); } });
+  t.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (t.form && t.form.dataset.busy === "1") return;
+      t.form.requestSubmit();
+    }
+  });
   t.addEventListener("input", () => { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 200) + "px"; });
 });
 
 // ---------- rail and inspector ----------
 
+function setRailMode(mode) {
+  document.documentElement.setAttribute("data-rail", mode);
+  const open = mode === "open" || mode === "overlay";
+  $("shell").classList.toggle("collapsed", !open);
+  $("rail-toggle").setAttribute("aria-expanded", String(open));
+  $("rail-open").setAttribute("aria-expanded", String(open));
+}
+
 function toggleRail() {
-  const collapsed = $("shell").classList.toggle("collapsed");
-  $("rail-toggle").setAttribute("aria-expanded", String(!collapsed));
-  $("rail-open").setAttribute("aria-expanded", String(!collapsed));
-  localStorage.setItem("maya_rail", collapsed ? "collapsed" : "open");
+  const narrow = window.matchMedia && window.matchMedia("(max-width: 860px)").matches;
+  const cur = document.documentElement.getAttribute("data-rail") || (narrow ? "closed" : "open");
+  let next;
+  if (narrow) {
+    next = cur === "overlay" ? "closed" : "overlay";
+  } else {
+    next = cur === "open" ? "closed" : "open";
+    try { localStorage.setItem("maya_rail", next); } catch (_) {}
+  }
+  setRailMode(next);
   // Keep focus on a visible control: the hidden rail leaves the tab order.
-  if (!$("shell").hidden) (collapsed ? $("rail-open") : $("rail-toggle")).focus({ preventScroll: true });
+  if (!$("shell").hidden) (next === "closed" ? $("rail-open") : $("rail-toggle")).focus({ preventScroll: true });
 }
 $("rail-toggle").addEventListener("click", toggleRail);
 $("rail-open").addEventListener("click", toggleRail);
-if (localStorage.getItem("maya_rail") === "collapsed") toggleRail();
+setRailMode(document.documentElement.getAttribute("data-rail") || "open");
 
 function toggleInspector() {
   const open = $("inspector").hidden;
@@ -405,8 +448,21 @@ function watch(id, handlers) {
 async function poll(id) {
   const w = watched.get(id);
   if (!w || !token) return;
-  const r = await api("GET", "/api/jobs/" + id + "?after=" + w.next);
-  if (!r.ok) { watched.delete(id); return; }
+  let r;
+  try {
+    r = await api("GET", "/api/jobs/" + id + "?after=" + w.next);
+  } catch (_) {
+    r = { ok: false, status: 0, data: {} };
+  }
+  if (!r.ok) {
+    if (r.status === 401 || r.status === 404) { watched.delete(id); return; }
+    w.tries = (w.tries || 0) + 1;
+    $("conn-banner").hidden = false;
+    setTimeout(() => poll(id), Math.min(16000, 1000 * Math.pow(2, Math.min(w.tries, 4))));
+    return;
+  }
+  w.tries = 0;
+  $("conn-banner").hidden = true;
   w.next = r.data.next;
   for (const ev of r.data.events.map(cleanEvent)) {
     if (ev.progress) progress.set(id, ev.progress);
@@ -425,10 +481,24 @@ async function poll(id) {
   }
 }
 
+let jobsTries = 0;
 async function refreshJobs() {
   clearTimeout(jobsTimer);
-  const r = await api("GET", "/api/jobs");
-  if (!r.ok) return;
+  let r;
+  try {
+    r = await api("GET", "/api/jobs");
+  } catch (_) {
+    r = { ok: false, status: 0, data: {} };
+  }
+  if (!r.ok) {
+    if (r.status === 401) return;
+    jobsTries += 1;
+    $("conn-banner").hidden = false;
+    jobsTimer = setTimeout(refreshJobs, Math.min(16000, 1000 * Math.pow(2, Math.min(jobsTries, 4))));
+    return;
+  }
+  jobsTries = 0;
+  $("conn-banner").hidden = true;
   lastJobs = r.data.jobs;
   const running = lastJobs.filter((j) => j.status === "queued" || j.status === "running").length;
   $("running").hidden = running === 0;
@@ -502,7 +572,12 @@ function statusText(ev, target) {
 
 // ---------- home: one sentence, several agents ----------
 
-$("cmd-form").addEventListener("submit", (ev) => { ev.preventDefault(); runCommand($("cmd").value); });
+let homeAbort = null;
+$("cmd-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  if (homeAbort) { homeAbort.abort(); return; }
+  runCommand($("cmd").value);
+});
 
 async function runCommand(text, fromVoice) {
   text = text.trim();
@@ -528,11 +603,24 @@ async function runCommand(text, fromVoice) {
   if (r.data.chat.length) {
     out.textContent += r.data.jobs.length ? "Started " + r.data.jobs.length + " agent(s). Answering the rest:\n\n" : "";
     const base = out.textContent;
-    await stream("/api/chat", { message: r.data.chat.join("\n"), bhav: $("chat-bhav").checked, router: "varuna", voice: !!fromVoice }, (e) => {
-      if (e.delta) out.textContent += e.delta;
-      if (e.done) { out.textContent = base + e.text; speak(e.text); }
-      if (e.error) out.textContent = base + "Error: " + e.error;
-    });
+    homeAbort = new AbortController();
+    $("cmd-form").dataset.busy = "1";
+    const sendBtn = $("home-send");
+    if (sendBtn) { sendBtn.textContent = "■"; sendBtn.classList.add("stop"); sendBtn.title = "Stop"; sendBtn.setAttribute("aria-label", "Stop"); }
+    try {
+      const st = await stream("/api/chat", { message: r.data.chat.join("\n"), bhav: $("chat-bhav") ? $("chat-bhav").checked : false, router: "varuna", voice: !!fromVoice }, (e) => {
+        if (e.delta) out.textContent += e.delta;
+        if (e.done) { out.textContent = base + e.text; speak(e.text); }
+        if (e.error) out.textContent = base + "Error: " + e.error;
+      }, homeAbort.signal);
+      if (st && !st.completed && !st.aborted) {
+        out.textContent += "\n\nConnection lost. Your message is kept.";
+      }
+    } finally {
+      homeAbort = null;
+      delete $("cmd-form").dataset.busy;
+      if (sendBtn) { sendBtn.textContent = "↑"; sendBtn.classList.remove("stop"); sendBtn.title = "Send (Enter)"; sendBtn.setAttribute("aria-label", "Send"); }
+    }
   } else if (r.data.jobs.length) {
     out.textContent += "Started " + r.data.jobs.length + " agent(s). They work in the background; watch them under Running now.";
     speak(r.data.jobs.length === 1 ? "On it." : "On it. " + r.data.jobs.length + " agents started.");
@@ -613,14 +701,26 @@ function addPromptTick(msg, text) {
   nav.hidden = nav.children.length < 2;
 }
 
-$("chat-form").addEventListener("submit", (ev) => { ev.preventDefault(); sendChat($("chat-input").value); });
+let chatAbort = null;
+$("chat-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  if (chatAbort) { chatAbort.abort(); return; }
+  sendChat($("chat-input").value);
+});
 
 async function sendChat(text, fromVoice) {
   text = text.trim();
   if (!text) return;
   $("chat-input").value = "";
   supersedeCards();
-  $("chat-send").disabled = true;
+  const btn = $("chat-send");
+  btn.textContent = "■";
+  btn.classList.add("stop");
+  btn.title = "Stop";
+  btn.setAttribute("aria-label", "Stop");
+  $("chat-form").dataset.busy = "1";
+  chatAbort = new AbortController();
+
   const log = $("chat-log");
   const mine = el("div", text, "msg user");
   log.append(mine);
@@ -634,38 +734,77 @@ async function sendChat(text, fromVoice) {
   let started = false;
   if (!$("chat-bhav").checked) $("insp-bhav").textContent = "Mood reading is off for this message.";
   setVoice("thinking");
-  await stream("/api/chat", { message: text, bhav: $("chat-bhav").checked, router: $("chat-router").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
-    // Follow the answer only while the user is at the bottom; never yank them back while they read.
-    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-    if (e.queue) meta.textContent = "Waiting for the model (" + e.queue + " ahead)…";
-    if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
-    if (e.reading) meta.textContent = "Reading " + e.reading + " in parts…";
-    if (e.desktop) desktopCard(bot, e.desktop);
-    if (e.steer) {
-      meta.textContent = "Reply shaped by: " + e.steer.join(", ");
-      $("insp-bhav").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
+
+  let slowTimer = setTimeout(() => {
+    if (!started) {
+      meta.textContent = (meta.textContent ? meta.textContent + " · " : "") + "This is taking longer than usual. Another program may be using the GPU.";
     }
-    if (e.delta) { if (!started) { body.textContent = ""; started = true; } body.textContent += e.delta; }
-    if (e.done) {
-      body.textContent = e.text;
-      if (e.tok_per_sec > 0) meta.textContent += (meta.textContent ? " · " : "") + Math.round(e.tok_per_sec) + " tok/s";
-      if (e.truncated) {
-        const more = el("button", "Continue", "more");
-        more.type = "button";
-        more.addEventListener("click", () => { more.remove(); sendChat("Continue exactly where you stopped."); });
-        bot.append(more);
+  }, 20000);
+  const clearSlow = () => { if (slowTimer) { clearTimeout(slowTimer); slowTimer = null; } };
+
+  try {
+    const res = await stream("/api/chat", { message: text, bhav: $("chat-bhav").checked, router: $("chat-router").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
+      // Follow the answer only while the user is at the bottom; never yank them back while they read.
+      const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+      if (e.queue) meta.textContent = "Waiting, " + e.queue + " ahead";
+      if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
+      if (e.reading) { clearSlow(); meta.textContent = "Reading " + e.reading + " in parts…"; }
+      if (e.desktop) desktopCard(bot, e.desktop);
+      if (e.steer) {
+        meta.textContent = "Reply shaped by: " + e.steer.join(", ");
+        $("insp-bhav").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
       }
-      speak(e.text);
+      if (e.delta) {
+        clearSlow();
+        if (!started) { body.textContent = ""; started = true; }
+        body.textContent += e.delta;
+      }
+      if (e.done) {
+        clearSlow();
+        body.textContent = e.text;
+        if (e.tok_per_sec > 0) meta.textContent += (meta.textContent ? " · " : "") + Math.round(e.tok_per_sec) + " tok/s";
+        if (e.truncated) {
+          const more = el("button", "Continue", "more");
+          more.type = "button";
+          more.addEventListener("click", () => { more.remove(); sendChat("Continue exactly where you stopped."); });
+          bot.append(more);
+        }
+        speak(e.text);
+        if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+      }
+      if (e.error) {
+        clearSlow();
+        body.textContent = e.error;
+        bot.classList.add("error");
+        if (/flagged/.test(e.error)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+      }
+      if (atBottom) log.scrollTop = log.scrollHeight;
+    }, chatAbort.signal);
+
+    if (res && res.aborted) {
+      clearSlow();
+      if (!started) body.textContent = "";
+      meta.textContent = (meta.textContent ? meta.textContent + " · " : "") + "Stopped";
+      if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+    } else if (res && !res.completed) {
+      clearSlow();
+      if (!started) body.textContent = "";
+      meta.textContent = "Connection lost. Your message is kept.";
+      const retry = el("button", "Try again", "retry-btn");
+      retry.type = "button";
+      retry.addEventListener("click", () => { retry.remove(); sendChat(text, fromVoice); });
+      bot.append(retry);
       if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
     }
-    if (e.error) {
-      body.textContent = e.error;
-      bot.classList.add("error");
-      if (/flagged/.test(e.error)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
-    }
-    if (atBottom) log.scrollTop = log.scrollHeight;
-  });
-  $("chat-send").disabled = false;
+  } finally {
+    clearSlow();
+    chatAbort = null;
+    delete $("chat-form").dataset.busy;
+    btn.textContent = "↑";
+    btn.classList.remove("stop");
+    btn.title = "Send (Enter)";
+    btn.setAttribute("aria-label", "Send");
+  }
 }
 
 // ---------- code: agent-first IDE (explorer | editor | agent, changes below) ----------

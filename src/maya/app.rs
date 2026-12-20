@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
+const INIT_JS: &str = include_str!("../../ui/init.js");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const APP_CSS: &str = include_str!("../../ui/app.css");
 const HISTORY_MESSAGES: usize = 12;
@@ -206,6 +207,11 @@ fn sse<W: Write>(w: &mut W, v: &Value) -> bool {
     w.write_all(format!("data: {v}\n\n").as_bytes()).and_then(|()| w.flush()).is_ok()
 }
 
+/// Sends an SSE comment keepalive; `false` when the client has gone away.
+fn sse_keepalive<W: Write>(w: &mut W) -> bool {
+    w.write_all(b": keepalive\n\n").and_then(|()| w.flush()).is_ok()
+}
+
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
     serde_json::from_slice(body).map_err(|e| format!("Invalid request: {e}"))
 }
@@ -272,10 +278,29 @@ fn lock_engine<'a, W: Write>(
         Err(TryLockError::WouldBlock) => {}
     }
     let ahead = app.waiting.fetch_add(1, Ordering::SeqCst) + 1;
-    sse(w, &json!({ "queue": ahead }));
-    let g = e.lock().map_err(|_| "engine lock poisoned".to_string());
-    app.waiting.fetch_sub(1, Ordering::SeqCst);
-    g
+    if !sse(w, &json!({ "queue": ahead })) {
+        app.waiting.fetch_sub(1, Ordering::SeqCst);
+        return Err("Client disconnected while waiting for model".into());
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        match e.try_lock() {
+            Ok(g) => {
+                app.waiting.fetch_sub(1, Ordering::SeqCst);
+                return Ok(g);
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                app.waiting.fetch_sub(1, Ordering::SeqCst);
+                return Err("engine lock poisoned".into());
+            }
+            Err(TryLockError::WouldBlock) => {
+                if !sse_keepalive(w) {
+                    app.waiting.fetch_sub(1, Ordering::SeqCst);
+                    return Err("Client disconnected while waiting for model".into());
+                }
+            }
+        }
+    }
 }
 
 // ---------- routes ----------
@@ -292,6 +317,7 @@ pub fn handle<W: Write>(
     let p = path_of(uri);
     match (method, p) {
         ("GET", "/" | "/index.html") => return write_static(w, "text/html; charset=utf-8", INDEX_HTML),
+        ("GET", "/init.js") => return write_static(w, "text/javascript; charset=utf-8", INIT_JS),
         ("GET", "/app.js") => return write_static(w, "text/javascript; charset=utf-8", APP_JS),
         ("GET", "/app.css") => return write_static(w, "text/css; charset=utf-8", APP_CSS),
         ("POST", "/api/login") => return login(app, body, w),
@@ -332,6 +358,7 @@ pub fn handle<W: Write>(
         }
         ("GET", "/api/egress") => Ok(json!({ "entries": gateway::read_egress(&ctx.space, 50) })),
         ("POST", "/api/chat") => return chat(app, engine, &ctx, body, w),
+        ("POST", "/api/chat/reset") => chat_reset(app, &ctx),
         ("POST", "/api/voice") => voice(app, body),
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
         ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
@@ -727,7 +754,13 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     let prompt = format_chat_prompt(&msgs, &st.model_type);
     let cfg = TefqGenerateConfig { max_tokens, greedy: temperature <= 1e-6, temperature: temperature.max(0.0), seed: 42 };
     let res = st.engine.set_steering(steering).and_then(|()| {
-        let mut on_text = |d: &str| sse(w, &json!({ "delta": d }));
+        let mut on_text = |d: &str| {
+            if d.is_empty() {
+                sse_keepalive(w)
+            } else {
+                sse(w, &json!({ "delta": d }))
+            }
+        };
         st.engine.generate_streaming(&prompt, &cfg, Some(&mut on_text))
     });
     // Steering is per request: never let one user's state leak into the next request.
@@ -752,7 +785,15 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     Ok(())
 }
 
-/// "summarise report.pdf": the message asks Maya to read a document by file name.
+fn chat_reset(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
+    let mut sessions = lock(&app.sessions).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) else {
+        return Err(refuse("401 Unauthorized", "Your session has ended. Please sign in again"));
+    };
+    s.history.clear();
+    s.bhav = BhavState::neutral();
+    Ok(json!({ "ok": true }))
+}
 fn asks_about_missing_doc(message: &str) -> bool {
     const DOC_EXTS: [&str; 11] = ["pdf", "doc", "docx", "txt", "md", "csv", "xls", "xlsx", "ppt", "pptx", "rtf"];
     let lower = message.to_lowercase();
@@ -2529,6 +2570,28 @@ mod tests {
         assert!(call(&app, "POST", "/api/drive/upload?area=team&path=open&name=notes.txt", Some(&ravi), "hi").starts_with("HTTP/1.1 200"));
         assert!(call(&app, "GET", "/api/drive/raw?area=team&path=open/notes.txt", Some(&ravi), "").starts_with("HTTP/1.1 200"));
 
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step1_chat_reset_clears_history_and_bhav() {
+        let app = app("s1_chat_reset");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        {
+            let mut sessions = app.sessions.lock().unwrap();
+            let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
+            s.history.push(OpenAiChatMessage { role: "user".into(), content: "remember secret token alpha-999".into() });
+            s.history.push(OpenAiChatMessage { role: "assistant".into(), content: "noted alpha-999".into() });
+            s.bhav = BhavState::active(AffectVector::neutral(), 0.8, 1.0);
+        }
+        let resp = call(&app, "POST", "/api/chat/reset", Some(&ravi), "");
+        assert!(resp.starts_with("HTTP/1.1 200"), "reset failed: {resp}");
+        {
+            let mut sessions = app.sessions.lock().unwrap();
+            let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
+            assert!(s.history.is_empty(), "history was not cleared");
+            assert_eq!(s.bhav.mode, BhavMode::Neutral, "bhav mode was not reset to Neutral");
+        }
         let _ = std::fs::remove_dir_all(&app.root);
     }
 }

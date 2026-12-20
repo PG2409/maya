@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>Maya</title>
   <link rel="stylesheet" href="/app.css">
+  <script src="/init.js"></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -80,6 +81,7 @@
       </header>
 
       <main id="main" tabindex="-1">
+        <p id="conn-banner" class="conn-banner" role="status" hidden>Reconnecting…</p>
         <p id="flag" class="flag" role="alert" hidden></p>
 
         <!-- Personal: home -->
@@ -90,7 +92,7 @@
               <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
               <label for="cmd" class="sr-only">Tell Maya what to do</label>
               <textarea id="cmd" rows="1" placeholder="Ask Maya"></textarea>
-              <button type="submit" class="send" title="Send (Enter)" aria-label="Send">↑</button>
+              <button type="submit" id="home-send" class="send" title="Send (Enter)" aria-label="Send">↑</button>
             </div>
           </form>
           <div id="home-answer" class="answer quiet" hidden aria-live="polite"></div>
