@@ -45,6 +45,7 @@ pub fn valid_name(name: &str) -> bool {
 /// `base` joined with a `/`-separated relative path, refusing anything that could leave `base`.
 pub fn resolve(base: &Path, rel: &str) -> Result<PathBuf, String> {
     let mut p = base.to_path_buf();
+    let canon_base = std::fs::canonicalize(base).ok();
     for part in rel.split('/').filter(|s| !s.is_empty()) {
         if !valid_name(part) {
             return Err(format!("Invalid name: {part}"));
@@ -53,15 +54,15 @@ pub fn resolve(base: &Path, rel: &str) -> Result<PathBuf, String> {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("Links are not followed".into());
         }
-    }
-    if p.exists() {
-        if let (Ok(canon_base), Ok(canon_p)) = (std::fs::canonicalize(base), std::fs::canonicalize(&p)) {
-            if let Ok(rel_canon) = canon_p.strip_prefix(&canon_base) {
-                for c in rel_canon.components() {
-                    if let std::path::Component::Normal(name) = c {
-                        let s = name.to_string_lossy();
-                        if is_reserved_name(&s) {
-                            return Err(format!("Invalid name: {s}"));
+        if p.exists() {
+            if let (Some(cb), Ok(canon_p)) = (&canon_base, std::fs::canonicalize(&p)) {
+                if let Ok(rel_canon) = canon_p.strip_prefix(cb) {
+                    for c in rel_canon.components() {
+                        if let std::path::Component::Normal(name) = c {
+                            let s = name.to_string_lossy();
+                            if is_reserved_name(&s) {
+                                return Err(format!("Invalid name: {s}"));
+                            }
                         }
                     }
                 }
