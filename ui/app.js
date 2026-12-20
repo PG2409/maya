@@ -4,6 +4,7 @@
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem("maya_token");
 let me = null;
+let pendingUnsent = null; // In-memory only: restores unsent chat input for the same user after 401 re-login.
 
 const VIEWS = {
   home: { label: "Home", view: "home" },
@@ -202,6 +203,7 @@ $("otp-back").addEventListener("click", otpBack);
 
 $("logout").addEventListener("click", async () => {
   await api("POST", "/api/logout").catch(() => {});
+  pendingUnsent = null;
   signedOut();
 });
 
@@ -246,6 +248,10 @@ async function enter() {
   document.querySelectorAll(".orb").forEach((o) => { o.hidden = !me.voice; });
   $("converse-wrap").hidden = !me.voice;
   document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
+  if (pendingUnsent) {
+    if (pendingUnsent.user === me.name) $("chat-input").value = pendingUnsent.text;
+    pendingUnsent = null;
+  }
   $("route-pill").textContent = me.kind === "office" ? (me.cloud ? "Auto-route · local first, cloud via gateway" : "Local · OLMoE on this laptop") : "Local · OLMoE on this laptop";
   $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
   setupPasskeyCard();
@@ -290,8 +296,14 @@ function show(feature) {
   if (view === "code") ideInit();
   if (view === "drive") loadDrive();
   if (view === "code" || view === "learn" || view === "profile") loadProfile();
-  if (view === "hub") loadChannels();
+  if (view === "hub") {
+    loadChannels();
+    requestAnimationFrame(() => { const ml = $("message-list"); if (ml) ml.scrollTop = ml.scrollHeight; });
+  }
   if (view === "org") loadOrg();
+  if (document.documentElement.getAttribute("data-rail") === "overlay") {
+    setRailMode("closed");
+  }
   $("main").focus({ preventScroll: true });
 }
 
@@ -323,7 +335,14 @@ document.addEventListener("keydown", (e) => {
 async function newTask() {
   if (!me) return;
   if (chatAbort) { chatAbort.abort(); }
-  await api("POST", "/api/chat/reset").catch(() => {});
+  if (homeAbort) { homeAbort.abort(); }
+  const r = await api("POST", "/api/chat/reset").catch(() => ({ ok: false, data: { error: "Could not start a new chat" } }));
+  if (!r.ok) {
+    $("flag").textContent = (r.data && r.data.error) || "Could not start a new chat";
+    $("flag").hidden = false;
+    return;
+  }
+  $("flag").hidden = true;
   // On the chat page "New" means a fresh conversation; elsewhere it goes to the start page.
   const f = current === "chat" || !me.features.includes("home") ? "chat" : "home";
   show(f);
@@ -370,6 +389,36 @@ function toggleRail() {
 $("rail-toggle").addEventListener("click", toggleRail);
 $("rail-open").addEventListener("click", toggleRail);
 setRailMode(document.documentElement.getAttribute("data-rail") || "open");
+
+function closeOverlayRail(returnFocus) {
+  if (document.documentElement.getAttribute("data-rail") !== "overlay") return false;
+  setRailMode("closed");
+  if (returnFocus && !$("shell").hidden) $("rail-open").focus({ preventScroll: true });
+  return true;
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && closeOverlayRail(true)) e.stopPropagation();
+});
+document.addEventListener("click", (e) => {
+  if (document.documentElement.getAttribute("data-rail") !== "overlay") return;
+  const t = e.target;
+  if ($("rail").contains(t) || $("rail-open").contains(t)) return;
+  closeOverlayRail(true);
+});
+if (window.matchMedia) {
+  const mq = window.matchMedia("(max-width: 860px)");
+  const syncRailToWidth = (e) => {
+    if (e.matches) {
+      setRailMode("closed");
+    } else {
+      let saved = null;
+      try { saved = localStorage.getItem("maya_rail"); } catch (_) {}
+      setRailMode(saved === "closed" || saved === "collapsed" ? "closed" : "open");
+    }
+  };
+  mq.addEventListener("change", syncRailToWidth);
+}
 
 function toggleInspector() {
   const open = $("inspector").hidden;
@@ -613,7 +662,9 @@ async function runCommand(text, fromVoice) {
         if (e.done) { out.textContent = base + e.text; speak(e.text); }
         if (e.error) out.textContent = base + "Error: " + e.error;
       }, homeAbort.signal);
-      if (st && !st.completed && !st.aborted) {
+      if (st && st.aborted) {
+        out.textContent += (out.textContent ? "\n\n" : "") + "Stopped";
+      } else if (st && !st.completed) {
         out.textContent += "\n\nConnection lost. Your message is kept.";
       }
     } finally {
@@ -742,13 +793,14 @@ async function sendChat(text, fromVoice) {
   }, 20000);
   const clearSlow = () => { if (slowTimer) { clearTimeout(slowTimer); slowTimer = null; } };
 
+  const senderName = me ? me.name : null;
   try {
     const res = await stream("/api/chat", { message: text, bhav: $("chat-bhav").checked, router: $("chat-router").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
       // Follow the answer only while the user is at the bottom; never yank them back while they read.
       const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
       if (e.queue) meta.textContent = "Waiting, " + e.queue + " ahead";
       if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
-      if (e.reading) { clearSlow(); meta.textContent = "Reading " + e.reading + " in parts…"; }
+      if (e.reading) { clearSlow(); if (meta.textContent.startsWith("Waiting, ")) meta.textContent = ""; meta.textContent = "Reading " + e.reading + " in parts…"; }
       if (e.desktop) desktopCard(bot, e.desktop);
       if (e.steer) {
         meta.textContent = "Reply shaped by: " + e.steer.join(", ");
@@ -756,11 +808,13 @@ async function sendChat(text, fromVoice) {
       }
       if (e.delta) {
         clearSlow();
+        if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
         if (!started) { body.textContent = ""; started = true; }
         body.textContent += e.delta;
       }
       if (e.done) {
         clearSlow();
+        if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
         body.textContent = e.text;
         if (e.tok_per_sec > 0) meta.textContent += (meta.textContent ? " · " : "") + Math.round(e.tok_per_sec) + " tok/s";
         if (e.truncated) {
@@ -781,7 +835,10 @@ async function sendChat(text, fromVoice) {
       if (atBottom) log.scrollTop = log.scrollHeight;
     }, chatAbort.signal);
 
-    if (res && res.aborted) {
+    if (res && res.error === "unauthorized") {
+      clearSlow();
+      if (senderName) pendingUnsent = { user: senderName, text };
+    } else if (res && res.aborted) {
       clearSlow();
       if (!started) body.textContent = "";
       meta.textContent = (meta.textContent ? meta.textContent + " · " : "") + "Stopped";

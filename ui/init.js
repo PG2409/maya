@@ -4,6 +4,7 @@
   try {
     saved = localStorage.getItem("maya_rail");
   } catch (_) {}
-  var mode = narrow ? "closed" : saved === "closed" ? "closed" : "open";
+  var isClosed = saved === "closed" || saved === "collapsed";
+  var mode = narrow ? "closed" : isClosed ? "closed" : "open";
   document.documentElement.setAttribute("data-rail", mode);
 })();

@@ -142,11 +142,13 @@
                   <input id="drive-upload" type="file" multiple class="sr-only">
                 </div>
               </div>
-              <table class="files">
-                <thead><tr><th scope="col">Name</th><th scope="col">Modified</th><th scope="col">Size</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-                <tbody id="drive-list"></tbody>
-              </table>
-              <p id="drive-empty" class="empty" hidden>Drop files here or use Upload.</p>
+              <div class="drive-table-wrap">
+                <table class="files">
+                  <thead><tr><th scope="col">Name</th><th scope="col">Modified</th><th scope="col">Size</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+                  <tbody id="drive-list"></tbody>
+                </table>
+                <p id="drive-empty" class="empty" hidden>Drop files here or use Upload.</p>
+              </div>
               <p id="drive-status" class="status" role="status"></p>
             </div>
             <aside id="drive-preview" class="drive-preview" hidden aria-label="Preview">

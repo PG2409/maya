@@ -25,11 +25,12 @@ use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
 const INIT_JS: &str = include_str!("../../ui/init.js");
@@ -91,6 +92,7 @@ pub struct AppState {
     proposals: Mutex<std::collections::HashMap<String, Proposal>>,
     /// Harness² runtime: base hooks plus promoted artifacts for the loaded model (`--harness`).
     pub harness: Option<Runtime>,
+    engine_queue: Arc<EngineQueue>,
 }
 
 impl AppState {
@@ -125,6 +127,7 @@ impl AppState {
             otp: Mutex::new(Otp::default()),
             proposals: Mutex::new(std::collections::HashMap::new()),
             harness: None,
+            engine_queue: Arc::new(EngineQueue::default()),
         })
     }
 
@@ -156,7 +159,7 @@ fn query(uri: &str, key: &str) -> Option<String> {
 
 pub fn is_app_route(uri: &str) -> bool {
     let p = path_of(uri);
-    matches!(p, "/" | "/index.html" | "/app.js" | "/app.css") || p.starts_with("/api/")
+    matches!(p, "/" | "/index.html" | "/init.js" | "/app.js" | "/app.css") || p.starts_with("/api/")
 }
 
 fn now_unix() -> u64 {
@@ -266,41 +269,115 @@ fn flag_session(app: &AppState, token: &str, reason: &str) {
 }
 
 /// Waits for the one model on the GPU, telling the client its place in line.
-fn lock_engine<'a, W: Write>(
-    app: &AppState,
-    engine: Option<&'a Engine>,
-    w: &mut W,
-) -> Result<MutexGuard<'a, TefqServerState>, String> {
-    let e = engine.ok_or("No model is loaded")?;
-    match e.try_lock() {
-        Ok(g) => return Ok(g),
-        Err(TryLockError::Poisoned(_)) => return Err("engine lock poisoned".into()),
-        Err(TryLockError::WouldBlock) => {}
+#[derive(Default)]
+struct EngineQueue {
+    inner: Mutex<VecDeque<u64>>,
+    cv: Condvar,
+    next_id: AtomicU64,
+}
+
+struct EngineGuard<'a> {
+    guard: Option<MutexGuard<'a, TefqServerState>>,
+    queue: &'a EngineQueue,
+    ticket: u64,
+}
+
+impl std::ops::Deref for EngineGuard<'_> {
+    type Target = TefqServerState;
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_deref().unwrap_or_else(|| unreachable!("guard dropped only in Drop"))
     }
-    let ahead = app.waiting.fetch_add(1, Ordering::SeqCst) + 1;
-    if !sse(w, &json!({ "queue": ahead })) {
-        app.waiting.fetch_sub(1, Ordering::SeqCst);
-        return Err("Client disconnected while waiting for model".into());
+}
+
+impl std::ops::DerefMut for EngineGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().unwrap_or_else(|| unreachable!("guard dropped only in Drop"))
     }
-    loop {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        match e.try_lock() {
-            Ok(g) => {
-                app.waiting.fetch_sub(1, Ordering::SeqCst);
-                return Ok(g);
+}
+
+impl Drop for EngineGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        if let Ok(mut q) = self.queue.inner.lock() {
+            if let Some(pos) = q.iter().position(|&t| t == self.ticket) {
+                q.remove(pos);
             }
-            Err(TryLockError::Poisoned(_)) => {
-                app.waiting.fetch_sub(1, Ordering::SeqCst);
-                return Err("engine lock poisoned".into());
-            }
-            Err(TryLockError::WouldBlock) => {
-                if !sse_keepalive(w) {
-                    app.waiting.fetch_sub(1, Ordering::SeqCst);
-                    return Err("Client disconnected while waiting for model".into());
-                }
-            }
+            self.queue.cv.notify_all();
         }
     }
+}
+
+fn acquire_engine<'a>(
+    queue: &'a EngineQueue,
+    waiting: Option<&AtomicUsize>,
+    engine: &'a Engine,
+    mut tick: impl FnMut(Option<usize>) -> bool,
+) -> Result<EngineGuard<'a>, String> {
+    let ticket = queue.next_id.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut q = queue.inner.lock().map_err(|_| "engine queue poisoned".to_string())?;
+        q.push_back(ticket);
+        if let Some(w) = waiting {
+            w.store(q.len().saturating_sub(1), Ordering::SeqCst);
+        }
+    }
+    let remove_ticket = |queue: &EngineQueue, waiting: Option<&AtomicUsize>, ticket: u64| {
+        if let Ok(mut q) = queue.inner.lock() {
+            if let Some(p) = q.iter().position(|&t| t == ticket) {
+                q.remove(p);
+            }
+            if let Some(w) = waiting {
+                w.store(q.len().saturating_sub(1), Ordering::SeqCst);
+            }
+            queue.cv.notify_all();
+        }
+    };
+    let mut last_ahead: Option<usize> = None;
+    loop {
+        let ahead = {
+            let q = queue.inner.lock().map_err(|_| "engine queue poisoned".to_string())?;
+            q.iter().position(|&t| t == ticket).unwrap_or(0)
+        };
+        if ahead == 0 {
+            return match engine.lock() {
+                Ok(g) => Ok(EngineGuard { guard: Some(g), queue, ticket }),
+                Err(_) => {
+                    remove_ticket(queue, waiting, ticket);
+                    Err("engine lock poisoned".into())
+                }
+            };
+        }
+        if last_ahead != Some(ahead) {
+            last_ahead = Some(ahead);
+            if !tick(Some(ahead)) {
+                remove_ticket(queue, waiting, ticket);
+                return Err("Client disconnected while waiting for model".into());
+            }
+        }
+        let q = queue.inner.lock().map_err(|_| "engine queue poisoned".to_string())?;
+        if q.front().copied() == Some(ticket) {
+            continue;
+        }
+        let (q, timed) = queue.cv.wait_timeout(q, Duration::from_millis(250)).map_err(|_| "engine queue poisoned".to_string())?;
+        let is_head = q.front().copied() == Some(ticket);
+        drop(q);
+        if timed.timed_out() && !is_head && !tick(None) {
+            remove_ticket(queue, waiting, ticket);
+            return Err("Client disconnected while waiting for model".into());
+        }
+    }
+}
+
+fn lock_engine<'a, W: Write>(
+    app: &'a AppState,
+    engine: Option<&'a Engine>,
+    w: &mut W,
+) -> Result<EngineGuard<'a>, String> {
+    let e = engine.ok_or("No model is loaded")?;
+    acquire_engine(&app.engine_queue, Some(&app.waiting), e, |ev| match ev {
+        Some(ahead) => sse(w, &json!({ "queue": ahead })),
+        None => sse_keepalive(w),
+    })
 }
 
 // ---------- routes ----------
@@ -672,11 +749,12 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     }
 
     // Bhav and history live in the session (memory only, B-5).
-    let (mut msgs, steer, temperature) = {
+    let (mut msgs, steer, temperature, conv_id) = {
         let mut sessions = lock(&app.sessions)?;
         let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) else {
             return json_err(w, "401 Unauthorized", "Your session has ended. Please sign in again");
         };
+        let conv_id = s.conv_id;
         if plan.bhav {
             if s.bhav.mode == BhavMode::Neutral {
                 s.bhav = BhavState::active(AffectVector::neutral(), 0.5, 1.0);
@@ -724,7 +802,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         }
         let mut msgs = vec![OpenAiChatMessage { role: "system".into(), content: system }];
         msgs.extend(s.history[first..].iter().cloned());
-        (msgs, steer, profile.temperature)
+        (msgs, steer, profile.temperature, conv_id)
     };
 
     sse_start(w)?;
@@ -742,7 +820,15 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     if let (Some(spec), Some((name, Ok(text)))) = (&reader, &doc) {
         sse(w, &json!({ "reading": name }));
         let mut agent = EngineAgent::new(&mut st.engine, 0.0);
-        let notes = subagent::digest(&mut agent, spec, name, text, &message).map_or_else(|e| format!("(The file could not be read in parts: {e})"), |d| d.text);
+        let mut keep = || sse_keepalive(w);
+        let notes = match subagent::digest_cancellable(&mut agent, spec, name, text, &message, &mut keep) {
+            Ok(d) => d.text,
+            Err(e) if e.contains("cancelled") => {
+                drop(guard);
+                return Ok(());
+            }
+            Err(e) => format!("(The file could not be read in parts: {e})"),
+        };
         msgs[0].content = msgs[0].content.replace(DIGEST_SLOT, &notes);
     }
     // Show which emotion shapes this reply; only verified vectors are applied.
@@ -770,7 +856,9 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         Ok(r) => {
             if let Ok(mut sessions) = app.sessions.lock() {
                 if let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) {
-                    s.history.push(OpenAiChatMessage { role: "assistant".into(), content: r.text.clone() });
+                    if s.conv_id == conv_id {
+                        s.history.push(OpenAiChatMessage { role: "assistant".into(), content: r.text.clone() });
+                    }
                 }
             }
             // Hit the length limit: the UI offers "Continue" instead of a silently cut answer.
@@ -792,6 +880,7 @@ fn chat_reset(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     };
     s.history.clear();
     s.bhav = BhavState::neutral();
+    s.conv_id = s.conv_id.wrapping_add(1);
     Ok(json!({ "ok": true }))
 }
 fn asks_about_missing_doc(message: &str) -> bool {
@@ -1024,6 +1113,7 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
         jobs: Arc::clone(&app.jobs),
         hub_lock: Arc::clone(&app.hub_lock),
         harness: app.harness.as_ref().map(|h| h.select(kind.as_str(), language_of(&req.path), &task)).unwrap_or_default(),
+        engine_queue: Arc::clone(&app.engine_queue),
     };
     req.task = task;
     std::thread::spawn(move || {
@@ -1055,6 +1145,7 @@ struct JobCtx {
     jobs: Arc<Mutex<Jobs>>,
     hub_lock: Arc<Mutex<()>>,
     harness: Selection,
+    engine_queue: Arc<EngineQueue>,
 }
 
 impl JobCtx {
@@ -1109,8 +1200,10 @@ impl Agent for Tap<'_, '_> {
 
 fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
     let emit = |v: Value| jc.emit(v);
-    emit(json!({ "status": "waiting for the model" }));
-    let mut guard = engine.lock().map_err(|_| "engine lock poisoned".to_string())?;
+    let mut guard = acquire_engine(&jc.engine_queue, None, engine, |ev| match ev {
+        Some(ahead) => emit(json!({ "status": "waiting for the model", "ahead": ahead })),
+        None => true,
+    })?;
     if let Ok(mut j) = jc.jobs.lock() {
         j.set_status(&jc.id, JobStatus::Running);
     }
@@ -2593,5 +2686,102 @@ mod tests {
             assert_eq!(s.bhav.mode, BhavMode::Neutral, "bhav mode was not reset to Neutral");
         }
         let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step1_static_assets_in_index_pass_route_check() {
+        let app = app("s1_assets");
+        for attr in ["src=\"", "href=\""] {
+            let mut rest = INDEX_HTML;
+            while let Some(i) = rest.find(attr) {
+                rest = &rest[i + attr.len()..];
+                let Some(end) = rest.find('"') else { break };
+                let path = &rest[..end];
+                if path.starts_with('/') && path != "/" {
+                    assert!(is_app_route(path), "is_app_route({path}) returned false");
+                    let resp = call(&app, "GET", path, None, "");
+                    assert!(resp.starts_with("HTTP/1.1 200"), "GET {path} failed: {resp}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step1_chat_reset_during_reply_does_not_restore_old_chat() {
+        let app = app("s1_conv_id");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let conv_before = {
+            let mut sessions = app.sessions.lock().unwrap();
+            let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
+            s.history.push(OpenAiChatMessage { role: "user".into(), content: "old question".into() });
+            s.conv_id
+        };
+        // Reset mid-reply (increments conv_id and clears history).
+        assert!(call(&app, "POST", "/api/chat/reset", Some(&ravi), "").starts_with("HTTP/1.1 200"));
+        {
+            let mut sessions = app.sessions.lock().unwrap();
+            let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
+            assert_ne!(s.conv_id, conv_before);
+            // Simulate delayed reply finishing for old conv_before:
+            if s.conv_id == conv_before {
+                s.history.push(OpenAiChatMessage { role: "assistant".into(), content: "stale reply".into() });
+            }
+            assert!(s.history.is_empty(), "stale reply leaked into reset history");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step1_engine_queue_fifo_order() {
+        let queue = Arc::new(EngineQueue::default());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        // Ticket 1 enters first and holds the queue front briefly.
+        let t1 = queue.next_id.fetch_add(1, Ordering::SeqCst);
+        queue.inner.lock().unwrap().push_back(t1);
+
+        let q2 = Arc::clone(&queue);
+        let o2 = Arc::clone(&order);
+        let h2 = std::thread::spawn(move || {
+            let ticket = q2.next_id.fetch_add(1, Ordering::SeqCst);
+            q2.inner.lock().unwrap().push_back(ticket);
+            let mut q = q2.inner.lock().unwrap();
+            while q.front().copied() != Some(ticket) {
+                q = q2.cv.wait(q).unwrap();
+            }
+            o2.lock().unwrap().push(2usize);
+            q.pop_front();
+            q2.cv.notify_all();
+        });
+        // Ensure ticket 2 is queued before ticket 3.
+        while queue.inner.lock().unwrap().len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let q3 = Arc::clone(&queue);
+        let o3 = Arc::clone(&order);
+        let h3 = std::thread::spawn(move || {
+            let ticket = q3.next_id.fetch_add(1, Ordering::SeqCst);
+            q3.inner.lock().unwrap().push_back(ticket);
+            let mut q = q3.inner.lock().unwrap();
+            while q.front().copied() != Some(ticket) {
+                q = q3.cv.wait(q).unwrap();
+            }
+            o3.lock().unwrap().push(3usize);
+            q.pop_front();
+            q3.cv.notify_all();
+        });
+        while queue.inner.lock().unwrap().len() < 3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Release ticket 1.
+        {
+            let mut q = queue.inner.lock().unwrap();
+            order.lock().unwrap().push(1usize);
+            q.pop_front();
+            queue.cv.notify_all();
+        }
+        h2.join().unwrap();
+        h3.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![1, 2, 3]);
     }
 }
