@@ -368,9 +368,9 @@ pub fn handle<W: Write>(
         ("GET", "/api/vak") => vak::load(&app.org_dir())
             .map(|rules| json!({ "rules": rules, "decisions": vak::read_decisions(&app.org_dir(), 30) }))
             .map_err(|e| refuse("500 Internal Server Error", &e)),
-        ("POST", "/api/vak") => vak_save(app, body),
+        ("POST", "/api/vak") => vak_save(app, &ctx, body),
         ("GET", "/api/org/terms") => Ok(json!({ "terms": org_terms(app) })),
-        ("POST", "/api/org/terms") => terms_save(app, body),
+        ("POST", "/api/org/terms") => terms_save(app, &ctx, body),
         ("GET", "/api/neel") => neel_graph(app),
         ("POST", "/api/passkey/register/begin") => passkey_register_begin(app, &ctx),
         ("POST", "/api/passkey/register/finish") => passkey_register_finish(app, &ctx, body),
@@ -416,8 +416,13 @@ pub fn handle<W: Write>(
         }),
         ("POST", "/api/drive/trash") => drive_base(app, &ctx, uri).and_then(|b| {
             let rel = arg(uri, "path");
-            if is_team(uri) && drive::confidential(&b, &rel) && !is_admin(app, &ctx) {
-                return Err(refuse("403 Forbidden", "Only an administrator can delete confidential files"));
+            if is_team(uri) && !is_admin(app, &ctx) {
+                if drive::confidential(&b, &rel) {
+                    return Err(refuse("403 Forbidden", "Only an administrator can delete confidential files"));
+                }
+                if drive::resolve(&b, &rel).is_ok_and(|p| p.is_dir()) && drive::contains_confidential(&b, &rel) {
+                    return Err(refuse("403 Forbidden", "This folder holds confidential files. Ask an administrator to delete it."));
+                }
             }
             drive::trash(&b, &rel).map(|()| json!({ "ok": true })).map_err(|e| refuse("400 Bad Request", &e))
         }),
@@ -1403,10 +1408,8 @@ fn scan_style(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> 
         sources.push(req.code.clone());
     }
     if !req.folder.trim().is_empty() {
-        if !app.local_files {
-            return Err(refuse("403 Forbidden", "Folder scans are only allowed when Maya runs on this computer only"));
-        }
-        sources.extend(style::collect_sources(Path::new(req.folder.trim()), 200).map_err(|e| refuse("400 Bad Request", &e))?);
+        let safe_dir = check_safe_local_folder(app, req.folder.trim())?;
+        sources.extend(style::collect_sources(&safe_dir, 200).map_err(|e| refuse("400 Bad Request", &e))?);
     }
     if sources.is_empty() {
         return Err(refuse("400 Bad Request", "Paste some of your code or choose a folder with source files"));
@@ -1448,7 +1451,10 @@ struct VakReq {
     rules: Vec<vak::VakRule>,
 }
 
-fn vak_save(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+fn vak_save(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    if !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an office administrator can change company rules"));
+    }
     let req: VakReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     let bad = |s: &str| s.trim().is_empty() || s.len() > 120;
     if req.rules.len() > 100 || req.rules.iter().any(|r| bad(&r.id) || bad(&r.title) || r.source.len() > 200) {
@@ -1463,7 +1469,10 @@ struct TermsReq {
     terms: Vec<String>,
 }
 
-fn terms_save(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+fn terms_save(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    if !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an office administrator can change private terms"));
+    }
     let req: TermsReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     let terms: Vec<String> = req.terms.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
     if terms.len() > 200 || terms.iter().any(|t| t.len() > 60) {
@@ -1560,22 +1569,28 @@ fn drive_file(app: &AppState, base: &Path, rel: &str) -> Result<Value, Refusal> 
     }
 }
 
+fn check_safe_local_folder(app: &AppState, folder: &str) -> Result<PathBuf, Refusal> {
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "Opening folders on this computer works only when Maya runs on this computer"));
+    }
+    let p = std::fs::canonicalize(folder).map_err(|_| refuse("404 Not Found", "Folder not found"))?;
+    if !p.is_dir() {
+        return Err(refuse("400 Bad Request", "Not a folder"));
+    }
+    let root_canon = std::fs::canonicalize(&app.root).unwrap_or_else(|_| app.root.clone());
+    if p == root_canon || p.starts_with(&root_canon) || root_canon.starts_with(&p) {
+        return Err(refuse("403 Forbidden", "Choose a more specific folder. Maya's own data can't be opened here."));
+    }
+    Ok(p)
+}
+
 /// Root folder of the IDE: the drive ("drive:my" / "drive:team") or, on a loopback server, any
 /// folder on this computer.
 fn project_base(app: &AppState, ctx: &Ctx, root: &str) -> Result<PathBuf, Refusal> {
     match root {
         "" | "drive:my" => drive_base(app, ctx, "?area=my"),
         "drive:team" => drive_base(app, ctx, "?area=team"),
-        folder => {
-            if !app.local_files {
-                return Err(refuse("403 Forbidden", "Opening folders on this computer works only when Maya runs on this computer"));
-            }
-            let p = std::fs::canonicalize(folder).map_err(|_| refuse("404 Not Found", "Folder not found"))?;
-            if !p.is_dir() {
-                return Err(refuse("400 Bad Request", "Not a folder"));
-            }
-            Ok(p)
-        }
+        folder => check_safe_local_folder(app, folder),
     }
 }
 
@@ -2139,5 +2154,212 @@ mod tests {
         assert!(is_app_route("/api/me") && is_app_route("/") && !is_app_route("/v1/chat/completions"));
         assert_eq!(weekday(0), "thursday");
         assert_eq!(query("/x?a=1&b=two", "b").as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn test_step0_item1_project_base_blocks_maya_data_and_parent() {
+        let mut app = app("s0_item1");
+        app.local_files = true;
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let asha = sign_in(&app, "asha", "correct horse");
+
+        // Create a dummy file in app.root and org_dir so accounts.json / root / org_dir exist.
+        std::fs::write(app.root.join("accounts.json"), r#"[{"name":"x"}]"#).unwrap();
+        std::fs::create_dir_all(app.org_dir()).unwrap();
+        let parent = app.root.parent().unwrap().to_path_buf();
+        let ok_proj = std::env::temp_dir().join(format!("sri_ok_proj_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ok_proj);
+        std::fs::write(ok_proj.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let root_str = app.root.to_string_lossy().to_string();
+        let org_str = app.org_dir().to_string_lossy().to_string();
+        let parent_str = parent.to_string_lossy().to_string();
+        let ok_str = ok_proj.to_string_lossy().to_string();
+
+        for bad_root in [&root_str, &org_str, &parent_str] {
+            let enc = bad_root.replace('\\', "%5C");
+            let r_tree = call(&app, "GET", &format!("/api/project/tree?root={enc}"), Some(&asha), "");
+            assert!(r_tree.starts_with("HTTP/1.1 403"), "tree allowed {bad_root}: {r_tree}");
+            assert!(r_tree.contains("Choose a more specific folder. Maya's own data can't be opened here."), "{r_tree}");
+
+            let r_file = call(&app, "GET", &format!("/api/project/file?root={enc}&path=accounts.json"), Some(&asha), "");
+            assert!(r_file.starts_with("HTTP/1.1 403"), "file allowed {bad_root}: {r_file}");
+
+            let r_search = call(&app, "GET", &format!("/api/project/search?root={enc}&q=accounts"), Some(&ravi), "");
+            assert!(r_search.starts_with("HTTP/1.1 403"), "search allowed {bad_root}: {r_search}");
+
+            let r_locate = call(&app, "POST", "/api/project/locate", Some(&ravi), &json!({ "root": bad_root, "query": "accounts" }).to_string());
+            assert!(r_locate.starts_with("HTTP/1.1 403"), "locate allowed {bad_root}: {r_locate}");
+
+            let r_write = call(&app, "POST", "/api/project/write", Some(&ravi), &json!({ "root": bad_root, "path": "evil.txt", "text": "x", "expect": "" }).to_string());
+            assert!(r_write.starts_with("HTTP/1.1 403"), "write allowed {bad_root}: {r_write}");
+        }
+
+        // Ordinary project folder still opens cleanly.
+        let ok_enc = ok_str.replace('\\', "%5C");
+        let r_ok = call(&app, "GET", &format!("/api/project/tree?root={ok_enc}"), Some(&asha), "");
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "ordinary folder failed: {r_ok}");
+
+        let _ = std::fs::remove_dir_all(&ok_proj);
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_item2_scan_style_blocks_maya_data_and_parent() {
+        let mut app = app("s0_item2");
+        app.local_files = true;
+        std::fs::create_dir_all(app.org_dir()).unwrap();
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let parent = app.root.parent().unwrap().to_path_buf();
+
+        for bad_folder in [
+            app.root.to_string_lossy().to_string(),
+            app.org_dir().to_string_lossy().to_string(),
+            parent.to_string_lossy().to_string(),
+        ] {
+            let r = call(&app, "POST", "/api/profile/scan", Some(&ravi), &json!({ "folder": bad_folder }).to_string());
+            assert!(r.starts_with("HTTP/1.1 403"), "scan_style allowed {bad_folder}: {r}");
+            assert!(r.contains("Choose a more specific folder. Maya's own data can't be opened here."), "{r}");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_item3_case_and_short_name_confidential_bypass() {
+        let app = app("s0_item3");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        assert!(call(&app, "POST", "/api/drive/folder?area=team&name=shared", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=shared&confidential=false", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&path=shared&name=secret.txt", Some(&ravi), "topsecret").starts_with("HTTP/1.1 200"));
+        // Explicitly mark shared/secret.txt confidential=true.
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=shared/secret.txt&confidential=true", Some(&boss), "").starts_with("HTTP/1.1 200"));
+
+        // Different letter case must STILL be blocked as confidential!
+        let r_raw = call(&app, "GET", "/api/drive/raw?area=team&path=shared/SECRET.txt", Some(&ravi), "");
+        assert!(r_raw.starts_with("HTTP/1.1 403"), "uppercase bypass succeeded: {r_raw}");
+
+        let r_write = call(&app, "POST", "/api/project/write", Some(&ravi), r#"{"root":"drive:team","path":"shared/SECRET.txt","text":"hacked","expect":"topsecret"}"#);
+        assert!(r_write.starts_with("HTTP/1.1 403"), "uppercase write bypass succeeded: {r_write}");
+
+        // Colliding marks in .maya-meta.json: confidential (true) must win.
+        let team_dir = app.org_dir().join("drive");
+        std::fs::write(
+            team_dir.join(".maya-meta.json"),
+            r#"{"shared/secret.txt": true, "shared/SECRET.txt": false}"#,
+        )
+        .unwrap();
+        assert!(drive::confidential(&team_dir, "shared/secret.txt"), "confidential must win on case collision");
+
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_item4_reserved_maya_and_trash_paths_refused() {
+        let app = app("s0_item4");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        for reserved in [".maya-meta.json", ".MAYA-META.JSON", ".maya-other", ".trash", ".TRASH"] {
+            let up = call(&app, "POST", &format!("/api/drive/upload?area=team&name={reserved}"), Some(&ravi), "{}");
+            assert!(up.starts_with("HTTP/1.1 400") || up.starts_with("HTTP/1.1 403"), "upload {reserved}: {up}");
+
+            let mk = call(&app, "POST", &format!("/api/drive/folder?area=team&name={reserved}"), Some(&ravi), "");
+            assert!(mk.starts_with("HTTP/1.1 400") || mk.starts_with("HTTP/1.1 403"), "mkdir {reserved}: {mk}");
+
+            let ls = call(&app, "GET", &format!("/api/drive?area=team&path={reserved}"), Some(&ravi), "");
+            assert!(ls.starts_with("HTTP/1.1 400") || ls.starts_with("HTTP/1.1 403"), "list {reserved}: {ls}");
+
+            let rd = call(&app, "GET", &format!("/api/drive/file?area=team&path={reserved}"), Some(&ravi), "");
+            assert!(
+                (rd.starts_with("HTTP/1.1 400") || rd.starts_with("HTTP/1.1 403") || rd.starts_with("HTTP/1.1 404"))
+                    && rd.contains("Invalid name"),
+                "read {reserved}: {rd}"
+            );
+
+            let wr = call(&app, "POST", "/api/project/write", Some(&boss), &json!({"root":"drive:team","path":reserved,"text":"{}","expect":""}).to_string());
+            assert!(wr.starts_with("HTTP/1.1 400") || wr.starts_with("HTTP/1.1 403"), "write {reserved}: {wr}");
+
+            let tr = call(&app, "POST", &format!("/api/drive/trash?area=team&path={reserved}"), Some(&boss), "");
+            assert!(tr.starts_with("HTTP/1.1 400") || tr.starts_with("HTTP/1.1 403"), "trash {reserved}: {tr}");
+
+            let fl = call(&app, "POST", &format!("/api/drive/flag?area=team&path={reserved}&confidential=false"), Some(&boss), "");
+            assert!(fl.starts_with("HTTP/1.1 400") || fl.starts_with("HTTP/1.1 403"), "flag {reserved}: {fl}");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_item5_trash_folder_holding_confidential_refused() {
+        let app = app("s0_item5");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        assert!(call(&app, "POST", "/api/drive/folder?area=team&name=pub", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=pub&confidential=false", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&path=pub&name=inner.txt", Some(&ravi), "secret").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=pub/inner.txt&confidential=true", Some(&boss), "").starts_with("HTTP/1.1 200"));
+
+        let tr = call(&app, "POST", "/api/drive/trash?area=team&path=pub", Some(&ravi), "");
+        assert!(tr.starts_with("HTTP/1.1 403"), "non-admin deleted folder with confidential file: {tr}");
+        assert!(tr.contains("This folder holds confidential files. Ask an administrator to delete it."), "{tr}");
+
+        // Admin can still delete it.
+        assert!(call(&app, "POST", "/api/drive/trash?area=team&path=pub", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_item6_vak_save_admin_only() {
+        let app = app("s0_item6");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        let r_emp = call(&app, "POST", "/api/vak", Some(&ravi), r#"{"rules":[]}"#);
+        assert!(r_emp.starts_with("HTTP/1.1 403"), "non-admin updated vak rules: {r_emp}");
+
+        let r_boss = call(&app, "POST", "/api/vak", Some(&boss), r#"{"rules":[]}"#);
+        assert!(r_boss.starts_with("HTTP/1.1 200"), "admin failed vak save: {r_boss}");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_item7_terms_save_admin_only() {
+        let app = app("s0_item7");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        let r_emp = call(&app, "POST", "/api/org/terms", Some(&ravi), r#"{"terms":[]}"#);
+        assert!(r_emp.starts_with("HTTP/1.1 403"), "non-admin updated org terms: {r_emp}");
+
+        let r_boss = call(&app, "POST", "/api/org/terms", Some(&boss), r#"{"terms":["ProjectX"]}"#);
+        assert!(r_boss.starts_with("HTTP/1.1 200"), "admin failed terms save: {r_boss}");
+        let _ = std::fs::remove_dir_all(&app.root);
     }
 }

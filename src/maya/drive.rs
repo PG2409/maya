@@ -27,12 +27,18 @@ pub struct Entry {
     pub modified: u64,
 }
 
+pub fn is_reserved_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low == TRASH || low.starts_with(".maya-")
+}
+
 pub fn valid_name(name: &str) -> bool {
     (1..=120).contains(&name.chars().count())
         && name != "."
         && name != ".."
         && !name.ends_with('.')
         && !name.ends_with(' ')
+        && !is_reserved_name(name)
         && !name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
 }
 
@@ -65,7 +71,7 @@ pub fn list(base: &Path, rel: &str) -> Result<Vec<Entry>, String> {
     for e in std::fs::read_dir(&dir).map_err(|e| format!("Cannot open folder: {e}"))?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
-        if name == TRASH || name == META || m.file_type().is_symlink() {
+        if is_reserved_name(&name) || m.file_type().is_symlink() {
             continue;
         }
         out.push(Entry { name, dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, modified: modified(&m) });
@@ -174,15 +180,44 @@ fn norm(rel: &str) -> String {
     rel.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
 }
 
+fn canonical_meta_key(base: &Path, rel: &str) -> String {
+    if let (Ok(canon_base), Ok(joined)) = (std::fs::canonicalize(base), resolve(base, rel)) {
+        if let Ok(canon_target) = std::fs::canonicalize(&joined) {
+            if let Ok(stripped) = canon_target.strip_prefix(&canon_base) {
+                let parts: Vec<String> = stripped
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
+                        _ => None,
+                    })
+                    .collect();
+                return parts.join("/");
+            }
+        }
+    }
+    norm(rel).to_lowercase()
+}
+
 fn load_meta(base: &Path) -> std::collections::BTreeMap<String, bool> {
-    std::fs::read_to_string(base.join(META)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let raw: std::collections::BTreeMap<String, bool> = std::fs::read_to_string(base.join(META))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in raw {
+        let key = norm(&k).to_lowercase();
+        out.entry(key)
+            .and_modify(|existing: &mut bool| *existing = *existing || v)
+            .or_insert(v);
+    }
+    out
 }
 
 /// Team files are confidential unless the office marked the file, or the nearest marked folder
 /// above it, as not confidential. Confidential files can be viewed in Maya but not downloaded or edited.
 pub fn confidential(base: &Path, rel: &str) -> bool {
     let meta = load_meta(base);
-    let mut p = norm(rel);
+    let mut p = canonical_meta_key(base, rel);
     loop {
         if let Some(&c) = meta.get(&p) {
             return c;
@@ -195,12 +230,52 @@ pub fn confidential(base: &Path, rel: &str) -> bool {
     }
 }
 
+/// Returns true if `rel` itself or any file/folder inside `rel` is confidential.
+pub fn contains_confidential(base: &Path, rel: &str) -> bool {
+    if confidential(base, rel) {
+        return true;
+    }
+    let Ok(root) = resolve(base, rel) else {
+        return false;
+    };
+    if !root.is_dir() {
+        return false;
+    }
+    let mut stack = vec![(root, norm(rel))];
+    while let Some((dir, dir_rel)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_reserved_name(&name) || meta.file_type().is_symlink() {
+                continue;
+            }
+            let child_rel = if dir_rel.is_empty() {
+                name
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+            if confidential(base, &child_rel) {
+                return true;
+            }
+            if meta.is_dir() {
+                stack.push((entry.path(), child_rel));
+            }
+        }
+    }
+    false
+}
+
 pub fn set_confidential(base: &Path, rel: &str, conf: bool) -> Result<(), String> {
     if !resolve(base, rel)?.exists() {
         return Err("Not found".into());
     }
     let mut meta = load_meta(base);
-    meta.insert(norm(rel), conf);
+    meta.insert(canonical_meta_key(base, rel), conf);
     let tmp = base.join(".maya-meta.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?).map_err(|e| format!("Cannot save: {e}"))?;
     std::fs::rename(&tmp, base.join(META)).map_err(|e| format!("Cannot save: {e}"))

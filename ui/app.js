@@ -528,7 +528,7 @@ async function runCommand(text, fromVoice) {
   if (r.data.chat.length) {
     out.textContent += r.data.jobs.length ? "Started " + r.data.jobs.length + " agent(s). Answering the rest:\n\n" : "";
     const base = out.textContent;
-    await stream("/api/chat", { message: r.data.chat.join("\n"), bhav: true, router: "varuna", voice: !!fromVoice }, (e) => {
+    await stream("/api/chat", { message: r.data.chat.join("\n"), bhav: $("chat-bhav").checked, router: "varuna", voice: !!fromVoice }, (e) => {
       if (e.delta) out.textContent += e.delta;
       if (e.done) { out.textContent = base + e.text; speak(e.text); }
       if (e.error) out.textContent = base + "Error: " + e.error;
@@ -1705,6 +1705,9 @@ async function loadOrg() {
       : [el("li", "No approvals yet.")]));
   }
   if (t.ok) $("terms").value = t.data.terms.join("\n");
+  $("vak-edit-wrap").hidden = !me.admin;
+  $("terms-save").hidden = !me.admin;
+  $("terms").readOnly = !me.admin;
 }
 
 $("vak-save").addEventListener("click", async () => {
