@@ -111,6 +111,28 @@ impl AccountStore {
         self.accounts.last().ok_or_else(|| "account was not stored".to_string())
     }
 
+    pub fn change_password(&mut self, user_id: &str, current: &str, next: &str) -> Result<(), String> {
+        if next.chars().count() < 8 {
+            return Err("Password must be at least 8 characters".into());
+        }
+        let idx = self
+            .accounts
+            .iter()
+            .position(|a| a.id == user_id)
+            .ok_or_else(|| "Account not found".to_string())?;
+        let name = self.accounts[idx].name.clone();
+        if self.verify(&name, current).is_none() {
+            return Err("Current password is wrong".into());
+        }
+        let salt = random_bytes(16)?;
+        let iters = self.accounts[idx].iters.max(10_000);
+        let hash = pbkdf2_sha256(next.as_bytes(), &salt, iters)?;
+        self.accounts[idx].salt = hex(&salt);
+        self.accounts[idx].hash = hex(&hash);
+        self.accounts[idx].iters = iters;
+        Ok(())
+    }
+
     pub fn find(&self, name: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.name.eq_ignore_ascii_case(name))
     }
@@ -220,6 +242,10 @@ impl Sessions {
 
     pub fn logout(&mut self, token: &str) {
         self.map.retain(|t, _| !ct_eq(t.as_bytes(), token.as_bytes()));
+    }
+
+    pub fn revoke_other_sessions(&mut self, user_id: &str, keep_token: &str) {
+        self.map.retain(|t, s| s.user_id != user_id || ct_eq(t.as_bytes(), keep_token.as_bytes()));
     }
 }
 
@@ -342,5 +368,23 @@ mod tests {
         assert_ne!(space_dir(root, a.kind, &a.id), space_dir(root, b.kind, &b.id));
         assert!(space_dir(root, AccountKind::Office, "x").to_string_lossy().contains("office"));
         assert!(space_dir(root, AccountKind::Personal, "x").to_string_lossy().contains("personal"));
+    }
+
+    #[test]
+    fn test_step2_change_password_revokes_other_sessions() {
+        let dir = std::env::temp_dir().join("maya_s2_pw");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = AccountStore::load(&dir.join("accounts.json")).unwrap();
+        let uid = store.add("alice", AccountKind::Personal, "old-password-1", 1_000).unwrap().id.clone();
+        let mut sess = Sessions::default();
+        let t0 = Instant::now();
+        let tok1 = sess.login(&store, "alice", "old-password-1", t0).unwrap();
+        let tok2 = sess.login(&store, "alice", "old-password-1", t0).unwrap();
+        assert!(store.change_password(&uid, "wrong-pw", "new-password-2").is_err());
+        store.change_password(&uid, "old-password-1", "new-password-2").unwrap();
+        sess.revoke_other_sessions(&uid, &tok1);
+        assert!(sess.get_mut(&tok1, t0).is_some(), "current session must stay active");
+        assert!(sess.get_mut(&tok2, t0).is_none(), "other sessions must end");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

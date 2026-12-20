@@ -25,6 +25,21 @@
       <p id="passkey-hint" class="muted small" hidden>Passkeys work at <a id="passkey-link" href="/">localhost</a>.</p>
       <p id="login-error" class="error" role="alert"></p>
     </form>
+    <form id="setup-form" class="login-card" hidden>
+      <div class="brand big"><span class="logo" aria-hidden="true">◆</span> Maya</div>
+      <h2>Create the first account</h2>
+      <label for="setup-name">Name</label>
+      <input id="setup-name" autocomplete="username" required>
+      <label for="setup-pass">Password (at least 8 characters)</label>
+      <input id="setup-pass" type="password" autocomplete="new-password" minlength="8" required>
+      <label for="setup-kind">Account type</label>
+      <select id="setup-kind">
+        <option value="office">Office (administrator)</option>
+        <option value="personal">Personal</option>
+      </select>
+      <button type="submit" class="primary wide">Create account</button>
+      <p id="setup-error" class="error" role="alert"></p>
+    </form>
     <form id="otp-form" class="login-card" hidden>
       <div class="brand big"><span class="logo" aria-hidden="true">◆</span> Maya</div>
       <h2 class="otp-title">Check your email</h2>
@@ -132,12 +147,16 @@
             <nav class="drive-nav" aria-label="Drive areas">
               <button type="button" class="drive-area" data-area="my" aria-current="true">My files</button>
               <button type="button" class="drive-area office-only" data-area="team">Team folders</button>
+              <button type="button" class="drive-area" data-area="trash-my">Trash</button>
+              <button type="button" class="drive-area office-only" data-area="trash-team">Team trash</button>
               <p class="muted small drive-note">Stored on this laptop. AI reads a file only when you ask.</p>
             </nav>
             <div class="drive-main" id="drive-drop">
               <div class="drive-bar">
                 <ol id="drive-crumbs" class="crumbs" aria-label="Folder"></ol>
                 <div class="drive-actions">
+                  <label for="drive-search" class="sr-only">Search files</label>
+                  <input id="drive-search" type="search" placeholder="Search files">
                   <button type="button" id="drive-new-folder" class="ghost">New folder</button>
                   <label class="button primary-btn" for="drive-upload">Upload</label>
                   <input id="drive-upload" type="file" multiple class="sr-only">
@@ -145,7 +164,7 @@
               </div>
               <div class="drive-table-wrap">
                 <table class="files">
-                  <thead><tr><th scope="col">Name</th><th scope="col">Modified</th><th scope="col">Size</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+                  <thead><tr><th scope="col">Name</th><th scope="col">Access</th><th scope="col">Changed</th><th scope="col">Size</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
                   <tbody id="drive-list"></tbody>
                 </table>
                 <p id="drive-empty" class="empty" hidden>Drop files here or use Upload.</p>
@@ -167,6 +186,8 @@
                 <button type="button" id="preview-flag" class="ghost" hidden></button>
               </div>
               <pre id="preview-text" class="preview-text"></pre>
+              <img id="preview-img" class="preview-media" hidden alt="File preview">
+              <iframe id="preview-pdf" class="preview-media preview-pdf" hidden title="PDF preview"></iframe>
               <div id="preview-editing" class="preview-editing" hidden>
                 <label for="preview-editor" class="sr-only">File text</label>
                 <textarea id="preview-editor" class="mono" spellcheck="false"></textarea>
@@ -315,6 +336,15 @@
             <button type="button" id="passkey-add" class="primary">Add a passkey</button>
             <span id="passkey-msg" class="muted small" role="status"></span>
           </section>
+          <form id="pw-form" class="card">
+            <h2>Change password</h2>
+            <label for="pw-current">Current password</label>
+            <input id="pw-current" type="password" autocomplete="current-password" required>
+            <label for="pw-next">New password (at least 8 characters)</label>
+            <input id="pw-next" type="password" autocomplete="new-password" minlength="8" required>
+            <button type="submit" class="primary">Save password</button>
+            <span id="pw-status" class="muted small" role="status"></span>
+          </form>
         </section>
 
         <!-- Office: canvas -->
@@ -453,5 +483,17 @@
       </section>
     </aside>
   </div>
+  <dialog id="modal-dialog" class="modal-dialog" aria-labelledby="modal-title">
+    <form id="modal-form" method="dialog">
+      <h2 id="modal-title"></h2>
+      <p id="modal-msg" class="muted small"></p>
+      <label id="modal-label" for="modal-input" class="sr-only">Value</label>
+      <input id="modal-input">
+      <div class="row modal-actions">
+        <button type="button" id="modal-cancel" class="ghost">Cancel</button>
+        <button type="submit" id="modal-ok" class="primary">OK</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

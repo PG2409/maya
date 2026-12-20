@@ -38,7 +38,7 @@ async function api(method, url, body) {
   if (body !== undefined) opts.body = JSON.stringify(body);
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && url !== "/api/login") signedOut();
+  if (res.status === 401 && url !== "/api/login" && url !== "/api/setup") signedOut("Your session ended. Sign in again.");
   return { ok: res.ok, status: res.status, data };
 }
 
@@ -53,7 +53,7 @@ async function stream(url, body, onEvent, signal) {
       body: JSON.stringify(body),
       signal,
     });
-    if (res.status === 401) { signedOut(); return { completed: false, aborted: false, error: "unauthorized" }; }
+    if (res.status === 401) { signedOut("Your session ended. Sign in again."); return { completed: false, aborted: false, error: "unauthorized" }; }
     if (!(res.headers.get("content-type") || "").includes("event-stream")) {
       const j = await res.json().catch(() => ({ error: res.statusText }));
       const msg = j.error || res.statusText || "Request failed";
@@ -124,7 +124,74 @@ function brief(text) {
 console.assert(brief("Hi there. Second one! Third.") === "Hi there. Second one!", "brief");
 console.assert(brief("- **Step** one\n```py\nx\n```\nDone.") === "Step one Done.", "brief markdown");
 
+function showDialog({ title, message, showInput, initial, okLabel, showCancel }) {
+  return new Promise((resolve) => {
+    const dlg = $("modal-dialog");
+    const prevFocus = document.activeElement;
+    $("modal-title").textContent = title || "";
+    $("modal-msg").textContent = message || "";
+    $("modal-msg").hidden = !message;
+    $("modal-input").hidden = !showInput;
+    $("modal-input").value = initial || "";
+    $("modal-ok").textContent = okLabel || "OK";
+    $("modal-cancel").hidden = !showCancel;
+
+    const cleanup = (val) => {
+      dlg.removeEventListener("cancel", onCancel);
+      dlg.removeEventListener("keydown", onKey);
+      $("modal-form").removeEventListener("submit", onSubmit);
+      $("modal-cancel").removeEventListener("click", onCancel);
+      if (dlg.open) dlg.close();
+      if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus({ preventScroll: true });
+      resolve(val);
+    };
+    const onSubmit = (ev) => {
+      ev.preventDefault();
+      cleanup(showInput ? $("modal-input").value : true);
+    };
+    const onCancel = (ev) => {
+      if (ev) ev.preventDefault();
+      cleanup(showInput ? null : false);
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); onCancel(); return; }
+      if (ev.key === "Tab") {
+        const focusables = [...dlg.querySelectorAll("input:not([hidden]), button:not([hidden])")];
+        if (!focusables.length) return;
+        const idx = focusables.indexOf(document.activeElement);
+        const next = ev.shiftKey ? (idx <= 0 ? focusables.length - 1 : idx - 1) : (idx === focusables.length - 1 ? 0 : idx + 1);
+        ev.preventDefault();
+        focusables[next].focus();
+      }
+    };
+    $("modal-form").addEventListener("submit", onSubmit);
+    $("modal-cancel").addEventListener("click", onCancel);
+    dlg.addEventListener("cancel", onCancel);
+    dlg.addEventListener("keydown", onKey);
+    dlg.showModal();
+    (showInput ? $("modal-input") : $("modal-ok")).focus();
+  });
+}
+const askModal = (title, initial, message) => showDialog({ title, message, showInput: true, initial, okLabel: "OK", showCancel: true });
+const confirmModal = (message, title) => showDialog({ title: title || "Confirm", message, showInput: false, okLabel: "OK", showCancel: true });
+const alertModal = (message, title) => showDialog({ title: title || "Notice", message, showInput: false, okLabel: "OK", showCancel: false });
+
 // ---------- sign in / out ----------
+
+$("setup-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("setup-error").textContent = "";
+  const r = await api("POST", "/api/setup", {
+    name: $("setup-name").value,
+    password: $("setup-pass").value,
+    kind: $("setup-kind").value,
+  });
+  $("setup-pass").value = "";
+  if (!r.ok) { $("setup-error").textContent = r.data.error || "Could not create account"; return; }
+  $("setup-form").hidden = true;
+  $("login-form").hidden = false;
+  await signedIn(r.data);
+});
 
 $("login-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -207,13 +274,14 @@ $("logout").addEventListener("click", async () => {
   signedOut();
 });
 
-function signedOut() {
+function signedOut(reason) {
   token = null;
   me = null;
   sessionStorage.removeItem("maya_token");
   $("shell").hidden = true;
   $("who").hidden = true;
   $("login").hidden = false;
+  $("login-error").textContent = reason || "";
   $("flag").hidden = true;
   $("flag").textContent = "";
   $("reset-error").hidden = true;
@@ -500,7 +568,7 @@ async function startJob(body, handlers) {
   let r = await api("POST", "/api/jobs", body);
   if (r.status === 409 && r.data.approval_needed) {
     const rule = r.data.approval_needed.title || "a company rule";
-    if (!confirm("Company rule: " + rule + "\n\nApprove this task as " + me.name + "?")) {
+    if (!(await confirmModal("Company rule: " + rule + "\n\nApprove this task as " + me.name + "?"))) {
       handlers.onEvent && handlers.onEvent({ error: "Not approved" });
       return null;
     }
@@ -1067,9 +1135,9 @@ function renderTabs() {
     b.addEventListener("click", () => { ide.active = t.path; renderTabs(); renderFiles(); showEditor(t); });
     const x = el("span", "✕", "x");
     x.setAttribute("aria-label", "Close " + t.path);
-    x.addEventListener("click", (e) => {
+    x.addEventListener("click", async (e) => {
       e.stopPropagation();
-      if (t.text !== t.saved && !confirm("Close " + t.path + " without saving?")) return;
+      if (t.text !== t.saved && !(await confirmModal("Close " + t.path + " without saving?"))) return;
       ide.tabs = ide.tabs.filter((o) => o !== t);
       if (ide.active === t.path) ide.active = ide.tabs.length ? ide.tabs[ide.tabs.length - 1].path : null;
       renderTabs();
@@ -1119,16 +1187,20 @@ $("ide-editor").addEventListener("keydown", (e) => {
 });
 $("ide-save").addEventListener("click", saveTab);
 
-function askFileName(suggest) {
-  const name = (prompt("File name (for example src/app.js)", suggest || "") || "").trim().replace(/^\/+/, "");
+async function askFileName(suggest) {
+  const raw = await askModal("File name", suggest || "", "For example src/app.js");
+  const name = (raw || "").trim().replace(/^\/+/, "");
   if (!name) return null;
-  if (!/^[\w .()\/-]+\.[A-Za-z0-9]+$/.test(name) || name.split("/").some((p) => !p || p === "..")) { alert("Use a simple name with an extension, like app.py"); return null; }
+  if (!/^[\w .()\/-]+\.[A-Za-z0-9]+$/.test(name) || name.split("/").some((p) => !p || p === "..")) {
+    await alertModal("Use a simple name with an extension, like app.py");
+    return null;
+  }
   return name;
 }
 
 // A new, empty file: it exists on disk after the first save or applied fix.
-$("ide-new").addEventListener("click", () => {
-  const path = askFileName();
+$("ide-new").addEventListener("click", async () => {
+  const path = await askFileName();
   if (!path) return;
   if (ide.files.includes(path) || ide.tabs.some((t) => t.path === path)) { openFile(path); return; }
   const t = { path, text: "", saved: "", isNew: true };
@@ -1142,7 +1214,7 @@ $("ide-new").addEventListener("click", () => {
 async function saveScratchAs() {
   const text = $("ide-editor").value;
   if (!text.trim()) return;
-  const path = askFileName(ide.fix && ide.fix.path);
+  const path = await askFileName(ide.fix && ide.fix.path);
   if (!path) return;
   const t = { path, text, saved: "", isNew: true };
   if (!(await writeFile(t, text))) return;
@@ -1318,7 +1390,7 @@ $("ide-run").addEventListener("click", async () => {
   const code = $("ide-editor").value;
   if (!code.trim()) return;
   const name = t ? t.path : "scratch.py";
-  if (!confirm("Run " + name + " in the Python sandbox?\n\nFiles, network and other programs are blocked, and it stops after 5 seconds.")) return;
+  if (!(await confirmModal("Run " + name + " in the Python sandbox?\n\nFiles, network and other programs are blocked, and it stops after 5 seconds."))) return;
   codePane("term");
   const term = $("code-term");
   term.append(el("div", "$ python " + name + "   (sandbox)", "note"));
@@ -1372,7 +1444,7 @@ $("ide-apply").addEventListener("click", async () => {
   if (!f || !f.best) return;
   const before = f.original.split("\n").length, after = f.best.split("\n").length;
   // A small model can return only part of a file; never replace a file with a fragment silently.
-  if (after < before * 0.6 && !confirm("The fix has " + after + " lines and your code has " + before + ". It may be only part of the file. Apply anyway?")) return;
+  if (after < before * 0.6 && !(await confirmModal("The fix has " + after + " lines and your code has " + before + ". It may be only part of the file. Apply anyway?"))) return;
   if (f.tab) {
     if (!(await writeFile(f.tab, f.best))) return;
     ide.active = f.tab.path;
@@ -1428,21 +1500,55 @@ function renderDiff(a, b) {
 
 // ---------- drive (files on this laptop, WorkDrive-style) ----------
 
-const drive = { area: "my", path: "", file: null };
+const drive = { area: "my", path: "", file: null, previewUrl: null };
 const MAX_UPLOAD = 1000000; // the local server accepts bodies up to 1 MiB
+
+function revokePreviewMedia() {
+  if (drive.previewUrl) { URL.revokeObjectURL(drive.previewUrl); drive.previewUrl = null; }
+  $("preview-img").hidden = true;
+  $("preview-img").removeAttribute("src");
+  $("preview-pdf").hidden = true;
+  $("preview-pdf").removeAttribute("src");
+}
 
 document.querySelectorAll(".drive-area").forEach((b) => b.addEventListener("click", () => {
   drive.area = b.dataset.area;
   drive.path = "";
+  $("drive-search").value = "";
   document.querySelectorAll(".drive-area").forEach((o) => o.setAttribute("aria-current", String(o === b)));
   loadDrive();
 }));
 
-const driveUrl = (route, extra) => "/api/drive" + route + "?area=" + drive.area + "&path=" + encodeURIComponent(extra === undefined ? drive.path : extra);
+const driveBaseArea = () => (drive.area === "trash-team" ? "team" : drive.area === "trash-my" ? "my" : drive.area);
+const isTrashArea = () => drive.area === "trash-my" || drive.area === "trash-team";
+const driveUrl = (route, extra) => "/api/drive" + route + "?area=" + driveBaseArea() + "&path=" + encodeURIComponent(extra === undefined ? drive.path : extra);
 const joinPath = (dir, name) => (dir ? dir + "/" : "") + name;
 
 async function loadDrive() {
+  revokePreviewMedia();
   $("drive-preview").hidden = true;
+  const q = $("drive-search").value.trim();
+  const inTrash = isTrashArea();
+  $("drive-new-folder").hidden = inTrash;
+  document.querySelector("label[for=drive-upload]").hidden = inTrash;
+  if (inTrash) {
+    const r = await api("GET", driveUrl("/trash"));
+    if (!r.ok) { $("drive-status").textContent = r.data.error || "Could not open trash"; return; }
+    $("drive-crumbs").replaceChildren(el("li", drive.area === "trash-team" ? "Team trash" : "Trash"));
+    const rows = r.data.items.map(trashRow);
+    $("drive-list").replaceChildren(...rows);
+    $("drive-empty").hidden = rows.length > 0;
+    return;
+  }
+  if (q) {
+    const r = await api("GET", driveUrl("/search") + "&q=" + encodeURIComponent(q));
+    if (!r.ok) { $("drive-status").textContent = r.data.error || "Search failed"; return; }
+    $("drive-crumbs").replaceChildren(el("li", "Search: " + q));
+    const rows = r.data.items.map((it) => driveRow({ name: it.path, dir: false, size: 0, modified: 0, confidential: it.confidential, fullPath: it.path }));
+    $("drive-list").replaceChildren(...rows);
+    $("drive-empty").hidden = rows.length > 0;
+    return;
+  }
   const r = await api("GET", driveUrl(""));
   if (!r.ok) { $("drive-status").textContent = r.data.error || "Could not open the folder"; return; }
   renderCrumbs();
@@ -1450,6 +1556,8 @@ async function loadDrive() {
   $("drive-list").replaceChildren(...rows);
   $("drive-empty").hidden = rows.length > 0;
 }
+
+$("drive-search").addEventListener("input", () => { loadDrive(); });
 
 function renderCrumbs() {
   const parts = drive.path ? drive.path.split("/") : [];
@@ -1468,44 +1576,79 @@ function fmtSize(n) {
   return n < 1000 ? n + " B" : n < 1e6 ? (n / 1e3).toFixed(1) + " KB" : (n / 1e6).toFixed(1) + " MB";
 }
 
+function trashRow(t) {
+  const tr = el("tr", null, t.dir ? "dir" : "");
+  const nameCell = el("td");
+  nameCell.append(el("span", t.orig_rel || t.name));
+  const access = driveBaseArea() === "team" ? (t.confidential ? "Confidential" : "Team") : "Personal";
+  const acts = el("td", null, "acts");
+  if (!(driveBaseArea() === "team" && t.confidential && !me.admin)) {
+    const res = el("button", "Restore", "ghost");
+    res.type = "button";
+    res.addEventListener("click", async () => {
+      const r = await api("POST", driveUrl("/restore"), { id: t.id });
+      $("drive-status").textContent = r.ok ? "Restored " + r.data.path + "." : (r.data.error || "Could not restore");
+      loadDrive();
+    });
+    acts.append(res);
+  }
+  tr.append(nameCell, el("td", access), el("td", t.modified ? new Date(t.modified * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""), el("td", t.dir ? "—" : fmtSize(t.bytes)), acts);
+  return tr;
+}
+
 function driveRow(e) {
   const tr = el("tr", null, e.dir ? "dir" : "");
+  const fullPath = e.fullPath || joinPath(drive.path, e.name);
+  const blocked = drive.area === "team" && e.confidential === true && !me.admin;
   const name = el("button", null, "name");
   name.type = "button";
   name.append(el("span", e.dir ? "▸" : "·", "ico"), document.createTextNode(e.name));
-  if (e.confidential === true) name.append(el("span", "Confidential", "lock"));
-  if (e.confidential === false) name.append(el("span", "Shareable", "open"));
   name.addEventListener("click", () => {
-    if (e.dir) { drive.path = joinPath(drive.path, e.name); loadDrive(); } else { previewFile(e, tr); }
+    if (e.dir) { drive.path = fullPath; loadDrive(); } else { previewFile(e, tr, fullPath); }
   });
+  const access = drive.area === "team" ? (e.confidential === true ? "Confidential" : "Team") : "Personal";
   const acts = el("td", null, "acts");
-  if (!e.dir && e.confidential !== true) {
+  if (!e.dir && !blocked) {
     const dl = el("button", "Download", "ghost");
     dl.type = "button";
-    dl.addEventListener("click", () => downloadFile(joinPath(drive.path, e.name), e.name));
+    dl.addEventListener("click", () => downloadFile(fullPath, e.name));
     acts.append(dl);
   }
-  const del = el("button", "Delete", "ghost");
-  del.type = "button";
-  del.addEventListener("click", async () => {
-    if (!confirm("Move “" + e.name + "” to the trash?")) return;
-    const r = await api("POST", driveUrl("/trash", joinPath(drive.path, e.name)));
-    $("drive-status").textContent = r.ok ? "Moved to the trash." : (r.data.error || "Could not delete");
-    loadDrive();
-  });
-  acts.append(del);
+  if (!blocked) {
+    const ren = el("button", "Rename", "ghost");
+    ren.type = "button";
+    ren.addEventListener("click", async () => {
+      const next = await askModal("Rename or move", fullPath, "Enter new name or folder/name path");
+      if (!next || next.trim() === fullPath) return;
+      const r = await api("POST", driveUrl("/move"), { from: fullPath, to: next.trim() });
+      $("drive-status").textContent = r.ok ? "Moved to " + next.trim() + "." : (r.data.error || "Could not move");
+      loadDrive();
+    });
+    acts.append(ren);
+    const del = el("button", "Delete", "ghost");
+    del.type = "button";
+    del.addEventListener("click", async () => {
+      if (!(await confirmModal("Move “" + e.name + "” to the trash?"))) return;
+      const r = await api("POST", driveUrl("/trash", fullPath));
+      $("drive-status").textContent = r.ok ? "Moved to the trash." : (r.data.error || "Could not delete");
+      loadDrive();
+    });
+    acts.append(del);
+  }
   const nameCell = el("td");
   nameCell.append(name);
-  tr.append(nameCell, el("td", e.modified ? new Date(e.modified * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""), el("td", e.dir ? "—" : fmtSize(e.size)), acts);
+  tr.append(nameCell, el("td", access), el("td", e.modified ? new Date(e.modified * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""), el("td", e.dir ? "—" : fmtSize(e.size || 0)), acts);
   return tr;
 }
 
 const CODE_EXT = /\.(py|js|mjs|ts|tsx|jsx|rs|html|htm|css|scss|go|java|c|cpp|h|cs|php|rb|sh|sql)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
 
-async function previewFile(e, row) {
+async function previewFile(e, row, fullPath) {
+  revokePreviewMedia();
   document.querySelectorAll("#drive-list tr").forEach((tr) => tr.removeAttribute("aria-selected"));
   row.setAttribute("aria-selected", "true");
-  const path = joinPath(drive.path, e.name);
+  const path = fullPath || joinPath(drive.path, e.name);
   drive.file = { path, name: e.name, text: null };
   $("drive-preview").hidden = false;
   $("preview-name").textContent = e.name;
@@ -1513,22 +1656,37 @@ async function previewFile(e, row) {
   const r = await api("GET", driveUrl("/file", path));
   const text = r.ok && !r.data.binary ? r.data.text : null;
   const conf = r.data.confidential;
+  const blocked = drive.area === "team" && conf === true && !me.admin;
   Object.assign(drive.file, { text, saved: text, extracted: !!r.data.extracted, confidential: conf === true });
   stopEditing();
-  $("preview-text").textContent = text === null ? (r.data.detail || "No preview for this file.") + (conf ? "" : " Download it to open it.") : text.slice(0, 20000);
+  const isImg = IMAGE_EXT.test(e.name);
+  const isPdf = /\.pdf$/i.test(e.name);
+  $("preview-text").hidden = false;
+  if (isImg || (isPdf && text === null)) {
+    const mediaRes = await fetch(driveUrl("/preview", path), { headers: auth() });
+    if (mediaRes.ok) {
+      const url = URL.createObjectURL(await mediaRes.blob());
+      drive.previewUrl = url;
+      if (isImg) { $("preview-img").src = url; $("preview-img").hidden = false; $("preview-text").hidden = true; }
+      else { $("preview-pdf").src = url; $("preview-pdf").hidden = false; $("preview-text").hidden = true; }
+    }
+  }
+  $("preview-text").textContent = text === null ? (r.data.detail || "No preview for this file.") + (blocked ? "" : " Download it to open it.") : text.slice(0, 20000);
   $("preview-badge").hidden = conf === undefined;
   $("preview-badge").className = "badge-line" + (conf ? "" : " open");
-  $("preview-badge").textContent = conf ? "Confidential: view only. It cannot be downloaded or edited." : "Not confidential: you can edit and download it.";
-  $("preview-download").hidden = conf === true;
-  $("preview-edit").hidden = text === null || r.data.extracted || conf === true;
+  $("preview-badge").textContent = blocked
+    ? ("View only — " + (r.data.viewer || me.name) + ". Cannot be downloaded or edited.")
+    : (conf ? "Confidential (administrator access)." : "Not confidential: you can edit and download it.");
+  $("preview-download").hidden = blocked;
+  $("preview-edit").hidden = text === null || r.data.extracted || blocked;
   $("preview-flag").hidden = !(me.admin && drive.area === "team");
   $("preview-flag").textContent = conf ? "Mark not confidential" : "Mark confidential";
   $("preview-ask").hidden = text === null;
   $("preview-chart").hidden = text === null || me.kind !== "office" || !/\.csv$/i.test(e.name);
-  $("preview-ide").hidden = !CODE_EXT.test(e.name);
+  $("preview-ide").hidden = !CODE_EXT.test(e.name) || blocked;
 }
 
-$("preview-close").addEventListener("click", () => { $("drive-preview").hidden = true; });
+$("preview-close").addEventListener("click", () => { revokePreviewMedia(); $("drive-preview").hidden = true; });
 
 function stopEditing() {
   $("preview-editing").hidden = true;
@@ -1620,7 +1778,8 @@ async function uploadFiles(files) {
 
 $("drive-upload").addEventListener("change", () => { uploadFiles([...$("drive-upload").files]); $("drive-upload").value = ""; });
 $("drive-new-folder").addEventListener("click", async () => {
-  const name = (prompt("Folder name") || "").trim();
+  const raw = await askModal("New folder", "", "Folder name");
+  const name = (raw || "").trim();
   if (!name) return;
   const r = await api("POST", driveUrl("/folder") + "&name=" + encodeURIComponent(name));
   $("drive-status").textContent = r.ok ? "" : (r.data.error || "Could not create the folder");
@@ -1815,7 +1974,7 @@ $("agents-form").addEventListener("submit", async (ev) => {
   await startJob({ kind: "agents", task: $("agents-task").value }, { onEvent: agentsEvent });
 });
 
-function agentsEvent(ev) {
+async function agentsEvent(ev) {
   statusText(ev, $("agents-status"));
   if (ev.agent) {
     if (teamActive && teamActive !== ev.agent) teamDone.add(teamActive);
@@ -1832,7 +1991,7 @@ function agentsEvent(ev) {
   if (ev.needs_approval) {
     $("agents-status").textContent = "The Leader stopped a step it judged irreversible.";
     const task = $("agents-task").value.trim();
-    if (task && confirm("The agents marked a step of this task as irreversible and stopped it.\n\nApprove it as " + me.name + " and run again?")) {
+    if (task && await confirmModal("The agents marked a step of this task as irreversible and stopped it.\n\nApprove it as " + me.name + " and run again?")) {
       resetTeam();
       startJob({ kind: "agents", task, approved: true }, { onEvent: agentsEvent });
     }
@@ -1883,7 +2042,7 @@ $("channel-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const r = await api("POST", "/api/hub/channels", { name: $("channel-name").value.trim() });
   if (r.ok) { channel = $("channel-name").value.trim(); $("channel-name").value = ""; loadChannels(); }
-  else alert(r.data.error || "Could not add the channel");
+  else await alertModal(r.data.error || "Could not add the channel");
 });
 
 $("post-form").addEventListener("submit", async (ev) => {
@@ -2208,4 +2367,22 @@ $("passkey-add").addEventListener("click", async () => {
   if (r.ok) { me.passkeys = r.data.passkeys; setupPasskeyCard(); }
 });
 
-if (token) enter();
+$("pw-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("pw-status").textContent = "";
+  const r = await api("POST", "/api/password", { current: $("pw-current").value, next: $("pw-next").value });
+  $("pw-current").value = "";
+  $("pw-next").value = "";
+  $("pw-status").textContent = r.ok ? "Password updated. Other sessions signed out." : (r.data.error || "Could not update password");
+});
+
+async function checkSetup() {
+  const r = await api("GET", "/api/setup").catch(() => ({ ok: false }));
+  if (r.ok && r.data.empty && r.data.local) {
+    $("login-form").hidden = true;
+    $("setup-form").hidden = false;
+    $("setup-name").focus();
+  }
+}
+
+if (token) enter(); else checkSetup();

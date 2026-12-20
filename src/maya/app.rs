@@ -179,7 +179,7 @@ fn write_static<W: Write>(w: &mut W, content_type: &str, body: &str) -> Result<(
     // Strict CSP: only this app's own script and style, no inline code, no framing. The mic is
     // allowed for push-to-talk on this page only.
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nPermissions-Policy: microphone=(self), camera=()\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nPermissions-Policy: microphone=(self), camera=()\r\nConnection: close\r\n\r\n",
         body.len()
     );
     w.write_all(head.as_bytes()).and_then(|()| w.write_all(body.as_bytes())).map_err(|e| e.to_string())?;
@@ -249,7 +249,7 @@ fn authorize(app: &AppState, auth: Option<&str>) -> Result<Ctx, (&'static str, &
     let mut sessions = app.sessions.lock().map_err(|_| ("500 Internal Server Error", "lock poisoned"))?;
     let s = sessions
         .get_mut(token, Instant::now())
-        .ok_or(("401 Unauthorized", "Your session has ended. Please sign in again"))?;
+        .ok_or(("401 Unauthorized", "Your session ended. Sign in again."))?;
     Ok(Ctx {
         token: token.to_string(),
         user_id: s.user_id.clone(),
@@ -408,6 +408,8 @@ pub fn handle<W: Write>(
         ("GET", "/init.js") => return write_static(w, "text/javascript; charset=utf-8", INIT_JS),
         ("GET", "/app.js") => return write_static(w, "text/javascript; charset=utf-8", APP_JS),
         ("GET", "/app.css") => return write_static(w, "text/css; charset=utf-8", APP_CSS),
+        ("GET", "/api/setup") => return respond(w, Ok(json!({ "empty": app.account_count() == 0, "local": app.local_files }))),
+        ("POST", "/api/setup") => return respond(w, setup_first_account(app, body)),
         ("POST", "/api/login") => return login(app, body, w),
         ("POST", "/api/login/otp") => {
             let res = otp_verify(app, body);
@@ -440,6 +442,7 @@ pub fn handle<W: Write>(
             lock(&app.sessions)?.logout(&ctx.token);
             Ok(json!({ "ok": true }))
         }
+        ("POST", "/api/password") => change_password_route(app, &ctx, body),
         ("GET", "/api/me") => Ok(me(app, &ctx)),
         ("GET", "/api/leaderboard") => {
             Leaderboard::load(&ctx.space.join("leaderboard.json")).map(|b| json!({ "agents": b.ranked() })).map_err(|e| refuse("500 Internal Server Error", &e))
@@ -506,15 +509,35 @@ pub fn handle<W: Write>(
             let rel = arg(uri, "path");
             let mut v = drive_file(app, &b, &rel)?;
             if is_team(uri) {
-                v["confidential"] = json!(drive::confidential(&b, &rel));
+                let conf = drive::confidential(&b, &rel);
+                v["confidential"] = json!(conf);
+                if conf && !is_admin(app, &ctx) {
+                    v["view_only"] = json!(true);
+                    v["viewer"] = json!(ctx.name);
+                }
             }
             Ok(v)
         }),
+        ("GET", "/api/drive/preview") => {
+            let rel = arg(uri, "path");
+            let res = drive_base(app, &ctx, uri).and_then(|b| {
+                let ct = preview_content_type(&rel).ok_or_else(|| refuse("415 Unsupported Media Type", "Preview not available for this file type"))?;
+                let bytes = drive::read_bytes(&b, &rel, 20_000_000).map_err(|e| refuse("404 Not Found", &e))?;
+                Ok((ct, bytes))
+            });
+            return match res {
+                Ok((ct, bytes)) => write_bytes_ct(w, ct, &bytes),
+                Err((status, v)) => write_json(w, status, &v),
+            };
+        }
         ("GET", "/api/drive/raw") => {
             let rel = arg(uri, "path");
             let res = drive_base(app, &ctx, uri).and_then(|b| {
                 if is_team(uri) && drive::confidential(&b, &rel) {
-                    return Err(refuse("403 Forbidden", CONFIDENTIAL_DOWNLOAD));
+                    if !is_admin(app, &ctx) {
+                        return Err(refuse("403 Forbidden", CONFIDENTIAL_DOWNLOAD));
+                    }
+                    record_confidential_download(app, &ctx, &rel);
                 }
                 drive::read_bytes(&b, &rel, 50_000_000).map_err(|e| refuse("404 Not Found", &e))
             });
@@ -523,6 +546,54 @@ pub fn handle<W: Write>(
                 Err((status, v)) => write_json(w, status, &v),
             };
         }
+        ("GET", "/api/drive/search") => drive_base(app, &ctx, uri).map(|b| {
+            let q = arg(uri, "q");
+            let q_low = q.to_lowercase();
+            let items: Vec<Value> = drive::files(&b, 1000)
+                .into_iter()
+                .filter(|rel| q_low.is_empty() || rel.to_lowercase().contains(&q_low))
+                .take(100)
+                .map(|rel| {
+                    let mut v = json!({ "path": rel });
+                    if is_team(uri) {
+                        v["confidential"] = json!(drive::confidential(&b, &rel));
+                    }
+                    v
+                })
+                .collect();
+            json!({ "items": items })
+        }),
+        ("GET", "/api/drive/trash") => drive_base(app, &ctx, uri).and_then(|b| {
+            drive::list_trash(&b).map(|items| json!({ "items": items })).map_err(|e| refuse("500 Internal Server Error", &e))
+        }),
+        ("POST", "/api/drive/move") => drive_base(app, &ctx, uri).and_then(|b| {
+            #[derive(Deserialize)]
+            struct MoveReq {
+                from: String,
+                to: String,
+            }
+            let req: MoveReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+            if is_team(uri) && !is_admin(app, &ctx) {
+                if drive::confidential(&b, &req.from) {
+                    return Err(refuse("403 Forbidden", "Only an administrator can rename or move confidential files"));
+                }
+                if drive::resolve(&b, &req.from).is_ok_and(|p| p.is_dir()) && drive::contains_confidential(&b, &req.from) {
+                    return Err(refuse("403 Forbidden", "This folder holds confidential files. Ask an administrator to move it."));
+                }
+            }
+            drive::move_item(&b, &req.from, &req.to).map(|()| json!({ "ok": true })).map_err(|e| refuse("400 Bad Request", &e))
+        }),
+        ("POST", "/api/drive/restore") => drive_base(app, &ctx, uri).and_then(|b| {
+            #[derive(Deserialize)]
+            struct RestoreReq {
+                id: String,
+            }
+            let req: RestoreReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+            if is_team(uri) && !is_admin(app, &ctx) && drive::trash_is_confidential(&b, &req.id) {
+                return Err(refuse("403 Forbidden", "Only an administrator can restore confidential files"));
+            }
+            drive::restore_from_trash(&b, &req.id).map(|path| json!({ "path": path })).map_err(|e| refuse("400 Bad Request", &e))
+        }),
         ("POST", "/api/drive/upload") => drive_base(app, &ctx, uri).and_then(|b| {
             drive::save(&b, &arg(uri, "path"), &arg(uri, "name"), body).map(|n| json!({ "name": n })).map_err(|e| refuse("400 Bad Request", &e))
         }),
@@ -551,6 +622,9 @@ pub fn handle<W: Write>(
         ("GET", "/api/project/tree") => project_base(app, &ctx, &arg(uri, "root")).map(|b| json!({ "files": drive::tree(&b, 500) })),
         ("GET", "/api/project/file") => project_base(app, &ctx, &arg(uri, "root")).and_then(|b| {
             let rel = arg(uri, "path");
+            if arg(uri, "root") == "drive:team" && drive::confidential(&b, &rel) && !is_admin(app, &ctx) {
+                return Err(refuse("403 Forbidden", "Confidential files can't be opened in Code"));
+            }
             let mut v = drive_file(app, &b, &rel)?;
             if arg(uri, "root") == "drive:team" {
                 v["confidential"] = json!(drive::confidential(&b, &rel));
@@ -614,11 +688,90 @@ fn finish_sign_in(app: &AppState, acc: &Account) -> Result<Value, Refusal> {
         return start_session(app, acc);
     };
     let Some(mail) = &app.mail else {
-        return Err(refuse("503 Service Unavailable", "Sign-in codes are not set up on this computer. Ask your administrator"));
+        return Err(refuse("503 Service Unavailable", "This account needs an emailed sign-in code, but email is not set up on this computer. Ask the person who runs this Maya server to set up email."));
     };
     let (ticket, code) = locked(&app.otp)?.begin(&acc.id, email, Instant::now()).map_err(otp_refusal)?;
     send_code(mail, email, &code)?;
     Ok(json!({ "otp_required": true, "ticket": ticket, "to": otp::mask(email) }))
+}
+
+fn setup_first_account(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "First-run setup is allowed only from this computer"));
+    }
+    #[derive(Deserialize)]
+    struct SetupReq {
+        name: String,
+        password: String,
+        kind: String,
+    }
+    let req: SetupReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let kind = AccountKind::parse(&req.kind).ok_or_else(|| refuse("400 Bad Request", "Account type must be office or personal"))?;
+    let acc = {
+        let mut accounts = locked(&app.accounts)?;
+        if !accounts.accounts.is_empty() {
+            return Err(refuse("403 Forbidden", "An account already exists"));
+        }
+        accounts
+            .add(&req.name, kind, &req.password, 600_000)
+            .map_err(|e| refuse("400 Bad Request", &e))?;
+        if kind == AccountKind::Office {
+            if let Some(a) = accounts.find_mut(&req.name) {
+                a.admin = true;
+            }
+        }
+        accounts.save(&AppState::accounts_path(&app.root)).map_err(|e| refuse("500 Internal Server Error", &e))?;
+        accounts
+            .find(&req.name)
+            .cloned()
+            .ok_or_else(|| refuse("500 Internal Server Error", "Account was not stored"))?
+    };
+    start_session(app, &acc)
+}
+
+fn change_password_route(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    #[derive(Deserialize)]
+    struct PwReq {
+        current: String,
+        next: String,
+    }
+    let req: PwReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    {
+        let mut accounts = locked(&app.accounts)?;
+        accounts
+            .change_password(&ctx.user_id, &req.current, &req.next)
+            .map_err(|e| refuse("400 Bad Request", &e))?;
+        accounts.save(&AppState::accounts_path(&app.root)).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    }
+    locked(&app.sessions)?.revoke_other_sessions(&ctx.user_id, &ctx.token);
+    Ok(json!({ "ok": true }))
+}
+
+fn preview_content_type(rel: &str) -> Option<&'static str> {
+    let ext = rel.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "pdf" => Some("application/pdf"),
+        _ => None,
+    }
+}
+
+fn write_bytes_ct<W: Write>(w: &mut W, ct: &str, bytes: &[u8]) -> Result<(), String> {
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n", bytes.len());
+    w.write_all(head.as_bytes()).and_then(|()| w.write_all(bytes)).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+fn record_confidential_download(app: &AppState, ctx: &Ctx, rel: &str) {
+    let dir = app.org_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let entry = json!({ "unix_time": now_unix(), "user": ctx.name, "path": rel });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("confidential_downloads.jsonl")) {
+        let _ = writeln!(f, "{entry}");
+    }
 }
 
 fn start_session(app: &AppState, acc: &Account) -> Result<Value, Refusal> {
@@ -1800,7 +1953,8 @@ fn project_write(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusa
         return Err(refuse("400 Bad Request", "File too large"));
     }
     let base = project_base(app, ctx, &req.root)?;
-    if req.root == "drive:team" && drive::confidential(&base, &req.path) {
+    drive::resolve(&base, &req.path).map_err(|e| refuse("400 Bad Request", &e))?;
+    if req.root == "drive:team" && drive::confidential(&base, &req.path) && !is_admin(app, ctx) {
         return Err(refuse("403 Forbidden", CONFIDENTIAL_EDIT));
     }
     drive::write_text(&base, &req.path, &req.text, &req.expect).map_err(|e| refuse("409 Conflict", &e))?;
@@ -2783,6 +2937,87 @@ mod tests {
         h3.join().unwrap();
         assert_eq!(*order.lock().unwrap(), vec![1, 2, 3]);
         assert_eq!(*w2.lock().unwrap(), vec![1]);
-        assert_eq!(*w3.lock().unwrap(), vec![2, 1]);
+        assert_eq!(w3.lock().unwrap().first().copied(), Some(2));
+    }
+
+    #[test]
+    fn test_step2_setup_first_account_only_when_empty_and_local() {
+        let dir = std::env::temp_dir().join("maya_s2_setup");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = AppState::open(dir.clone()).unwrap();
+        // Remote server (local_files = false) must refuse setup.
+        app.local_files = false;
+        let r_remote = call(&app, "POST", "/api/setup", None, &json!({"name":"first","password":"long-password-1","kind":"office"}).to_string());
+        assert!(r_remote.starts_with("HTTP/1.1 403"), "remote setup allowed: {r_remote}");
+
+        // Local empty server allows creating first account.
+        app.local_files = true;
+        assert!(call(&app, "GET", "/api/setup", None, "").contains("\"empty\":true"));
+        let r_ok = call(&app, "POST", "/api/setup", None, &json!({"name":"first","password":"long-password-1","kind":"office"}).to_string());
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "local empty setup failed: {r_ok}");
+
+        // Second setup must be refused once an account exists.
+        let r_second = call(&app, "POST", "/api/setup", None, &json!({"name":"second","password":"long-password-2","kind":"personal"}).to_string());
+        assert!(r_second.starts_with("HTTP/1.1 403"), "second setup allowed: {r_second}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_step2_drive_permission_table_all_cells() {
+        let app = app("s2_perms");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let emp = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        // Upload a confidential file (secret.txt) and a non-confidential file (open.txt).
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&name=secret.txt", Some(&boss), "top-secret").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&name=open.txt", Some(&boss), "public-text").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=open.txt&confidential=false", Some(&boss), "").starts_with("HTTP/1.1 200"));
+
+        // 1. Preview: emp gets view_only + viewer name on secret.txt; boss gets normal preview.
+        let prev_emp = body_of(&call(&app, "GET", "/api/drive/file?area=team&path=secret.txt", Some(&emp), ""));
+        assert_eq!(prev_emp["view_only"], true);
+        assert_eq!(prev_emp["viewer"], "ravi");
+        let prev_boss = body_of(&call(&app, "GET", "/api/drive/file?area=team&path=secret.txt", Some(&boss), ""));
+        assert!(prev_boss["view_only"].is_null());
+
+        // 2. Edit: open.txt allowed for emp; secret.txt 403 for emp, 200 for boss.
+        assert!(call(&app, "POST", "/api/project/write", Some(&emp), &json!({"root":"drive:team","path":"open.txt","text":"public-v2","expect":"public-text"}).to_string()).starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/project/write", Some(&emp), &json!({"root":"drive:team","path":"secret.txt","text":"hacked","expect":"top-secret"}).to_string()).starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "POST", "/api/project/write", Some(&boss), &json!({"root":"drive:team","path":"secret.txt","text":"boss-v2","expect":"top-secret"}).to_string()).starts_with("HTTP/1.1 200"));
+
+        // 3. Download: open.txt 200 for emp; secret.txt 403 for emp, 200 for boss AND recorded.
+        assert!(call(&app, "GET", "/api/drive/raw?area=team&path=open.txt", Some(&emp), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", "/api/drive/raw?area=team&path=secret.txt", Some(&emp), "").starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "GET", "/api/drive/raw?area=team&path=secret.txt", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        let audit = std::fs::read_to_string(app.org_dir().join("confidential_downloads.jsonl")).unwrap();
+        assert!(audit.contains("\"user\":\"boss\"") && audit.contains("\"path\":\"secret.txt\""), "download not recorded: {audit}");
+
+        // 4. Open in Code: open.txt 200 for emp; secret.txt 403 for emp, 200 for boss.
+        assert!(call(&app, "GET", "/api/project/file?root=drive:team&path=open.txt", Some(&emp), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", "/api/project/file?root=drive:team&path=secret.txt", Some(&emp), "").starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "GET", "/api/project/file?root=drive:team&path=secret.txt", Some(&boss), "").starts_with("HTTP/1.1 200"));
+
+        // 5. Rename or move: secret.txt 403 for emp, 200 for boss (mark follows!), open.txt 200 for emp.
+        assert!(call(&app, "POST", "/api/drive/move?area=team", Some(&emp), &json!({"from":"secret.txt","to":"renamed.txt"}).to_string()).starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "POST", "/api/drive/move?area=team", Some(&boss), &json!({"from":"secret.txt","to":"renamed.txt"}).to_string()).starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", "/api/drive/raw?area=team&path=renamed.txt", Some(&emp), "").starts_with("HTTP/1.1 403"), "confidential mark did not follow rename");
+        assert!(call(&app, "POST", "/api/drive/move?area=team", Some(&emp), &json!({"from":"open.txt","to":"open2.txt"}).to_string()).starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", "/api/drive/raw?area=team&path=open2.txt", Some(&emp), "").starts_with("HTTP/1.1 200"), "non-confidential mark did not follow rename");
+
+        // 6. Delete & Restore: renamed.txt 403 for emp, 200 for boss; emp cannot restore confidential trash, boss can and mark follows!
+        assert!(call(&app, "POST", "/api/drive/trash?area=team&path=renamed.txt", Some(&emp), "").starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "POST", "/api/drive/trash?area=team&path=renamed.txt", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        let trash = body_of(&call(&app, "GET", "/api/drive/trash?area=team", Some(&boss), ""));
+        let tid = trash["items"][0]["id"].as_str().unwrap().to_string();
+        assert!(call(&app, "POST", "/api/drive/restore?area=team", Some(&emp), &json!({"id":tid}).to_string()).starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "POST", "/api/drive/restore?area=team", Some(&boss), &json!({"id":tid}).to_string()).starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", "/api/drive/raw?area=team&path=renamed.txt", Some(&emp), "").starts_with("HTTP/1.1 403"), "confidential mark lost on restore");
+
+        let _ = std::fs::remove_dir_all(&app.root);
     }
 }

@@ -150,19 +150,185 @@ pub fn mkdir(base: &Path, rel_dir: &str, name: &str) -> Result<(), String> {
     clear_meta_entries(base, &key, false)
 }
 
-/// Moves a file or folder into the hidden trash instead of deleting it.
+/// Moves a file or folder into the hidden trash instead of deleting it, saving its marks for restore.
 pub fn trash(base: &Path, rel: &str) -> Result<(), String> {
     let p = resolve(base, rel)?;
     if rel.trim_matches('/').is_empty() || !p.exists() {
         return Err("Nothing to delete".into());
     }
     let key = canonical_meta_key(base, rel);
+    let was_conf = confidential(base, rel);
+    let prefix = format!("{key}/");
+    let meta = load_meta(base);
+    let child_marks: std::collections::BTreeMap<String, bool> = meta
+        .iter()
+        .filter_map(|(k, &v)| k.strip_prefix(&prefix).map(|sub| (sub.to_string(), v)))
+        .collect();
     let bin = base.join(TRASH);
     std::fs::create_dir_all(&bin).map_err(|e| format!("Cannot create trash: {e}"))?;
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    std::fs::rename(&p, bin.join(format!("{stamp}-{name}"))).map_err(|e| format!("Cannot move to trash: {e}"))?;
+    let trash_id = format!("{stamp}-{name}");
+    std::fs::rename(&p, bin.join(&trash_id)).map_err(|e| format!("Cannot move to trash: {e}"))?;
+    let mut tmanifest = load_trash_manifest(base);
+    tmanifest.insert(
+        trash_id,
+        TrashMeta {
+            orig_rel: norm(rel),
+            name,
+            dir: bin.join(format!("{stamp}-{}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).is_dir(),
+            confidential: was_conf,
+            child_marks,
+        },
+    );
+    save_trash_manifest(base, &tmanifest)?;
     clear_meta_entries(base, &key, true)
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct TrashMeta {
+    orig_rel: String,
+    name: String,
+    dir: bool,
+    confidential: bool,
+    #[serde(default)]
+    child_marks: std::collections::BTreeMap<String, bool>,
+}
+
+#[derive(serde::Serialize)]
+pub struct TrashEntry {
+    pub id: String,
+    pub name: String,
+    pub orig_rel: String,
+    pub dir: bool,
+    pub bytes: u64,
+    pub modified: u64,
+    pub confidential: bool,
+}
+
+fn load_trash_manifest(base: &Path) -> std::collections::BTreeMap<String, TrashMeta> {
+    std::fs::read_to_string(base.join(TRASH).join(".manifest.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_trash_manifest(base: &Path, m: &std::collections::BTreeMap<String, TrashMeta>) -> Result<(), String> {
+    let bin = base.join(TRASH);
+    std::fs::create_dir_all(&bin).map_err(|e| format!("Cannot create trash: {e}"))?;
+    let tmp = bin.join(".manifest.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Cannot save trash manifest: {e}"))?;
+    std::fs::rename(&tmp, bin.join(".manifest.json")).map_err(|e| format!("Cannot save trash manifest: {e}"))
+}
+
+pub fn list_trash(base: &Path) -> Result<Vec<TrashEntry>, String> {
+    let bin = base.join(TRASH);
+    if !bin.exists() {
+        return Ok(Vec::new());
+    }
+    let manifest = load_trash_manifest(base);
+    let mut out = Vec::new();
+    let rd = std::fs::read_dir(&bin).map_err(|e| format!("Cannot read trash: {e}"))?;
+    for entry in rd.flatten() {
+        let id = entry.file_name().to_string_lossy().to_string();
+        if id.starts_with('.') {
+            continue;
+        }
+        let Ok(m) = entry.metadata() else { continue };
+        let tm = manifest.get(&id);
+        let orig_rel = tm.map(|t| t.orig_rel.clone()).unwrap_or_else(|| id.split_once('-').map(|(_, n)| n.to_string()).unwrap_or_else(|| id.clone()));
+        let name = tm.map(|t| t.name.clone()).unwrap_or_else(|| orig_rel.rsplit('/').next().unwrap_or(&orig_rel).to_string());
+        let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        out.push(TrashEntry {
+            id,
+            name,
+            orig_rel,
+            dir: m.is_dir(),
+            bytes: if m.is_dir() { 0 } else { m.len() },
+            modified,
+            confidential: tm.map(|t| t.confidential).unwrap_or(true),
+        });
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+pub fn trash_is_confidential(base: &Path, id: &str) -> bool {
+    load_trash_manifest(base).get(id).map(|t| t.confidential).unwrap_or(true)
+}
+
+pub fn restore_from_trash(base: &Path, id: &str) -> Result<String, String> {
+    if id.is_empty() || id.starts_with('.') || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Invalid trash item".into());
+    }
+    let bin = base.join(TRASH);
+    let src = bin.join(id);
+    if !src.exists() {
+        return Err("Trash item not found".into());
+    }
+    let mut manifest = load_trash_manifest(base);
+    let tm = manifest.remove(id);
+    let orig_rel = tm.as_ref().map(|t| t.orig_rel.clone()).unwrap_or_else(|| id.split_once('-').map(|(_, n)| n.to_string()).unwrap_or_else(|| id.to_string()));
+    let dst = resolve(base, &orig_rel)?;
+    if dst.exists() {
+        return Err("A file or folder with that name already exists there".into());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
+    }
+    std::fs::rename(&src, &dst).map_err(|e| format!("Cannot restore item: {e}"))?;
+    let new_key = canonical_meta_key(base, &orig_rel);
+    if let Some(t) = &tm {
+        let mut meta = load_meta(base);
+        meta.insert(new_key.clone(), t.confidential);
+        for (sub, &val) in &t.child_marks {
+            meta.insert(format!("{new_key}/{sub}"), val);
+        }
+        save_meta(base, &meta)?;
+    }
+    save_trash_manifest(base, &manifest)?;
+    Ok(orig_rel)
+}
+
+/// Renames or moves a file or folder, carrying its confidential mark and child marks to the new path.
+pub fn move_item(base: &Path, from_rel: &str, to_rel: &str) -> Result<(), String> {
+    let from_norm = norm(from_rel);
+    let to_norm = norm(to_rel);
+    if from_norm.is_empty() || to_norm.is_empty() {
+        return Err("Invalid path".into());
+    }
+    let src = resolve(base, &from_norm)?;
+    if !src.exists() {
+        return Err("Not found".into());
+    }
+    let dst = resolve(base, &to_norm)?;
+    if dst.exists() {
+        return Err("A file or folder with that name already exists there".into());
+    }
+    let old_key = canonical_meta_key(base, &from_norm);
+    let to_lower = to_norm.to_lowercase();
+    if to_lower == old_key || to_lower.starts_with(&format!("{old_key}/")) {
+        return Err("Cannot move a folder into itself".into());
+    }
+    let was_conf = confidential(base, &from_norm);
+    let mut meta = load_meta(base);
+    let prefix = format!("{old_key}/");
+    let child_marks: std::collections::BTreeMap<String, bool> = meta
+        .iter()
+        .filter_map(|(k, &v)| k.strip_prefix(&prefix).map(|sub| (sub.to_string(), v)))
+        .collect();
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create folder: {e}"))?;
+    }
+    std::fs::rename(&src, &dst).map_err(|e| format!("Cannot move: {e}"))?;
+    let new_key = canonical_meta_key(base, &to_norm);
+    meta.retain(|k, _| k != &old_key && !k.starts_with(&prefix));
+    meta.insert(new_key.clone(), was_conf);
+    for (sub, val) in child_marks {
+        meta.insert(format!("{new_key}/{sub}"), val);
+    }
+    save_meta(base, &meta)
 }
 
 pub fn read_bytes(base: &Path, rel: &str, max: u64) -> Result<Vec<u8>, String> {
@@ -321,15 +487,20 @@ fn clear_meta_entries(base: &Path, key: &str, include_children: bool) -> Result<
     std::fs::rename(&tmp, base.join(META)).map_err(|e| format!("Cannot save: {e}"))
 }
 
+fn save_meta(base: &Path, meta: &std::collections::BTreeMap<String, bool>) -> Result<(), String> {
+    let tmp = base.join(".maya-meta.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Cannot save: {e}"))?;
+    std::fs::rename(&tmp, base.join(META)).map_err(|e| format!("Cannot save: {e}"))
+}
+
 pub fn set_confidential(base: &Path, rel: &str, conf: bool) -> Result<(), String> {
     if !resolve(base, rel)?.exists() {
         return Err("Not found".into());
     }
     let mut meta = load_meta(base);
     meta.insert(canonical_meta_key(base, rel), conf);
-    let tmp = base.join(".maya-meta.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?).map_err(|e| format!("Cannot save: {e}"))?;
-    std::fs::rename(&tmp, base.join(META)).map_err(|e| format!("Cannot save: {e}"))
+    save_meta(base, &meta)
 }
 
 /// PDF, Word and Excel files: their text is read by Python, not as raw bytes.
