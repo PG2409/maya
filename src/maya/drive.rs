@@ -54,6 +54,20 @@ pub fn resolve(base: &Path, rel: &str) -> Result<PathBuf, String> {
             return Err("Links are not followed".into());
         }
     }
+    if p.exists() {
+        if let (Ok(canon_base), Ok(canon_p)) = (std::fs::canonicalize(base), std::fs::canonicalize(&p)) {
+            if let Ok(rel_canon) = canon_p.strip_prefix(&canon_base) {
+                for c in rel_canon.components() {
+                    if let std::path::Component::Normal(name) = c {
+                        let s = name.to_string_lossy();
+                        if is_reserved_name(&s) {
+                            return Err(format!("Invalid name: {s}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(p)
 }
 
@@ -98,7 +112,16 @@ pub fn save(base: &Path, rel_dir: &str, name: &str, bytes: &[u8]) -> Result<Stri
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(mut f) => {
                 use std::io::Write;
-                return f.write_all(bytes).map(|()| candidate).map_err(|e| format!("Cannot write file: {e}"));
+                f.write_all(bytes).map_err(|e| format!("Cannot write file: {e}"))?;
+                let rel_norm = norm(rel_dir);
+                let cand_rel = if rel_norm.is_empty() {
+                    candidate.clone()
+                } else {
+                    format!("{rel_norm}/{candidate}")
+                };
+                let key = canonical_meta_key(base, &cand_rel);
+                clear_meta_entries(base, &key, false)?;
+                return Ok(candidate);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Cannot write file: {e}")),
@@ -115,7 +138,15 @@ pub fn mkdir(base: &Path, rel_dir: &str, name: &str) -> Result<(), String> {
     if p.exists() {
         return Err("A file or folder with this name already exists".into());
     }
-    std::fs::create_dir_all(p).map_err(|e| format!("Cannot create folder: {e}"))
+    std::fs::create_dir_all(&p).map_err(|e| format!("Cannot create folder: {e}"))?;
+    let rel_norm = norm(rel_dir);
+    let dir_rel = if rel_norm.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel_norm}/{name}")
+    };
+    let key = canonical_meta_key(base, &dir_rel);
+    clear_meta_entries(base, &key, false)
 }
 
 /// Moves a file or folder into the hidden trash instead of deleting it.
@@ -124,11 +155,13 @@ pub fn trash(base: &Path, rel: &str) -> Result<(), String> {
     if rel.trim_matches('/').is_empty() || !p.exists() {
         return Err("Nothing to delete".into());
     }
+    let key = canonical_meta_key(base, rel);
     let bin = base.join(TRASH);
     std::fs::create_dir_all(&bin).map_err(|e| format!("Cannot create trash: {e}"))?;
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    std::fs::rename(&p, bin.join(format!("{stamp}-{name}"))).map_err(|e| format!("Cannot move to trash: {e}"))
+    std::fs::rename(&p, bin.join(format!("{stamp}-{name}"))).map_err(|e| format!("Cannot move to trash: {e}"))?;
+    clear_meta_entries(base, &key, true)
 }
 
 pub fn read_bytes(base: &Path, rel: &str, max: u64) -> Result<Vec<u8>, String> {
@@ -268,6 +301,23 @@ pub fn contains_confidential(base: &Path, rel: &str) -> bool {
         }
     }
     false
+}
+
+fn clear_meta_entries(base: &Path, key: &str, include_children: bool) -> Result<(), String> {
+    if !base.join(META).exists() {
+        return Ok(());
+    }
+    let mut meta = load_meta(base);
+    let prefix = format!("{key}/");
+    let before = meta.len();
+    meta.retain(|k, _| k != key && !(include_children && k.starts_with(&prefix)));
+    if meta.len() == before {
+        return Ok(());
+    }
+    let tmp = base.join(".maya-meta.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Cannot save: {e}"))?;
+    std::fs::rename(&tmp, base.join(META)).map_err(|e| format!("Cannot save: {e}"))
 }
 
 pub fn set_confidential(base: &Path, rel: &str, conf: bool) -> Result<(), String> {

@@ -1569,11 +1569,22 @@ fn drive_file(app: &AppState, base: &Path, rel: &str) -> Result<Value, Refusal> 
     }
 }
 
+fn is_local_disk_path(p: &Path) -> bool {
+    matches!(
+        p.components().next(),
+        Some(std::path::Component::Prefix(pre))
+            if matches!(pre.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+    )
+}
+
 fn check_safe_local_folder(app: &AppState, folder: &str) -> Result<PathBuf, Refusal> {
     if !app.local_files {
         return Err(refuse("403 Forbidden", "Opening folders on this computer works only when Maya runs on this computer"));
     }
     let p = std::fs::canonicalize(folder).map_err(|_| refuse("404 Not Found", "Folder not found"))?;
+    if !is_local_disk_path(&p) {
+        return Err(refuse("403 Forbidden", "Network folders can't be opened here. Choose a folder on this computer."));
+    }
     if !p.is_dir() {
         return Err(refuse("400 Bad Request", "Not a folder"));
     }
@@ -2360,6 +2371,131 @@ mod tests {
 
         let r_boss = call(&app, "POST", "/api/org/terms", Some(&boss), r#"{"terms":["ProjectX"]}"#);
         assert!(r_boss.starts_with("HTTP/1.1 200"), "admin failed terms save: {r_boss}");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_hole_a_network_paths_refused() {
+        // Direct unit check on UNC / VerbatimUNC / Disk / VerbatimDisk prefixes so this never passes by skipping.
+        assert!(!is_local_disk_path(Path::new(r"\\localhost\C$\temp")));
+        assert!(!is_local_disk_path(Path::new(r"\\?\UNC\localhost\C$\temp")));
+        assert!(is_local_disk_path(Path::new(r"C:\temp")));
+        assert!(is_local_disk_path(Path::new(r"\\?\C:\temp")));
+
+        let mut app = app("s0_hole_a");
+        app.local_files = true;
+        std::fs::write(app.root.join("accounts.json"), r#"[{"name":"x"}]"#).unwrap();
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let asha = sign_in(&app, "asha", "correct horse");
+
+        // Try \\localhost\C$\... if C$ admin share is reachable on this machine.
+        let root_str = app.root.to_string_lossy().to_string();
+        if let Some(rest) = root_str.strip_prefix("C:\\").or_else(|| root_str.strip_prefix("c:\\")) {
+            let unc = format!(r"\\localhost\C$\{rest}");
+            if std::fs::canonicalize(&unc).is_ok() {
+                let enc = unc.replace('\\', "%5C");
+                for (method, uri, tok, body) in [
+                    ("GET", format!("/api/project/tree?root={enc}"), &asha, String::new()),
+                    ("GET", format!("/api/project/file?root={enc}&path=accounts.json"), &asha, String::new()),
+                    ("GET", format!("/api/project/search?root={enc}&q=accounts"), &ravi, String::new()),
+                    ("POST", "/api/project/locate".to_string(), &ravi, json!({ "root": unc, "query": "accounts" }).to_string()),
+                    ("POST", "/api/project/write".to_string(), &ravi, json!({ "root": unc, "path": "evil.txt", "text": "x", "expect": "" }).to_string()),
+                    ("POST", "/api/profile/scan".to_string(), &ravi, json!({ "folder": unc }).to_string()),
+                ] {
+                    let resp = call(&app, method, &uri, Some(tok), &body);
+                    assert!(resp.starts_with("HTTP/1.1 403"), "{method} {uri} allowed UNC: {resp}");
+                    assert!(resp.contains("Network folders can't be opened here. Choose a folder on this computer."), "{resp}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_hole_b_short_names_reserved_refused() {
+        let app = app("s0_hole_b");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        // Ensure team drive exists with .maya-meta.json and .trash populated.
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&name=secret.txt", Some(&boss), "classified").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=&confidential=false", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=secret.txt&confidential=true", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/trash?area=team&path=secret.txt", Some(&boss), "").starts_with("HTTP/1.1 200"));
+
+        let team_dir = app.org_dir().join("drive");
+        let short_name = |p: &Path| -> Option<String> {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "for", "%I", "in", &p.to_string_lossy(), "do", "@echo", "%~snxI"])
+                .output()
+                .ok()?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() || s == p.file_name()?.to_string_lossy() {
+                None
+            } else {
+                Some(s)
+            }
+        };
+
+        let meta_short = short_name(&team_dir.join(".maya-meta.json"));
+        let trash_short = short_name(&team_dir.join(".trash"));
+        if meta_short.is_none() && trash_short.is_none() {
+            eprintln!("NOTE: 8.3 short names disabled on this volume; short-name bypass not generated by disk");
+        }
+        for short in meta_short.into_iter().chain(trash_short) {
+            let ls = call(&app, "GET", &format!("/api/drive?area=team&path={short}"), Some(&ravi), "");
+            assert!(!ls.starts_with("HTTP/1.1 200"), "list via short name {short}: {ls}");
+
+            let rd = call(&app, "GET", &format!("/api/drive/file?area=team&path={short}"), Some(&ravi), "");
+            assert!(!rd.starts_with("HTTP/1.1 200"), "file via short name {short}: {rd}");
+
+            let raw = call(&app, "GET", &format!("/api/drive/raw?area=team&path={short}"), Some(&ravi), "");
+            assert!(!raw.starts_with("HTTP/1.1 200"), "raw via short name {short}: {raw}");
+
+            let wr = call(&app, "POST", "/api/project/write", Some(&boss), &json!({"root":"drive:team","path":short,"text":"{}","expect":""}).to_string());
+            assert!(!wr.starts_with("HTTP/1.1 200"), "write via short name {short}: {wr}");
+
+            let tr = call(&app, "POST", &format!("/api/drive/trash?area=team&path={short}"), Some(&boss), "");
+            assert!(!tr.starts_with("HTTP/1.1 200"), "trash via short name {short}: {tr}");
+
+            let fl = call(&app, "POST", &format!("/api/drive/flag?area=team&path={short}&confidential=false"), Some(&boss), "");
+            assert!(!fl.starts_with("HTTP/1.1 200"), "flag via short name {short}: {fl}");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step0_hole_c_deleted_file_mark_cleared_on_reupload() {
+        let app = app("s0_hole_c");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+
+        // 1. Upload pay.txt, admin marks it non-confidential, then deletes it.
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&name=pay.txt", Some(&boss), "v1").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=pay.txt&confidential=false", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/trash?area=team&path=pay.txt", Some(&boss), "").starts_with("HTTP/1.1 200"));
+
+        // 2. Re-upload pay.txt: new team files MUST start confidential!
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&name=pay.txt", Some(&ravi), "v2").starts_with("HTTP/1.1 200"));
+        let raw = call(&app, "GET", "/api/drive/raw?area=team&path=pay.txt", Some(&ravi), "");
+        assert!(raw.starts_with("HTTP/1.1 403"), "re-uploaded pay.txt inherited deleted mark: {raw}");
+
+        // 3. Files inside a folder still marked non-confidential keep inheriting from that folder.
+        assert!(call(&app, "POST", "/api/drive/folder?area=team&name=open", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/flag?area=team&path=open&confidential=false", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", "/api/drive/upload?area=team&path=open&name=notes.txt", Some(&ravi), "hi").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", "/api/drive/raw?area=team&path=open/notes.txt", Some(&ravi), "").starts_with("HTTP/1.1 200"));
+
         let _ = std::fs::remove_dir_all(&app.root);
     }
 }
