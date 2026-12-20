@@ -214,6 +214,12 @@ function signedOut() {
   $("shell").hidden = true;
   $("who").hidden = true;
   $("login").hidden = false;
+  $("flag").hidden = true;
+  $("flag").textContent = "";
+  $("reset-error").hidden = true;
+  $("reset-error").textContent = "";
+  document.querySelectorAll("#shell input:not([type=checkbox]):not([type=radio]), #shell textarea").forEach((el) => { el.value = ""; });
+  ["chat-bhav", "chat-cloud"].forEach((id) => { const cb = $(id); if (cb) cb.checked = false; });
   $("chat-log").replaceChildren();
   $("prompt-nav").replaceChildren();
   $("prompt-nav").hidden = true;
@@ -221,6 +227,20 @@ function signedOut() {
   $("worker-list").replaceChildren();
   $("live-agents").replaceChildren();
   $("home-answer").hidden = true;
+  $("home-answer").textContent = "";
+  $("drive-list").replaceChildren();
+  $("drive-preview").hidden = true;
+  $("preview-name").textContent = "";
+  $("preview-badge").hidden = true;
+  $("preview-badge").textContent = "";
+  $("preview-text").textContent = "";
+  $("preview-editing").hidden = true;
+  $("preview-answer").hidden = true;
+  $("preview-answer").textContent = "";
+  $("ide-files").replaceChildren();
+  $("ide-outline").replaceChildren();
+  $("channel-list").replaceChildren();
+  $("message-list").replaceChildren();
   $("insp-log").replaceChildren();
   watched.clear();
   liveAgent.clear();
@@ -249,8 +269,15 @@ async function enter() {
   $("converse-wrap").hidden = !me.voice;
   document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
   if (pendingUnsent) {
-    if (pendingUnsent.user === me.name) $("chat-input").value = pendingUnsent.text;
+    const saved = pendingUnsent;
     pendingUnsent = null;
+    if (saved.user === me.name) {
+      const targetView = saved.view === "home" && me.features.includes("home") ? "home" : "chat";
+      show(targetView);
+      const box = targetView === "home" ? $("cmd") : $("chat-input");
+      box.value = saved.text;
+      box.focus();
+    }
   }
   $("route-pill").textContent = me.kind === "office" ? (me.cloud ? "Auto-route · local first, cloud via gateway" : "Local · OLMoE on this laptop") : "Local · OLMoE on this laptop";
   $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
@@ -338,11 +365,11 @@ async function newTask() {
   if (homeAbort) { homeAbort.abort(); }
   const r = await api("POST", "/api/chat/reset").catch(() => ({ ok: false, data: { error: "Could not start a new chat" } }));
   if (!r.ok) {
-    $("flag").textContent = (r.data && r.data.error) || "Could not start a new chat";
-    $("flag").hidden = false;
+    $("reset-error").textContent = (r.data && r.data.error) || "Could not start a new chat";
+    $("reset-error").hidden = false;
     return;
   }
-  $("flag").hidden = true;
+  $("reset-error").hidden = true;
   // On the chat page "New" means a fresh conversation; elsewhere it goes to the start page.
   const f = current === "chat" || !me.features.includes("home") ? "chat" : "home";
   show(f);
@@ -652,6 +679,7 @@ async function runCommand(text, fromVoice) {
   if (r.data.chat.length) {
     out.textContent += r.data.jobs.length ? "Started " + r.data.jobs.length + " agent(s). Answering the rest:\n\n" : "";
     const base = out.textContent;
+    const senderName = me ? me.name : null;
     homeAbort = new AbortController();
     $("cmd-form").dataset.busy = "1";
     const sendBtn = $("home-send");
@@ -664,8 +692,15 @@ async function runCommand(text, fromVoice) {
       }, homeAbort.signal);
       if (st && st.aborted) {
         out.textContent += (out.textContent ? "\n\n" : "") + "Stopped";
+      } else if (st && st.error === "unauthorized") {
+        if (senderName) pendingUnsent = { user: senderName, view: "home", text };
       } else if (st && !st.completed) {
-        out.textContent += "\n\nConnection lost. Your message is kept.";
+        if (senderName) pendingUnsent = { user: senderName, view: "home", text };
+        out.textContent += (out.textContent ? "\n\n" : "") + "Connection lost. Your message is kept.";
+        const retry = el("button", "Try again", "retry-btn");
+        retry.type = "button";
+        retry.addEventListener("click", () => { retry.remove(); runCommand(text, fromVoice); });
+        out.append(document.createElement("br"), retry);
       }
     } finally {
       homeAbort = null;
@@ -837,7 +872,7 @@ async function sendChat(text, fromVoice) {
 
     if (res && res.error === "unauthorized") {
       clearSlow();
-      if (senderName) pendingUnsent = { user: senderName, text };
+      if (senderName) pendingUnsent = { user: senderName, view: "chat", text };
     } else if (res && res.aborted) {
       clearSlow();
       if (!started) body.textContent = "";
@@ -845,6 +880,7 @@ async function sendChat(text, fromVoice) {
       if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
     } else if (res && !res.completed) {
       clearSlow();
+      if (senderName) pendingUnsent = { user: senderName, view: "chat", text };
       if (!started) body.textContent = "";
       meta.textContent = "Connection lost. Your message is kept.";
       const retry = el("button", "Try again", "retry-btn");

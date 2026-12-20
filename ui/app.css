@@ -131,7 +131,7 @@ html[data-rail="closed"] .rail-open, .shell.collapsed .rail-open { display: inli
 .voice-state { color: var(--muted); font-size: var(--fs-12); margin-right: 6px; }
 main { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 22px 28px 40px; }
 main:focus { outline: none; }
-.view { max-width: 1280px; margin: 0 auto; }
+.view { width: 100%; max-width: 1280px; margin: 0 auto; }
 .view.narrow { max-width: 760px; }
 .inspector { width: 320px; border-left: 1px solid var(--line); padding: 16px; overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
 .inspector section { margin-bottom: 22px; }
@@ -376,6 +376,7 @@ main:has(.ide-view:not([hidden])) { padding: 12px 14px; }
   .ide { grid-template-columns: 190px minmax(0, 1fr); }
   .ide-agent { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); }
   .drive { grid-template-columns: 1fr; } .drive-preview { width: auto; }
+  .drive-preview:not([hidden]) { position: fixed; inset: 52px 0 0 0; width: 100%; z-index: 30; background: var(--bg); border: 0; border-radius: 0; padding: 16px; overflow: auto; }
 }
 .conn-banner { margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--warn); border-radius: 6px; background: var(--surface-2); color: var(--warn); font-size: var(--fs-14); }
 .send.stop { background: var(--bad); color: var(--ink); }

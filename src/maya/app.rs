@@ -268,7 +268,6 @@ fn flag_session(app: &AppState, token: &str, reason: &str) {
     }
 }
 
-/// Waits for the one model on the GPU, telling the client its place in line.
 #[derive(Default)]
 struct EngineQueue {
     inner: Mutex<VecDeque<u64>>,
@@ -276,26 +275,28 @@ struct EngineQueue {
     next_id: AtomicU64,
 }
 
-struct EngineGuard<'a> {
-    guard: Option<MutexGuard<'a, TefqServerState>>,
+struct QueueGuard<'a, T> {
+    guard: Option<T>,
     queue: &'a EngineQueue,
     ticket: u64,
 }
 
-impl std::ops::Deref for EngineGuard<'_> {
-    type Target = TefqServerState;
+type EngineGuard<'a> = QueueGuard<'a, MutexGuard<'a, TefqServerState>>;
+
+impl<T> std::ops::Deref for QueueGuard<'_, T> {
+    type Target = T;
     fn deref(&self) -> &Self::Target {
-        self.guard.as_deref().unwrap_or_else(|| unreachable!("guard dropped only in Drop"))
+        self.guard.as_ref().unwrap_or_else(|| unreachable!("guard dropped only in Drop"))
     }
 }
 
-impl std::ops::DerefMut for EngineGuard<'_> {
+impl<T> std::ops::DerefMut for QueueGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.guard.as_deref_mut().unwrap_or_else(|| unreachable!("guard dropped only in Drop"))
+        self.guard.as_mut().unwrap_or_else(|| unreachable!("guard dropped only in Drop"))
     }
 }
 
-impl Drop for EngineGuard<'_> {
+impl<T> Drop for QueueGuard<'_, T> {
     fn drop(&mut self) {
         drop(self.guard.take());
         if let Ok(mut q) = self.queue.inner.lock() {
@@ -307,12 +308,12 @@ impl Drop for EngineGuard<'_> {
     }
 }
 
-fn acquire_engine<'a>(
+fn acquire_engine_with<'a, T>(
     queue: &'a EngineQueue,
     waiting: Option<&AtomicUsize>,
-    engine: &'a Engine,
+    lock_fn: impl FnOnce() -> Result<T, String>,
     mut tick: impl FnMut(Option<usize>) -> bool,
-) -> Result<EngineGuard<'a>, String> {
+) -> Result<QueueGuard<'a, T>, String> {
     let ticket = queue.next_id.fetch_add(1, Ordering::SeqCst);
     {
         let mut q = queue.inner.lock().map_err(|_| "engine queue poisoned".to_string())?;
@@ -339,11 +340,11 @@ fn acquire_engine<'a>(
             q.iter().position(|&t| t == ticket).unwrap_or(0)
         };
         if ahead == 0 {
-            return match engine.lock() {
-                Ok(g) => Ok(EngineGuard { guard: Some(g), queue, ticket }),
-                Err(_) => {
+            return match lock_fn() {
+                Ok(g) => Ok(QueueGuard { guard: Some(g), queue, ticket }),
+                Err(e) => {
                     remove_ticket(queue, waiting, ticket);
-                    Err("engine lock poisoned".into())
+                    Err(e)
                 }
             };
         }
@@ -368,6 +369,16 @@ fn acquire_engine<'a>(
     }
 }
 
+fn acquire_engine<'a>(
+    queue: &'a EngineQueue,
+    waiting: Option<&AtomicUsize>,
+    engine: &'a Engine,
+    tick: impl FnMut(Option<usize>) -> bool,
+) -> Result<EngineGuard<'a>, String> {
+    acquire_engine_with(queue, waiting, || engine.lock().map_err(|_| "engine lock poisoned".to_string()), tick)
+}
+
+/// Waits for the one model on the GPU, telling the client its place in line.
 fn lock_engine<'a, W: Write>(
     app: &'a AppState,
     engine: Option<&'a Engine>,
@@ -854,13 +865,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     drop(guard);
     match res {
         Ok(r) => {
-            if let Ok(mut sessions) = app.sessions.lock() {
-                if let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) {
-                    if s.conv_id == conv_id {
-                        s.history.push(OpenAiChatMessage { role: "assistant".into(), content: r.text.clone() });
-                    }
-                }
-            }
+            save_assistant_reply(app, &ctx.token, conv_id, &r.text);
             // Hit the length limit: the UI offers "Continue" instead of a silently cut answer.
             let truncated = r.generated_count >= max_tokens;
             sse(w, &json!({ "done": true, "text": r.text, "truncated": truncated, "tok_per_sec": r.telemetry.decode_tok_per_sec }));
@@ -873,6 +878,16 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     Ok(())
 }
 
+fn save_assistant_reply(app: &AppState, token: &str, conv_id: u64, reply: &str) {
+    if let Ok(mut sessions) = app.sessions.lock() {
+        if let Some(s) = sessions.get_mut(token, Instant::now()) {
+            if s.conv_id == conv_id {
+                s.history.push(OpenAiChatMessage { role: "assistant".into(), content: reply.to_string() });
+            }
+        }
+    }
+}
+
 fn chat_reset(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     let mut sessions = lock(&app.sessions).map_err(|e| refuse("500 Internal Server Error", &e))?;
     let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) else {
@@ -883,6 +898,8 @@ fn chat_reset(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     s.conv_id = s.conv_id.wrapping_add(1);
     Ok(json!({ "ok": true }))
 }
+
+/// "summarise report.pdf": the message asks Maya to read a document by file name.
 fn asks_about_missing_doc(message: &str) -> bool {
     const DOC_EXTS: [&str; 11] = ["pdf", "doc", "docx", "txt", "md", "csv", "xls", "xlsx", "ppt", "pptx", "rtf"];
     let lower = message.to_lowercase();
@@ -2717,71 +2734,55 @@ mod tests {
             s.history.push(OpenAiChatMessage { role: "user".into(), content: "old question".into() });
             s.conv_id
         };
-        // Reset mid-reply (increments conv_id and clears history).
         assert!(call(&app, "POST", "/api/chat/reset", Some(&ravi), "").starts_with("HTTP/1.1 200"));
-        {
-            let mut sessions = app.sessions.lock().unwrap();
-            let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
-            assert_ne!(s.conv_id, conv_before);
-            // Simulate delayed reply finishing for old conv_before:
-            if s.conv_id == conv_before {
-                s.history.push(OpenAiChatMessage { role: "assistant".into(), content: "stale reply".into() });
-            }
-            assert!(s.history.is_empty(), "stale reply leaked into reset history");
-        }
+        save_assistant_reply(&app, &ravi, conv_before, "stale reply");
+        let mut sessions = app.sessions.lock().unwrap();
+        let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
+        assert_ne!(s.conv_id, conv_before);
+        assert!(s.history.is_empty(), "stale reply leaked into reset history");
+        drop(sessions);
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
     #[test]
     fn test_step1_engine_queue_fifo_order() {
         let queue = Arc::new(EngineQueue::default());
+        let fake_engine = Arc::new(Mutex::new(()));
         let order = Arc::new(Mutex::new(Vec::new()));
-        // Ticket 1 enters first and holds the queue front briefly.
-        let t1 = queue.next_id.fetch_add(1, Ordering::SeqCst);
-        queue.inner.lock().unwrap().push_back(t1);
+        let g1 = acquire_engine_with(&queue, None, || fake_engine.lock().map_err(|e| e.to_string()), |_| true).unwrap();
 
-        let q2 = Arc::clone(&queue);
-        let o2 = Arc::clone(&order);
+        let (q2, e2, o2) = (Arc::clone(&queue), Arc::clone(&fake_engine), Arc::clone(&order));
+        let w2 = Arc::new(Mutex::new(Vec::new()));
+        let w2c = Arc::clone(&w2);
         let h2 = std::thread::spawn(move || {
-            let ticket = q2.next_id.fetch_add(1, Ordering::SeqCst);
-            q2.inner.lock().unwrap().push_back(ticket);
-            let mut q = q2.inner.lock().unwrap();
-            while q.front().copied() != Some(ticket) {
-                q = q2.cv.wait(q).unwrap();
-            }
+            let _g = acquire_engine_with(&q2, None, || e2.lock().map_err(|e| e.to_string()), |ev| {
+                if let Some(a) = ev { w2c.lock().unwrap().push(a); }
+                true
+            }).unwrap();
             o2.lock().unwrap().push(2usize);
-            q.pop_front();
-            q2.cv.notify_all();
         });
-        // Ensure ticket 2 is queued before ticket 3.
         while queue.inner.lock().unwrap().len() < 2 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let q3 = Arc::clone(&queue);
-        let o3 = Arc::clone(&order);
+        let (q3, e3, o3) = (Arc::clone(&queue), Arc::clone(&fake_engine), Arc::clone(&order));
+        let w3 = Arc::new(Mutex::new(Vec::new()));
+        let w3c = Arc::clone(&w3);
         let h3 = std::thread::spawn(move || {
-            let ticket = q3.next_id.fetch_add(1, Ordering::SeqCst);
-            q3.inner.lock().unwrap().push_back(ticket);
-            let mut q = q3.inner.lock().unwrap();
-            while q.front().copied() != Some(ticket) {
-                q = q3.cv.wait(q).unwrap();
-            }
+            let _g = acquire_engine_with(&q3, None, || e3.lock().map_err(|e| e.to_string()), |ev| {
+                if let Some(a) = ev { w3c.lock().unwrap().push(a); }
+                true
+            }).unwrap();
             o3.lock().unwrap().push(3usize);
-            q.pop_front();
-            q3.cv.notify_all();
         });
         while queue.inner.lock().unwrap().len() < 3 {
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Release ticket 1.
-        {
-            let mut q = queue.inner.lock().unwrap();
-            order.lock().unwrap().push(1usize);
-            q.pop_front();
-            queue.cv.notify_all();
-        }
+        order.lock().unwrap().push(1usize);
+        drop(g1);
         h2.join().unwrap();
         h3.join().unwrap();
         assert_eq!(*order.lock().unwrap(), vec![1, 2, 3]);
+        assert_eq!(*w2.lock().unwrap(), vec![1]);
+        assert_eq!(*w3.lock().unwrap(), vec![2, 1]);
     }
 }
