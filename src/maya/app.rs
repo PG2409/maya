@@ -254,6 +254,12 @@ pub fn check_request_origin_host(
             if app.local_files && scheme.eq_ignore_ascii_case("http") && is_loopback && port_ok {
                 return Ok(());
             }
+            if !app.local_files
+                && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && host.is_some_and(|h| rest.eq_ignore_ascii_case(h.trim()))
+            {
+                return Ok(());
+            }
             return Err(("403 Forbidden", "Cross-origin POST refused"));
         }
     }
@@ -3265,5 +3271,59 @@ mod tests {
         assert!(call(&app, "POST", "/api/drive/upload?area=team&name=dup.txt", Some(&boss), "v1").starts_with("HTTP/1.1 200"));
         assert!(call(&app, "POST", "/api/drive/move?area=team", Some(&boss), &json!({"from":"dup.txt","to":"Dup.txt"}).to_string()).starts_with("HTTP/1.1 200"));
         let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_step2_network_mode_origin_matches_host() {
+        let dir = std::env::temp_dir().join("maya_s2_net_origin");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = AccountStore::default();
+        store.add("p1", AccountKind::Personal, "battery staple", 1_000).unwrap();
+        store.save(&AppState::accounts_path(&dir)).unwrap();
+        let mut app = AppState::open(dir.clone()).unwrap();
+        app.local_files = false;
+        app.origin = None;
+
+        let send_raw = |raw_req: &str| -> String {
+            let mut out = Vec::new();
+            crate::server::handle_http_connection_opt(
+                None,
+                Some(&app),
+                std::io::Cursor::new(raw_req.as_bytes()),
+                &mut out,
+            )
+            .unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        };
+
+        let body = r#"{"name":"p1","password":"battery staple"}"#;
+        // Same-host Origin in network mode -> 200 OK
+        let ok_req = format!(
+            "POST /api/login HTTP/1.1\r\nHost: 192.168.1.42:11437\r\nOrigin: http://192.168.1.42:11437\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let r_ok = send_raw(&ok_req);
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "network same-host Origin refused: {r_ok}");
+
+        // Evil Origin in network mode -> 403 Forbidden
+        let evil_req = format!(
+            "POST /api/login HTTP/1.1\r\nHost: 192.168.1.42:11437\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let r_evil = send_raw(&evil_req);
+        assert!(r_evil.starts_with("HTTP/1.1 403"), "evil Origin allowed in network mode: {r_evil}");
+
+        // Wrong port Origin in network mode -> 403 Forbidden
+        let port_req = format!(
+            "POST /api/login HTTP/1.1\r\nHost: 192.168.1.42:11437\r\nOrigin: http://192.168.1.42:9999\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let r_port = send_raw(&port_req);
+        assert!(r_port.starts_with("HTTP/1.1 403"), "mismatched port Origin allowed: {r_port}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
