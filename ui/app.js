@@ -14,6 +14,7 @@ const VIEWS = {
   canvas: { label: "Canvas", view: "canvas" },
   ide: { label: "Code", view: "code" },
   hub: { label: "Team", view: "hub" },
+  agents: { label: "Agent team", view: "agents" },
   settings: { label: "Settings", view: "settings" },
 };
 
@@ -304,7 +305,7 @@ function initShell() {
   $("settings-btn").addEventListener("click", () => show("settings"));
 
   function syncChatEmpty() {
-    $("view-chat").classList.toggle("empty", $("chat-log").children.length === 0);
+    $("view-chat").classList.toggle("is-empty", $("chat-log").children.length === 0);
   }
 
   async function enter() {
@@ -377,7 +378,8 @@ function show(feature) {
   const view = VIEWS[feature].view;
   document.querySelectorAll(".view").forEach((v) => { v.hidden = v.id !== "view-" + view; });
   document.querySelectorAll("#nav button").forEach((b) => {
-    if (b.dataset.feature === feature) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+    const navMatch = b.dataset.feature === feature || (feature === "agents" && b.dataset.feature === "hub");
+    if (navMatch) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
   });
   $("view-title").textContent = $("view-" + view).dataset.title;
   if (view === "code") ideInit();
@@ -679,7 +681,10 @@ function renderWorkers() {
   appEl.hidden = lastApprovals.length === 0;
   appEl.replaceChildren(...lastApprovals.map((a) => {
     const li = el("li");
-    li.append(el("span", me && me.admin ? (a.requester + " asks: " + a.task) : ("Waiting for an administrator: " + a.task), "what"));
+    li.append(
+      el("span", a.requester_name + " · " + a.rule_title, "who"),
+      el("span", a.task || "Pending task", "what")
+    );
     if (me && me.admin) {
       const row = el("div", null, "approval-actions");
       const okBtn = el("button", "Approve", "primary");
@@ -689,6 +694,8 @@ function renderWorkers() {
       noBtn.addEventListener("click", async () => { await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/deny"); refreshJobs(); });
       row.append(okBtn, noBtn);
       li.append(row);
+    } else {
+      li.append(el("span", "Waiting for an administrator", "muted small"));
     }
     return li;
   }));
@@ -2042,6 +2049,8 @@ function resetTeam() {
   renderAgentList($("team-agents"), TEAM, null, teamDone);
 }
 
+$("open-agents-btn").addEventListener("click", () => { show("agents"); resetTeam(); });
+
 $("agents-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   resetTeam();
@@ -2065,9 +2074,17 @@ async function agentsEvent(ev) {
   if (ev.needs_approval) {
     $("agents-status").textContent = "The Leader stopped a step it judged irreversible.";
     const task = $("agents-task").value.trim();
-    if (task && await confirmModal("The agents marked a step of this task as irreversible and stopped it.\n\nApprove it as " + me.name + " and run again?")) {
-      resetTeam();
-      startJob({ kind: "agents", task, approved: true }, { onEvent: agentsEvent });
+    if (task) {
+      if (me && me.kind === "office" && !me.admin) {
+        if (await confirmModal("The agents marked a step of this task as irreversible.\n\nSend this request to an administrator for approval?")) {
+          const r = await api("POST", "/api/jobs", { kind: "agents", task, submit_for_approval: true });
+          $("agents-status").textContent = (r.data && r.data.error) || "Sent to your administrator";
+          refreshJobs();
+        }
+      } else if (await confirmModal("The agents marked a step of this task as irreversible and stopped it.\n\nApprove it as " + me.name + " and run again?")) {
+        resetTeam();
+        startJob({ kind: "agents", task, approved: true }, { onEvent: agentsEvent });
+      }
     }
   }
 }

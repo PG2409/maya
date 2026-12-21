@@ -105,7 +105,7 @@
         <p id="flag" class="flag" role="alert" hidden></p>
 
         <!-- Chat (both): personal starts here with greeting + prompt + voice -->
-        <section id="view-chat" class="view chat-view empty" data-title="Chat" hidden>
+        <section id="view-chat" class="view chat-view is-empty" data-title="Chat" hidden>
           <div id="chat-start" class="chat-start">
             <h2 id="greet" class="greet"></h2>
           </div>
@@ -430,6 +430,7 @@
                 <input id="channel-name" placeholder="New channel">
                 <button type="submit" class="ghost">Add</button>
               </form>
+              <button type="button" id="open-agents-btn" class="ghost wide" style="margin-top:12px">Agent team</button>
             </aside>
             <div class="messages">
               <h2 id="channel-title"># general</h2>

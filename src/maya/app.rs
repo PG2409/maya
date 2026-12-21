@@ -97,16 +97,42 @@ pub struct AppState {
     pending_approvals: Mutex<Vec<PendingApproval>>,
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PendingApproval {
     id: String,
     requester_id: String,
     requester_name: String,
     rule_title: String,
     rule_id: String,
+    #[serde(default)]
+    task: String,
     created_at: u64,
-    #[serde(skip)]
+    #[serde(default)]
     req: JobReq,
+}
+
+fn pending_approvals_path(root: &Path) -> PathBuf {
+    root.join("spaces").join("office").join("_org").join("pending_approvals.json")
+}
+
+fn load_pending_approvals(root: &Path) -> Vec<PendingApproval> {
+    let path = pending_approvals_path(root);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_pending_approvals(root: &Path, items: &[PendingApproval]) -> Result<(), Refusal> {
+    let path = pending_approvals_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(items).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| refuse("500 Internal Server Error", &e.to_string()))
 }
 
 impl AppState {
@@ -125,6 +151,7 @@ impl AppState {
         let path = Self::accounts_path(&root);
         let accounts = AccountStore::load(&path)?;
         let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let pending = load_pending_approvals(&root);
         Ok(Self {
             root,
             accounts: Mutex::new(accounts),
@@ -145,7 +172,7 @@ impl AppState {
             proposals: Mutex::new(std::collections::HashMap::new()),
             harness: None,
             engine_queue: Arc::new(EngineQueue::default()),
-            pending_approvals: Mutex::new(Vec::new()),
+            pending_approvals: Mutex::new(pending),
         })
     }
 
@@ -1088,18 +1115,17 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         let profile = runtime_profile(&s.bhav, router);
         let steer = if plan.reply_steering { runtime_steer(&s.bhav, router) } else { Vec::new() };
         s.history.push(OpenAiChatMessage { role: "user".into(), content: message.clone() });
-        let excess = s.history.len().saturating_sub(HISTORY_MESSAGES);
-        s.history.drain(..excess);
+        let model_floor = s.history.len().saturating_sub(HISTORY_MESSAGES);
         let mut system = format!("{IDENTITY}\n{}", profile.system_preamble);
         if req.voice {
             system.push_str("\nThis is a spoken conversation: answer in one or two short sentences with only what matters most. No lists, no markdown.");
         }
-        // Prompt and answer share the context: keep the newest turns that fit, then the file.
+        // Prompt and answer share the context: keep the newest turns that fit (capped at HISTORY_MESSAGES for the model), then the file.
         let budget = (CONTEXT_TOKENS - max_tokens - 64) * CHARS_PER_TOKEN;
         let mut first = s.history.len().saturating_sub(1);
         let mut used = system.len() + s.history.last().map_or(0, |m| m.content.len());
         let reserve = if doc.is_some() { DOC_CHARS_IN_CHAT + 200 } else { 0 };
-        while first > 0 && used + s.history[first - 1].content.len() <= budget.saturating_sub(reserve) {
+        while first > model_floor && used + s.history[first - 1].content.len() <= budget.saturating_sub(reserve) {
             first -= 1;
             used += s.history[first].content.len();
         }
@@ -1205,6 +1231,44 @@ fn valid_chat_id(id: &str) -> bool {
     (1..=48).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+const MAX_SAVED_CHAT_BYTES: usize = 1_048_576;
+const CHAT_TRIM_NOTE: &str = "Earlier messages were removed (size limit)";
+
+fn chat_tmp_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.json.tmp"))
+}
+
+fn trim_chat_to_1mb(doc: &mut SavedChat) -> Option<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(doc).ok()?;
+    if bytes.len() <= MAX_SAVED_CHAT_BYTES {
+        return Some(bytes);
+    }
+    let has_note = doc.messages.first().is_some_and(|m| m.content == CHAT_TRIM_NOTE);
+    if has_note && doc.messages.len() > 1 {
+        doc.messages.remove(0);
+    }
+    while !doc.messages.is_empty() {
+        doc.messages.remove(0);
+        let mut candidate = vec![OpenAiChatMessage { role: "assistant".into(), content: CHAT_TRIM_NOTE.into() }];
+        candidate.extend(doc.messages.iter().cloned());
+        let test_doc = SavedChat {
+            id: doc.id.clone(),
+            title: doc.title.clone(),
+            updated_at: doc.updated_at,
+            messages: candidate,
+        };
+        if let Ok(b) = serde_json::to_vec_pretty(&test_doc) {
+            if b.len() <= MAX_SAVED_CHAT_BYTES {
+                doc.messages = test_doc.messages;
+                return Some(b);
+            }
+            bytes = b;
+        }
+    }
+    let _ = bytes;
+    serde_json::to_vec_pretty(doc).ok()
+}
+
 fn save_assistant_reply(app: &AppState, ctx: &Ctx, conv_id: u64, reply: &str) {
     let snapshot: Option<(String, Vec<OpenAiChatMessage>)> = (|| {
         let mut sessions = app.sessions.lock().ok()?;
@@ -1233,9 +1297,9 @@ fn save_assistant_reply(app: &AppState, ctx: &Ctx, conv_id: u64, reply: &str) {
                 let first = messages.iter().find(|m| m.role == "user").map(|m| m.content.trim()).unwrap_or("New chat");
                 first.chars().take(48).collect()
             });
-            let doc = SavedChat { id, title, updated_at: now_unix(), messages };
-            if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
-                let tmp = dir.join(".chat.tmp");
+            let mut doc = SavedChat { id: id.clone(), title, updated_at: now_unix(), messages };
+            if let Some(bytes) = trim_chat_to_1mb(&mut doc) {
+                let tmp = chat_tmp_path(&dir, &id);
                 if std::fs::write(&tmp, bytes).is_ok() {
                     let _ = std::fs::rename(&tmp, &path);
                 }
@@ -1301,7 +1365,7 @@ fn rename_chat(ctx: &Ctx, id: &str, body: &[u8]) -> Result<Value, Refusal> {
     let mut c: SavedChat = serde_json::from_str(&raw).map_err(|_| refuse("500 Internal Server Error", "Chat file is damaged"))?;
     c.title = title.to_string();
     let bytes = serde_json::to_vec_pretty(&c).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
-    let tmp = dir.join(".chat.tmp");
+    let tmp = chat_tmp_path(&dir, id);
     std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
     Ok(json!({ "ok": true, "title": c.title }))
 }
@@ -1436,7 +1500,7 @@ fn voice(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
 
 // ---------- jobs ----------
 
-#[derive(Deserialize, Clone, Default)]
+#[derive(Deserialize, serde::Serialize, Clone, Default)]
 struct JobReq {
     kind: String,
     task: String,
@@ -1455,6 +1519,9 @@ struct JobReq {
     /// A human approved this task (Vak approval rules, Graph1 irreversible steps).
     #[serde(default)]
     approved: bool,
+    /// Office non-admin employee confirmed an irreversible step to send to an administrator.
+    #[serde(default)]
+    submit_for_approval: bool,
     /// File the code came from (IDE); picks the language and is named in the prompt.
     #[serde(default)]
     path: String,
@@ -1492,8 +1559,72 @@ fn task_for(kind: JobKind) -> Task {
     }
 }
 
+const MAX_APPROVALS_PER_USER: usize = 5;
+const MAX_APPROVALS_TOTAL: usize = 50;
+
+fn queue_pending_approval(
+    app: &AppState,
+    ctx: &Ctx,
+    req: &JobReq,
+    task: &str,
+    rule_title: String,
+    rule_id: String,
+) -> Result<String, Refusal> {
+    let mut pa = locked(&app.pending_approvals)?;
+    if let Some(existing) = pa.iter().find(|p| p.requester_id == ctx.user_id && p.req.kind == req.kind && p.req.task.trim() == task) {
+        return Ok(existing.id.clone());
+    }
+    if pa.iter().filter(|p| p.requester_id == ctx.user_id).count() >= MAX_APPROVALS_PER_USER {
+        return Err(refuse("429 Too Many Requests", "You already have 5 requests waiting for an administrator"));
+    }
+    if pa.len() >= MAX_APPROVALS_TOTAL {
+        return Err(refuse("429 Too Many Requests", "Too many requests are waiting for an administrator (50 max)"));
+    }
+    let id = hex(&random_bytes(8).map_err(|e| refuse("500 Internal Server Error", &e))?);
+    let task_preview: String = task.chars().take(300).collect();
+    pa.push(PendingApproval {
+        id: id.clone(),
+        requester_id: ctx.user_id.clone(),
+        requester_name: ctx.name.clone(),
+        rule_title,
+        rule_id,
+        task: task_preview,
+        created_at: now_unix(),
+        req: req.clone(),
+    });
+    save_pending_approvals(&app.root, &pa)?;
+    Ok(id)
+}
+
+fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, req: JobReq) -> Result<String, Refusal> {
+    start_job_as(app, engine, ctx, req, None)
+}
+
+fn create_job_entry(
+    app: &AppState,
+    ctx: &Ctx,
+    kind: JobKind,
+    task: &str,
+    key: u64,
+    approved_by: Option<&str>,
+) -> Result<String, Refusal> {
+    let id = hex(&random_bytes(8).map_err(|e| refuse("500 Internal Server Error", &e))?);
+    let mut jobs = lock(&app.jobs).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    jobs.create(&id, &ctx.user_id, kind, task, now_unix(), key);
+    if let Some(admin_name) = approved_by {
+        jobs.set_approved_by(&id, admin_name);
+    }
+    Ok(id)
+}
+
 /// Checks the request and starts it in the background; returns the job id.
-fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq) -> Result<String, Refusal> {
+fn start_job_as(
+    app: &AppState,
+    engine: Option<&Engine>,
+    ctx: &Ctx,
+    mut req: JobReq,
+    approved_by: Option<&str>,
+) -> Result<String, Refusal> {
     let kind = JobKind::parse(&req.kind).ok_or_else(|| refuse("400 Bad Request", "Unknown job kind"))?;
     let task = req.task.trim().to_string();
     if task.is_empty() || task.chars().count() > MAX_TASK_CHARS {
@@ -1507,6 +1638,9 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
     }
     if matches!(kind, JobKind::Digest | JobKind::Doc) && req.text.trim().is_empty() {
         return Err(refuse("400 Bad Request", "Paste or upload the document or transcript first"));
+    }
+    if ctx.kind == AccountKind::Office && req.approved && approved_by.is_none() && !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an administrator can approve office tasks"));
     }
     let key = {
         use std::hash::{Hash, Hasher};
@@ -1540,24 +1674,15 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
             irreversible: IRREVERSIBLE_WORDS.iter().any(|w| lower.contains(w)),
         };
         let verdict = vak::evaluate(&rules, &facts);
+        let acting_as_admin = approved_by.is_some() || is_admin(app, ctx);
         match verdict.action {
             vak::Action::Deny => {
                 return Err(("403 Forbidden", json!({ "error": format!("Blocked by company rule: {}", verdict.title.unwrap_or_default()), "rule": verdict.rule_id })))
             }
-            vak::Action::RequireApproval if !is_admin(app, ctx) => {
+            vak::Action::RequireApproval if !acting_as_admin => {
                 let rule_title = verdict.title.clone().unwrap_or_else(|| "Company rule".into());
                 let rule_id = verdict.rule_id.clone().unwrap_or_else(|| "rule".into());
-                let id = hex(&random_bytes(8).map_err(|e| refuse("500 Internal Server Error", &e))?);
-                let mut pa = locked(&app.pending_approvals)?;
-                pa.push(PendingApproval {
-                    id: id.clone(),
-                    requester_id: ctx.user_id.clone(),
-                    requester_name: ctx.name.clone(),
-                    rule_title: rule_title.clone(),
-                    rule_id,
-                    created_at: now_unix(),
-                    req: req.clone(),
-                });
+                let id = queue_pending_approval(app, ctx, &req, &task, rule_title.clone(), rule_id)?;
                 return Err(("409 Conflict", json!({
                     "error": "Waiting for an administrator",
                     "waiting_admin": true,
@@ -1566,16 +1691,24 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
                     "approval_needed": verdict
                 })));
             }
+            _ if req.submit_for_approval && !acting_as_admin => {
+                let id = queue_pending_approval(app, ctx, &req, &task, "Irreversible step".into(), "Irreversible step".into())?;
+                return Err(("409 Conflict", json!({
+                    "error": "Sent to your administrator",
+                    "waiting_admin": true,
+                    "sent_to_admin": true,
+                    "approval_id": id,
+                    "rule_title": "Irreversible step"
+                })));
+            }
             vak::Action::RequireApproval if !req.approved => {
                 return Err(("409 Conflict", json!({ "error": "This task needs an administrator's approval first", "approval_needed": verdict })))
             }
             _ if req.approved => {
-                if ctx.kind == AccountKind::Office && !is_admin(app, ctx) {
-                    return Err(refuse("403 Forbidden", "Only an administrator can approve office tasks"));
-                }
                 // Every human approval is audited: a Vak rule, or an agent step the planner marked irreversible (G-3).
+                let approver = approved_by.unwrap_or(&ctx.name);
                 let rule = verdict.rule_id.unwrap_or_else(|| "Irreversible step".into());
-                let entry = json!({ "task": task, "rule": rule, "decided_by": "human", "approver": ctx.name, "unix_time": now_unix() });
+                let entry = json!({ "task": task, "rule": rule, "decided_by": "human", "approver": approver, "unix_time": now_unix() });
                 vak::record_decision(&org, &entry).map_err(|e| refuse("500 Internal Server Error", &e))?;
             }
             _ => {}
@@ -1583,8 +1716,7 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
     }
 
     let engine = Arc::clone(engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?);
-    let id = hex(&random_bytes(8).map_err(|e| refuse("500 Internal Server Error", &e))?);
-    lock(&app.jobs).map_err(|e| refuse("500 Internal Server Error", &e))?.create(&id, &ctx.user_id, kind, &task, now_unix(), key);
+    let id = create_job_entry(app, ctx, kind, &task, key, approved_by)?;
     let jc = JobCtx {
         id: id.clone(),
         kind,
@@ -1627,7 +1759,10 @@ fn list_approvals(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     Ok(json!({ "approvals": items }))
 }
 
-fn approve_pending_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
+fn approve_pending_job_with<F>(app: &AppState, ctx: &Ctx, id: &str, starter: F) -> Result<Value, Refusal>
+where
+    F: FnOnce(&Ctx, JobReq, &str) -> Result<String, Refusal>,
+{
     if ctx.kind != AccountKind::Office || !is_admin(app, ctx) {
         return Err(refuse("403 Forbidden", "Only an administrator can approve office tasks"));
     }
@@ -1636,12 +1771,39 @@ fn approve_pending_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, id: &
         let Some(pos) = pa.iter().position(|p| p.id == id) else {
             return Err(refuse("404 Not Found", "Approval request not found"));
         };
-        pa.remove(pos)
+        let removed = pa.remove(pos);
+        if let Err(e) = save_pending_approvals(&app.root, &pa) {
+            pa.insert(pos, removed);
+            return Err(e);
+        }
+        removed
     };
-    let mut req = item.req;
+    let employee_ctx = Ctx {
+        token: String::new(),
+        user_id: item.requester_id.clone(),
+        kind: AccountKind::Office,
+        name: item.requester_name.clone(),
+        flagged: None,
+        space: space_dir(&app.root, AccountKind::Office, &item.requester_id),
+    };
+    let mut req = item.req.clone();
     req.approved = true;
-    let job_id = start_job(app, engine, ctx, req)?;
-    Ok(json!({ "job": job_id }))
+    match starter(&employee_ctx, req, &ctx.name) {
+        Ok(job_id) => Ok(json!({ "job": job_id })),
+        Err(e) => {
+            if let Ok(mut pa) = locked(&app.pending_approvals) {
+                pa.push(item);
+                let _ = save_pending_approvals(&app.root, &pa);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn approve_pending_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
+    approve_pending_job_with(app, ctx, id, |emp_ctx, req, admin_name| {
+        start_job_as(app, engine, emp_ctx, req, Some(admin_name))
+    })
 }
 
 fn deny_pending_job(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
@@ -1653,6 +1815,7 @@ fn deny_pending_job(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusa
         return Err(refuse("404 Not Found", "Approval request not found"));
     };
     pa.remove(pos);
+    save_pending_approvals(&app.root, &pa)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -2753,9 +2916,9 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 403") && r.contains("company rule"), "{r}");
         let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"delete stale rows in production"}"#);
         assert!(r.starts_with("HTTP/1.1 409") && r.contains("Waiting for an administrator"), "{r}");
-        // Employee cannot self-approve; admin approves the pending request and then the job needs the model.
+        // Employee cannot self-approve (403); admin approves the pending request and then the job needs the model.
         let r_self = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"delete stale rows in production","approved":true}"#);
-        assert!(r_self.starts_with("HTTP/1.1 409"), "employee self-approved: {r_self}");
+        assert!(r_self.starts_with("HTTP/1.1 403"), "employee self-approved: {r_self}");
         let pending = body_of(&call(&app, "GET", "/api/approvals", Some(&boss), ""));
         let aid = pending["approvals"][0]["id"].as_str().unwrap().to_string();
         assert!(call(&app, "POST", &format!("/api/approvals/{aid}/approve"), Some(&ravi), "").starts_with("HTTP/1.1 403"));
@@ -3602,5 +3765,198 @@ mod tests {
         assert!(!ctx_asha.space.join("chats").join(format!("{cid}.json")).exists(), "chat file still on disk after delete");
 
         let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a2_a3_approvals_task_text_dedup_nonadmin_approved_caps_and_reload() {
+        let app = app("s3_a2_a3");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "correct horse", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
+        let boss = sign_in(&app, "boss", "correct horse");
+        let emp = sign_in(&app, "ravi", "battery staple");
+        assert!(call(&app, "POST", "/api/vak", Some(&boss), r#"{"rules":[
+            {"id":"R-prod","title":"Prod requires admin","when":{"field":"text","op":"contains","value":"prod"},"then":"require_approval","severity":"medium"}
+        ]}"#).starts_with("HTTP/1.1 200"));
+
+        // Non-admin sending approved:true must be refused (403) and NEVER add a pending approval
+        let r_forged = call(&app, "POST", "/api/jobs", Some(&emp), r#"{"kind":"agents","task":"deploy prod","approved":true}"#);
+        assert!(r_forged.starts_with("HTTP/1.1 403"), "non-admin approved:true must be 403: {r_forged}");
+        let list0 = body_of(&call(&app, "GET", "/api/approvals", Some(&boss), ""));
+        assert_eq!(list0["approvals"].as_array().unwrap().len(), 0, "forged approved:true added an entry");
+
+        // Task text >300 chars is cut to 300 chars in GET /api/approvals; duplicate reuses same id
+        let long_task = format!("deploy prod {}", "x".repeat(340));
+        let req_body = serde_json::json!({ "kind": "agents", "task": long_task }).to_string();
+        let r1 = body_of(&call(&app, "POST", "/api/jobs", Some(&emp), &req_body));
+        let r2 = body_of(&call(&app, "POST", "/api/jobs", Some(&emp), &req_body));
+        assert_eq!(r1["approval_id"], r2["approval_id"], "duplicate request must reuse existing approval_id");
+        let list1 = body_of(&call(&app, "GET", "/api/approvals", Some(&boss), ""));
+        let arr1 = list1["approvals"].as_array().unwrap();
+        assert_eq!(arr1.len(), 1);
+        let task_field = arr1[0]["task"].as_str().expect("GET /api/approvals must include task");
+        assert_eq!(task_field.chars().count(), 300, "task must be cut to 300 chars");
+
+        // Cap 5 per user
+        for i in 1..=4 {
+            let b = serde_json::json!({ "kind": "agents", "task": format!("deploy prod batch {i}") }).to_string();
+            assert!(call(&app, "POST", "/api/jobs", Some(&emp), &b).starts_with("HTTP/1.1 409"));
+        }
+        let r6 = call(&app, "POST", "/api/jobs", Some(&emp), r#"{"kind":"agents","task":"deploy prod batch 5"}"#);
+        assert!(!r6.contains("approval_id"), "6th waiting request per user must be rejected: {r6}");
+
+        // Reload from disk preserves pending_approvals
+        let reloaded = AppState::open(app.root.clone()).unwrap();
+        let boss2 = sign_in(&reloaded, "boss", "correct horse");
+        let list_reloaded = body_of(&call(&reloaded, "GET", "/api/approvals", Some(&boss2), ""));
+        assert_eq!(list_reloaded["approvals"].as_array().unwrap().len(), 5, "pending_approvals must survive restart");
+
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a4_irreversible_submit_for_approval_office_employee() {
+        let app = app("s3_a4");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "correct horse", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
+        let boss = sign_in(&app, "boss", "correct horse");
+        let emp = sign_in(&app, "ravi", "battery staple");
+
+        let r = call(&app, "POST", "/api/jobs", Some(&emp), r#"{"kind":"agents","task":"clean up temp files","submit_for_approval":true}"#);
+        assert!(r.starts_with("HTTP/1.1 409"), "expected 409: {r}");
+        let body = body_of(&r);
+        assert_eq!(body["error"], "Sent to your administrator");
+        let list = body_of(&call(&app, "GET", "/api/approvals", Some(&boss), ""));
+        assert_eq!(list["approvals"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a5_a6_chat_history_keeps_all_40_messages_and_per_chat_tmp() {
+        let app = app("s3_a5_a6");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ctx_asha = authorize(&app, Some(&format!("Bearer {asha}"))).unwrap();
+
+        let mut cid = String::new();
+        for turn in 0..20 {
+            let conv_id = {
+                let mut ss = app.sessions.lock().unwrap();
+                let s = ss.get_mut(&asha, Instant::now()).unwrap();
+                s.history.push(OpenAiChatMessage { role: "user".into(), content: format!("user turn {turn}") });
+                let excess = s.history.len().saturating_sub(HISTORY_MESSAGES);
+                let _ = excess; // history itself must NOT be drained
+                s.conv_id
+            };
+            save_assistant_reply(&app, &ctx_asha, conv_id, &format!("assistant turn {turn}"));
+            if cid.is_empty() {
+                let list = body_of(&call(&app, "GET", "/api/chats", Some(&asha), ""));
+                cid = list["chats"][0]["id"].as_str().unwrap().to_string();
+            }
+        }
+        let opened = body_of(&call(&app, "GET", &format!("/api/chats/{cid}"), Some(&asha), ""));
+        let msgs = opened["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 40, "expected all 40 messages saved, got {}", msgs.len());
+        assert_eq!(msgs[0]["content"], "user turn 0");
+        assert_eq!(msgs[39]["content"], "assistant turn 19");
+
+        // A6: per-chat temp file path
+        let dir = chats_dir(&ctx_asha);
+        assert_ne!(chat_tmp_path(&dir, "chat_a"), chat_tmp_path(&dir, "chat_b"));
+        assert!(chat_tmp_path(&dir, "chat_a").ends_with("chat_a.json.tmp"));
+
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a1_approved_office_task_runs_as_employee_and_records_admin() {
+        let app = app("s3_a1");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "correct horse", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
+        let boss = sign_in(&app, "boss", "correct horse");
+        let emp = sign_in(&app, "ravi", "battery staple");
+        assert!(call(&app, "POST", "/api/vak", Some(&boss), r#"{"rules":[
+            {"id":"R-prod","title":"Prod requires admin","when":{"field":"text","op":"contains","value":"prod"},"then":"require_approval","severity":"medium"}
+        ]}"#).starts_with("HTTP/1.1 200"));
+
+        let r_wait = body_of(&call(&app, "POST", "/api/jobs", Some(&emp), r#"{"kind":"agents","task":"deploy prod v2"}"#));
+        let aid = r_wait["approval_id"].as_str().unwrap().to_string();
+        let boss_ctx = authorize(&app, Some(&format!("Bearer {boss}"))).unwrap();
+        let emp_ctx = authorize(&app, Some(&format!("Bearer {emp}"))).unwrap();
+
+        let out = approve_pending_job_with(&app, &boss_ctx, &aid, |target_ctx, _req, admin_name| {
+            assert_eq!(target_ctx.user_id, emp_ctx.user_id, "approved job must run in employee user_id");
+            assert_eq!(target_ctx.space, emp_ctx.space, "approved job must run in employee space");
+            create_job_entry(&app, target_ctx, JobKind::Agents, "deploy prod v2", 42, Some(admin_name))
+        }).unwrap();
+        let jid = out["job"].as_str().unwrap();
+
+        let emp_jobs = body_of(&call(&app, "GET", "/api/jobs", Some(&emp), ""));
+        let arr = emp_jobs["jobs"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "employee must see the approved job");
+        assert_eq!(arr[0]["id"], jid);
+        assert_eq!(arr[0]["approved_by"], "boss");
+
+        let boss_jobs = body_of(&call(&app, "GET", "/api/jobs", Some(&boss), ""));
+        assert_eq!(boss_jobs["jobs"].as_array().unwrap().len(), 0, "admin must not own the employee's job");
+
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a3_approvals_50_total_cap() {
+        let app = app("s3_a3_50");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "correct horse", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            for u in 0..10 {
+                a.add(&format!("emp_cap_{u}"), AccountKind::Office, "battery staple", 1_000).unwrap();
+            }
+            a.add("emp_cap_extra", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
+        let boss = sign_in(&app, "boss", "correct horse");
+        assert!(call(&app, "POST", "/api/vak", Some(&boss), r#"{"rules":[
+            {"id":"R-prod","title":"Prod requires admin","when":{"field":"text","op":"contains","value":"prod"},"then":"require_approval","severity":"medium"}
+        ]}"#).starts_with("HTTP/1.1 200"));
+
+        for u in 0..10 {
+            let name = format!("emp_cap_{u}");
+            let tok = sign_in(&app, &name, "battery staple");
+            for t in 0..5 {
+                let body = serde_json::json!({ "kind": "agents", "task": format!("deploy prod u{u}_t{t}") }).to_string();
+                assert!(call(&app, "POST", "/api/jobs", Some(&tok), &body).starts_with("HTTP/1.1 409"));
+            }
+        }
+        let tok_extra = sign_in(&app, "emp_cap_extra", "battery staple");
+        let r51 = call(&app, "POST", "/api/jobs", Some(&tok_extra), r#"{"kind":"agents","task":"deploy prod 51"}"#);
+        assert!(r51.starts_with("HTTP/1.1 429"), "51st total approval must be rejected: {r51}");
+
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a5_chat_1mb_cap_drops_oldest_and_keeps_note() {
+        let chunk = "a".repeat(200_000);
+        let messages = (0..7)
+            .map(|i| OpenAiChatMessage { role: "user".into(), content: format!("m{i}:{chunk}") })
+            .collect();
+        let mut doc = SavedChat { id: "big".into(), title: "big".into(), updated_at: 1, messages };
+        let bytes = trim_chat_to_1mb(&mut doc).unwrap();
+        assert!(bytes.len() <= MAX_SAVED_CHAT_BYTES, "trimmed chat exceeded 1 MB: {}", bytes.len());
+        assert_eq!(doc.messages[0].content, CHAT_TRIM_NOTE);
+        assert!(doc.messages.last().unwrap().content.starts_with("m6:"));
     }
 }

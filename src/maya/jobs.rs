@@ -60,6 +60,7 @@ pub struct Job {
     pub status: JobStatus,
     pub events: Vec<Value>,
     pub created: u64,
+    pub approved_by: Option<String>,
     cancel: bool,
     /// Same request (kind, task and inputs): a repeat while it runs joins this job instead.
     key: u64,
@@ -98,8 +99,14 @@ impl Jobs {
         let title: String = title.chars().take(80).collect();
         self.map.insert(
             id.to_string(),
-            Job { user_id: user_id.to_string(), kind, title, status: JobStatus::Queued, events: Vec::new(), created, cancel: false, key },
+            Job { user_id: user_id.to_string(), kind, title, status: JobStatus::Queued, events: Vec::new(), created, approved_by: None, cancel: false, key },
         );
+    }
+
+    pub fn set_approved_by(&mut self, id: &str, admin_name: &str) {
+        if let Some(j) = self.map.get_mut(id) {
+            j.approved_by = Some(admin_name.to_string());
+        }
     }
 
     /// Adds an event; `false` tells the runner to stop (job cancelled or gone).
@@ -142,6 +149,7 @@ impl Jobs {
                 let live = matches!(j.status, JobStatus::Queued | JobStatus::Running);
                 serde_json::json!({
                     "id": id, "kind": j.kind, "title": j.title, "status": j.status, "events": j.events.len(), "created": j.created,
+                    "approved_by": j.approved_by,
                     "agent": if live { last("agent") } else { None }, "calls": last("progress"),
                 })
             })

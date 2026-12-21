@@ -188,9 +188,9 @@ main:has(.chat-view:not([hidden])), main:has(.ide-view:not([hidden])), main:has(
 main:has(.chat-view:not([hidden])) { padding-bottom: 10px; }
 .chat-view { max-width: 860px; width: 100%; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .chat-start { display: none; }
-.chat-view.empty { justify-content: center; }
-.chat-view.empty .chat-start { display: block; margin-bottom: 8px; }
-.chat-view.empty .chat-body { display: none; }
+.chat-view.is-empty { justify-content: center; }
+.chat-view.is-empty .chat-start { display: block; margin-bottom: 8px; }
+.chat-view.is-empty .chat-body { display: none; }
 .chat-view #jobs { margin: 0 0 12px; }
 .rule-form { display: grid; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .rules li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
