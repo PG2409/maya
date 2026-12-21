@@ -7,17 +7,14 @@ let me = null;
 let pendingUnsent = null; // In-memory only: restores unsent chat input for the same user after 401 re-login.
 
 const VIEWS = {
-  home: { label: "Home", view: "home" },
   chat: { label: "Chat", view: "chat" },
-  drive: { label: "Drive", view: "drive" },
+  drive: { label: "Files", view: "drive" },
   code: { label: "Code", view: "code" },
   learn: { label: "Learn", view: "learn" },
-  profile: { label: "My profile", view: "profile" },
   canvas: { label: "Canvas", view: "canvas" },
   ide: { label: "Code", view: "code" },
-  agents: { label: "Agent team", view: "agents" },
-  hub: { label: "Hub", view: "hub" },
-  org: { label: "Team & rules", view: "org" },
+  hub: { label: "Team", view: "hub" },
+  settings: { label: "Settings", view: "settings" },
 };
 
 // ---------- helpers ----------
@@ -297,6 +294,19 @@ function initShell() {
     signedOut();
   });
 
+  async function switchAccount() {
+    await api("POST", "/api/logout").catch(() => {});
+    pendingUnsent = null;
+    signedOut("Sign in to another account.");
+  }
+  $("account-switch").addEventListener("click", switchAccount);
+  $("settings-switch").addEventListener("click", switchAccount);
+  $("settings-btn").addEventListener("click", () => show("settings"));
+
+  function syncChatEmpty() {
+    $("view-chat").classList.toggle("empty", $("chat-log").children.length === 0);
+  }
+
   async function enter() {
   const r = await api("GET", "/api/me");
   if (!r.ok) return;
@@ -305,7 +315,8 @@ function initShell() {
   $("shell").hidden = false;
   $("who").hidden = false;
   $("who-name").textContent = me.name;
-  $("who-kind").textContent = me.kind;
+  $("account-switch").textContent = me.kind + " ▾";
+  $("settings-who").textContent = me.name + " · " + me.kind + (me.admin ? " (administrator)" : "");
   document.body.dataset.kind = me.kind;
   const hour = new Date().getHours();
   $("greet").textContent = (hour < 12 ? "Good morning, " : hour < 18 ? "Good afternoon, " : "Good evening, ") + me.name + ".";
@@ -323,18 +334,19 @@ function initShell() {
   $("ide-root-folder").hidden = !me.local_files;
   setupVoices();
   showFlag(me.flagged);
+  syncChatEmpty();
   show(me.features[0]);
   if (pendingUnsent) {
     const saved = pendingUnsent;
     pendingUnsent = null;
     if (saved.user === me.name) {
-      const targetView = saved.view === "home" && me.features.includes("home") ? "home" : "chat";
-      show(targetView);
-      const box = targetView === "home" ? $("cmd") : $("chat-input");
+      show("chat");
+      const box = $("chat-input");
       box.value = saved.text;
       box.focus();
     }
   }
+  loadChatHistory();
   refreshJobs();
 }
 
@@ -370,12 +382,12 @@ function show(feature) {
   $("view-title").textContent = $("view-" + view).dataset.title;
   if (view === "code") ideInit();
   if (view === "drive") loadDrive();
-  if (view === "code" || view === "learn" || view === "profile") loadProfile();
+  if (view === "code" || view === "learn" || (view === "settings" && me.kind === "personal")) loadProfile();
   if (view === "hub") {
     loadChannels();
     requestAnimationFrame(() => { const ml = $("message-list"); if (ml) ml.scrollTop = ml.scrollHeight; });
   }
-  if (view === "org") loadOrg();
+  if (view === "settings" && me.kind === "office") loadOrg();
   if (document.documentElement.getAttribute("data-rail") === "overlay") {
     setRailMode("closed");
   }
@@ -412,7 +424,6 @@ document.addEventListener("keydown", (e) => {
 async function newTask() {
   if (!me) return;
   if (chatAbort) { chatAbort.abort(); }
-  if (homeAbort) { homeAbort.abort(); }
   const r = await api("POST", "/api/chat/reset").catch(() => ({ ok: false, data: { error: "Could not start a new chat" } }));
   if (!r.ok) {
     $("reset-error").textContent = (r.data && r.data.error) || "Could not start a new chat";
@@ -420,10 +431,12 @@ async function newTask() {
     return;
   }
   $("reset-error").hidden = true;
-  // On the chat page "New" means a fresh conversation; elsewhere it goes to the start page.
-  const f = current === "chat" || !me.features.includes("home") ? "chat" : "home";
-  show(f);
-  if (f === "home") { $("home-answer").hidden = true; $("cmd").focus(); } else { $("chat-log").replaceChildren(); $("prompt-nav").replaceChildren(); $("prompt-nav").hidden = true; $("chat-input").focus(); }
+  $("chat-log").replaceChildren();
+  $("prompt-nav").replaceChildren();
+  $("prompt-nav").hidden = true;
+  syncChatEmpty();
+  show("chat");
+  $("chat-input").focus();
 }
 $("new-task").addEventListener("click", newTask);
 
@@ -529,7 +542,7 @@ function refreshScrub() {
   clearTimeout(scrubTimer);
   scrubTimer = setTimeout(async () => {
     if ($("inspector").hidden || !me) return;
-    const text = (current === "chat" ? $("chat-input") : $("cmd")).value;
+    const text = $("chat-input").value;
     if (!text.trim()) { $("insp-scrub").textContent = ""; $("insp-scrub-count").textContent = "Type a message to preview it."; return; }
     const r = await api("POST", "/api/scrub", { text });
     if (!r.ok) return;
@@ -537,7 +550,6 @@ function refreshScrub() {
     $("insp-scrub-count").textContent = r.data.replaced ? r.data.replaced + " private item(s) replaced: " + [...new Set(r.data.kinds)].join(", ") : "Nothing private found.";
   }, 400);
 }
-$("cmd").addEventListener("input", refreshScrub);
 $("chat-input").addEventListener("input", refreshScrub);
 
 // ---------- jobs (background agents) ----------
@@ -550,6 +562,12 @@ let jobsTimer = null;
 
 async function startJob(body, handlers) {
   let r = await api("POST", "/api/jobs", body);
+  if (r.status === 409 && r.data.waiting_admin) {
+    const msg = r.data.error || "Waiting for an administrator";
+    handlers && handlers.onEvent && handlers.onEvent({ error: msg, waiting_admin: true });
+    refreshJobs();
+    return null;
+  }
   if (r.status === 409 && r.data.approval_needed) {
     const rule = r.data.approval_needed.title || "a company rule";
     if (!(await confirmModal("Company rule: " + rule + "\n\nApprove this task as " + me.name + "?"))) {
@@ -609,6 +627,7 @@ async function poll(id) {
   }
 }
 
+let lastApprovals = [];
 let jobsTries = 0;
 async function refreshJobs() {
   clearTimeout(jobsTimer);
@@ -628,15 +647,23 @@ async function refreshJobs() {
   jobsTries = 0;
   $("conn-banner").hidden = true;
   lastJobs = r.data.jobs;
-  const running = lastJobs.filter((j) => j.status === "queued" || j.status === "running").length;
+  if (me && me.kind === "office") {
+    const ar = await api("GET", "/api/approvals").catch(() => ({ ok: false }));
+    if (ar.ok) lastApprovals = ar.data.approvals || [];
+  } else {
+    lastApprovals = [];
+  }
+  const active = lastJobs.filter((j) => j.status === "queued" || j.status === "running");
+  const running = active.length;
   $("running").hidden = running === 0;
   $("running").textContent = running + " working";
-  $("jobs").replaceChildren(...lastJobs.map(jobCard));
+  $("jobs").hidden = running === 0;
+  $("jobs").replaceChildren(...active.map(jobCard));
   renderWorkers();
-  if (running) jobsTimer = setTimeout(refreshJobs, 2000);
+  if (running || lastApprovals.length) jobsTimer = setTimeout(refreshJobs, 2000);
 }
 
-// Sidebar: which agent is working right now on what, then recent finished work.
+// Sidebar: which agent is working right now on what, plus pending admin approvals.
 function renderWorkers() {
   const isLive = (j) => j.status === "queued" || j.status === "running";
   const live = lastJobs.filter(isLive);
@@ -648,13 +675,21 @@ function renderWorkers() {
     li.title = (KIND_LABEL[j.kind] || j.kind) + ": " + j.title;
     return li;
   }) : [el("li", "Nothing running.", "idle")]));
-  $("worker-list").replaceChildren(...lastJobs.filter((j) => !isLive(j)).slice(0, 8).map((j) => {
-    const li = el("li", null, j.status);
-    li.append(document.createTextNode(j.title), el("span", j.status === "done" ? "" : j.status, "state"));
-    li.title = (KIND_LABEL[j.kind] || j.kind) + ": " + j.title;
-    li.tabIndex = 0;
-    li.addEventListener("click", () => showJob(j));
-    li.addEventListener("keydown", (e) => { if (e.key === "Enter") showJob(j); });
+  const appEl = $("pending-approvals");
+  appEl.hidden = lastApprovals.length === 0;
+  appEl.replaceChildren(...lastApprovals.map((a) => {
+    const li = el("li");
+    li.append(el("span", me && me.admin ? (a.requester + " asks: " + a.task) : ("Waiting for an administrator: " + a.task), "what"));
+    if (me && me.admin) {
+      const row = el("div", null, "approval-actions");
+      const okBtn = el("button", "Approve", "primary");
+      const noBtn = el("button", "Deny", "ghost");
+      okBtn.type = noBtn.type = "button";
+      okBtn.addEventListener("click", async () => { await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/approve"); refreshJobs(); });
+      noBtn.addEventListener("click", async () => { await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/deny"); refreshJobs(); });
+      row.append(okBtn, noBtn);
+      li.append(row);
+    }
     return li;
   }));
 }
@@ -686,7 +721,20 @@ async function showJob(j) {
   r.data.events.forEach(cleanEvent);
   if (j.kind === "learn") { show("learn"); resetLearn(); r.data.events.forEach(learnEvent); }
   else if (j.kind === "code_fix") { show(me.kind === "office" ? "ide" : "code"); resetRun(); ide.fix = null; r.data.events.forEach(codeEvent); }
-  else if (j.kind === "agents") { show("agents"); resetTeam(); r.data.events.forEach(agentsEvent); }
+  else if (j.kind === "agents") {
+    show("chat");
+    const bot = el("div", null, "msg bot");
+    const body = el("span", "");
+    const meta = el("span", j.title, "meta");
+    bot.append(body, meta);
+    $("chat-log").append(bot);
+    syncChatEmpty();
+    r.data.events.forEach((ev) => {
+      if (ev.answer) body.textContent = ev.answer;
+      if (ev.error) body.textContent = ev.error;
+    });
+    if (!body.textContent) body.textContent = "Agent run: " + j.status;
+  }
   else if (j.kind === "doc") { show("canvas"); r.data.events.forEach(canvasEvent); }
   else if (j.kind === "digest") { show("hub"); }
 }
@@ -698,73 +746,7 @@ function statusText(ev, target) {
   if (ev.done) target.textContent = "Done.";
 }
 
-// ---------- home: one sentence, several agents ----------
-
-let homeAbort = null;
-$("cmd-form").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  if (homeAbort) { homeAbort.abort(); return; }
-  runCommand($("cmd").value);
-});
-
-async function runCommand(text, fromVoice) {
-  text = text.trim();
-  if (!text) return;
-  $("cmd").value = "";
-  supersedeCards();
-  const r = await api("POST", "/api/dispatch", { text });
-  const out = $("home-answer");
-  out.hidden = false;
-  out.textContent = "";
-  out.classList.remove("action-card", "settled", "ok");
-  if (!r.ok) { out.textContent = r.data.error || "Could not start"; return; }
-  if (r.data.desktop) {
-    out.textContent = r.data.desktop.summary + "?";
-    desktopCard(out, r.data.desktop);
-    speak(r.data.desktop.summary + "?");
-    if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
-    return;
-  }
-  for (const j of r.data.jobs) watch(j.id, handlersFor(j.kind));
-  for (const p of r.data.problems) out.textContent += "Could not start “" + p.task + "”: " + (p.detail.error || p.status) + "\n";
-  refreshJobs();
-  if (r.data.chat.length) {
-    out.textContent += r.data.jobs.length ? "Started " + r.data.jobs.length + " agent(s). Answering the rest:\n\n" : "";
-    const base = out.textContent;
-    const senderName = me ? me.name : null;
-    homeAbort = new AbortController();
-    $("cmd-form").dataset.busy = "1";
-    const sendBtn = $("home-send");
-    if (sendBtn) { sendBtn.textContent = "■"; sendBtn.classList.add("stop"); sendBtn.title = "Stop"; sendBtn.setAttribute("aria-label", "Stop"); }
-    try {
-      const st = await stream("/api/chat", { message: r.data.chat.join("\n"), bhav: $("chat-bhav") ? $("chat-bhav").checked : false, router: "varuna", voice: !!fromVoice }, (e) => {
-        if (e.delta) out.textContent += e.delta;
-        if (e.done) { out.textContent = base + e.text; speak(e.text); }
-        if (e.error) out.textContent = base + "Error: " + e.error;
-      }, homeAbort.signal);
-      if (st && st.aborted) {
-        out.textContent += (out.textContent ? "\n\n" : "") + "Stopped";
-      } else if (st && st.error === "unauthorized") {
-        if (senderName) pendingUnsent = { user: senderName, view: "home", text };
-      } else if (st && !st.completed) {
-        if (senderName) pendingUnsent = { user: senderName, view: "home", text };
-        out.textContent += (out.textContent ? "\n\n" : "") + "Connection lost. Your message is kept.";
-        const retry = el("button", "Try again", "retry-btn");
-        retry.type = "button";
-        retry.addEventListener("click", () => { retry.remove(); runCommand(text, fromVoice); });
-        out.append(document.createElement("br"), retry);
-      }
-    } finally {
-      homeAbort = null;
-      delete $("cmd-form").dataset.busy;
-      if (sendBtn) { sendBtn.textContent = "↑"; sendBtn.classList.remove("stop"); sendBtn.title = "Send (Enter)"; sendBtn.setAttribute("aria-label", "Send"); }
-    }
-  } else if (r.data.jobs.length) {
-    out.textContent += "Started " + r.data.jobs.length + " agent(s). They work in the background; watch them under Running now.";
-    speak(r.data.jobs.length === 1 ? "On it." : "On it. " + r.data.jobs.length + " agents started.");
-  }
-  if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
-}
+// ---------- chat (merged home + chat + saved history) ----------
 
 // A desktop action is a proposal: it runs only after the user allows exactly what is shown, at
 // most once, before it expires. A newer request replaces it (the server enforces all of this too).
@@ -846,6 +828,73 @@ $("chat-form").addEventListener("submit", (ev) => {
   sendChat($("chat-input").value);
 });
 
+async function loadChatHistory() {
+  const r = await api("GET", "/api/chats").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const list = $("history-list");
+  list.replaceChildren(...(r.data.chats || []).map((c) => {
+    const li = el("li");
+    const open = el("button", c.title, "hist-open");
+    open.type = "button";
+    open.title = c.title;
+    open.addEventListener("click", () => openSavedChat(c.id));
+    const ren = el("button", "✎", "hist-act");
+    ren.type = "button";
+    ren.title = "Rename chat";
+    ren.setAttribute("aria-label", "Rename " + c.title);
+    ren.addEventListener("click", async () => {
+      const next = await askModal("Rename chat", c.title, "Enter a new title");
+      if (!next || !next.trim()) return;
+      const rr = await api("POST", "/api/chats/" + encodeURIComponent(c.id) + "/rename", { title: next.trim() });
+      if (rr.ok) loadChatHistory();
+    });
+    const del = el("button", "✕", "hist-act");
+    del.type = "button";
+    del.title = "Delete chat";
+    del.setAttribute("aria-label", "Delete " + c.title);
+    del.addEventListener("click", async () => {
+      if (!(await confirmModal("Delete “" + c.title + "” from this laptop?"))) return;
+      const dr = await api("DELETE", "/api/chats/" + encodeURIComponent(c.id));
+      if (dr.ok) {
+        if ($("chat-log").dataset.chatId === c.id) {
+          $("chat-log").replaceChildren();
+          delete $("chat-log").dataset.chatId;
+          $("prompt-nav").replaceChildren();
+          $("prompt-nav").hidden = true;
+          syncChatEmpty();
+        }
+        loadChatHistory();
+      }
+    });
+    li.append(open, ren, del);
+    return li;
+  }));
+}
+
+async function openSavedChat(id) {
+  const r = await api("GET", "/api/chats/" + encodeURIComponent(id));
+  if (!r.ok) return;
+  const log = $("chat-log");
+  log.replaceChildren();
+  log.dataset.chatId = r.data.id;
+  $("prompt-nav").replaceChildren();
+  $("prompt-nav").hidden = true;
+  for (const m of r.data.messages || []) {
+    const cls = m.role === "user" ? "msg user" : "msg bot";
+    const div = el("div", m.role === "user" ? m.content : null, cls);
+    if (m.role === "user") {
+      log.append(div);
+      addPromptTick(div, m.content);
+    } else {
+      div.append(el("span", m.content));
+      log.append(div);
+    }
+  }
+  syncChatEmpty();
+  show("chat");
+  log.scrollTop = log.scrollHeight;
+}
+
 async function sendChat(text, fromVoice) {
   text = text.trim();
   if (!text) return;
@@ -863,6 +912,7 @@ async function sendChat(text, fromVoice) {
   const mine = el("div", text, "msg user");
   log.append(mine);
   addPromptTick(mine, text);
+  syncChatEmpty();
   log.scrollTop = log.scrollHeight;
   const bot = el("div", null, "msg bot");
   const body = el("span", "…");
@@ -882,7 +932,39 @@ async function sendChat(text, fromVoice) {
 
   const senderName = me ? me.name : null;
   try {
-    const res = await stream("/api/chat", { message: text, bhav: $("chat-bhav").checked, router: $("chat-router").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
+    let chatText = text;
+    if (!$("chat-cloud").checked) {
+      const d = await api("POST", "/api/dispatch", { text }).catch(() => ({ ok: false }));
+      if (d.ok && d.data) {
+        if (d.data.desktop) {
+          clearSlow();
+          body.textContent = d.data.desktop.summary + "?";
+          desktopCard(bot, d.data.desktop);
+          speak(d.data.desktop.summary + "?");
+          if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+          return;
+        }
+        for (const j of d.data.jobs || []) watch(j.id, handlersFor(j.kind));
+        const probs = (d.data.problems || []).map((p) => (p.detail && p.detail.error) || p.status);
+        if ((d.data.jobs && d.data.jobs.length) || (d.data.problems && d.data.problems.some((p) => p.detail && p.detail.waiting_admin))) refreshJobs();
+        if (!d.data.chat || !d.data.chat.length) {
+          clearSlow();
+          if (d.data.jobs && d.data.jobs.length) {
+            body.textContent = "Started " + d.data.jobs.length + " agent(s). Watch them under Running now.";
+            speak(d.data.jobs.length === 1 ? "On it." : "On it. " + d.data.jobs.length + " agents started.");
+          } else if (probs.length) {
+            body.textContent = probs.join("\n");
+            bot.classList.add("error");
+          }
+          if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+          return;
+        }
+        chatText = d.data.chat.join("\n");
+        if (probs.length) meta.textContent = probs.join(" · ");
+      }
+    }
+
+    const res = await stream("/api/chat", { message: chatText, bhav: $("chat-bhav").checked, router: $("chat-router").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
       // Follow the answer only while the user is at the bottom; never yank them back while they read.
       const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
       if (e.queue) meta.textContent = "Waiting, " + e.queue + " ahead";
@@ -911,6 +993,7 @@ async function sendChat(text, fromVoice) {
           bot.append(more);
         }
         speak(e.text);
+        loadChatHistory();
         if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
       }
       if (e.error) {
@@ -2058,6 +2141,8 @@ function bar(value, bad) {
   return s;
 }
 
+let currentVakRules = [];
+
 async function loadOrg() {
   const [n, v, t] = await Promise.all([api("GET", "/api/neel"), api("GET", "/api/vak"), api("GET", "/api/org/terms")]);
   if (n.ok) {
@@ -2076,28 +2161,56 @@ async function loadOrg() {
       : [el("li", "No conflicts.")]));
   }
   if (v.ok) {
-    $("vak-list").replaceChildren(...v.data.rules.map((r) => {
+    currentVakRules = v.data.rules || [];
+    $("vak-list").replaceChildren(...currentVakRules.map((r, idx) => {
       const li = el("li");
-      li.append(el("b", r.title), el("span", r.severity, "sev " + r.severity), el("div", r.then.replace("_", " ") + " · " + (r.source || r.id), "muted small"));
+      const info = el("div");
+      info.append(el("b", r.title), el("span", r.severity, "sev " + r.severity), el("div", r.then.replace("_", " ") + " · " + (r.source || r.id), "muted small"));
+      li.append(info);
+      if (me && me.admin) {
+        const rm = el("button", "Remove", "ghost");
+        rm.type = "button";
+        rm.addEventListener("click", async () => {
+          const next = currentVakRules.filter((_, i) => i !== idx);
+          const sr = await api("POST", "/api/vak", { rules: next });
+          $("vak-msg").textContent = sr.ok ? "Removed." : (sr.data.error || "Could not save");
+          if (sr.ok) loadOrg();
+        });
+        li.append(rm);
+      }
       return li;
     }));
-    $("vak-json").value = JSON.stringify(v.data.rules, null, 2);
     $("vak-decisions").replaceChildren(...(v.data.decisions.length
       ? v.data.decisions.slice().reverse().map((d) => el("li", new Date(d.unix_time * 1000).toLocaleString() + " · " + d.approver + " approved “" + d.task + "” (" + d.rule + ")"))
       : [el("li", "No approvals yet.")]));
   }
   if (t.ok) $("terms").value = t.data.terms.join("\n");
-  $("vak-edit-wrap").hidden = !me.admin;
+  $("vak-form").hidden = !me.admin;
   $("terms-save").hidden = !me.admin;
   $("terms").readOnly = !me.admin;
 }
 
-$("vak-save").addEventListener("click", async () => {
-  let rules;
-  try { rules = JSON.parse($("vak-json").value); } catch (e) { $("vak-msg").textContent = "Not valid JSON: " + e.message; return; }
-  const r = await api("POST", "/api/vak", { rules });
+$("vak-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const title = $("rule-title").value.trim();
+  const whenVal = $("rule-when").value.trim();
+  const action = $("rule-action").value;
+  if (!title || !whenVal) return;
+  const rule = {
+    id: "rule_" + Date.now(),
+    title,
+    when: { field: "text", op: "contains", value: whenVal },
+    then: action,
+    severity: action === "deny" ? "high" : "medium",
+    source: "settings",
+  };
+  const r = await api("POST", "/api/vak", { rules: [...currentVakRules, rule] });
   $("vak-msg").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
-  if (r.ok) loadOrg();
+  if (r.ok) {
+    $("rule-title").value = "";
+    $("rule-when").value = "";
+    loadOrg();
+  }
 });
 
 $("terms-save").addEventListener("click", async () => {
@@ -2215,8 +2328,8 @@ async function finishUtterance(send) {
     return;
   }
   setVoice("thinking");
-  if (me.kind === "personal") { if (current !== "home") show("home"); runCommand(data.text, true); }
-  else { if (current !== "chat") show("chat"); sendChat(data.text, true); }
+  if (current !== "chat") show("chat");
+  sendChat(data.text, true);
 }
 
 // The orb shows the live mic level, so the user can see Maya hears them.

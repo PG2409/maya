@@ -230,6 +230,7 @@ pub struct Session {
     pub bhav: BhavState,
     pub history: Vec<OpenAiChatMessage>,
     pub conv_id: u64,
+    pub active_chat_id: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -284,6 +285,7 @@ impl Sessions {
                 bhav: BhavState::neutral(),
                 history: Vec::new(),
                 conv_id: 0,
+                active_chat_id: None,
             },
         );
         Ok(token)

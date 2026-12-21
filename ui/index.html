@@ -61,21 +61,25 @@
         <div class="brand"><span class="logo" aria-hidden="true">◆</span> <span class="brand-name">Maya</span></div>
         <button id="rail-toggle" type="button" class="ghost icon" aria-expanded="true" aria-controls="rail" title="Collapse sidebar (Ctrl+B)">⟨</button>
       </div>
-      <button id="new-task" type="button" class="new-task" title="New (Ctrl+K)"><span aria-hidden="true">＋</span> <span class="label">New</span></button>
+      <button id="new-task" type="button" class="new-task" title="New chat (Ctrl+K)"><span aria-hidden="true">＋</span> <span class="label">New chat</span></button>
       <nav id="nav" class="nav"></nav>
       <section class="live" aria-labelledby="live-title">
         <h2 id="live-title">Running now <span id="running" class="pill" hidden></span></h2>
         <ol id="live-agents" class="live-agents" aria-live="polite"></ol>
+        <ol id="pending-approvals" class="live-agents approvals-list" aria-live="polite" hidden></ol>
       </section>
-      <section class="workers" aria-labelledby="workers-title">
-        <h2 id="workers-title">Recent</h2>
-        <ol id="worker-list" class="worker-list"></ol>
+      <section class="workers" aria-labelledby="history-title">
+        <h2 id="history-title">History</h2>
+        <ol id="history-list" class="worker-list history-list"></ol>
       </section>
       <div class="rail-foot">
         <p id="route-pill" class="route-pill" title="Where your requests run"></p>
         <div class="account">
           <span id="who-name" class="who-name"></span>
-          <span id="who-kind" class="badge"></span>
+          <div class="account-actions">
+            <button id="account-switch" type="button" class="badge switch-btn" title="Sign in to another account"></button>
+            <button id="settings-btn" type="button" class="ghost icon" title="Settings" aria-label="Settings">⚙</button>
+          </div>
         </div>
       </div>
     </aside>
@@ -100,27 +104,16 @@
         <p id="reset-error" class="flag" role="alert" hidden></p>
         <p id="flag" class="flag" role="alert" hidden></p>
 
-        <!-- Personal: home -->
-        <section id="view-home" class="view center-view" data-title="">
-          <h2 id="greet" class="greet"></h2>
-          <form id="cmd-form" class="command">
-            <div class="prompt-bar">
-              <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
-              <label for="cmd" class="sr-only">Tell Maya what to do</label>
-              <textarea id="cmd" rows="1" placeholder="Ask Maya"></textarea>
-              <button type="submit" id="home-send" class="send" title="Send (Enter)" aria-label="Send">↑</button>
-            </div>
-          </form>
-          <div id="home-answer" class="answer quiet" hidden aria-live="polite"></div>
-          <div id="jobs" class="jobs" aria-live="polite"></div>
-        </section>
-
-        <!-- Chat (both) -->
-        <section id="view-chat" class="view chat-view" data-title="Chat" hidden>
+        <!-- Chat (both): personal starts here with greeting + prompt + voice -->
+        <section id="view-chat" class="view chat-view empty" data-title="Chat" hidden>
+          <div id="chat-start" class="chat-start">
+            <h2 id="greet" class="greet"></h2>
+          </div>
           <div class="chat-body">
             <div id="chat-log" class="chat-log" aria-live="polite"></div>
             <nav id="prompt-nav" class="prompt-nav" aria-label="Your earlier messages" hidden></nav>
           </div>
+          <div id="jobs" class="jobs" aria-live="polite" hidden></div>
           <form id="chat-form" class="composer">
             <div class="prompt-bar">
               <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
@@ -300,9 +293,30 @@
           <p id="learn-note" class="muted small"></p>
         </section>
 
-        <!-- Personal: profile -->
-        <section id="view-profile" class="view narrow" data-title="My profile" hidden>
-          <form id="learning-form" class="card">
+        <!-- Settings (both): account, password, personal preferences, office team & rules -->
+        <section id="view-settings" class="view narrow" data-title="Settings" hidden>
+          <section class="card" aria-labelledby="account-card-title">
+            <h2 id="account-card-title">Account</h2>
+            <p id="settings-who" class="muted small"></p>
+            <button type="button" id="settings-switch" class="ghost">Switch account (sign in to another account)</button>
+          </section>
+          <form id="pw-form" class="card">
+            <h2>Change password</h2>
+            <label for="pw-current">Current password</label>
+            <input id="pw-current" type="password" autocomplete="current-password" required>
+            <label for="pw-next">New password (at least 8 characters)</label>
+            <input id="pw-next" type="password" autocomplete="new-password" minlength="8" required>
+            <button type="submit" class="primary">Save password</button>
+            <span id="pw-status" class="muted small" role="status"></span>
+          </form>
+          <section class="card personal-only" aria-labelledby="passkey-title">
+            <h2 id="passkey-title">Passkey</h2>
+            <p class="muted small">Sign in with Windows Hello. Only the public key is stored, on this computer.</p>
+            <p id="passkey-count" class="small"></p>
+            <button type="button" id="passkey-add" class="primary">Add a passkey</button>
+            <span id="passkey-msg" class="muted small" role="status"></span>
+          </section>
+          <form id="learning-form" class="card personal-only">
             <h2>How I learn</h2>
             <div class="grid2">
               <label>Pace <select id="lp-pace"><option value="fast">Fast</option><option value="steady">Steady</option><option value="step_by_step">Step by step</option></select></label>
@@ -319,7 +333,7 @@
             <button type="submit" class="primary">Save</button>
             <span id="lp-saved" class="muted small" role="status"></span>
           </form>
-          <form id="style-form" class="card">
+          <form id="style-form" class="card personal-only">
             <h2>My coding style</h2>
             <p class="muted small">Naming, indentation, quotes and comments are measured so fixes look like your code.</p>
             <label for="style-folder" id="style-folder-label">Project folder</label>
@@ -329,22 +343,40 @@
             <button type="submit" class="primary">Measure</button>
             <p id="style-result" class="answer quiet" role="status"></p>
           </form>
-          <section class="card" aria-labelledby="passkey-title">
-            <h2 id="passkey-title">Passkey</h2>
-            <p class="muted small">Sign in with Windows Hello. Only the public key is stored, on this computer.</p>
-            <p id="passkey-count" class="small"></p>
-            <button type="button" id="passkey-add" class="primary">Add a passkey</button>
-            <span id="passkey-msg" class="muted small" role="status"></span>
-          </section>
-          <form id="pw-form" class="card">
-            <h2>Change password</h2>
-            <label for="pw-current">Current password</label>
-            <input id="pw-current" type="password" autocomplete="current-password" required>
-            <label for="pw-next">New password (at least 8 characters)</label>
-            <input id="pw-next" type="password" autocomplete="new-password" minlength="8" required>
-            <button type="submit" class="primary">Save password</button>
-            <span id="pw-status" class="muted small" role="status"></span>
-          </form>
+          <div class="office-only settings-org">
+            <section class="card">
+              <h2>Team mood</h2>
+              <p class="muted small">From agent outcomes only. No employee's own emotions are read.</p>
+              <table class="board"><thead><tr><th scope="col">Agent</th><th scope="col">Standing</th><th scope="col">Tone</th><th scope="col">Friction</th></tr></thead><tbody id="neel-body"></tbody></table>
+              <h3>Conflicts</h3>
+              <ul id="neel-conflicts" class="plain"></ul>
+            </section>
+            <section class="card">
+              <h2>Company rules</h2>
+              <ul id="vak-list" class="rules"></ul>
+              <form id="vak-form" class="rule-form">
+                <h3>Add rule</h3>
+                <label for="rule-title">Title</label>
+                <input id="rule-title" placeholder="Require approval for deploys" required>
+                <label for="rule-when">When it applies (word or phrase in task)</label>
+                <input id="rule-when" placeholder="deploy" required>
+                <label for="rule-action">Action</label>
+                <select id="rule-action">
+                  <option value="require_approval">Ask an administrator</option>
+                  <option value="deny">Block</option>
+                </select>
+                <button type="submit" id="rule-add" class="primary">Add rule</button>
+                <span id="vak-msg" class="muted small" role="status"></span>
+              </form>
+              <h3>Human decisions</h3>
+              <ul id="vak-decisions" class="plain"></ul>
+              <h3>Private terms (never sent to a cloud model)</h3>
+              <label for="terms" class="sr-only">Terms, one per line</label>
+              <textarea id="terms" rows="4"></textarea>
+              <button type="button" id="terms-save" class="ghost">Save terms</button>
+              <span id="terms-msg" class="muted small" role="status"></span>
+            </section>
+          </div>
         </section>
 
         <!-- Office: canvas -->
@@ -387,8 +419,8 @@
           </details>
         </section>
 
-        <!-- Office: hub -->
-        <section id="view-hub" class="view" data-title="Hub" hidden>
+        <!-- Office: team -->
+        <section id="view-hub" class="view" data-title="Team" hidden>
           <div class="hub">
             <aside class="channels">
               <h2>Channels</h2>
@@ -424,36 +456,7 @@
           </div>
         </section>
 
-        <!-- Office: org brain -->
-        <section id="view-org" class="view" data-title="Team &amp; rules" hidden>
-          <div class="split">
-            <div class="pane">
-              <h2>Team mood</h2>
-              <p class="muted small">From agent outcomes only. No employee's own emotions are read.</p>
-              <table class="board"><thead><tr><th scope="col">Agent</th><th scope="col">Standing</th><th scope="col">Tone</th><th scope="col">Friction</th></tr></thead><tbody id="neel-body"></tbody></table>
-              <h3>Conflicts</h3>
-              <ul id="neel-conflicts" class="plain"></ul>
-            </div>
-            <div class="pane">
-              <h2>Company rules</h2>
-              <ul id="vak-list" class="rules"></ul>
-              <details id="vak-edit-wrap">
-                <summary>Edit rules (JSON)</summary>
-                <label for="vak-json" class="sr-only">Rules JSON</label>
-                <textarea id="vak-json" rows="12" class="mono" spellcheck="false"></textarea>
-                <button type="button" id="vak-save" class="primary">Save rules</button>
-                <span id="vak-msg" class="muted small" role="status"></span>
-              </details>
-              <h3>Human decisions</h3>
-              <ul id="vak-decisions" class="plain"></ul>
-              <h3>Private terms (never sent to a cloud model)</h3>
-              <label for="terms" class="sr-only">Terms, one per line</label>
-              <textarea id="terms" rows="4"></textarea>
-              <button type="button" id="terms-save" class="ghost">Save terms</button>
-              <span id="terms-msg" class="muted small" role="status"></span>
-            </div>
-          </div>
-        </section>
+
 
       </main>
     </div>

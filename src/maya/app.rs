@@ -94,6 +94,19 @@ pub struct AppState {
     /// Harness² runtime: base hooks plus promoted artifacts for the loaded model (`--harness`).
     pub harness: Option<Runtime>,
     engine_queue: Arc<EngineQueue>,
+    pending_approvals: Mutex<Vec<PendingApproval>>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct PendingApproval {
+    id: String,
+    requester_id: String,
+    requester_name: String,
+    rule_title: String,
+    rule_id: String,
+    created_at: u64,
+    #[serde(skip)]
+    req: JobReq,
 }
 
 impl AppState {
@@ -132,6 +145,7 @@ impl AppState {
             proposals: Mutex::new(std::collections::HashMap::new()),
             harness: None,
             engine_queue: Arc::new(EngineQueue::default()),
+            pending_approvals: Mutex::new(Vec::new()),
         })
     }
 
@@ -554,6 +568,26 @@ pub fn handle<W: Write>(
         ("GET", "/api/egress") => Ok(json!({ "entries": gateway::read_egress(&ctx.space, 50) })),
         ("POST", "/api/chat") => return chat(app, engine, &ctx, body, w),
         ("POST", "/api/chat/reset") => chat_reset(app, &ctx),
+        ("GET", "/api/chats") => list_chats(&ctx),
+        ("GET", _) if p.starts_with("/api/chats/") => open_chat(app, &ctx, &p["/api/chats/".len()..]),
+        ("POST", _) if p.starts_with("/api/chats/") && p.ends_with("/rename") => {
+            let id = &p["/api/chats/".len()..p.len() - "/rename".len()];
+            rename_chat(&ctx, id, body)
+        }
+        ("DELETE", _) if p.starts_with("/api/chats/") => delete_chat(app, &ctx, &p["/api/chats/".len()..]),
+        ("POST", _) if p.starts_with("/api/chats/") && p.ends_with("/delete") => {
+            let id = &p["/api/chats/".len()..p.len() - "/delete".len()];
+            delete_chat(app, &ctx, id)
+        }
+        ("GET", "/api/approvals") => list_approvals(app, &ctx),
+        ("POST", _) if p.starts_with("/api/approvals/") && p.ends_with("/approve") => {
+            let id = &p["/api/approvals/".len()..p.len() - "/approve".len()];
+            approve_pending_job(app, engine, &ctx, id)
+        }
+        ("POST", _) if p.starts_with("/api/approvals/") && p.ends_with("/deny") => {
+            let id = &p["/api/approvals/".len()..p.len() - "/deny".len()];
+            deny_pending_job(app, &ctx, id)
+        }
         ("POST", "/api/voice") => voice(app, body),
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
         ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
@@ -958,8 +992,8 @@ fn is_team(uri: &str) -> bool {
 
 fn me(app: &AppState, ctx: &Ctx) -> Value {
     let features: &[&str] = match ctx.kind {
-        AccountKind::Office => &["drive", "chat", "ide", "canvas", "agents", "hub", "org"],
-        AccountKind::Personal => &["home", "chat", "code", "learn", "drive", "profile"],
+        AccountKind::Office => &["drive", "chat", "ide", "canvas", "hub"],
+        AccountKind::Personal => &["chat", "code", "learn", "drive"],
     };
     json!({
         "name": ctx.name,
@@ -1142,7 +1176,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     drop(guard);
     match res {
         Ok(r) => {
-            save_assistant_reply(app, &ctx.token, conv_id, &r.text);
+            save_assistant_reply(app, ctx, conv_id, &r.text);
             // Hit the length limit: the UI offers "Continue" instead of a silently cut answer.
             let truncated = r.generated_count >= max_tokens;
             sse(w, &json!({ "done": true, "text": r.text, "truncated": truncated, "tok_per_sec": r.telemetry.decode_tok_per_sec }));
@@ -1155,24 +1189,154 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     Ok(())
 }
 
-fn save_assistant_reply(app: &AppState, token: &str, conv_id: u64, reply: &str) {
-    if let Ok(mut sessions) = app.sessions.lock() {
-        if let Some(s) = sessions.get_mut(token, Instant::now()) {
-            if s.conv_id == conv_id {
-                s.history.push(OpenAiChatMessage { role: "assistant".into(), content: reply.to_string() });
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedChat {
+    id: String,
+    title: String,
+    updated_at: u64,
+    messages: Vec<OpenAiChatMessage>,
+}
+
+fn chats_dir(ctx: &Ctx) -> PathBuf {
+    ctx.space.join("chats")
+}
+
+fn valid_chat_id(id: &str) -> bool {
+    (1..=48).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn save_assistant_reply(app: &AppState, ctx: &Ctx, conv_id: u64, reply: &str) {
+    let snapshot: Option<(String, Vec<OpenAiChatMessage>)> = (|| {
+        let mut sessions = app.sessions.lock().ok()?;
+        let s = sessions.get_mut(&ctx.token, Instant::now())?;
+        if s.conv_id != conv_id {
+            return None;
+        }
+        s.history.push(OpenAiChatMessage { role: "assistant".into(), content: reply.to_string() });
+        if s.active_chat_id.is_none() {
+            if let Ok(b) = random_bytes(8) {
+                s.active_chat_id = Some(hex(&b));
+            }
+        }
+        s.active_chat_id.clone().map(|id| (id, s.history.clone()))
+    })();
+    if let Some((id, messages)) = snapshot {
+        if valid_chat_id(&id) {
+            let dir = chats_dir(ctx);
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("{id}.json"));
+            let existing_title = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<SavedChat>(&s).ok())
+                .map(|c| c.title);
+            let title = existing_title.unwrap_or_else(|| {
+                let first = messages.iter().find(|m| m.role == "user").map(|m| m.content.trim()).unwrap_or("New chat");
+                first.chars().take(48).collect()
+            });
+            let doc = SavedChat { id, title, updated_at: now_unix(), messages };
+            if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
+                let tmp = dir.join(".chat.tmp");
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
             }
         }
     }
 }
 
+fn list_chats(ctx: &Ctx) -> Result<Value, Refusal> {
+    let dir = chats_dir(ctx);
+    let mut items = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(s) = std::fs::read_to_string(&path) {
+                if let Ok(c) = serde_json::from_str::<SavedChat>(&s) {
+                    items.push(json!({ "id": c.id, "title": c.title, "updated_at": c.updated_at }));
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| b["updated_at"].as_u64().cmp(&a["updated_at"].as_u64()));
+    Ok(json!({ "chats": items }))
+}
+
+fn open_chat(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
+    if !valid_chat_id(id) {
+        return Err(refuse("400 Bad Request", "Invalid chat id"));
+    }
+    let path = chats_dir(ctx).join(format!("{id}.json"));
+    let raw = std::fs::read_to_string(&path).map_err(|_| refuse("404 Not Found", "Chat not found"))?;
+    let c: SavedChat = serde_json::from_str(&raw).map_err(|_| refuse("500 Internal Server Error", "Chat file is damaged"))?;
+    let mut sessions = lock(&app.sessions).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) else {
+        return Err(refuse("401 Unauthorized", "Your session ended. Sign in again."));
+    };
+    s.history = c.messages.clone();
+    s.bhav = BhavState::neutral();
+    s.conv_id = s.conv_id.wrapping_add(1);
+    s.active_chat_id = Some(c.id.clone());
+    serde_json::to_value(c).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))
+}
+
+fn rename_chat(ctx: &Ctx, id: &str, body: &[u8]) -> Result<Value, Refusal> {
+    if !valid_chat_id(id) {
+        return Err(refuse("400 Bad Request", "Invalid chat id"));
+    }
+    #[derive(Deserialize)]
+    struct RenameReq {
+        title: String,
+    }
+    let req: RenameReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let title = req.title.trim();
+    if title.is_empty() || title.chars().count() > 80 {
+        return Err(refuse("400 Bad Request", "Title must be 1-80 characters"));
+    }
+    let dir = chats_dir(ctx);
+    let path = dir.join(format!("{id}.json"));
+    let raw = std::fs::read_to_string(&path).map_err(|_| refuse("404 Not Found", "Chat not found"))?;
+    let mut c: SavedChat = serde_json::from_str(&raw).map_err(|_| refuse("500 Internal Server Error", "Chat file is damaged"))?;
+    c.title = title.to_string();
+    let bytes = serde_json::to_vec_pretty(&c).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    let tmp = dir.join(".chat.tmp");
+    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    Ok(json!({ "ok": true, "title": c.title }))
+}
+
+fn delete_chat(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
+    if !valid_chat_id(id) {
+        return Err(refuse("400 Bad Request", "Invalid chat id"));
+    }
+    let path = chats_dir(ctx).join(format!("{id}.json"));
+    if !path.exists() {
+        return Err(refuse("404 Not Found", "Chat not found"));
+    }
+    std::fs::remove_file(&path).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    if let Ok(mut sessions) = app.sessions.lock() {
+        if let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) {
+            if s.active_chat_id.as_deref() == Some(id) {
+                s.active_chat_id = None;
+                s.history.clear();
+                s.bhav = BhavState::neutral();
+                s.conv_id = s.conv_id.wrapping_add(1);
+            }
+        }
+    }
+    Ok(json!({ "ok": true }))
+}
+
 fn chat_reset(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     let mut sessions = lock(&app.sessions).map_err(|e| refuse("500 Internal Server Error", &e))?;
     let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) else {
-        return Err(refuse("401 Unauthorized", "Your session has ended. Please sign in again"));
+        return Err(refuse("401 Unauthorized", "Your session ended. Sign in again."));
     };
     s.history.clear();
     s.bhav = BhavState::neutral();
     s.conv_id = s.conv_id.wrapping_add(1);
+    s.active_chat_id = None;
     Ok(json!({ "ok": true }))
 }
 
@@ -1380,10 +1544,35 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
             vak::Action::Deny => {
                 return Err(("403 Forbidden", json!({ "error": format!("Blocked by company rule: {}", verdict.title.unwrap_or_default()), "rule": verdict.rule_id })))
             }
+            vak::Action::RequireApproval if !is_admin(app, ctx) => {
+                let rule_title = verdict.title.clone().unwrap_or_else(|| "Company rule".into());
+                let rule_id = verdict.rule_id.clone().unwrap_or_else(|| "rule".into());
+                let id = hex(&random_bytes(8).map_err(|e| refuse("500 Internal Server Error", &e))?);
+                let mut pa = locked(&app.pending_approvals)?;
+                pa.push(PendingApproval {
+                    id: id.clone(),
+                    requester_id: ctx.user_id.clone(),
+                    requester_name: ctx.name.clone(),
+                    rule_title: rule_title.clone(),
+                    rule_id,
+                    created_at: now_unix(),
+                    req: req.clone(),
+                });
+                return Err(("409 Conflict", json!({
+                    "error": "Waiting for an administrator",
+                    "waiting_admin": true,
+                    "approval_id": id,
+                    "rule_title": rule_title,
+                    "approval_needed": verdict
+                })));
+            }
             vak::Action::RequireApproval if !req.approved => {
-                return Err(("409 Conflict", json!({ "error": "This task needs a human's approval first", "approval_needed": verdict })))
+                return Err(("409 Conflict", json!({ "error": "This task needs an administrator's approval first", "approval_needed": verdict })))
             }
             _ if req.approved => {
+                if ctx.kind == AccountKind::Office && !is_admin(app, ctx) {
+                    return Err(refuse("403 Forbidden", "Only an administrator can approve office tasks"));
+                }
                 // Every human approval is audited: a Vak rule, or an agent step the planner marked irreversible (G-3).
                 let rule = verdict.rule_id.unwrap_or_else(|| "Irreversible step".into());
                 let entry = json!({ "task": task, "rule": rule, "decided_by": "human", "approver": ctx.name, "unix_time": now_unix() });
@@ -1426,6 +1615,45 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, mut req: JobReq
         }
     });
     Ok(id)
+}
+
+fn list_approvals(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
+    if ctx.kind != AccountKind::Office {
+        return Err(refuse("403 Forbidden", "This is part of the office space"));
+    }
+    let admin = is_admin(app, ctx);
+    let pa = locked(&app.pending_approvals)?;
+    let items: Vec<&PendingApproval> = pa.iter().filter(|p| admin || p.requester_id == ctx.user_id).collect();
+    Ok(json!({ "approvals": items }))
+}
+
+fn approve_pending_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
+    if ctx.kind != AccountKind::Office || !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an administrator can approve office tasks"));
+    }
+    let item = {
+        let mut pa = locked(&app.pending_approvals)?;
+        let Some(pos) = pa.iter().position(|p| p.id == id) else {
+            return Err(refuse("404 Not Found", "Approval request not found"));
+        };
+        pa.remove(pos)
+    };
+    let mut req = item.req;
+    req.approved = true;
+    let job_id = start_job(app, engine, ctx, req)?;
+    Ok(json!({ "job": job_id }))
+}
+
+fn deny_pending_job(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
+    if ctx.kind != AccountKind::Office || !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an administrator can deny office tasks"));
+    }
+    let mut pa = locked(&app.pending_approvals)?;
+    let Some(pos) = pa.iter().position(|p| p.id == id) else {
+        return Err(refuse("404 Not Found", "Approval request not found"));
+    };
+    pa.remove(pos);
+    Ok(json!({ "ok": true }))
 }
 
 struct JobCtx {
@@ -2338,7 +2566,8 @@ mod tests {
 
         let ravi = sign_in(&app, "ravi", "battery staple");
         let me = body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""));
-        assert!(me["features"].as_array().unwrap().contains(&json!("agents")));
+        assert!(me["features"].as_array().unwrap().contains(&json!("hub")));
+        assert!(!me["features"].as_array().unwrap().contains(&json!("learn")));
         assert!(call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"learn","task":"ml in 3 hours"}"#).starts_with("HTTP/1.1 403"));
         // An office account passes the checks and only then needs the model.
         let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"plan a launch"}"#);
@@ -2512,16 +2741,28 @@ mod tests {
     #[test]
     fn test_vak_gates_office_jobs() {
         let app = app("vak");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
         let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
         let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"rotate the api key on the server"}"#);
         assert!(r.starts_with("HTTP/1.1 403") && r.contains("company rule"), "{r}");
         let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"delete stale rows in production"}"#);
-        assert!(r.starts_with("HTTP/1.1 409") && r.contains("R-prod-delete"), "{r}");
-        // Approved: Vak records the human decision, then the job needs the model.
-        let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"delete stale rows in production","approved":true}"#);
+        assert!(r.starts_with("HTTP/1.1 409") && r.contains("Waiting for an administrator"), "{r}");
+        // Employee cannot self-approve; admin approves the pending request and then the job needs the model.
+        let r_self = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"delete stale rows in production","approved":true}"#);
+        assert!(r_self.starts_with("HTTP/1.1 409"), "employee self-approved: {r_self}");
+        let pending = body_of(&call(&app, "GET", "/api/approvals", Some(&boss), ""));
+        let aid = pending["approvals"][0]["id"].as_str().unwrap().to_string();
+        assert!(call(&app, "POST", &format!("/api/approvals/{aid}/approve"), Some(&ravi), "").starts_with("HTTP/1.1 403"));
+        let r = call(&app, "POST", &format!("/api/approvals/{aid}/approve"), Some(&boss), "");
         assert!(r.starts_with("HTTP/1.1 503"), "{r}");
         let v = body_of(&call(&app, "GET", "/api/vak", Some(&ravi), ""));
-        assert_eq!(v["decisions"][0]["approver"], "ravi");
+        assert_eq!(v["decisions"][0]["approver"], "boss");
         assert!(v["rules"].as_array().unwrap().len() >= 4);
         let _ = std::fs::remove_dir_all(&app.root);
     }
@@ -3014,7 +3255,8 @@ mod tests {
             s.conv_id
         };
         assert!(call(&app, "POST", "/api/chat/reset", Some(&ravi), "").starts_with("HTTP/1.1 200"));
-        save_assistant_reply(&app, &ravi, conv_before, "stale reply");
+        let ctx = authorize(&app, Some(&format!("Bearer {ravi}"))).unwrap();
+        save_assistant_reply(&app, &ctx, conv_before, "stale reply");
         let mut sessions = app.sessions.lock().unwrap();
         let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
         assert_ne!(s.conv_id, conv_before);
@@ -3325,5 +3567,40 @@ mod tests {
         assert!(r_port.starts_with("HTTP/1.1 403"), "mismatched port Origin allowed: {r_port}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_step3_chat_history_isolated_no_bhav_and_deletes_from_disk() {
+        let app = app("s3_chats");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let ctx_asha = authorize(&app, Some(&format!("Bearer {asha}"))).unwrap();
+
+        let conv_id = {
+            let mut ss = app.sessions.lock().unwrap();
+            let s = ss.get_mut(&asha, Instant::now()).unwrap();
+            s.bhav = BhavState::active(AffectVector::neutral(), 0.9, 1.0);
+            s.history.push(OpenAiChatMessage { role: "user".into(), content: "Hello private chat".into() });
+            s.conv_id
+        };
+        save_assistant_reply(&app, &ctx_asha, conv_id, "Hi Asha!");
+
+        let list_asha = body_of(&call(&app, "GET", "/api/chats", Some(&asha), ""));
+        let cid = list_asha["chats"][0]["id"].as_str().unwrap().to_string();
+        let raw_file = std::fs::read_to_string(ctx_asha.space.join("chats").join(format!("{cid}.json"))).unwrap();
+        assert!(!raw_file.to_lowercase().contains("bhav") && !raw_file.to_lowercase().contains("plutchik"), "mood leaked to chat file: {raw_file}");
+
+        // Another user (ravi) cannot read or delete asha's chat!
+        assert!(call(&app, "GET", &format!("/api/chats/{cid}"), Some(&ravi), "").starts_with("HTTP/1.1 404"));
+        assert!(call(&app, "DELETE", &format!("/api/chats/{cid}"), Some(&ravi), "").starts_with("HTTP/1.1 404"));
+
+        // Rename & open & delete
+        assert!(call(&app, "POST", &format!("/api/chats/{cid}/rename"), Some(&asha), r#"{"title":"Renamed chat"}"#).starts_with("HTTP/1.1 200"));
+        let opened = body_of(&call(&app, "GET", &format!("/api/chats/{cid}"), Some(&asha), ""));
+        assert_eq!(opened["title"], "Renamed chat");
+        assert!(call(&app, "DELETE", &format!("/api/chats/{cid}"), Some(&asha), "").starts_with("HTTP/1.1 200"));
+        assert!(!ctx_asha.space.join("chats").join(format!("{cid}.json")).exists(), "chat file still on disk after delete");
+
+        let _ = std::fs::remove_dir_all(&app.root);
     }
 }
