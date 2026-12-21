@@ -2677,7 +2677,7 @@ fn run() -> Result<(), String> {
                 if let Err(e) = sri::maya::desktop::open_window(&url, &root) {
                     println!("{e}");
                 }
-                println!("Maya is in the tray. Right-click its icon to quit.");
+                println!("Maya is in the tray. Press Ctrl+Shift+Space in any app to ask Maya; right-click the icon to quit.");
                 if let Err(e) = sri::maya::desktop::run_tray(url, root) {
                     println!("{e}");
                     return server.join().map_err(|_| "server thread panicked".to_string())?;

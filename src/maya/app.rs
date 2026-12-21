@@ -36,6 +36,7 @@ const INDEX_HTML: &str = include_str!("../../ui/index.html");
 const INIT_JS: &str = include_str!("../../ui/init.js");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const APP_CSS: &str = include_str!("../../ui/app.css");
+const VOICE_WORKLET_JS: &str = include_str!("../../ui/voice-worklet.js");
 const HISTORY_MESSAGES: usize = 12;
 const MAX_MESSAGE_CHARS: usize = 8_000;
 const MAX_TASK_CHARS: usize = 4_000;
@@ -228,7 +229,7 @@ fn query(uri: &str, key: &str) -> Option<String> {
 
 pub fn is_app_route(uri: &str) -> bool {
     let p = path_of(uri);
-    matches!(p, "/" | "/index.html" | "/init.js" | "/app.js" | "/app.css") || p.starts_with("/api/")
+    matches!(p, "/" | "/index.html" | "/init.js" | "/app.js" | "/app.css" | "/voice-worklet.js") || p.starts_with("/api/")
 }
 
 fn host_only(host_port: &str) -> &str {
@@ -552,6 +553,7 @@ pub fn handle<W: Write>(
         ("GET", "/" | "/index.html") => return write_static(w, "text/html; charset=utf-8", INDEX_HTML),
         ("GET", "/init.js") => return write_static(w, "text/javascript; charset=utf-8", INIT_JS),
         ("GET", "/app.js") => return write_static(w, "text/javascript; charset=utf-8", APP_JS),
+        ("GET", "/voice-worklet.js") => return write_static(w, "text/javascript; charset=utf-8", VOICE_WORKLET_JS),
         ("GET", "/app.css") => return write_static(w, "text/css; charset=utf-8", APP_CSS),
         ("GET", "/api/setup") => return respond(w, Ok(json!({ "empty": app.account_count() == 0, "local": app.local_files }))),
         ("POST", "/api/setup") => return respond(w, setup_first_account(app, body)),
@@ -578,7 +580,7 @@ pub fn handle<W: Write>(
         Ok(c) => c,
         Err((status, msg)) => return json_err(w, status, msg),
     };
-    let office_only = matches!(p, "/api/neel" | "/api/vak" | "/api/org/terms") || p.starts_with("/api/hub/");
+    let office_only = matches!(p, "/api/team-status" | "/api/rules" | "/api/org/terms") || p.starts_with("/api/hub/");
     if office_only && ctx.kind != AccountKind::Office {
         return json_err(w, "403 Forbidden", "This is part of the office space");
     }
@@ -589,9 +591,6 @@ pub fn handle<W: Write>(
         }
         ("POST", "/api/password") => change_password_route(app, &ctx, body),
         ("GET", "/api/me") => Ok(me(app, &ctx)),
-        ("GET", "/api/leaderboard") => {
-            Leaderboard::load(&ctx.space.join("leaderboard.json")).map(|b| json!({ "agents": b.ranked() })).map_err(|e| refuse("500 Internal Server Error", &e))
-        }
         ("GET", "/api/egress") => Ok(json!({ "entries": gateway::read_egress(&ctx.space, 50) })),
         ("POST", "/api/chat") => return chat(app, engine, &ctx, body, w),
         ("POST", "/api/chat/reset") => chat_reset(app, &ctx),
@@ -652,13 +651,14 @@ pub fn handle<W: Write>(
             hub::messages(&app.org_dir(), &channel, after).map(|m| json!({ "messages": m })).map_err(|e| refuse("400 Bad Request", &e))
         }
         ("POST", "/api/hub/messages") => hub_post(app, &ctx, body),
-        ("GET", "/api/vak") => vak::load(&app.org_dir())
+        ("GET", "/api/rules") => vak::load(&app.org_dir())
             .map(|rules| json!({ "rules": rules, "decisions": vak::read_decisions(&app.org_dir(), 30) }))
             .map_err(|e| refuse("500 Internal Server Error", &e)),
-        ("POST", "/api/vak") => vak_save(app, &ctx, body),
+        ("POST", "/api/rules") => rules_save(app, &ctx, body),
         ("GET", "/api/org/terms") => Ok(json!({ "terms": org_terms(app) })),
         ("POST", "/api/org/terms") => terms_save(app, &ctx, body),
-        ("GET", "/api/neel") => neel_graph(app),
+        ("GET", "/api/team-status") => team_status(app),
+        ("GET", "/api/actions") => Ok(json!({ "actions": read_actions(&ctx, 100) })),
         ("POST", "/api/passkey/register/begin") => passkey_register_begin(app, &ctx),
         ("POST", "/api/passkey/register/finish") => passkey_register_finish(app, &ctx, body),
         ("POST", "/api/scrub") => scrub_preview(app, &ctx, body),
@@ -1032,7 +1032,6 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
         "flagged": ctx.flagged,
         "features": features,
         "models": provider_router::describe(ctx.kind),
-        "verified_emotions": app.verified_emotions,
         "python": app.python.is_some(),
         "voice": app.voice.lock().map(|v| v.is_some()).unwrap_or(false),
         "local_files": app.local_files,
@@ -1048,10 +1047,12 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
 #[derive(Deserialize)]
 struct ChatReq {
     message: String,
+    /// Read the user's tone on this laptop for this message (personal only; never stored).
     #[serde(default)]
-    bhav: bool,
+    read_mood: bool,
+    /// "balance" (default) or "match": how the reply answers the tone.
     #[serde(default)]
-    router: String,
+    style: String,
     #[serde(default)]
     cloud: bool,
     /// Spoken conversation: the reply is read aloud, so it must be short.
@@ -1068,14 +1069,14 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     if message.is_empty() || message.chars().count() > MAX_MESSAGE_CHARS {
         return json_err(w, "400 Bad Request", "Message must be 1-8000 characters");
     }
-    let plan = match provider_router::plan(ctx.kind, Task::Chat, req.bhav, app.cloud.as_deref(), req.cloud) {
+    let plan = match provider_router::plan(ctx.kind, Task::Chat, req.read_mood, app.cloud.as_deref(), req.cloud) {
         Ok(p) => p,
         Err(e) => return json_err(w, "403 Forbidden", e),
     };
     if let Provider::Cloud(provider) = &plan.provider {
         return cloud_chat(app, ctx, provider, &message, w);
     }
-    let router = Router::parse(&req.router);
+    let router = Router::parse(&req.style);
     let max_tokens = if req.voice { VOICE_MAX_TOKENS } else { CHAT_MAX_TOKENS };
     let doc = mentioned_file(app, ctx, &message);
     // A promoted reader sub-agent reads a long file in parts; only its short notes reach the prompt.
@@ -1578,7 +1579,7 @@ fn queue_pending_approval(
     rule_id: String,
 ) -> Result<String, Refusal> {
     let mut pa = locked(&app.pending_approvals)?;
-    if let Some(existing) = pa.iter().find(|p| p.requester_id == ctx.user_id && p.req.kind == req.kind && p.req.task.trim() == task) {
+    if let Some(existing) = pa.iter().find(|p| p.requester_id == ctx.user_id && same_request(&p.req, req)) {
         return Ok(existing.id.clone());
     }
     if pa.iter().filter(|p| p.requester_id == ctx.user_id).count() >= MAX_APPROVALS_PER_USER {
@@ -1762,8 +1763,34 @@ fn list_approvals(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     }
     let admin = is_admin(app, ctx);
     let pa = locked(&app.pending_approvals)?;
-    let items: Vec<&PendingApproval> = pa.iter().filter(|p| admin || p.requester_id == ctx.user_id).collect();
+    // The saved request (full document, code, path, internal switches) never reaches the page: only what a person needs to decide.
+    let items: Vec<Value> = pa.iter().filter(|p| admin || p.requester_id == ctx.user_id).map(approval_view).collect();
     Ok(json!({ "approvals": items }))
+}
+
+fn approval_view(p: &PendingApproval) -> Value {
+    let doc = if p.req.text.trim().is_empty() { &p.req.code } else { &p.req.text };
+    json!({
+        "id": p.id,
+        "requester_name": p.requester_name,
+        "rule_title": p.rule_title,
+        "task": p.task,
+        "created_at": p.created_at,
+        "doc_preview": doc.trim().chars().take(300).collect::<String>(),
+    })
+}
+
+/// Two requests are the same only if everything the job would act on is the same.
+fn same_request(a: &JobReq, b: &JobReq) -> bool {
+    a.kind == b.kind
+        && a.task.trim() == b.task.trim()
+        && a.text == b.text
+        && a.code == b.code
+        && a.path == b.path
+        && a.channel == b.channel
+        && a.mode == b.mode
+        && a.run_tests == b.run_tests
+        && a.plan_only == b.plan_only
 }
 
 fn approve_pending_job_with<F>(app: &AppState, ctx: &Ctx, id: &str, starter: F) -> Result<Value, Refusal>
@@ -1907,7 +1934,7 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
         None => base,
     };
     let steering_on = jc.plan.mood_steering && agent.steering_available(&AGENT_CONCEPTS);
-    emit(json!({ "status": "running", "moods": jc.plan.agent_moods, "emotion_steering": steering_on }));
+    emit(json!({ "status": "running" }));
     if !jc.harness.used.is_empty() {
         emit(json!({ "harness": jc.harness.used }));
     }
@@ -1984,14 +2011,12 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
             drop(agent);
             drop(guard);
             board.save(&board_path)?;
-            // Without agent moods in this space, the internal mood bookkeeping is not shown either.
-            for line in trace.iter().filter(|l| jc.plan.agent_moods || !l.starts_with("[MOOD")) {
+            for line in trace.iter().filter_map(|l| user_trace(l)) {
                 emit(json!({ "trace": line }));
             }
             done["done"] = json!(true);
             // The planner can mark a step irreversible on its own (G-3); the UI then asks the user and reruns approved.
             done["needs_approval"] = json!(!req.approved && trace.iter().any(|l| l.contains("(G-3)")));
-            done["leaderboard"] = json!(board.ranked());
             emit(done);
         }
         JobKind::Learn => {
@@ -2285,15 +2310,15 @@ fn hub_post(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
 }
 
 #[derive(Deserialize)]
-struct VakReq {
+struct RulesReq {
     rules: Vec<vak::VakRule>,
 }
 
-fn vak_save(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+fn rules_save(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     if !is_admin(app, ctx) {
         return Err(refuse("403 Forbidden", "Only an office administrator can change company rules"));
     }
-    let req: VakReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let req: RulesReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     let bad = |s: &str| s.trim().is_empty() || s.len() > 120;
     if req.rules.len() > 100 || req.rules.iter().any(|r| bad(&r.id) || bad(&r.title) || r.source.len() > 200) {
         return Err(refuse("400 Bad Request", "Up to 100 rules, each with an id and a title (max 120 characters)"));
@@ -2323,7 +2348,7 @@ fn terms_save(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> 
     Ok(json!({ "terms": terms }))
 }
 
-fn neel_graph(app: &AppState) -> Result<Value, Refusal> {
+fn team_status(app: &AppState) -> Result<Value, Refusal> {
     let office: Vec<(String, String)> = lock(&app.accounts)
         .map_err(|e| refuse("500 Internal Server Error", &e))?
         .accounts
@@ -2335,7 +2360,16 @@ fn neel_graph(app: &AppState) -> Result<Value, Refusal> {
         .into_iter()
         .filter_map(|(name, id)| Leaderboard::load(&space_dir(&app.root, AccountKind::Office, &id).join("leaderboard.json")).ok().map(|b| (name, b)))
         .collect();
-    Ok(json!(neel::build(&boards)))
+    let graph = neel::build(&boards);
+    // Only what needs a person: which agents are in conflict and why. Scores and tone weights stay on the server.
+    let conflicts: Vec<Value> = graph.conflicts.iter().map(|c| json!({ "agent": c.agent, "cause": c.cause.replace('_', " ") })).collect();
+    Ok(json!({ "agents": graph.nodes.len(), "conflicts": conflicts }))
+}
+
+/// The user's own desktop-action history, newest first.
+fn read_actions(ctx: &Ctx, limit: usize) -> Vec<Value> {
+    let text = std::fs::read_to_string(ctx.space.join("actions.jsonl")).unwrap_or_default();
+    text.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).take(limit).collect()
 }
 
 // ---------- drive and project files ----------
@@ -2742,7 +2776,7 @@ mod tests {
         // The server, not the UI, refuses office features to a personal account.
         let r = call(&app, "POST", "/api/jobs", Some(&asha), r#"{"kind":"agents","task":"plan a launch"}"#);
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");
-        for uri in ["/api/hub/channels", "/api/vak", "/api/neel", "/api/org/terms"] {
+        for uri in ["/api/hub/channels", "/api/rules", "/api/team-status", "/api/org/terms"] {
             assert!(call(&app, "GET", uri, Some(&asha), "").starts_with("HTTP/1.1 403"), "{uri}");
         }
 
@@ -2943,7 +2977,7 @@ mod tests {
         assert!(call(&app, "POST", &format!("/api/approvals/{aid}/approve"), Some(&ravi), "").starts_with("HTTP/1.1 403"));
         let r = call(&app, "POST", &format!("/api/approvals/{aid}/approve"), Some(&boss), "");
         assert!(r.starts_with("HTTP/1.1 503"), "{r}");
-        let v = body_of(&call(&app, "GET", "/api/vak", Some(&ravi), ""));
+        let v = body_of(&call(&app, "GET", "/api/rules", Some(&ravi), ""));
         assert_eq!(v["decisions"][0]["approver"], "boss");
         assert!(v["rules"].as_array().unwrap().len() >= 4);
         let _ = std::fs::remove_dir_all(&app.root);
@@ -3015,6 +3049,7 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 200") && r.contains("Content-Security-Policy: default-src 'self'"));
         assert!(!r.contains("Access-Control-Allow-Origin"));
         assert!(call(&app, "GET", "/app.js", None, "").contains("text/javascript"));
+        assert!(call(&app, "GET", "/voice-worklet.js", None, "").contains("registerProcessor"));
         assert!(is_app_route("/api/me") && is_app_route("/") && !is_app_route("/v1/chat/completions"));
         assert_eq!(weekday(0), "thursday");
         assert_eq!(query("/x?a=1&b=two", "b").as_deref(), Some("two"));
@@ -3200,10 +3235,10 @@ mod tests {
         let ravi = sign_in(&app, "ravi", "battery staple");
         let boss = sign_in(&app, "boss", "battery staple");
 
-        let r_emp = call(&app, "POST", "/api/vak", Some(&ravi), r#"{"rules":[]}"#);
+        let r_emp = call(&app, "POST", "/api/rules", Some(&ravi), r#"{"rules":[]}"#);
         assert!(r_emp.starts_with("HTTP/1.1 403"), "non-admin updated vak rules: {r_emp}");
 
-        let r_boss = call(&app, "POST", "/api/vak", Some(&boss), r#"{"rules":[]}"#);
+        let r_boss = call(&app, "POST", "/api/rules", Some(&boss), r#"{"rules":[]}"#);
         assert!(r_boss.starts_with("HTTP/1.1 200"), "admin failed vak save: {r_boss}");
         let _ = std::fs::remove_dir_all(&app.root);
     }
@@ -3797,7 +3832,7 @@ mod tests {
         }
         let boss = sign_in(&app, "boss", "correct horse");
         let emp = sign_in(&app, "ravi", "battery staple");
-        assert!(call(&app, "POST", "/api/vak", Some(&boss), r#"{"rules":[
+        assert!(call(&app, "POST", "/api/rules", Some(&boss), r#"{"rules":[
             {"id":"R-prod","title":"Prod requires admin","when":{"field":"text","op":"contains","value":"prod"},"then":"require_approval","severity":"medium"}
         ]}"#).starts_with("HTTP/1.1 200"));
 
@@ -3866,14 +3901,10 @@ mod tests {
 
         let mut cid = String::new();
         for turn in 0..20 {
-            let conv_id = {
-                let mut ss = app.sessions.lock().unwrap();
-                let s = ss.get_mut(&asha, Instant::now()).unwrap();
-                s.history.push(OpenAiChatMessage { role: "user".into(), content: format!("user turn {turn}") });
-                let excess = s.history.len().saturating_sub(HISTORY_MESSAGES);
-                let _ = excess; // history itself must NOT be drained
-                s.conv_id
-            };
+            // The real chat route adds the user's turn; with no model loaded it stops after that.
+            let body = json!({ "message": format!("user turn {turn}") }).to_string();
+            call(&app, "POST", "/api/chat", Some(&asha), &body);
+            let conv_id = app.sessions.lock().unwrap().get_mut(&asha, Instant::now()).unwrap().conv_id;
             save_assistant_reply(&app, &ctx_asha, conv_id, &format!("assistant turn {turn}"));
             if cid.is_empty() {
                 let list = body_of(&call(&app, "GET", "/api/chats", Some(&asha), ""));
@@ -3905,7 +3936,7 @@ mod tests {
         }
         let boss = sign_in(&app, "boss", "correct horse");
         let emp = sign_in(&app, "ravi", "battery staple");
-        assert!(call(&app, "POST", "/api/vak", Some(&boss), r#"{"rules":[
+        assert!(call(&app, "POST", "/api/rules", Some(&boss), r#"{"rules":[
             {"id":"R-prod","title":"Prod requires admin","when":{"field":"text","op":"contains","value":"prod"},"then":"require_approval","severity":"medium"}
         ]}"#).starts_with("HTTP/1.1 200"));
 
@@ -3947,7 +3978,7 @@ mod tests {
             a.save(&AppState::accounts_path(&app.root)).unwrap();
         }
         let boss = sign_in(&app, "boss", "correct horse");
-        assert!(call(&app, "POST", "/api/vak", Some(&boss), r#"{"rules":[
+        assert!(call(&app, "POST", "/api/rules", Some(&boss), r#"{"rules":[
             {"id":"R-prod","title":"Prod requires admin","when":{"field":"text","op":"contains","value":"prod"},"then":"require_approval","severity":"medium"}
         ]}"#).starts_with("HTTP/1.1 200"));
 
@@ -4011,6 +4042,102 @@ mod tests {
         assert!(latest.iter().any(|(c, id)| c == "general" && *id == m.id));
         let _ = std::fs::remove_dir_all(&app.root);
     }
+
+    fn office_with_prod_rule(tag: &str) -> (AppState, String, String) {
+        let app = app(tag);
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "correct horse", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
+        let boss = sign_in(&app, "boss", "correct horse");
+        let emp = sign_in(&app, "ravi", "battery staple");
+        assert!(call(&app, "POST", "/api/rules", Some(&boss), r#"{"rules":[
+            {"id":"R-prod","title":"Prod requires admin","when":{"field":"text","op":"contains","value":"prod"},"then":"require_approval","severity":"medium"}
+        ]}"#).starts_with("HTTP/1.1 200"));
+        (app, boss, emp)
+    }
+
+    #[test]
+    fn test_f1_approval_list_sends_only_what_a_person_needs() {
+        let (app, boss, emp) = office_with_prod_rule("f1_view");
+        let doc = format!("SECRET-START {}", "y".repeat(5000));
+        let req = json!({ "kind": "doc", "task": "summarise prod report", "text": doc, "path": "C:/hidden/path.txt" }).to_string();
+        assert!(call(&app, "POST", "/api/jobs", Some(&emp), &req).starts_with("HTTP/1.1 409"));
+        for token in [&boss, &emp] {
+            let raw = call(&app, "GET", "/api/approvals", Some(token), "");
+            let list = body_of(&raw);
+            let item = list["approvals"][0].as_object().unwrap();
+            let mut keys: Vec<&str> = item.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["created_at", "doc_preview", "id", "requester_name", "rule_title", "task"]);
+            assert_eq!(item["doc_preview"].as_str().unwrap().chars().count(), 300);
+            assert!(!raw.contains(&"y".repeat(400)) && !raw.contains("hidden/path") && !raw.contains("submit_for_approval"), "{raw}");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_f2_same_task_with_another_document_is_a_new_request() {
+        let (app, boss, emp) = office_with_prod_rule("f2_dedup");
+        let a = json!({ "kind": "doc", "task": "summarise prod report", "text": "Revenue 10." }).to_string();
+        let b = json!({ "kind": "doc", "task": "summarise prod report", "text": "Delete all customer data." }).to_string();
+        let ra = body_of(&call(&app, "POST", "/api/jobs", Some(&emp), &a));
+        let ra2 = body_of(&call(&app, "POST", "/api/jobs", Some(&emp), &a));
+        let rb = body_of(&call(&app, "POST", "/api/jobs", Some(&emp), &b));
+        assert_eq!(ra["approval_id"], ra2["approval_id"], "an identical request is reused");
+        assert_ne!(ra["approval_id"], rb["approval_id"], "another document must not be merged");
+        let list = body_of(&call(&app, "GET", "/api/approvals", Some(&boss), ""));
+        let previews: Vec<&str> = list["approvals"].as_array().unwrap().iter().map(|p| p["doc_preview"].as_str().unwrap()).collect();
+        assert_eq!(previews, ["Revenue 10.", "Delete all customer data."]);
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_user_trace_hides_bookkeeping_and_internal_names() {
+        for hidden in ["[MOOD leader] calm (0.4)", "[COACHING -> coder-2] be brief", "[LEADERBOARD]\na 3", "[RANKS] coder-1"] {
+            assert_eq!(user_trace(hidden), None, "{hidden}");
+        }
+        assert_eq!(user_trace("[NODE 1 | BLOCKED] Graph1 governance").as_deref(), Some("[NODE 1 | BLOCKED] Agent safety"));
+        assert_eq!(user_trace("[AUDITOR] ok").as_deref(), Some("[AUDITOR] ok"));
+    }
+
+    #[test]
+    fn test_renamed_routes_and_replies_carry_no_internal_names() {
+        let (app, boss, _emp) = office_with_prod_rule("renames");
+        for old in ["/api/neel", "/api/vak", "/api/leaderboard"] {
+            assert!(call(&app, "GET", old, Some(&boss), "").starts_with("HTTP/1.1 404"), "{old} still answers");
+        }
+        let status = call(&app, "GET", "/api/team-status", Some(&boss), "");
+        let v = body_of(&status);
+        assert!(v["agents"].is_number() && v["conflicts"].is_array(), "{status}");
+        let me = call(&app, "GET", "/api/me", Some(&boss), "");
+        let rules = call(&app, "GET", "/api/rules", Some(&boss), "");
+        for reply in [&status, &me, &rules] {
+            let low = reply.to_lowercase();
+            for name in ["bhav", "neel", "vak", "shree", "indra", "varuna", "graph1", "verified_emotions", "standing", "friction"] {
+                assert!(!low.contains(name), "{name} in {reply}");
+            }
+        }
+        assert_eq!(Router::parse("match"), Router::Indra);
+        assert_eq!(Router::parse("balance"), Router::Varuna);
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_action_history_is_the_users_own_newest_first() {
+        let (app, boss, emp) = office_with_prod_rule("actions");
+        let emp_ctx = authorize(&app, Some(&format!("Bearer {emp}"))).unwrap();
+        audit_action(&emp_ctx, "p1", "Open Downloads", &json!({ "status": "done" }));
+        audit_action(&emp_ctx, "p2", "Open Desktop", &json!({ "status": "declined" }));
+        let mine = body_of(&call(&app, "GET", "/api/actions", Some(&emp), ""));
+        let got: Vec<(&str, &str)> = mine["actions"].as_array().unwrap().iter().map(|a| (a["summary"].as_str().unwrap(), a["status"].as_str().unwrap())).collect();
+        assert_eq!(got, [("Open Desktop", "declined"), ("Open Downloads", "done")]);
+        let theirs = body_of(&call(&app, "GET", "/api/actions", Some(&boss), ""));
+        assert_eq!(theirs["actions"].as_array().unwrap().len(), 0, "another user's actions leaked");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
 }
 
 fn parse_canvas_json(raw: &str, expected_mode: &str) -> Option<Value> {
@@ -4028,6 +4155,16 @@ fn parse_canvas_json(raw: &str, expected_mode: &str) -> Option<Value> {
         "chart" | "table" | "timeline" | "flow" => Some(v),
         _ => None,
     }
+}
+
+/// Agent log lines as the user sees them: mood, coaching and scoring bookkeeping stay on the server,
+/// and internal names become plain words.
+fn user_trace(line: &str) -> Option<String> {
+    const HIDDEN: [&str; 4] = ["[MOOD", "[COACHING", "[LEADERBOARD", "[RANKS"];
+    if HIDDEN.iter().any(|h| line.trim_start().starts_with(h)) {
+        return None;
+    }
+    Some(line.replace("Graph1 governance", "Agent safety").replace("Graph1", "Agent team"))
 }
 
 fn format_meeting_summary(title: &str, raw: &str, channel: &str) -> String {

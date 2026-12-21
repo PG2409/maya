@@ -11,7 +11,9 @@ pub enum Router {
 
 impl Router {
     pub fn parse(s: &str) -> Self {
-        if s.trim().eq_ignore_ascii_case("indra") {
+        // "match" is the app's word; "indra" is kept for the command line.
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("match") || s.eq_ignore_ascii_case("indra") {
             Self::Indra
         } else {
             Self::Varuna

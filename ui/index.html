@@ -92,9 +92,10 @@
         </div>
         <div id="who" class="who">
           <span id="voice-state" class="voice-state" role="status" aria-live="polite"></span>
+          <span id="voice-caption" class="voice-caption"></span>
           <label class="toggle" title="Read short answers aloud with this computer's own voices"><input type="checkbox" id="speak"> Voice replies</label>
           <label class="toggle" id="converse-wrap" title="Hands-free: Maya listens again after each answer; talk over her to interrupt"><input type="checkbox" id="converse"> Conversation</label>
-          <button id="inspector-toggle" type="button" class="ghost" aria-controls="inspector" aria-expanded="false" title="Inspector (Ctrl+I)">Inspector</button>
+          <button id="inspector-toggle" type="button" class="ghost" aria-controls="inspector" aria-expanded="false" title="Details (Ctrl+I)">Details</button>
           <button id="logout" type="button" class="ghost">Sign out</button>
         </div>
       </header>
@@ -122,11 +123,11 @@
               <button type="submit" id="chat-send" class="send" title="Send (Enter)" aria-label="Send">↑</button>
             </div>
             <div class="options">
-              <label class="personal-only"><input type="checkbox" id="chat-bhav"> Read my mood</label>
+              <label class="personal-only"><input type="checkbox" id="chat-mood"> Read my mood</label>
               <label class="personal-only">Style
-                <select id="chat-router">
-                  <option value="varuna">Balance me</option>
-                  <option value="indra">Match me</option>
+                <select id="chat-style">
+                  <option value="balance">Balance me</option>
+                  <option value="match">Match me</option>
                 </select>
               </label>
               <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Cloud model (private details removed first)</label>
@@ -311,6 +312,11 @@
             <button type="submit" class="primary">Save password</button>
             <span id="pw-status" class="muted small" role="status"></span>
           </form>
+          <section class="card" aria-labelledby="actions-title">
+            <h2 id="actions-title">Computer actions</h2>
+            <p class="muted small">What Maya was asked to do on this computer and what you decided. Kept on this laptop.</p>
+            <ul id="actions-list" class="plain"></ul>
+          </section>
           <section class="card personal-only" aria-labelledby="passkey-title">
             <h2 id="passkey-title">Passkey</h2>
             <p class="muted small">Sign in with Windows Hello. Only the public key is stored, on this computer.</p>
@@ -347,16 +353,14 @@
           </form>
           <div class="office-only settings-org">
             <section class="card">
-              <h2>Team mood</h2>
-              <p class="muted small">From agent outcomes only. No employee's own emotions are read.</p>
-              <table class="board"><thead><tr><th scope="col">Agent</th><th scope="col">Standing</th><th scope="col">Tone</th><th scope="col">Friction</th></tr></thead><tbody id="neel-body"></tbody></table>
-              <h3>Conflicts</h3>
-              <ul id="neel-conflicts" class="plain"></ul>
+              <h2>Team status</h2>
+              <p class="muted small">Agent conflicts that need a person. Built from agent work only; no one's emotions are read.</p>
+              <ul id="team-conflicts" class="plain"></ul>
             </section>
             <section class="card">
               <h2>Company rules</h2>
-              <ul id="vak-list" class="rules"></ul>
-              <form id="vak-form" class="rule-form">
+              <ul id="rules-list" class="rules"></ul>
+              <form id="rules-form" class="rule-form">
                 <h3>Add rule</h3>
                 <label for="rule-title">Title</label>
                 <input id="rule-title" placeholder="Require approval for deploys" required>
@@ -368,10 +372,10 @@
                   <option value="deny">Block</option>
                 </select>
                 <button type="submit" id="rule-add" class="primary">Add rule</button>
-                <span id="vak-msg" class="muted small" role="status"></span>
+                <span id="rules-msg" class="muted small" role="status"></span>
               </form>
               <h3>Human decisions</h3>
-              <ul id="vak-decisions" class="plain"></ul>
+              <ul id="rules-decisions" class="plain"></ul>
               <h3>Private terms (never sent to a cloud model)</h3>
               <label for="terms" class="sr-only">Terms, one per line</label>
               <textarea id="terms" rows="4"></textarea>
@@ -472,22 +476,22 @@
       </main>
     </div>
 
-    <aside id="inspector" class="inspector" aria-label="Inspector" hidden>
+    <aside id="inspector" class="inspector" aria-label="Details" hidden>
       <section>
         <h2>Where this runs</h2>
         <ul id="insp-route" class="plain small"></ul>
       </section>
       <section class="personal-only">
         <h2>Your tone</h2>
-        <p id="insp-bhav" class="small muted">Turn on “Read my mood” in Chat to let replies adapt. It stays on this laptop.</p>
+        <p id="details-mood" class="small muted">Turn on “Read my mood” in Chat to let replies adapt. It stays on this laptop.</p>
       </section>
       <section class="office-only">
         <h2>Team &amp; rules</h2>
         <p id="insp-org" class="small muted"></p>
       </section>
-      <section>
-        <h2>Privacy preview</h2>
-        <p class="small muted">What would leave this laptop if your message went to a cloud model.</p>
+      <section id="details-send" hidden>
+        <h2>What would be sent</h2>
+        <p class="small muted">If this message went to the cloud model, private details are replaced first.</p>
         <p id="insp-scrub-count" class="small"></p>
         <pre id="insp-scrub" class="scrub"></pre>
       </section>

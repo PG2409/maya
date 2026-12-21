@@ -3,6 +3,12 @@
 
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem("maya_token");
+// The small always-on-top "Ask Maya" window (Ctrl+Shift+Space): the same app, chat only. The
+// desktop shell finds that window by this exact title.
+const QUICK = new URLSearchParams(location.search).has("quick");
+if (QUICK) { document.documentElement.classList.add("quick"); document.title = "Ask Maya"; }
+// Esc stops whatever Maya is doing; rebuilt by each initShell so it sees the current state.
+let stopAll = () => false;
 let me = null;
 let pendingUnsent = null; // In-memory only: restores unsent chat input for the same user after 401 re-login.
 
@@ -89,8 +95,6 @@ async function stream(url, body, onEvent, signal) {
 }
 
 function traceClass(line) {
-  if (line.includes("[MOOD")) return "mood";
-  if (line.includes("[COACHING")) return "coach";
   if (/anger|angry|disappoint|reject|dismissed/i.test(line)) return "anger";
   if (/apprecia|praise|innovative|well done/i.test(line)) return "praise";
   return "";
@@ -105,7 +109,7 @@ function renderAgentList(ul, names, active, done) {
 // Team-log lines as the user sees them: internal scoring is dropped, rule codes become words.
 function userLine(line) {
   if (/^\[(LEADERBOARD|RANKS)\b/.test(line)) return null;
-  return line.replace(/\s*\(G-3( irreversible step)?\)/g, "").replace(/--approve not provided/g, "needs a person's approval").replace(/Graph1 governance/g, "Agent safety");
+  return line.replace(/\s*\(G-3( irreversible step)?\)/g, "").replace(/--approve not provided/g, "needs a person's approval");
 }
 function cleanEvent(ev) {
   if (ev.trace) { const t = userLine(ev.trace); if (t === null) delete ev.trace; else ev.trace = t; }
@@ -324,11 +328,12 @@ function initShell() {
   buildNav();
   document.querySelectorAll(".personal-only").forEach((e) => { e.hidden = me.kind !== "personal"; });
   $("chat-cloud-wrap").hidden = !(me.kind === "office" && me.cloud);
+  $("details-send").hidden = $("chat-cloud-wrap").hidden;
   $("code-tests").disabled = !me.python;
-  document.querySelectorAll(".orb").forEach((o) => { o.hidden = !me.voice; });
+  document.querySelectorAll(".orb").forEach((o) => { o.title = me.voice ? "Talk (Ctrl+M)" : "Voice is not set up on this laptop"; });
   $("converse-wrap").hidden = !me.voice;
   document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
-  $("route-pill").textContent = me.kind === "office" ? (me.cloud ? "Auto-route · local first, cloud via gateway" : "Local · OLMoE on this laptop") : "Local · OLMoE on this laptop";
+  setStatusLine();
   $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
   setupPasskeyCard();
   $("style-folder").hidden = $("style-folder-label").hidden = !me.local_files;
@@ -336,7 +341,8 @@ function initShell() {
   setupVoices();
   showFlag(me.flagged);
   syncChatEmpty();
-  show(me.features[0]);
+  show(QUICK ? "chat" : me.features[0]);
+  if (QUICK) $("chat-input").focus();
   if (pendingUnsent) {
     const saved = pendingUnsent;
     pendingUnsent = null;
@@ -349,6 +355,11 @@ function initShell() {
   }
   loadChatHistory();
   refreshJobs();
+}
+
+// Status line: where the work runs and what it waits for. Never a model name or speed.
+function setStatusLine(ahead) {
+  $("route-pill").textContent = pendingCards.size ? "Waiting for your OK" : ahead ? "Waiting, " + ahead + " ahead" : "On this laptop";
 }
 
 function showFlag(reason) {
@@ -367,7 +378,7 @@ function buildNav() {
     b.type = "button";
     b.dataset.feature = f;
     b.append(el("span", VIEWS[f].label));
-    if (i < 9) b.append(el("kbd", "Alt+" + (i + 1)));
+    if (i < 9) b.title = VIEWS[f].label + " (Alt+" + (i + 1) + ")";
     b.addEventListener("click", () => show(f));
     return b;
   }));
@@ -390,6 +401,7 @@ function show(feature) {
     requestAnimationFrame(() => { const ml = $("message-list"); if (ml) ml.scrollTop = ml.scrollHeight; });
   }
   if (view === "settings" && me.kind === "office") loadOrg();
+  if (view === "settings") loadActions();
   if (document.documentElement.getAttribute("data-rail") === "overlay") {
     setRailMode("closed");
   }
@@ -402,10 +414,18 @@ document.addEventListener("keydown", (e) => {
   if (e.altKey && /^[1-9]$/.test(e.key)) {
     const f = me.features[Number(e.key) - 1];
     if (f) { e.preventDefault(); show(f); }
+  } else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && current === "chat") {
+    const ticks = [...$("prompt-nav").querySelectorAll("button")];
+    if (!ticks.length) return;
+    e.preventDefault();
+    const at = ticks.findIndex((b) => b.getAttribute("aria-current") === "true");
+    const up = e.key === "ArrowUp";
+    const next = at < 0 ? (up ? ticks.length - 1 : 0) : Math.max(0, Math.min(ticks.length - 1, at + (up ? -1 : 1)));
+    ticks[next].click();
   } else if (e.ctrlKey && e.key.toLowerCase() === "k") {
     e.preventDefault();
     newTask();
-  } else if (e.ctrlKey && e.key.toLowerCase() === "m" && me.voice) {
+  } else if (e.ctrlKey && e.key.toLowerCase() === "m") {
     e.preventDefault();
     toggleMic();
   } else if (e.ctrlKey && e.key.toLowerCase() === "b") {
@@ -415,10 +435,9 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     toggleInspector();
   } else if (e.key === "Escape") {
-    $("converse").checked = false;
-    stopListening();
-    speechSynthesis.cancel();
-    setVoice("idle");
+    // One Esc takes over: the reply, the voice and any computer action waiting for an OK all stop.
+    // With nothing to stop, Esc closes the "Ask Maya" window (a dialog's own Esc does not).
+    if (!stopAll() && QUICK && !e.defaultPrevented) window.close();
   }
 });
 }
@@ -531,10 +550,10 @@ function inspLog(line) {
 
 async function loadOrgSummary() {
   if (!me || me.kind !== "office") return;
-  const [n, v] = await Promise.all([api("GET", "/api/neel"), api("GET", "/api/vak")]);
+  const [n, v] = await Promise.all([api("GET", "/api/team-status"), api("GET", "/api/rules")]);
   if (!n.ok || !v.ok) return;
   const tense = n.data.conflicts.length;
-  $("insp-org").textContent = n.data.nodes.length + " agents tracked, " + (tense ? tense + " in conflict" : "no conflicts") + " · " +
+  $("insp-org").textContent = n.data.agents + " agents tracked, " + (tense ? tense + " in conflict" : "no conflicts") + " · " +
     v.data.rules.length + " company rules, " + v.data.decisions.length + " human approvals logged.";
 }
 
@@ -663,20 +682,37 @@ async function refreshJobs() {
   $("jobs").replaceChildren(...active.map(jobCard));
   renderWorkers();
   if (running || lastApprovals.length) jobsTimer = setTimeout(refreshJobs, 2000);
+  else if (lastJobs.some((j) => j.status === "failed")) jobsTimer = setTimeout(refreshJobs, 60000); // let old failures age out
 }
 
 // Sidebar: which agent is working right now on what, plus pending admin approvals.
 function renderWorkers() {
   const isLive = (j) => j.status === "queued" || j.status === "running";
   const live = lastJobs.filter(isLive);
-  $("live-agents").replaceChildren(...(live.length ? live.map((j) => {
-    const li = el("li");
-    const calls = progress.get(j.id) || j.calls;
-    const who = j.status === "queued" ? "Waiting for the model" : liveAgent.get(j.id) || j.agent || "Starting";
-    li.append(el("span", null, "dot"), el("span", who, "who"), el("span", j.title + (calls ? " · step " + calls : ""), "what"));
+  const recentFail = lastJobs.filter((j) => j.status === "failed" && Date.now() / 1000 - j.created < 15 * 60).slice(0, 3);
+  const rows = live.map((j) => {
+    const queued = j.status === "queued";
+    const li = el("li", null, queued ? "queued" : "working");
+    const dot = el("span", queued ? "○" : "●", "dot");
+    dot.setAttribute("aria-label", queued ? "Queued" : "Working");
+    const who = j.stopping ? "Stopping…" : queued ? "Queued" : liveAgent.get(j.id) || j.agent || "Starting";
+    li.append(dot, el("span", who, "who"), el("span", j.title, "what"), el("span", elapsed(j.created), "time"));
+    if (!j.stopping) {
+      const stop = el("button", "Stop", "ghost small-btn");
+      stop.type = "button";
+      stop.setAttribute("aria-label", "Stop " + j.title);
+      stop.addEventListener("click", () => { stop.disabled = true; stop.textContent = "Stopping…"; api("POST", "/api/jobs/" + j.id + "/cancel").then(refreshJobs); });
+      li.append(stop);
+    }
     li.title = (KIND_LABEL[j.kind] || j.kind) + ": " + j.title;
     return li;
-  }) : [el("li", "Nothing running.", "idle")]));
+  });
+  for (const j of recentFail) {
+    const li = el("li", null, "failed");
+    li.append(el("span", "✕", "dot"), el("span", "Stopped", "who"), el("span", j.title, "what"), el("span", plainError(j.error), "why"));
+    rows.push(li);
+  }
+  $("live-agents").replaceChildren(...(rows.length ? rows : [el("li", "Nothing running.", "idle")]));
   const appEl = $("pending-approvals");
   appEl.hidden = lastApprovals.length === 0;
   appEl.replaceChildren(...lastApprovals.map((a) => {
@@ -685,6 +721,7 @@ function renderWorkers() {
       el("span", a.requester_name + " · " + a.rule_title, "who"),
       el("span", a.task || "Pending task", "what")
     );
+    if (a.doc_preview) li.append(el("span", a.doc_preview, "muted small preview-line"));
     if (me && me.admin) {
       const row = el("div", null, "approval-actions");
       const okBtn = el("button", "Approve", "primary");
@@ -699,6 +736,21 @@ function renderWorkers() {
     }
     return li;
   }));
+}
+
+function elapsed(created) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - created));
+  return s < 60 ? s + " s" : Math.floor(s / 60) + " min " + (s % 60) + " s";
+}
+console.assert(elapsed(Date.now() / 1000 - 75) === "1 min 15 s", "elapsed");
+
+// A failed job says why in words a non-programmer can act on.
+function plainError(err) {
+  const e = String(err || "");
+  if (/out of memory|cuda|cublas/i.test(e)) return "The graphics card ran out of memory. Close other programs and try again.";
+  if (/no model is loaded/i.test(e)) return "Maya was started without a model.";
+  if (/cancel/i.test(e)) return "Stopped by you.";
+  return e ? e.slice(0, 160) : "Something went wrong. Try again.";
 }
 
 const KIND_LABEL = { agents: "Agent team", code_fix: "Code fix", learn: "Learning playlist", digest: "Meeting digest", doc: "Document" };
@@ -747,7 +799,7 @@ async function showJob(j) {
 }
 
 function statusText(ev, target) {
-  if (ev.status) target.textContent = ev.status === "running" ? "Working" + (ev.moods ? " (agents have moods" + (ev.emotion_steering ? ", emotion steering on)" : ")") : "") + "…" : ev.status + "…";
+  if (ev.status) target.textContent = ev.status === "running" ? "Working…" : ev.status + "…";
   if (ev.progress) target.textContent = "Working… model call " + ev.progress;
   if (ev.error) target.textContent = "Error: " + ev.error;
   if (ev.done) target.textContent = "Done.";
@@ -779,6 +831,7 @@ function desktopCard(parent, d) {
       parent.classList.add("settled");
       parent.classList.toggle("ok", !!ok);
       pendingCards.delete(card); clearTimeout(card.timer); clearInterval(tick);
+      setStatusLine();
     },
   };
   const decide = async (allow) => {
@@ -787,10 +840,13 @@ function desktopCard(parent, d) {
     card.settle(r.ok ? r.data.message : r.data.error || "Could not do that", r.ok && r.data.status === "done");
     if (/flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
   };
-  yes.addEventListener("click", () => decide(true));
+  // Only a real click or key press on this laptop approves; a script-made click does nothing.
+  yes.addEventListener("click", (e) => { if (e.isTrusted) decide(true); });
   no.addEventListener("click", () => decide(false));
+  card.cancel = () => { if (!no.disabled) decide(false); };
   card.timer = setTimeout(() => card.settle("Expired. Ask again if you still want it."), secs * 1000);
   pendingCards.add(card);
+  setStatusLine();
   row.append(yes, no, note);
   // No auto-focus: an Enter meant for the next message must never approve an action.
   parent.append(row, bar);
@@ -927,7 +983,7 @@ async function sendChat(text, fromVoice) {
   bot.append(body, meta);
   log.append(bot);
   let started = false;
-  if (!$("chat-bhav").checked) $("insp-bhav").textContent = "Mood reading is off for this message.";
+  if (!$("chat-mood").checked) $("details-mood").textContent = "Mood reading is off for this message.";
   setVoice("thinking");
 
   let slowTimer = setTimeout(() => {
@@ -971,19 +1027,17 @@ async function sendChat(text, fromVoice) {
       }
     }
 
-    const res = await stream("/api/chat", { message: chatText, bhav: $("chat-bhav").checked, router: $("chat-router").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
+    const res = await stream("/api/chat", { message: chatText, read_mood: $("chat-mood").checked, style: $("chat-style").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
       // Follow the answer only while the user is at the bottom; never yank them back while they read.
       const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-      if (e.queue) meta.textContent = "Waiting, " + e.queue + " ahead";
+      if (e.queue) { meta.textContent = "Waiting, " + e.queue + " ahead"; setStatusLine(e.queue); }
       if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
       if (e.reading) { clearSlow(); if (meta.textContent.startsWith("Waiting, ")) meta.textContent = ""; meta.textContent = "Reading " + e.reading + " in parts…"; }
       if (e.desktop) desktopCard(bot, e.desktop);
-      if (e.steer) {
-        meta.textContent = "Reply shaped by: " + e.steer.join(", ");
-        $("insp-bhav").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
-      }
+      if (e.steer) $("details-mood").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
       if (e.delta) {
         clearSlow();
+        setStatusLine();
         if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
         if (!started) { body.textContent = ""; started = true; }
         body.textContent += e.delta;
@@ -992,7 +1046,6 @@ async function sendChat(text, fromVoice) {
         clearSlow();
         if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
         body.textContent = e.text;
-        if (e.tok_per_sec > 0) meta.textContent += (meta.textContent ? " · " : "") + Math.round(e.tok_per_sec) + " tok/s";
         if (e.truncated) {
           const more = el("button", "Continue", "more");
           more.type = "button";
@@ -1034,6 +1087,7 @@ async function sendChat(text, fromVoice) {
   } finally {
     clearSlow();
     chatAbort = null;
+    setStatusLine();
     delete $("chat-form").dataset.busy;
     btn.textContent = "↑";
     btn.classList.remove("stop");
@@ -1302,7 +1356,7 @@ $("ide-editor").addEventListener("keydown", (e) => {
 $("ide-save").addEventListener("click", saveTab);
 
 async function askFileName(suggest) {
-  const raw = await askModal("File name", suggest || "", "For example src/app.js");
+  const raw = await askModal("File name", suggest || "", "Path inside the project");
   const name = (raw || "").trim().replace(/^\/+/, "");
   if (!name) return null;
   if (!/^[\w .()\/-]+\.[A-Za-z0-9]+$/.test(name) || name.split("/").some((p) => !p || p === "..")) {
@@ -1465,12 +1519,12 @@ $("code-form").addEventListener("submit", async (ev) => {
       const matches = r.ok ? r.data.matches : [];
       renderFiles(matches.map((m) => m.path));
       if (!matches.length) { $("code-status").textContent = "I could not tell which file has the bug. Open it in the explorer and try again."; return; }
-      $("code-trace").append(el("li", "[INDEXER] " + matches.map((m) => m.path + " (" + m.terms.join(", ") + ")").join(" · ")));
+      $("code-trace").append(el("li", "Likely files: " + matches.map((m) => m.path).join(", ")));
       tab = await openFile(matches[0].path);
       if (!tab) return;
     }
     const code = creating ? (tab ? tab.text : "") : tab ? tab.text : $("ide-editor").value;
-    if (!code.trim() && !creating) { $("code-status").textContent = "Open a file, paste code, or describe new code to write (for example: write bubble sort in C++)."; return; }
+    if (!code.trim() && !creating) { $("code-status").textContent = "Open a file, paste code, or describe the new code to write."; return; }
     if (new Blob([code]).size > 8000) { $("code-status").textContent = "The model reads up to 8 KB at once. Open a smaller file, or paste just the part with the bug."; return; }
     codeDone.add("Indexer");
     renderPlan(1);
@@ -1877,7 +1931,7 @@ $("preview-ask").addEventListener("click", async () => {
     });
   } else {
     let acc = "";
-    await stream("/api/chat", { message: "Summarise this document in a few short points:\n\n" + f.text.slice(0, 6000), bhav: false, router: "varuna" }, (ev) => {
+    await stream("/api/chat", { message: "Summarise this document in a few short points:\n\n" + f.text.slice(0, 6000) }, (ev) => {
       if (ev.delta) { acc += ev.delta; out.textContent = acc; }
       if (ev.done) out.textContent = ev.text;
       if (ev.error) out.textContent = "Error: " + ev.error;
@@ -1986,7 +2040,7 @@ async function loadProfile() {
   $("lp-avoid").value = l.avoid.join(", ");
   document.querySelectorAll("input[name=lp-format]").forEach((c) => { c.checked = l.formats.includes(c.value); });
   $("learn-profile").textContent = "Using your profile: " + l.pace.replace("_", " ") + " pace, " + l.depth.replace("_", " ") + ", up to " + l.max_session_minutes + " minutes (a time in your request wins).";
-  $("code-style").textContent = profile.coding ? "Fixes follow your measured style (" + profile.coding.function_case + " names, " + profile.coding.indent + ")." : "Tip: measure your coding style under My profile so fixes match it.";
+  $("code-style").textContent = profile.coding ? "Fixes follow your measured style (" + profile.coding.function_case + " names, " + profile.coding.indent + ")." : "";
 }
 
 $("learning-form").addEventListener("submit", async (ev) => {
@@ -2276,7 +2330,17 @@ async function agentsEvent(ev) {
 let channel = "general";
 let lastMsg = 0;
 let hubTimer = null;
-const seenChannelMsg = new Map();
+// Last message read per channel, remembered across reloads for this user on this browser.
+const seenKey = () => "maya_seen_" + (me ? me.name : "");
+function seenChannels() {
+  try { return JSON.parse(localStorage.getItem(seenKey()) || "{}") || {}; } catch (_) { return {}; }
+}
+function markSeen(c, id) {
+  const seen = seenChannels();
+  if ((seen[c] || 0) >= id) return;
+  seen[c] = id;
+  try { localStorage.setItem(seenKey(), JSON.stringify(seen)); } catch (_) { /* private mode: unread marks reset on reload */ }
+}
 
 function renderMessageText(text) {
   const div = el("div");
@@ -2289,15 +2353,16 @@ function renderMessageText(text) {
 }
 
 async function loadChannels() {
-  const r = await api("GET", "/api/hub/channels");
-  if (!r.ok) return;
+  const r = await api("GET", "/api/hub/channels").catch(() => ({ ok: false }));
+  if (!r.ok) { hubTimer = setTimeout(() => { if (current === "hub") loadChannels(); }, 3000); return; }
   const latest = r.data.latest || {};
+  const seenAll = seenChannels();
   $("channel-list").replaceChildren(...r.data.channels.map((c) => {
     const li = el("li");
     const b = el("button", "# " + c);
     b.type = "button";
     if (c === channel) b.setAttribute("aria-current", "true");
-    const seen = seenChannelMsg.get(c) || 0;
+    const seen = seenAll[c] || 0;
     if (c !== channel && (latest[c] || 0) > seen) {
       b.append(el("span", "unread", "unread-pill"));
     }
@@ -2314,8 +2379,10 @@ async function loadChannels() {
 async function loadMessages() {
   clearTimeout(hubTimer);
   if (current !== "hub" || !token) return;
-  const r = await api("GET", "/api/hub/messages?channel=" + encodeURIComponent(channel) + "&after=" + lastMsg);
+  const r = await api("GET", "/api/hub/messages?channel=" + encodeURIComponent(channel) + "&after=" + lastMsg).catch(() => ({ ok: false, status: 0 }));
+  if (!r.ok && !r.status) $("conn-banner").hidden = false;
   if (r.ok) {
+    $("conn-banner").hidden = true;
     const myTag = me ? "@" + me.name.toLowerCase() : "";
     for (const m of r.data.messages) {
       const mentionedMe = myTag && String(m.text || "").toLowerCase().includes(myTag);
@@ -2323,7 +2390,7 @@ async function loadMessages() {
       li.append(el("span", m.author, "author"), el("span", new Date(m.unix_time * 1000).toLocaleString(), "time"), renderMessageText(m.text));
       $("message-list").append(li);
       lastMsg = m.id;
-      seenChannelMsg.set(channel, Math.max(seenChannelMsg.get(channel) || 0, m.id));
+      markSeen(channel, m.id);
     }
     if (r.data.messages.length) $("message-list").scrollTop = $("message-list").scrollHeight;
   }
@@ -2351,36 +2418,32 @@ $("digest-form").addEventListener("submit", async (ev) => {
   });
 });
 
-// ---------- org: Neel + Vak (office) ----------
+// ---------- settings: computer action history ----------
 
-function bar(value, bad) {
-  const s = el("span", null, "bar" + (bad ? " bad" : ""));
-  s.style.width = Math.round(Math.abs(value) * 60) + "px";
-  return s;
+const ACTION_WORD = { done: "Allowed", declined: "Refused", stale: "Replaced", expired: "Expired", blocked: "Blocked", failed: "Failed" };
+async function loadActions() {
+  const r = await api("GET", "/api/actions").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const items = r.data.actions || [];
+  $("actions-list").replaceChildren(...(items.length
+    ? items.map((a) => el("li", new Date(a.unix_time * 1000).toLocaleString() + " · " + (ACTION_WORD[a.status] || a.status) + " · " + a.summary, "action-" + a.status))
+    : [el("li", "No computer actions yet.")]));
 }
 
-let currentVakRules = [];
+// ---------- org: team status and company rules (office) ----------
+
+let currentRules = [];
 
 async function loadOrg() {
-  const [n, v, t] = await Promise.all([api("GET", "/api/neel"), api("GET", "/api/vak"), api("GET", "/api/org/terms")]);
+  const [n, v, t] = await Promise.all([api("GET", "/api/team-status"), api("GET", "/api/rules"), api("GET", "/api/org/terms")]);
   if (n.ok) {
-    const edges = new Map(n.data.edges.map((e) => [e.to, e]));
-    const rows = n.data.nodes.map((node) => {
-      const e = edges.get(node.id) || { tone: 0, friction: 0 };
-      const tr = el("tr");
-      const tone = el("td"); tone.append(bar(e.tone, e.tone < 0), document.createTextNode(e.tone.toFixed(2)));
-      const fr = el("td"); fr.append(bar(e.friction, true), document.createTextNode(e.friction.toFixed(2)));
-      tr.append(el("td", node.id), el("td", node.standing.toFixed(0)), tone, fr);
-      return tr;
-    });
-    $("neel-body").replaceChildren(...(rows.length ? rows : [el("tr")]));
-    $("neel-conflicts").replaceChildren(...(n.data.conflicts.length
-      ? n.data.conflicts.map((c) => el("li", c.agent + ": " + c.cause.replace("_", " ") + " (friction " + c.friction.toFixed(2) + ")"))
-      : [el("li", "No conflicts.")]));
+    $("team-conflicts").replaceChildren(...(n.data.conflicts.length
+      ? n.data.conflicts.map((c) => el("li", c.agent + ": " + c.cause))
+      : [el("li", "Nothing needs a person right now.")]));
   }
   if (v.ok) {
-    currentVakRules = v.data.rules || [];
-    $("vak-list").replaceChildren(...currentVakRules.map((r, idx) => {
+    currentRules = v.data.rules || [];
+    $("rules-list").replaceChildren(...currentRules.map((r, idx) => {
       const li = el("li");
       const info = el("div");
       info.append(el("b", r.title), el("span", r.severity, "sev " + r.severity), el("div", r.then.replace("_", " ") + " · " + (r.source || r.id), "muted small"));
@@ -2389,26 +2452,26 @@ async function loadOrg() {
         const rm = el("button", "Remove", "ghost");
         rm.type = "button";
         rm.addEventListener("click", async () => {
-          const next = currentVakRules.filter((_, i) => i !== idx);
-          const sr = await api("POST", "/api/vak", { rules: next });
-          $("vak-msg").textContent = sr.ok ? "Removed." : (sr.data.error || "Could not save");
+          const next = currentRules.filter((_, i) => i !== idx);
+          const sr = await api("POST", "/api/rules", { rules: next });
+          $("rules-msg").textContent = sr.ok ? "Removed." : (sr.data.error || "Could not save");
           if (sr.ok) loadOrg();
         });
         li.append(rm);
       }
       return li;
     }));
-    $("vak-decisions").replaceChildren(...(v.data.decisions.length
+    $("rules-decisions").replaceChildren(...(v.data.decisions.length
       ? v.data.decisions.slice().reverse().map((d) => el("li", new Date(d.unix_time * 1000).toLocaleString() + " · " + d.approver + " approved “" + d.task + "” (" + d.rule + ")"))
       : [el("li", "No approvals yet.")]));
   }
   if (t.ok) $("terms").value = t.data.terms.join("\n");
-  $("vak-form").hidden = !me.admin;
+  $("rules-form").hidden = !me.admin;
   $("terms-save").hidden = !me.admin;
   $("terms").readOnly = !me.admin;
 }
 
-$("vak-form").addEventListener("submit", async (ev) => {
+$("rules-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const title = $("rule-title").value.trim();
   const whenVal = $("rule-when").value.trim();
@@ -2422,8 +2485,8 @@ $("vak-form").addEventListener("submit", async (ev) => {
     severity: action === "deny" ? "high" : "medium",
     source: "settings",
   };
-  const r = await api("POST", "/api/vak", { rules: [...currentVakRules, rule] });
-  $("vak-msg").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
+  const r = await api("POST", "/api/rules", { rules: [...currentRules, rule] });
+  $("rules-msg").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
   if (r.ok) {
     $("rule-title").value = "";
     $("rule-when").value = "";
@@ -2442,7 +2505,7 @@ $("terms-save").addEventListener("click", async () => {
 // Speech start and end are found by loudness, so a reply is sent when the user stops talking. In
 // conversation mode the mic stays open while Maya speaks, and talking over her interrupts her.
 
-const VOICE_LABEL = { idle: "", listening: "Listening…", transcribing: "Transcribing on this laptop…", thinking: "Thinking…", speaking: "Speaking… (talk to interrupt)" };
+const VOICE_LABEL = { idle: "", listening: "Listening", transcribing: "Thinking", thinking: "Thinking", speaking: "Speaking (Esc stops)" };
 const SPEECH_RMS = 0.02;        // above this a chunk counts as speech
 const BARGE_IN_RMS = 0.06;      // louder bar while Maya talks, so her own voice does not trigger it
 const END_SILENCE_MS = 1200;
@@ -2470,7 +2533,14 @@ $("converse").addEventListener("change", () => {
 });
 
 function toggleMic() {
+  if (!me || !me.voice) { $("voice-state").textContent = "Voice is not set up on this laptop"; return; }
   if (rec) finishUtterance(rec.speech); else startListening();
+}
+
+// One caption line: what Maya heard, then what she is saying.
+function caption(text) {
+  $("voice-caption").textContent = text || "";
+  $("voice-caption").title = text || "";
 }
 
 async function startListening() {
@@ -2479,15 +2549,26 @@ async function startListening() {
   try { media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
   catch (_) { $("voice-state").textContent = "Microphone blocked"; return; }
   const ctx = new AudioContext();
+  let proc;
+  try {
+    await ctx.audioWorklet.addModule("/voice-worklet.js");
+    proc = new AudioWorkletNode(ctx, "mic-capture", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+  } catch (_) {
+    media.getTracks().forEach((t) => t.stop());
+    ctx.close();
+    $("voice-state").textContent = "This browser cannot record audio";
+    return;
+  }
+  if (rec) { media.getTracks().forEach((t) => t.stop()); ctx.close(); return; } // a second click while loading
   const src = ctx.createMediaStreamSource(media);
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 512;
-  const proc = ctx.createScriptProcessor(4096, 1, 1);
   const chunkMs = 4096 / ctx.sampleRate * 1000;
   rec = { media, ctx, src, proc, analyser, chunks: [], speech: false, loud: 0, silentMs: 0, spokenMs: 0, idleMs: 0 };
   const r = rec;
-  proc.onaudioprocess = (e) => {
-    const data = new Float32Array(e.inputBuffer.getChannelData(0));
+  proc.port.onmessage = (e) => {
+    if (rec !== r) return;
+    const data = e.data;
     let sum = 0;
     for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
     const rms = Math.sqrt(sum / data.length);
@@ -2524,7 +2605,7 @@ function stopListening() {
   const r = rec;
   rec = null;
   if (!r) return null;
-  r.proc.onaudioprocess = null;
+  r.proc.port.onmessage = null;
   r.proc.disconnect(); r.src.disconnect();
   r.media.getTracks().forEach((t) => t.stop());
   const rate = r.ctx.sampleRate;
@@ -2546,6 +2627,7 @@ async function finishUtterance(send) {
     return;
   }
   setVoice("thinking");
+  caption("You: " + data.text.trim());
   if (current !== "chat") show("chat");
   sendChat(data.text, true);
 }
@@ -2619,8 +2701,10 @@ function setupVoices() {
 function speak(text) {
   if (!$("speak").checked || !localVoice || !text) return;
   speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(brief(text));
+  const said = brief(text);
+  const u = new SpeechSynthesisUtterance(said);
   u.voice = localVoice;
+  caption("Maya: " + said);
   u.onstart = () => { setVoice("speaking"); drawOrbs(); };
   u.onend = u.onerror = () => { if (voiceState === "speaking") setVoice(rec ? "listening" : "idle"); };
   speechSynthesis.speak(u);
@@ -2698,6 +2782,16 @@ $("pw-form").addEventListener("submit", async (ev) => {
   $("pw-status").textContent = r.ok ? "Password updated. Other sessions signed out." : (r.data.error || "Could not update password");
 });
 
+  stopAll = () => {
+    const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking;
+    if (chatAbort) chatAbort.abort();
+    for (const c of [...pendingCards]) c.cancel();
+    $("converse").checked = false;
+    stopListening();
+    speechSynthesis.cancel();
+    setVoice("idle");
+    return busy;
+  };
   globalBound = true;
   shellEnter = enter;
   shellCleanup = () => {
@@ -2719,4 +2813,16 @@ async function checkSetup() {
   }
 }
 
-if (token) enter(); else checkSetup();
+// sessionStorage is per window, so the "Ask Maya" window borrows the sign-in of an open Maya window
+// over a same-origin channel instead of asking for the password again.
+const signInChannel = new BroadcastChannel("maya-signin");
+signInChannel.onmessage = (e) => {
+  if (e.data === "who?" && token) signInChannel.postMessage({ token });
+  else if (QUICK && !token && e.data && typeof e.data.token === "string") {
+    token = e.data.token;
+    sessionStorage.setItem("maya_token", token);
+    enter();
+  }
+};
+
+if (token) enter(); else { checkSetup(); if (QUICK) signInChannel.postMessage("who?"); }

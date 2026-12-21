@@ -89,7 +89,7 @@ pub fn describe(kind: AccountKind) -> Vec<String> {
             "Agent team: a lead, an auditor and a follower plan and check each task.".into(),
             "Code: two coders, a reviewer and a lead; tests run in a sandbox when you ask.".into(),
             "Canvas and meeting notes: the model on this laptop; every task is checked against company rules first.".into(),
-            "Team mood: built from agent work only, never from people's emotions.".into(),
+            "Team status: built from agent work only, never from people's emotions.".into(),
         ],
     }
 }

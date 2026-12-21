@@ -151,6 +151,9 @@ impl Jobs {
                     "id": id, "kind": j.kind, "title": j.title, "status": j.status, "events": j.events.len(), "created": j.created,
                     "approved_by": j.approved_by,
                     "agent": if live { last("agent") } else { None }, "calls": last("progress"),
+                    "error": if matches!(j.status, JobStatus::Failed) { last("error") } else { None },
+                    // Stop is honoured between model calls; until then the user sees "Stopping".
+                    "stopping": live && j.cancel,
                 })
             })
             .collect()

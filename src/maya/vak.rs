@@ -163,7 +163,7 @@ pub fn default_rules() -> Vec<VakRule> {
 
 pub fn load(org: &Path) -> Result<Vec<VakRule>, String> {
     match std::fs::read_to_string(org.join("vak.json")) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("Invalid vak.json: {e}")),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("The company rules file is damaged: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_rules()),
         Err(e) => Err(format!("Failed to read vak.json: {e}")),
     }

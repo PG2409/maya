@@ -1,5 +1,6 @@
 //! Desktop shell for `sri app`: Maya in its own window (Edge app mode with a separate profile, so
-//! no browser tabs, history or extensions mix in) plus a tray icon to reopen or quit it.
+//! no browser tabs, history or extensions mix in) plus a tray icon to reopen or quit it, and a
+//! Ctrl+Shift+Space hotkey that pops a small always-on-top "Ask Maya" window over any app.
 //!
 //! shortcut: Edge `--app` window + Win32 tray instead of Tauri v2; move to Tauri once the user
 //! approves downloading its crates and the npm toolchain.
@@ -14,13 +15,35 @@ fn edge_path() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Window title the page sets in quick mode; the hotkey finds the window by it.
+pub const QUICK_TITLE: &str = "Ask Maya";
+const QUICK_SIZE: (i32, i32) = (440, 620);
+
 /// Opens Maya's window. The profile lives under Maya's data root, separate from the user's browser.
 pub fn open_window(url: &str, root: &Path) -> Result<(), String> {
+    launch(url, root, (1280, 860))
+}
+
+/// The small "Ask Maya" window: the same app, chat only (`?quick=1`).
+pub fn open_quick(url: &str, root: &Path) -> Result<(), String> {
+    launch(&quick_url(url), root, QUICK_SIZE)
+}
+
+fn quick_url(url: &str) -> String {
+    format!("{}/?quick=1", url.trim_end_matches('/'))
+}
+
+/// Bottom-right corner of the work area (left, top, right, bottom), 16 px in, never off-screen.
+fn corner(work: (i32, i32, i32, i32), (w, h): (i32, i32)) -> (i32, i32) {
+    ((work.2 - w - 16).max(work.0), (work.3 - h - 16).max(work.1))
+}
+
+fn launch(url: &str, root: &Path, (w, h): (i32, i32)) -> Result<(), String> {
     let edge = edge_path().ok_or_else(|| format!("Microsoft Edge was not found; open {url} in a browser"))?;
     std::process::Command::new(edge)
         .arg(format!("--app={url}"))
         .arg(format!("--user-data-dir={}", root.join("webview").display()))
-        .args(["--no-first-run", "--no-default-browser-check", "--window-size=1280,860"])
+        .args(["--no-first-run", "--no-default-browser-check", &format!("--window-size={w},{h}")])
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not start Edge: {e}"))
@@ -30,18 +53,23 @@ pub fn open_window(url: &str, root: &Path) -> Result<(), String> {
 mod tray {
     use std::path::PathBuf;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SPACE};
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION,
-        MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
+        GetCursorPos, GetMessageW, GetWindowTextW, IsIconic, IsWindowVisible, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG,
+        SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
+        WM_RBUTTONUP, WNDCLASSW,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
     const ID_OPEN: usize = 1;
     const ID_QUIT: usize = 2;
+    const ID_ASK: usize = 3;
+    const HOTKEY: i32 = 1;
     static TARGET: OnceLock<(String, PathBuf)> = OnceLock::new();
 
     fn wide(s: &str) -> Vec<u16> {
@@ -56,7 +84,71 @@ mod tray {
         }
     }
 
+    unsafe extern "system" fn match_quick(hwnd: HWND, found: LPARAM) -> windows_sys::core::BOOL {
+        let mut buf = [0u16; 64];
+        // SAFETY: buf is valid for its length; `found` is the &mut HWND passed by find_quick.
+        unsafe {
+            let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if IsWindowVisible(hwnd) != 0 && String::from_utf16_lossy(&buf[..n.max(0) as usize]) == super::QUICK_TITLE {
+                *(found as *mut HWND) = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    fn find_quick() -> Option<HWND> {
+        let mut found: HWND = std::ptr::null_mut();
+        // SAFETY: the callback only writes through the pointer while EnumWindows runs.
+        unsafe { EnumWindows(Some(match_quick), &mut found as *mut HWND as LPARAM) };
+        (!found.is_null()).then_some(found)
+    }
+
+    /// Pins the quick window on top of every app, bottom-right, and gives it the keyboard.
+    fn pin(hwnd: HWND) {
+        let mut work = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        // SAFETY: `work` is a valid RECT for SPI_GETWORKAREA; hwnd came from EnumWindows.
+        unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut core::ffi::c_void, 0);
+            let (x, y) = super::corner((work.left, work.top, work.right, work.bottom), super::QUICK_SIZE);
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, super::QUICK_SIZE.0, super::QUICK_SIZE.1, SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Hotkey or tray: bring the quick window back, or open it and pin it once Edge shows it.
+    fn ask() {
+        if let Some(hwnd) = find_quick() {
+            // SAFETY: hwnd came from EnumWindows.
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+        let Some((url, root)) = TARGET.get() else { return };
+        if let Err(e) = super::open_quick(url, root) {
+            eprintln!("{e}");
+            return;
+        }
+        std::thread::spawn(|| {
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if let Some(hwnd) = find_quick() {
+                    pin(hwnd);
+                    return;
+                }
+            }
+        });
+    }
+
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_HOTKEY {
+            ask();
+            return 0;
+        }
         if msg != WM_TRAY {
             // SAFETY: forwarding the window's own message unchanged.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -64,11 +156,12 @@ mod tray {
         match (lparam & 0xffff) as u32 {
             WM_LBUTTONUP => open(),
             WM_RBUTTONUP => {
-                let (open_w, quit_w) = (wide("Open Maya"), wide("Quit Maya"));
+                let (open_w, ask_w, quit_w) = (wide("Open Maya"), wide("Ask Maya\tCtrl+Shift+Space"), wide("Quit Maya"));
                 // SAFETY: the menu is created, shown and destroyed here; strings outlive the calls.
                 let cmd = unsafe {
                     let menu = CreatePopupMenu();
                     AppendMenuW(menu, MF_STRING, ID_OPEN, open_w.as_ptr());
+                    AppendMenuW(menu, MF_STRING, ID_ASK, ask_w.as_ptr());
                     AppendMenuW(menu, MF_STRING, ID_QUIT, quit_w.as_ptr());
                     let mut pt = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut pt);
@@ -80,6 +173,7 @@ mod tray {
                 };
                 match usize::try_from(cmd).unwrap_or(0) {
                     ID_OPEN => open(),
+                    ID_ASK => ask(),
                     // SAFETY: ends this thread's message loop.
                     ID_QUIT => unsafe { PostQuitMessage(0) },
                     _ => {}
@@ -118,17 +212,25 @@ mod tray {
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY;
             nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-            for (dst, src) in nid.szTip.iter_mut().zip("Maya: click to open, right-click to quit".encode_utf16()) {
+            for (dst, src) in nid.szTip.iter_mut().zip("Maya: click to open; Ctrl+Shift+Space to ask".encode_utf16()) {
                 *dst = src;
             }
             if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
                 DestroyWindow(hwnd);
                 return Err("Could not add the tray icon".into());
             }
+            // Another app may already own the shortcut; the tray menu still opens the quick window.
+            let hotkey = RegisterHotKey(hwnd, HOTKEY, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(VK_SPACE)) != 0;
+            if !hotkey {
+                println!("Ctrl+Shift+Space is taken by another app; use the tray menu's \"Ask Maya\" instead.");
+            }
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if hotkey {
+                UnregisterHotKey(hwnd, HOTKEY);
             }
             Shell_NotifyIconW(NIM_DELETE, &nid);
             DestroyWindow(hwnd);
@@ -146,4 +248,18 @@ pub fn run_tray(url: String, root: PathBuf) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn run_tray(_url: String, _root: PathBuf) -> Result<(), String> {
     Err("The tray icon needs Windows; the server keeps running in this terminal".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_quick_window_url_and_corner() {
+        assert_eq!(quick_url("http://localhost:11435/"), "http://localhost:11435/?quick=1");
+        assert_eq!(quick_url("http://localhost:11435"), "http://localhost:11435/?quick=1");
+        assert_eq!(corner((0, 0, 1920, 1040), (440, 620)), (1464, 404));
+        // A work area smaller than the window keeps the window's top-left on screen.
+        assert_eq!(corner((100, 50, 400, 300), (440, 620)), (100, 50));
+    }
 }
