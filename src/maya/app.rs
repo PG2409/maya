@@ -640,7 +640,11 @@ pub fn handle<W: Write>(
         ("GET", "/api/profile") => Ok(json!(style::load(&ctx.space))),
         ("POST", "/api/profile") => save_learning(&ctx, body),
         ("POST", "/api/profile/scan") => scan_style(app, &ctx, body),
-        ("GET", "/api/hub/channels") => Ok(json!({ "channels": hub::channels(&app.org_dir()) })),
+        ("GET", "/api/hub/channels") => {
+            let org = app.org_dir();
+            let latest: serde_json::Map<String, Value> = hub::latest_ids(&org).into_iter().map(|(k, v)| (k, json!(v))).collect();
+            Ok(json!({ "channels": hub::channels(&org), "latest": latest }))
+        }
         ("POST", "/api/hub/channels") => hub_create(app, body),
         ("GET", "/api/hub/messages") => {
             let channel = query(uri, "channel").unwrap_or_default();
@@ -1528,6 +1532,9 @@ struct JobReq {
     /// Code team: write a plan for the user to review instead of code.
     #[serde(default)]
     plan_only: bool,
+    /// Canvas visual mode: chart, table, timeline, or flow.
+    #[serde(default)]
+    mode: String,
 }
 
 /// Language the code team writes, from the file extension. Unknown or empty means Python.
@@ -2012,26 +2019,38 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
         }
         JobKind::Digest => {
             let user = format!(
-                "Meeting transcript:\n{}\n\nWrite exactly these sections, using only what the transcript says:\nSummary: <two sentences>\nDecisions:\n- ...\nAction items:\n- <owner>: <task> (<due date if said>)",
+                "Meeting transcript:\n{}\n\nWrite exactly these sections, using only what the transcript says. Never invent an owner or date; write \"not stated\" if missing:\nSummary: <two sentences>\nDecisions:\n- ...\nActions:\n- <owner or not stated>: <task> (<date or not stated>)",
                 req.text.trim()
             );
             let reply = tap.complete("You turn meeting transcripts into clear, short notes.", &user, 500)?;
             drop(agent);
             drop(guard);
+            let formatted = format_meeting_summary(&req.task, &reply, &req.channel);
             let posted = {
                 let _g = jc.hub_lock.lock().map_err(|_| "hub lock poisoned".to_string())?;
-                hub::post(&jc.org, &req.channel, "maya", &format!("Meeting digest: {}\n\n{}", req.task, reply.trim()))?
+                hub::post(&jc.org, &req.channel, "maya", &formatted)?
             };
-            emit(json!({ "done": true, "answer": reply, "posted_to": req.channel, "message_id": posted.id }));
+            emit(json!({ "done": true, "answer": formatted, "posted_to": req.channel, "message_id": posted.id }));
         }
         JobKind::Doc => {
+            let mode = match req.mode.as_str() {
+                "table" | "timeline" | "flow" | "chart" => req.mode.as_str(),
+                _ => "chart",
+            };
+            let schema_hint = match mode {
+                "table" => r#"{"kind":"table","headers":["Col1","Col2"],"rows":[{"cells":["a","b"],"row":1}]}"#,
+                "timeline" => r#"{"kind":"timeline","events":[{"label":"...","date":"not stated","row":1}]}"#,
+                "flow" => r#"{"kind":"flow","steps":[{"id":"s1","label":"...","next":["s2"],"row":1}]}"#,
+                _ => r#"{"kind":"chart","title":"...","rows_used":[1,2]}"#,
+            };
             let user = format!(
-                "{}\n\nDocument:\n{}\n\nWrite a short summary in plain words for a non-technical reader, then 'Key numbers:' as a bullet list, then 'Next steps:' as a bullet list.",
+                "{}\n\nDocument:\n{}\n\nReturn a short plain-word summary, and include a ```json block matching this schema (use 1-based line/row numbers from the document; for chart, do NOT invent numbers, only list rows_used):\n{schema_hint}",
                 req.task,
                 req.text.trim()
             );
             let reply = tap.complete("You explain documents to people who do not code.", &user, 500)?;
-            emit(json!({ "done": true, "answer": reply }));
+            let visual = parse_canvas_json(&reply, mode);
+            emit(json!({ "done": true, "answer": reply, "visual": visual }));
         }
     }
     Ok(())
@@ -3959,4 +3978,101 @@ mod tests {
         assert_eq!(doc.messages[0].content, CHAT_TRIM_NOTE);
         assert!(doc.messages.last().unwrap().content.starts_with("m6:"));
     }
+
+    #[test]
+    fn test_part_b_canvas_json_parser_and_validation() {
+        let raw = "Here is the timeline:\n```json\n{\"kind\":\"timeline\",\"events\":[{\"label\":\"Kickoff\",\"date\":\"2026-01-10\",\"row\":1}]}\n```";
+        let v = parse_canvas_json(raw, "timeline").expect("valid timeline JSON");
+        assert_eq!(v["kind"], "timeline");
+        assert_eq!(v["events"][0]["row"], 1);
+        assert!(parse_canvas_json("not json at all", "chart").is_none());
+        assert!(parse_canvas_json(r#"{"kind":"unknown"}"#, "chart").is_none());
+    }
+
+    #[test]
+    fn test_part_b_meeting_summary_decisions_actions_not_stated() {
+        let out = format_meeting_summary(
+            "Sprint Sync",
+            "Summary: Reviewed release.\nDecisions:\n- Ship on Friday\nAction items:\n- Update changelog",
+            "meetings",
+        );
+        assert!(out.contains("Decisions:"), "{out}");
+        assert!(out.contains("Actions:"), "{out}");
+        assert!(out.contains("not stated"), "{out}");
+        assert!(out.contains("Transcript: #meetings"), "{out}");
+    }
+
+    #[test]
+    fn test_part_b_hub_latest_ids_unread_tracking() {
+        let app = app("s3_b_hub");
+        let org = app.org_dir();
+        let m = hub::post(&org, "general", "ravi", "Hello @boss").unwrap();
+        let latest = hub::latest_ids(&org);
+        assert!(latest.iter().any(|(c, id)| c == "general" && *id == m.id));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+}
+
+fn parse_canvas_json(raw: &str, expected_mode: &str) -> Option<Value> {
+    let slice = if let Some(start) = raw.find("```json") {
+        let rest = &raw[start + 7..];
+        rest.find("```").map(|end| &rest[..end])
+    } else if let Some(start) = raw.find('{') {
+        raw.rfind('}').filter(|&end| end >= start).map(|end| &raw[start..=end])
+    } else {
+        None
+    }?;
+    let v: Value = serde_json::from_str(slice.trim()).ok()?;
+    let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or(expected_mode);
+    match kind {
+        "chart" | "table" | "timeline" | "flow" => Some(v),
+        _ => None,
+    }
+}
+
+fn format_meeting_summary(title: &str, raw: &str, channel: &str) -> String {
+    let mut out = String::from("Meeting digest: ");
+    out.push_str(title);
+    out.push_str("\n\n");
+    let mut has_decisions = false;
+    let mut has_actions = false;
+    let mut in_actions = false;
+    for line in raw.trim().lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("decisions:") {
+            has_decisions = true;
+            in_actions = false;
+            out.push_str("Decisions:\n");
+        } else if lower.starts_with("action items:") || lower.starts_with("actions:") {
+            has_actions = true;
+            in_actions = true;
+            out.push_str("Actions:\n");
+        } else if in_actions && trimmed.starts_with("- ") {
+            let item = trimmed.trim_start_matches("- ").trim();
+            let with_owner = if item.contains(':') { item.to_string() } else { format!("not stated: {item}") };
+            let with_date = if with_owner.contains('(') && with_owner.contains(')') {
+                with_owner
+            } else {
+                format!("{with_owner} (not stated)")
+            };
+            out.push_str("- ");
+            out.push_str(&with_date);
+            out.push('\n');
+        } else {
+            if !lower.is_empty() && !trimmed.starts_with("- ") {
+                in_actions = false;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !has_decisions {
+        out.push_str("Decisions:\n- not stated\n");
+    }
+    if !has_actions {
+        out.push_str("Actions:\n- not stated: none stated (not stated)\n");
+    }
+    out.push_str(&format!("Transcript: #{channel} (meeting: {title})"));
+    out
 }

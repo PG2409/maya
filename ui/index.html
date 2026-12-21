@@ -237,12 +237,14 @@
                 <div class="tabs" role="tablist" aria-label="Result">
                   <button type="button" id="ide-panel" class="ghost icon panel-toggle" aria-expanded="false" aria-controls="ide-bottom" title="Show or hide the panel" aria-label="Show or hide the panel">▴</button>
                   <button type="button" role="tab" class="tab" data-pane="diff" aria-selected="true">Changes</button>
+                  <button type="button" role="tab" class="tab" data-pane="tests" aria-selected="false">Tests</button>
                   <button type="button" role="tab" class="tab" data-pane="plan" aria-selected="false">Plan</button>
                   <button type="button" role="tab" class="tab" data-pane="trace" aria-selected="false">Team log</button>
                   <button type="button" role="tab" class="tab" data-pane="walk" aria-selected="false">Walkthrough</button>
-                  <button type="button" role="tab" class="tab" data-pane="term" aria-selected="false">Terminal</button>
+                  <button type="button" role="tab" class="tab" data-pane="term" aria-selected="false">Output</button>
                 </div>
                 <div id="code-diff" class="diff mono" role="tabpanel" aria-label="Changes"></div>
+                <div id="code-tests-pane" class="tests-pane" role="tabpanel" aria-label="Tests" hidden></div>
                 <ol id="code-trace" class="trace" role="tabpanel" aria-label="Team log" hidden></ol>
                 <dl id="code-walk" class="walk" role="tabpanel" aria-label="Walkthrough" hidden></dl>
                 <div id="code-plan" class="plan-pane" role="tabpanel" aria-label="Plan" hidden>
@@ -251,7 +253,7 @@
                   <textarea id="plan-text" class="code" spellcheck="false" hidden></textarea>
                   <div class="row"><button type="button" id="plan-run" class="primary" hidden>Run this plan</button></div>
                 </div>
-                <pre id="code-term" class="term mono" role="tabpanel" aria-label="Terminal" hidden></pre>
+                <pre id="code-term" class="term mono" role="tabpanel" aria-label="Output" hidden></pre>
               </div>
             </div>
             <aside class="ide-agent" aria-label="Agent">
@@ -387,6 +389,13 @@
               <input id="canvas-file" type="file" accept=".txt,.md,.csv,text/plain,text/csv">
               <label for="canvas-text">Or paste it</label>
               <textarea id="canvas-text" rows="10" spellcheck="false"></textarea>
+              <label for="canvas-mode">Visual</label>
+              <select id="canvas-mode">
+                <option value="chart">Chart</option>
+                <option value="table">Table</option>
+                <option value="timeline">Timeline</option>
+                <option value="flow">Flow diagram</option>
+              </select>
               <label for="canvas-ask">What should Maya do with it?</label>
               <input id="canvas-ask">
               <button type="submit" class="primary">Run</button>
@@ -397,6 +406,7 @@
                 <select id="chart-col"></select>
                 <div id="chart" class="chart"></div>
               </div>
+              <div id="canvas-visual" class="canvas-visual" hidden></div>
               <p id="canvas-status" class="status" aria-live="polite"></p>
               <div id="canvas-answer" class="answer quiet"></div>
             </div>

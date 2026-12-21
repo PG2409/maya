@@ -194,6 +194,20 @@ main:has(.chat-view:not([hidden])) { padding-bottom: 10px; }
 .chat-view #jobs { margin: 0 0 12px; }
 .rule-form { display: grid; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .rules li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tree-dir { width: 100%; text-align: left; border: 0; background: transparent; color: var(--muted); font-size: var(--fs-12); font-weight: 600; padding: 4px 6px; }
+.tree-dir:hover { color: var(--ink); }
+.tree-kids { list-style: none; padding-left: 14px; margin: 0; }
+.tests-pane { padding: 10px 12px; overflow-y: auto; font-size: var(--fs-12); display: grid; gap: 4px; }
+.test-pass { color: var(--ok); }
+.test-fail { color: var(--bad); }
+.unread-pill { margin-left: auto; padding: 0 6px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 11px; }
+.mention { color: var(--accent); font-weight: 600; }
+.msgs li.mentioned { border-left: 2px solid var(--accent); padding-left: 8px; }
+.canvas-visual { margin-bottom: 12px; overflow-x: auto; }
+.canvas-visual table { width: 100%; border-collapse: collapse; font-size: var(--fs-12); }
+.canvas-visual th, .canvas-visual td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
+.canvas-visual .row-link { cursor: pointer; }
+.canvas-visual .row-link:hover { background: var(--raise); }
 .chat-body { flex: 1; min-height: 0; position: relative; display: flex; }
 .chat-log { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 14px; padding: 6px 30px 18px 2px; }
 .msg .more { margin-top: 8px; padding: 3px 12px; font-size: var(--fs-12); }

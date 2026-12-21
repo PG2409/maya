@@ -1164,21 +1164,61 @@ function renderOutline() {
   $("ide-outline").replaceChildren(...(items.length ? items : [el("li", "Nothing to outline.", "muted small")]));
 }
 
+const collapsedDirs = new Set();
+
 function renderFiles(hits) {
   if (ide.search && !hits) { renderSearch(); return; }
   const f = $("ide-filter").value.toLowerCase();
   const hot = new Set(hits || []);
-  const items = ide.files.filter((p) => p.toLowerCase().includes(f)).slice(0, 400).map((p) => {
-    const li = el("li");
-    const b = el("button", p, hot.has(p) ? "hit" : "");
-    b.type = "button";
-    b.title = p;
-    if (ide.active === p) b.setAttribute("aria-current", "true");
-    b.addEventListener("click", () => openFile(p));
-    li.append(b);
-    return li;
-  });
-  $("ide-files").replaceChildren(...(items.length ? items : [el("li", ide.root.startsWith("drive:") ? "No code here yet. Upload your project in Drive, or open a folder." : "No code files found.", "muted small")]));
+  const filtered = ide.files.filter((p) => p.toLowerCase().includes(f)).slice(0, 400);
+  if (!filtered.length) {
+    $("ide-files").replaceChildren(el("li", ide.root.startsWith("drive:") ? "No code here yet. Upload your project in Drive, or open a folder." : "No code files found.", "muted small"));
+    return;
+  }
+  const tree = { dirs: new Map(), files: [] };
+  for (const p of filtered) {
+    const parts = p.split("/");
+    let node = tree;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!node.dirs.has(parts[i])) node.dirs.set(parts[i], { dirs: new Map(), files: [] });
+      node = node.dirs.get(parts[i]);
+    }
+    node.files.push({ name: parts[parts.length - 1], full: p });
+  }
+  function buildTree(node, prefix) {
+    const out = [];
+    for (const [dir, sub] of [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const key = prefix ? prefix + "/" + dir : dir;
+      const closed = collapsedDirs.has(key);
+      const li = el("li");
+      const btn = el("button", (closed ? "▸ " : "▾ ") + dir, "tree-dir");
+      btn.type = "button";
+      btn.setAttribute("aria-expanded", String(!closed));
+      btn.addEventListener("click", () => {
+        if (collapsedDirs.has(key)) collapsedDirs.delete(key); else collapsedDirs.add(key);
+        renderFiles(hits);
+      });
+      li.append(btn);
+      if (!closed) {
+        const ul = el("ul", null, "tree-kids");
+        ul.append(...buildTree(sub, key));
+        li.append(ul);
+      }
+      out.push(li);
+    }
+    for (const file of node.files) {
+      const li = el("li");
+      const b = el("button", file.name, hot.has(file.full) ? "hit" : "");
+      b.type = "button";
+      b.title = file.full;
+      if (ide.active === file.full) b.setAttribute("aria-current", "true");
+      b.addEventListener("click", () => openFile(file.full));
+      li.append(b);
+      out.push(li);
+    }
+    return out;
+  }
+  $("ide-files").replaceChildren(...buildTree(tree, ""));
 }
 $("ide-filter").addEventListener("input", () => renderFiles());
 
@@ -1346,10 +1386,34 @@ function codePane(name) {
   bottomPanel(true);
   document.querySelectorAll("#view-code .tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.pane === name)));
   $("code-diff").hidden = name !== "diff";
+  $("code-tests-pane").hidden = name !== "tests";
   $("code-trace").hidden = name !== "trace";
   $("code-walk").hidden = name !== "walk";
   $("code-plan").hidden = name !== "plan";
   $("code-term").hidden = name !== "term";
+}
+
+function renderCodeTests(checksText, testsArr) {
+  const pane = $("code-tests-pane");
+  if (Array.isArray(testsArr) && testsArr.length) {
+    const passed = testsArr.filter((t) => t.passed).length;
+    const failed = testsArr.length - passed;
+    const rows = [el("div", passed + " passed, " + failed + " failed", "muted small")];
+    for (const t of testsArr) {
+      rows.push(el("div", (t.passed ? "✓ " : "✗ ") + t.name, t.passed ? "test-pass" : "test-fail"));
+    }
+    pane.replaceChildren(...rows);
+    return;
+  }
+  const text = (checksText || "").trim();
+  if (!text) { pane.replaceChildren(el("div", "No tests run yet.", "muted small")); return; }
+  const lines = text.split(/\r?\n/).filter(Boolean);
+  const rows = lines.map((l) => {
+    const pass = /\bpass(ed)?\b|\bok\b|✓/i.test(l) && !/\bfail(ed)?\b|✗/i.test(l);
+    const fail = /\bfail(ed)?\b|✗|error/i.test(l);
+    return el("div", (fail ? "✗ " : pass ? "✓ " : "") + l, fail ? "test-fail" : pass ? "test-pass" : "");
+  });
+  pane.replaceChildren(...rows);
 }
 
 // Proof of work after a run (plan, who did what, how it was checked, what changed), like a walkthrough.
@@ -1363,6 +1427,7 @@ function renderWalk(update) {
 function resetRun() {
   $("code-trace").replaceChildren();
   $("code-diff").replaceChildren();
+  $("code-tests-pane").replaceChildren();
   for (const k of Object.keys(walk)) delete walk[k];
   renderWalk({});
   $("code-status").textContent = "";
@@ -1490,12 +1555,14 @@ function codeEvent(ev) {
   const b = ev.best;
   if (!b) {
     renderPlan(4);
+    renderCodeTests(ev.checks, ev.tests);
     renderWalk({ Checks: ev.checks, Result: "No fix passed review. Nothing was changed." });
     $("code-status").textContent = "No fix passed review. See the team log.";
     return;
   }
   renderPlan(5);
   const stats = renderDiff(ev.original || "", b.code);
+  renderCodeTests(ev.checks, ev.tests);
   renderWalk({
     Agents: (ev.coders || 2) + " coders wrote versions; the Inspector reviewed them; the Leader picked " + b.coder,
     Checks: ev.checks,
@@ -1890,7 +1957,7 @@ function learnEvent(ev) {
   if (ev.playlist) {
     $("playlist").replaceChildren(...ev.playlist.map((it) => {
       const li = el("li");
-      const a = el("a", "Open on YouTube");
+      const a = el("a", "Search YouTube");
       a.href = it.url;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
@@ -1900,7 +1967,7 @@ function learnEvent(ev) {
     $("learn-status").textContent = "Playlist: " + ev.total_minutes + " of " + ev.budget_minutes + " minutes.";
     $("learn-note").textContent = ev.note;
     if (current !== "learn" && current !== "home") return;
-    speak("Your playlist is ready: " + ev.playlist.length + " videos, " + ev.total_minutes + " minutes.");
+    speak("Your playlist is ready: " + ev.playlist.length + " topics, " + ev.total_minutes + " minutes.");
   }
 }
 
@@ -1996,10 +2063,20 @@ function renderCsvChart(text, isCsv) {
 
 $("chart-col").addEventListener("change", drawChart);
 
+function selectCanvasRow(rowNum) {
+  const ta = $("canvas-text");
+  const lines = ta.value.split(/\r?\n/);
+  const idx = Math.max(0, Math.min(lines.length - 1, (Number(rowNum) || 1) - 1));
+  const start = lines.slice(0, idx).reduce((a, l) => a + l.length + 1, 0);
+  const end = start + (lines[idx] ? lines[idx].length : 0);
+  ta.focus();
+  ta.setSelectionRange(start, end);
+}
+
 function drawChart() {
   if (!csvRows) return;
   const c = Number($("chart-col").value);
-  const data = csvRows.slice(1, 31).map((r) => [r[0], Number(r[c].replace(/[%$,]/g, ""))]);
+  const data = csvRows.slice(1, 31).map((r, idx) => [r[0], Number(r[c].replace(/[%$,]/g, "")), idx + 2]);
   const max = Math.max(...data.map((d) => Math.abs(d[1])), 1);
   const ns = "http://www.w3.org/2000/svg";
   const rowH = 24, labelW = 140, w = 640, h = data.length * rowH + 10;
@@ -2009,8 +2086,11 @@ function drawChart() {
   const title = document.createElementNS(ns, "title");
   title.textContent = csvRows[0][c] + " by " + csvRows[0][0];
   svg.append(title);
-  data.forEach(([label, v], i) => {
+  data.forEach(([label, v, rowNum], i) => {
     const y = i * rowH + 5;
+    const g = document.createElementNS(ns, "g");
+    g.setAttribute("class", "row-link");
+    g.addEventListener("click", () => selectCanvasRow(rowNum));
     const t = document.createElementNS(ns, "text");
     t.setAttribute("x", "0"); t.setAttribute("y", String(y + 15)); t.textContent = String(label).slice(0, 22);
     const r = document.createElementNS(ns, "rect");
@@ -2018,19 +2098,121 @@ function drawChart() {
     r.setAttribute("width", String(Math.max(1, (Math.abs(v) / max) * (w - labelW - 70))));
     const vt = document.createElementNS(ns, "text");
     vt.setAttribute("x", String(labelW + (Math.abs(v) / max) * (w - labelW - 70) + 6)); vt.setAttribute("y", String(y + 15)); vt.textContent = String(v);
-    svg.append(t, r, vt);
+    g.append(t, r, vt);
+    svg.append(g);
   });
   $("chart").replaceChildren(svg);
+}
+
+function renderCanvasVisual(v) {
+  const box = $("canvas-visual");
+  box.replaceChildren();
+  if (!v || typeof v !== "object") { box.hidden = true; return; }
+  const ns = "http://www.w3.org/2000/svg";
+  if (v.kind === "table" && Array.isArray(v.rows)) {
+    const tbl = el("table");
+    if (Array.isArray(v.headers)) {
+      const thead = el("thead");
+      const tr = el("tr");
+      v.headers.forEach((h) => tr.append(el("th", String(h))));
+      tr.append(el("th", "Row"));
+      thead.append(tr);
+      tbl.append(thead);
+    }
+    const tbody = el("tbody");
+    v.rows.slice(0, 50).forEach((r, idx) => {
+      const tr = el("tr", null, "row-link");
+      const cells = Array.isArray(r.cells) ? r.cells : (Array.isArray(r) ? r : []);
+      const rowNum = Number(r.row) || idx + 1;
+      cells.forEach((c) => tr.append(el("td", String(c))));
+      tr.append(el("td", "L" + rowNum));
+      tr.addEventListener("click", () => selectCanvasRow(rowNum));
+      tbody.append(tr);
+    });
+    tbl.append(tbody);
+    box.append(tbl);
+    box.hidden = false;
+  } else if (v.kind === "timeline" && Array.isArray(v.events) && v.events.length) {
+    const items = v.events.slice(0, 20);
+    const h = items.length * 36 + 20, w = 620;
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("role", "img");
+    const line = document.createElementNS(ns, "line");
+    line.setAttribute("x1", "110"); line.setAttribute("x2", "110"); line.setAttribute("y1", "12"); line.setAttribute("y2", String(h - 12));
+    line.setAttribute("stroke", "currentColor"); line.setAttribute("stroke-opacity", "0.3");
+    svg.append(line);
+    items.forEach((ev, i) => {
+      const y = 24 + i * 36;
+      const g = document.createElementNS(ns, "g");
+      g.setAttribute("class", "row-link");
+      g.addEventListener("click", () => selectCanvasRow(ev.row || i + 1));
+      const dt = document.createElementNS(ns, "text");
+      dt.setAttribute("x", "4"); dt.setAttribute("y", String(y + 4)); dt.textContent = String(ev.date || "not stated").slice(0, 14);
+      const dot = document.createElementNS(ns, "circle");
+      dot.setAttribute("cx", "110"); dot.setAttribute("cy", String(y)); dot.setAttribute("r", "5");
+      const lb = document.createElementNS(ns, "text");
+      lb.setAttribute("x", "126"); lb.setAttribute("y", String(y + 4)); lb.textContent = String(ev.label || "") + " (row " + (ev.row || i + 1) + ")";
+      g.append(dt, dot, lb);
+      svg.append(g);
+    });
+    box.append(svg);
+    box.hidden = false;
+  } else if (v.kind === "flow" && Array.isArray(v.steps) && v.steps.length) {
+    const steps = v.steps.slice(0, 16);
+    const h = steps.length * 46 + 16, w = 520;
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("role", "img");
+    steps.forEach((st, i) => {
+      const y = 8 + i * 46;
+      const g = document.createElementNS(ns, "g");
+      g.setAttribute("class", "row-link");
+      g.addEventListener("click", () => selectCanvasRow(st.row || i + 1));
+      const rect = document.createElementNS(ns, "rect");
+      rect.setAttribute("x", "10"); rect.setAttribute("y", String(y)); rect.setAttribute("width", "360"); rect.setAttribute("height", "30"); rect.setAttribute("rx", "6");
+      rect.setAttribute("fill", "none"); rect.setAttribute("stroke", "currentColor");
+      const txt = document.createElementNS(ns, "text");
+      txt.setAttribute("x", "22"); txt.setAttribute("y", String(y + 20)); txt.textContent = String(st.label || st.id || "") + " (row " + (st.row || i + 1) + ")";
+      g.append(rect, txt);
+      svg.append(g);
+      if (i + 1 < steps.length) {
+        const arr = document.createElementNS(ns, "line");
+        arr.setAttribute("x1", "190"); arr.setAttribute("x2", "190"); arr.setAttribute("y1", String(y + 30)); arr.setAttribute("y2", String(y + 46));
+        arr.setAttribute("stroke", "currentColor");
+        svg.append(arr);
+      }
+    });
+    box.append(svg);
+    box.hidden = false;
+  } else if (v.kind === "chart") {
+    renderCsvChart($("canvas-text").value, true);
+    if (Array.isArray(v.rows_used) && v.rows_used.length) {
+      const p = el("p", "Rows used: ", "muted small");
+      v.rows_used.slice(0, 20).forEach((rn) => {
+        const b = el("button", "L" + rn, "ghost");
+        b.type = "button";
+        b.addEventListener("click", () => selectCanvasRow(rn));
+        p.append(b, document.createTextNode(" "));
+      });
+      box.append(p);
+      box.hidden = false;
+    }
+  } else {
+    box.hidden = true;
+  }
 }
 
 $("canvas-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("canvas-answer").textContent = "";
-  await startJob({ kind: "doc", task: $("canvas-ask").value || "Explain this for the team", text: $("canvas-text").value }, { onEvent: canvasEvent });
+  $("canvas-visual").hidden = true;
+  await startJob({ kind: "doc", mode: $("canvas-mode").value, task: $("canvas-ask").value || "Explain this for the team", text: $("canvas-text").value }, { onEvent: canvasEvent });
 });
 
 function canvasEvent(ev) {
   statusText(ev, $("canvas-status"));
+  if (ev.visual) renderCanvasVisual(ev.visual);
   if (ev.answer) $("canvas-answer").textContent = ev.answer;
 }
 
@@ -2094,15 +2276,31 @@ async function agentsEvent(ev) {
 let channel = "general";
 let lastMsg = 0;
 let hubTimer = null;
+const seenChannelMsg = new Map();
+
+function renderMessageText(text) {
+  const div = el("div");
+  const parts = String(text || "").split(/(@[A-Za-z0-9_-]+)/g);
+  for (const p of parts) {
+    if (p.startsWith("@") && p.length > 1) div.append(el("span", p, "mention"));
+    else div.append(document.createTextNode(p));
+  }
+  return div;
+}
 
 async function loadChannels() {
   const r = await api("GET", "/api/hub/channels");
   if (!r.ok) return;
+  const latest = r.data.latest || {};
   $("channel-list").replaceChildren(...r.data.channels.map((c) => {
     const li = el("li");
     const b = el("button", "# " + c);
     b.type = "button";
     if (c === channel) b.setAttribute("aria-current", "true");
+    const seen = seenChannelMsg.get(c) || 0;
+    if (c !== channel && (latest[c] || 0) > seen) {
+      b.append(el("span", "unread", "unread-pill"));
+    }
     b.addEventListener("click", () => { channel = c; loadChannels(); });
     li.append(b);
     return li;
@@ -2118,11 +2316,14 @@ async function loadMessages() {
   if (current !== "hub" || !token) return;
   const r = await api("GET", "/api/hub/messages?channel=" + encodeURIComponent(channel) + "&after=" + lastMsg);
   if (r.ok) {
+    const myTag = me ? "@" + me.name.toLowerCase() : "";
     for (const m of r.data.messages) {
-      const li = el("li");
-      li.append(el("span", m.author, "author"), el("span", new Date(m.unix_time * 1000).toLocaleString(), "time"), el("div", m.text));
+      const mentionedMe = myTag && String(m.text || "").toLowerCase().includes(myTag);
+      const li = el("li", null, mentionedMe ? "mentioned" : "");
+      li.append(el("span", m.author, "author"), el("span", new Date(m.unix_time * 1000).toLocaleString(), "time"), renderMessageText(m.text));
       $("message-list").append(li);
       lastMsg = m.id;
+      seenChannelMsg.set(channel, Math.max(seenChannelMsg.get(channel) || 0, m.id));
     }
     if (r.data.messages.length) $("message-list").scrollTop = $("message-list").scrollHeight;
   }

@@ -56,6 +56,16 @@ fn channel_file(org: &Path, channel: &str) -> Result<std::path::PathBuf, String>
     Ok(org.join("hub").join(format!("{channel}.jsonl")))
 }
 
+pub fn latest_ids(org: &Path) -> Vec<(String, u64)> {
+    channels(org)
+        .into_iter()
+        .map(|ch| {
+            let last = messages(org, &ch, 0).ok().and_then(|v| v.last().map(|m| m.id)).unwrap_or(0);
+            (ch, last)
+        })
+        .collect()
+}
+
 pub fn messages(org: &Path, channel: &str, after: u64) -> Result<Vec<Message>, String> {
     let path = channel_file(org, channel)?;
     let Ok(text) = std::fs::read_to_string(path) else { return Ok(Vec::new()) };
