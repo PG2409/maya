@@ -116,8 +116,11 @@
           </div>
           <div id="jobs" class="jobs" aria-live="polite" hidden></div>
           <form id="chat-form" class="composer">
+            <div id="chat-pics" class="pics" aria-label="Pictures for this message" hidden></div>
             <div class="prompt-bar">
               <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
+              <button type="button" id="chat-pic" class="pic" title="Add a picture, video or sound clip (or paste or drop one)" aria-label="Add a picture, video or sound clip" hidden>＋</button>
+              <input type="file" id="chat-pic-file" accept="image/png,image/jpeg,image/webp,video/*,audio/*" hidden>
               <label for="chat-input" class="sr-only">Message</label>
               <textarea id="chat-input" rows="1" placeholder="Message Maya"></textarea>
               <button type="submit" id="chat-send" class="send" title="Send (Enter)" aria-label="Send">↑</button>
@@ -136,9 +139,9 @@
         </section>
 
         <!-- Drive (both): files stay on this laptop -->
-        <section id="view-drive" class="view" data-title="Drive" hidden>
+        <section id="view-drive" class="view" data-title="Files" hidden>
           <div class="drive">
-            <nav class="drive-nav" aria-label="Drive areas">
+            <nav class="drive-nav" aria-label="File areas">
               <button type="button" class="drive-area" data-area="my" aria-current="true">My files</button>
               <button type="button" class="drive-area office-only" data-area="team">Team folders</button>
               <button type="button" class="drive-area" data-area="trash-my">Trash</button>
@@ -312,6 +315,22 @@
             <button type="submit" class="primary">Save password</button>
             <span id="pw-status" class="muted small" role="status"></span>
           </form>
+          <form id="people-form" class="card" hidden>
+            <h2>Accounts</h2>
+            <p class="muted small">Who can sign in to Maya on this computer. Office accounts share team files and rules; personal accounts are private to their owner.</p>
+            <ul id="people-list" class="plain"></ul>
+            <label for="people-name">Name</label>
+            <input id="people-name" autocomplete="off" maxlength="32" required>
+            <label for="people-pass">Password (at least 8 characters)</label>
+            <input id="people-pass" type="password" autocomplete="new-password" minlength="8" required>
+            <label for="people-kind">Account type</label>
+            <select id="people-kind">
+              <option value="personal">Personal</option>
+              <option value="office">Office</option>
+            </select>
+            <button type="submit" class="primary">Add account</button>
+            <span id="people-status" class="muted small" role="status"></span>
+          </form>
           <section class="card" aria-labelledby="actions-title">
             <h2 id="actions-title">Computer actions</h2>
             <p class="muted small">What Maya was asked to do on this computer and what you decided. Kept on this laptop.</p>
@@ -411,7 +430,7 @@
                 <div id="chart" class="chart"></div>
               </div>
               <div id="canvas-visual" class="canvas-visual" hidden></div>
-              <p id="canvas-status" class="status" aria-live="polite"></p>
+              <p id="canvas-status" class="status" aria-live="polite">Your chart, table, timeline or flow diagram appears here.</p>
               <div id="canvas-answer" class="answer quiet"></div>
             </div>
           </div>

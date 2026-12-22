@@ -71,6 +71,7 @@ curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type:
 ```
 
 ### 5b. Maya App (one app; your sign-in decides the space)
+On a fresh install the app asks for the first account; an office first account is the administrator. Administrators add more accounts in **Settings → Accounts** (names and types only are shown; passwords are hashed). The command line does the same:
 ```powershell
 .\target\release\sri.exe user add --kind personal --name <name>   # or --kind office; asks for the password
 .\target\release\sri.exe user set --name <name> --email <address>  # every sign-in then needs the emailed code
@@ -131,6 +132,15 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 - **Voice**:
   - Push-to-talk: click the mic button, or press Ctrl+M. Speech is transcribed on this laptop by Whisper on the CPU.
   - "Voice replies" uses only voices installed on the computer, and says only what matters most: one or two sentences, no code or lists. Spoken questions also ask the model for a short answer.
+- **Pictures, video and sound clips** (with Qwen3-Omni, [src/maya/omni.rs](src/maya/omni.rs)): run the Qwen3-Omni language model as `--model` and point `--omni` at the original Qwen3-Omni folder, for example `sri app --model C:\onep\models\qwen3_omni_tefq --omni C:\onep\models\qwen3-omni-30b-a3b` with `SRI_PYTHON` set.
+  - Add up to two pictures per chat message with ＋, paste or drag and drop. The browser shrinks them to about 512×512 first.
+  - A video becomes up to 8 frames (about one every 2 s, 256×256) plus its first 20 s of sound. A sound file becomes 16 kHz mono WAV, at most 20 s, so the request stays under the 1 MiB limit. All of this happens in the browser.
+  - The helper builds the processor itself, so it needs only `torch` and `transformers` (no `torchvision`). Maya uses the Omni folder only once every weight shard in its index is present.
+  - A Python helper runs only the model's image and audio encoders on the CPU (about 2.4 GB of RAM, loaded on first use), using the official processor and position rules. The language model itself runs in the Rust engine, with 3-axis M-RoPE positions and DeepStack features ([src/tefq_engine.rs](src/tefq_engine.rs), `generate_multimodal`).
+  - Pictures never go to a cloud model and are not saved in the chat history.
+  - Checked on the real model (`omni::tests::live_picture_and_speech`, ignored by default): it read "BLUE 42" from a test picture and wrote out a spoken sentence word for word. The first request loads the encoders (about 1 minute); a sound clip then takes about 4 s to encode.
+  - With any other model, Maya says the running model can't see pictures.
+  - On the GPU the engine reads a prompt in chunks of up to 1024 tokens. Each expert is loaded once per chunk and layer, not once per token. On Qwen3-30B with a 1,000-token prompt this raised prefill from 8.1 to 13.1 tok/s, with the same logits as one token at a time.
 - **Desktop actions** ([src/maya/computer.rs](src/maya/computer.rs)), typed or spoken in Home or Chat: open a folder (Downloads, Documents, Desktop, Pictures, Music, Videos), an app (Notepad, Calculator, Paint, File Explorer, Settings), a website ("open github.com") or a web search ("search the web for ..."). The whole message must match this fixed list, parsed on the laptop; the model never chooses or runs an action. Maya shows exactly what will happen and runs it only after **Allow once**. Each offer is a *proposal* with an id, tied to the session and the request that asked for it (the pattern documented for agentic desktop clients):
     - it runs at most once; a repeated Allow returns the stored outcome instead of acting again;
     - it expires after 60 s, and a newer request in the same session replaces it;
@@ -138,6 +148,18 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
     - every decision (done, declined, stale, expired, blocked, failed) is appended to `actions.jsonl` in the account's space, on this laptop.
 
     Programs get their argument directly, never through a shell. Web addresses are written to the egress log. Desktop actions are off when the server is reachable from other machines and in a flagged session. The idea follows OpenSky (MIT, an open desktop agent); none of its code or dependencies are used.
+- **Ask Maya, from any app** (`sri app` only):
+  - Press **Ctrl+Shift+Space** anywhere, or use the tray menu, to open a small always-on-top "Ask Maya" window at the bottom-right. It uses the main window's sign-in and opens listening when voice replies are on.
+  - **Esc** stops everything at once: the reply, the mic, speech and any pending desktop action. With nothing running, it closes the small window.
+  - A see-through **status pill** sits at the top-centre of the screen ([src/maya/hud.rs](src/maya/hud.rs)). It shows Ready, Listening, Thinking or Speaking with a Stop button, and turns into a card with Confirm / Cancel when Maya asks to use your computer. A click counts only when you press and release on the same button, and Confirm works only after the card has been shown for 0.7 s. The pill is hidden from screenshots and screen sharing. Clicking it shows or hides the small window. The look follows DeskDive (MIT/Apache-2.0).
+- **Computer control** ([src/maya/control.rs](src/maya/control.rs)): say "use my computer to ...", "take control and ..." or "on my computer, ...". Maya shows the task and starts only after **Allow once**. Each step, it lists the visible windows and up to 80 items (Windows UI Automation, plus OCR words), with a screenshot when the Omni model is on. The model replies with one action: click, double-click or right-click an item by number, type, press a key, scroll, open an allowed app, folder or site, switch window, wait, done, or ask you.
+  - The laptop checks every step before it runs. Item and window numbers must exist. Terminals, PowerShell, Registry Editor, Task Manager, UAC prompts and Maya's own windows can't be clicked or typed into. The Windows key and Ctrl+Alt combinations stop the task and flag the session. Alt+F4, Alt+Tab and Esc are refused.
+  - At most 15 steps and 500 typed characters per step. The same step three times in a row ends the task.
+  - Maya clicks and types only while the task's window is in front. If Windows won't bring it forward, or another window comes forward mid-word, the step stops, so input never lands in the wrong window.
+  - **Esc** stops it at once, and so does Stop on the status pill. Maya's windows are minimized while it works and come back after. Each task is written to `actions.jsonl`.
+  - It works only on an unlocked screen. A locked screen gives black captures and Windows drops the input.
+- **Screen reading**: ask "what's on my screen?" (typed or spoken). Maya asks first; after **Allow once** it captures the primary screen in memory, reads its words with Windows' built-in OCR and lists the open window titles. Nothing is saved to disk or sent off the laptop. The text is used for that one answer and is dropped after 3 minutes.
+- **DeskDive and other OpenAI-style clients**: `/v1/chat/completions` accepts text and image parts (images become a note, since the local model reads text only), `tools` (named in a hint) and `stop`. `/v1/audio/transcriptions` accepts a multipart WAV when Maya runs with `--whisper`. `sri deskdive-config [--port N] [--model-id ID] [--whisper]` prints a ready config; see [deskdive.example.toml](deskdive.example.toml). Without an API key, `/v1` refuses requests that come from a web page (they carry an `Origin` header), so a site you visit can't use your model.
 - **Keys**: Alt+1..9 switches pages, Ctrl+K starts something new, Esc stops the mic or speech.
 - Every request is checked on the server against the session; the UI only hides what the server already refuses.
 - Each account's leaderboard and egress log live in `%LOCALAPPDATA%\maya\spaces\<kind>\<id>\`. Bhav and chat history stay in memory only.

@@ -2224,9 +2224,150 @@ pub const TEFQ_MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const TEFQ_MAX_TOKENS_CAP: usize = 4096;
 pub const TEFQ_MAX_HEADER_BYTES: usize = 64 * 1024;
 
+fn deserialize_openai_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    Ok(extract_openai_content_value(&val))
+}
+
+fn extract_openai_content_value(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        Value::Array(parts) => {
+            let mut texts = Vec::new();
+            let mut has_image = false;
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    if !s.is_empty() {
+                        texts.push(s.to_string());
+                    }
+                    continue;
+                }
+                let ty = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(ty, "image_url" | "input_image") || part.get("image_url").is_some() {
+                    has_image = true;
+                } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    if !t.is_empty() {
+                        texts.push(t.to_string());
+                    }
+                }
+            }
+            if has_image {
+                texts.push("[screenshot attached; local text model relies on UI/accessibility text]".into());
+            }
+            texts.join("\n")
+        }
+        other => other.to_string(),
+    }
+}
+
+fn format_tools_hint(tools: &[Value]) -> Option<String> {
+    let mut names = Vec::new();
+    for tool in tools {
+        let f = tool.get("function").unwrap_or(tool);
+        if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
+            let desc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            if desc.is_empty() {
+                names.push(name.to_string());
+            } else {
+                let short: String = desc.chars().take(80).collect();
+                names.push(format!("{name} ({short})"));
+            }
+        }
+    }
+    if names.is_empty() {
+        None
+    } else {
+        Some(format!("Available client tools: {}.", names.join("; ")))
+    }
+}
+
+fn apply_stop_sequences(text: &str, stop: Option<&Value>) -> String {
+    let Some(stop) = stop else {
+        return text.to_string();
+    };
+    let mut earliest = text.len();
+    match stop {
+        Value::String(s) if !s.is_empty() => {
+            if let Some(pos) = text.find(s.as_str()) {
+                earliest = earliest.min(pos);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                    if let Some(pos) = text.find(s) {
+                        earliest = earliest.min(pos);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    text[..earliest].to_string()
+}
+
+fn extract_multipart_file(content_type: Option<&str>, body: &[u8]) -> Option<Vec<u8>> {
+    let ct = content_type?;
+    if !ct.to_ascii_lowercase().contains("multipart/form-data") {
+        return None;
+    }
+    let boundary = ct
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("boundary="))
+        .map(|b| b.trim().trim_matches('"'))?;
+    if boundary.is_empty() {
+        return None;
+    }
+    let marker = format!("--{boundary}").into_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = body[pos..].windows(marker.len()).position(|w| w == marker.as_slice()) {
+        let part_start = pos + rel + marker.len();
+        if body.get(part_start..part_start + 2) == Some(b"--") {
+            break;
+        }
+        let after_crlf = if body.get(part_start..part_start + 2) == Some(b"\r\n") {
+            part_start + 2
+        } else if body.get(part_start..part_start + 1) == Some(b"\n") {
+            part_start + 1
+        } else {
+            part_start
+        };
+        let header_end = body[after_crlf..]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| (after_crlf + i, 4usize))
+            .or_else(|| {
+                body[after_crlf..]
+                    .windows(2)
+                    .position(|w| w == b"\n\n")
+                    .map(|i| (after_crlf + i, 2usize))
+            });
+        let Some((h_end, sep_len)) = header_end else { break };
+        let hdrs = String::from_utf8_lossy(&body[after_crlf..h_end]);
+        let data_start = h_end + sep_len;
+        let next_rel = body[data_start..].windows(marker.len()).position(|w| w == marker.as_slice())?;
+        let mut data_end = data_start + next_rel;
+        if body.get(data_end.saturating_sub(2)..data_end) == Some(b"\r\n") {
+            data_end -= 2;
+        } else if body.get(data_end.saturating_sub(1)..data_end) == Some(b"\n") {
+            data_end -= 1;
+        }
+        if hdrs.contains("name=\"file\"") || hdrs.contains("filename=") {
+            return Some(body[data_start..data_end].to_vec());
+        }
+        pos = data_start + next_rel;
+    }
+    None
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OpenAiChatMessage {
     pub role: String,
+    #[serde(default, deserialize_with = "deserialize_openai_content")]
     pub content: String,
 }
 
@@ -2241,6 +2382,10 @@ pub struct OpenAiChatRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub stream: Option<bool>,
+    #[serde(default)]
+    pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub stop: Option<Value>,
 }
 
 /// Formats OpenAI chat messages into the prompt format the model was trained on.
@@ -2383,6 +2528,7 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
     let uri = parts[1];
 
     let mut content_length = 0usize;
+    let mut content_type: Option<String> = None;
     let mut router = Router::default();
     let mut authorization: Option<String> = None;
     let mut host_hdr: Option<String> = None;
@@ -2409,6 +2555,8 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
             let key = k.trim();
             if key.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse::<usize>().unwrap_or(usize::MAX);
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = Some(v.trim().to_string());
             } else if key.eq_ignore_ascii_case("x-maya-router") {
                 router = Router::parse(v);
             } else if key.eq_ignore_ascii_case("authorization") {
@@ -2442,6 +2590,11 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
         return write_http_json(&mut writer, "503 Service Unavailable", r#"{"error":"No model loaded"}"#);
     };
     let api_key = state.lock().map_err(|e| e.to_string())?.api_key.clone();
+    // Without a key, any web page could POST here (browsers send no-cors POSTs, and DNS rebinding
+    // dodges the Host). Real API clients send no Origin; browsers always do on POST.
+    if api_key.is_none() && origin_hdr.is_some() {
+        return write_http_json(&mut writer, "403 Forbidden", r#"{"error":"Browser requests need an API key"}"#);
+    }
     if let Some(key) = api_key {
         if !uri.starts_with("/health") && !bearer_matches(authorization.as_deref(), &key) {
             return write_http_json(&mut writer, "401 Unauthorized", r#"{"error":"Missing or invalid API key"}"#);
@@ -2451,6 +2604,21 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         buf_reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    }
+
+    if method == "POST" && uri.starts_with("/v1/audio/transcriptions") {
+        let Some(app_state) = app else {
+            return write_http_json(
+                &mut writer,
+                "503 Service Unavailable",
+                r#"{"error":"Voice is not set up. Start sri with --ui --whisper <model dir>"}"#,
+            );
+        };
+        let wav = extract_multipart_file(content_type.as_deref(), &body).unwrap_or(body);
+        return match app_state.transcribe_wav(&wav) {
+            Ok(text) => write_http_json(&mut writer, "200 OK", &json!({ "text": text }).to_string()),
+            Err((status, msg)) => write_http_json(&mut writer, status, &json!({ "error": msg }).to_string()),
+        };
     }
 
     if method == "GET" && uri.starts_with("/health") {
@@ -2504,11 +2672,17 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
                 guard.bhav.observe_text(&last_user.content);
             }
             let profile = runtime_profile(&guard.bhav, router);
-            let mut effective_msgs = Vec::with_capacity(req.messages.len() + 1);
+            let mut effective_msgs = Vec::with_capacity(req.messages.len() + 2);
             effective_msgs.push(OpenAiChatMessage {
                 role: "system".to_string(),
                 content: profile.system_preamble,
             });
+            if let Some(hint) = req.tools.as_deref().and_then(format_tools_hint) {
+                effective_msgs.push(OpenAiChatMessage {
+                    role: "system".to_string(),
+                    content: hint,
+                });
+            }
             effective_msgs.extend(req.messages.iter().cloned());
             let prompt = format_chat_prompt(&effective_msgs, &guard.model_type);
             let eff_temp = req.temperature.unwrap_or(profile.temperature).max(0.0);
@@ -2560,6 +2734,7 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
         } else {
             "stop"
         };
+        let reply_text = apply_stop_sequences(&res.text, req.stop.as_ref());
         let x_sri = json!({
             "mode": res.telemetry.mode,
             "decode_tok_per_sec": res.telemetry.decode_tok_per_sec,
@@ -2584,7 +2759,7 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
                 "model": model_id,
                 "choices": [{
                     "index": 0,
-                    "delta": { "role": "assistant", "content": res.text },
+                    "delta": { "role": "assistant", "content": reply_text },
                     "finish_reason": Value::Null,
                 }],
             });
@@ -2620,7 +2795,7 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
             "model": model_id,
             "choices": [{
                 "index": 0,
-                "message": { "role": "assistant", "content": res.text },
+                "message": { "role": "assistant", "content": reply_text },
                 "finish_reason": finish_reason,
             }],
             "usage": {
@@ -2677,9 +2852,26 @@ pub fn serve_tefq(
         println!("Maya app: open http://{host}:{port}/ in your browser");
     }
 
+    // Each connection gets a thread; cap them so a flood can't exhaust threads or memory.
+    const MAX_CONNECTIONS: usize = 128;
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                use std::sync::atomic::Ordering;
+                if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    let _ = write_http_json(&mut stream, "503 Service Unavailable", r#"{"error":"Too many connections"}"#);
+                    continue;
+                }
+                // Frees the slot even if the handler panics.
+                struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for Slot {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let slot = Slot(Arc::clone(&open));
                 // Idle or slow clients must not pin a thread forever.
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
                 let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
@@ -2689,6 +2881,7 @@ pub fn serve_tefq(
                     if let Ok(reader_clone) = stream.try_clone() {
                         let _ = handle_tefq_http_connection(state_clone, app_clone.as_deref(), reader_clone, stream);
                     }
+                    drop(slot);
                 });
             }
             Err(e) => eprintln!("Server accept error: {e}"),
@@ -2840,6 +3033,10 @@ mod tefq_server_tests {
         .expect("chat completion");
         let resp_str = String::from_utf8_lossy(&out_ok);
         assert!(resp_str.contains("200 OK"));
+        let from_page = req_ok.replacen("\r\n", "\r\nOrigin: http://evil.test\r\n", 1);
+        let mut out_page = Vec::new();
+        handle_tefq_http_connection(Arc::clone(&state), None, Cursor::new(from_page.as_bytes()), &mut out_page).expect("web page");
+        assert!(String::from_utf8_lossy(&out_page).contains("403 Forbidden"), "a web page must not drive the model without a key");
         assert!(resp_str.contains("x_sri"));
         assert!(resp_str.contains("completion_tokens"));
         assert!(resp_str.contains(r#""router": "varuna""#) || resp_str.contains(r#""router":"varuna""#));
@@ -2892,5 +3089,45 @@ mod tefq_server_tests {
         assert!(!resp.contains("plutchik"));
         assert!(!resp.contains("bhav"));
         assert!(!resp.contains("vad"));
+    }
+
+    #[test]
+    fn test_deskdive_multimodal_content_and_tools_deserialize() {
+        let payload = json!({
+            "model": "olmoe_tefq",
+            "messages": [
+                { "role": "system", "content": null },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Click the Save button" },
+                        { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+                    ]
+                }
+            ],
+            "tools": [
+                { "type": "function", "function": { "name": "desktop_act", "description": "Click or type" } }
+            ],
+            "stop": ["DONE"]
+        });
+        let req: OpenAiChatRequest = serde_json::from_value(payload).expect("multimodal OpenAI request");
+        assert_eq!(req.messages[0].content, "");
+        assert!(req.messages[1].content.contains("Click the Save button"));
+        assert!(req.messages[1].content.contains("screenshot attached"));
+        assert!(!req.messages[1].content.contains("AAAA"));
+        let hint = format_tools_hint(req.tools.as_deref().unwrap_or(&[])).expect("tools hint");
+        assert!(hint.contains("desktop_act"));
+        assert_eq!(apply_stop_sequences("click x DONE extra", req.stop.as_ref()), "click x ");
+    }
+
+    #[test]
+    fn test_deskdive_multipart_audio_and_transcriptions_route() {
+        let boundary = "----deskdive77";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFfake\r\n--{boundary}--\r\n"
+        );
+        let extracted = extract_multipart_file(Some(&ct), body.as_bytes()).expect("multipart file");
+        assert_eq!(extracted, b"RIFFfake");
     }
 }

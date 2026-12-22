@@ -1,0 +1,670 @@
+//! The see-through status pill at the top of the screen (desktop app), in the style of DeskDive's
+//! HUD (https://github.com/lymvista/DeskDive, MIT OR Apache-2.0): colours, sizes and state words
+//! follow its overlay. The "Ask Maya" window reports what it is doing; the pill shows it, and its
+//! Stop and Confirm/Cancel clicks go back to that window, which acts on them through the normal API.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const PHASES: [&str; 7] = ["ready", "listening", "thinking", "speaking", "confirm", "stopped", "off"];
+/// The pill hides when the window stops reporting (closed or crashed).
+const STALE: Duration = Duration::from_secs(5);
+const MAX_CAPTION: usize = 300;
+const MAX_SUMMARY: usize = 200;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub phase: String,
+    pub caption: String,
+    /// (proposal id, what will happen, seconds left)
+    pub confirm: Option<(String, String, u64)>,
+}
+
+struct Hud {
+    phase: String,
+    caption: String,
+    confirm: Option<(String, String, Instant)>,
+    seen: Option<Instant>,
+    version: u64,
+    stop_seq: u64,
+    decisions: Vec<(String, bool)>,
+}
+
+static HUD: Mutex<Hud> =
+    Mutex::new(Hud { phase: String::new(), caption: String::new(), confirm: None, seen: None, version: 0, stop_seq: 0, decisions: Vec::new() });
+
+fn clean(s: &str, max: usize) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
+}
+
+/// The window's report. Returns how often Stop was pressed and the pill's Confirm/Cancel clicks.
+pub fn report(phase: &str, caption: &str, confirm: Option<(&str, &str, u64)>) -> Result<(u64, Vec<(String, bool)>), String> {
+    if !PHASES.contains(&phase) {
+        return Err("unknown phase".into());
+    }
+    let confirm = match confirm {
+        Some((id, summary, secs)) => {
+            if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || secs > 120 {
+                return Err("bad confirm".into());
+            }
+            Some((id.to_string(), clean(summary, MAX_SUMMARY), Instant::now() + Duration::from_secs(secs)))
+        }
+        None => None,
+    };
+    let caption = clean(caption, MAX_CAPTION);
+    let mut h = HUD.lock().map_err(|_| "pill state poisoned".to_string())?;
+    let same_confirm = match (&h.confirm, &confirm) {
+        (Some(a), Some(b)) => a.0 == b.0,
+        (None, None) => true,
+        _ => false,
+    };
+    if h.phase != phase || h.caption != caption || !same_confirm || h.seen.is_none_or(|t| t.elapsed() >= STALE) {
+        h.version += 1;
+    }
+    if !same_confirm {
+        h.confirm = confirm;
+    }
+    h.phase = phase.to_string();
+    h.caption = caption;
+    h.seen = Some(Instant::now());
+    Ok((h.stop_seq, std::mem::take(&mut h.decisions)))
+}
+
+/// What to draw, or None when the pill should be hidden.
+pub fn view() -> Option<(u64, View)> {
+    let h = HUD.lock().ok()?;
+    if h.phase == "off" || h.phase.is_empty() || h.seen.is_none_or(|t| t.elapsed() >= STALE) {
+        return None;
+    }
+    let confirm = h.confirm.as_ref().map(|(id, s, end)| (id.clone(), s.clone(), end.saturating_duration_since(Instant::now()).as_secs()));
+    let phase = if confirm.is_some() { "confirm".to_string() } else { h.phase.clone() };
+    Some((h.version, View { phase, caption: h.caption.clone(), confirm }))
+}
+
+pub fn press_stop() {
+    if let Ok(mut h) = HUD.lock() {
+        h.stop_seq += 1;
+    }
+}
+
+pub fn press_decide(proposal: &str, allow: bool) {
+    if let Ok(mut h) = HUD.lock() {
+        h.decisions.push((proposal.to_string(), allow));
+        h.confirm = None;
+        h.version += 1;
+    }
+}
+
+/// DeskDive's state words.
+pub fn label(phase: &str) -> &'static str {
+    match phase {
+        "listening" => "Listening",
+        "thinking" => "Thinking...",
+        "speaking" => "Speaking",
+        "confirm" => "Confirm action",
+        "stopped" => "Stopped",
+        _ => "Ready",
+    }
+}
+
+/// Rectangle in logical pixels: x, y, width, height.
+pub type Rect = [f32; 4];
+
+#[derive(Debug, PartialEq)]
+pub struct Layout {
+    pub w: f32,
+    pub h: f32,
+    pub stop: Option<Rect>,
+    pub confirm: Option<Rect>,
+    pub cancel: Option<Rect>,
+}
+
+pub const PILL_H: f32 = 44.0;
+pub const CARD_W: f32 = 460.0;
+const STOP_W: f32 = 68.0;
+
+/// Pill: 44 tall, 234-448 wide, growing with the text; Stop on the right while Maya is busy.
+/// Card (an action waiting for an OK): title, the action, then Confirm and Cancel at the bottom.
+pub fn layout(phase: &str, text_w: f32, card_text_h: Option<f32>) -> Layout {
+    if let (true, Some(th)) = (phase == "confirm", card_text_h) {
+        let h = 18.0 + 22.0 + 8.0 + th + 16.0 + 36.0 + 18.0;
+        let by = h - 18.0 - 36.0;
+        return Layout {
+            w: CARD_W,
+            h,
+            stop: None,
+            confirm: Some([CARD_W - 18.0 - 96.0, by, 96.0, 36.0]),
+            cancel: Some([CARD_W - 18.0 - 96.0 - 8.0 - 88.0, by, 88.0, 36.0]),
+        };
+    }
+    let busy = matches!(phase, "listening" | "thinking" | "speaking");
+    let right = if busy { STOP_W + 6.0 } else { 10.0 };
+    let w = (5.0 + 32.0 + 8.0 + text_w + 14.0 + right).clamp(234.0, 448.0);
+    Layout { w, h: PILL_H, stop: busy.then_some([w - 6.0 - STOP_W, 6.0, STOP_W, 32.0]), confirm: None, cancel: None }
+}
+
+pub fn hit(r: &Option<Rect>, x: f32, y: f32) -> bool {
+    r.is_some_and(|[rx, ry, rw, rh]| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
+}
+
+/// What a press lands on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Stop,
+    Confirm,
+    Cancel,
+    Pill,
+}
+
+/// The card can appear under a cursor that is already clicking elsewhere (DeskDive's arming delay).
+pub const CONFIRM_ARM: Duration = Duration::from_millis(700);
+
+pub fn target(l: &Layout, card: bool, x: f32, y: f32) -> Option<Target> {
+    if card {
+        return if hit(&l.confirm, x, y) {
+            Some(Target::Confirm)
+        } else if hit(&l.cancel, x, y) {
+            Some(Target::Cancel)
+        } else {
+            None
+        };
+    }
+    Some(if hit(&l.stop, x, y) { Target::Stop } else { Target::Pill })
+}
+
+/// A click counts only when it was pressed and released on the same button, and Confirm only once
+/// the card has been on screen long enough to be read.
+pub fn accept(down: Option<Target>, up: Option<Target>, card_age: Duration) -> Option<Target> {
+    match (down, up) {
+        (Some(d), Some(u)) if d == u && (u != Target::Confirm || card_age >= CONFIRM_ARM) => Some(u),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub mod overlay {
+    //! Per-pixel transparent, always-on-top, never-focused window drawn with GDI+ (part of Windows),
+    //! hidden from screen captures so Maya's own screen reading never sees it.
+    use super::{accept, label, layout, press_decide, press_stop, target, view, Layout, Target, View, PILL_H};
+    use std::cell::{Cell, RefCell};
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, GetDC, GetDeviceCaps, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+        BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HDC, LOGPIXELSX,
+    };
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassW, SetTimer, SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow,
+        MA_NOACTIVATE, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    // DeskDive's palette (src/overlay/render.rs), as GDI+ ARGB.
+    const INK: u32 = 0xFFF4F1EA;
+    const MUTED: u32 = 0xFFC2BFB8;
+    const ACCENT: u32 = 0xFFD94E28;
+    const AMBER: u32 = 0xFFFFD394;
+    const COAL: u32 = 0xFF141518;
+    const STOP_TEXT: u32 = 0xFFFFB69C;
+    const CANCEL_BG: u32 = 0xFF353539;
+    // Darker see-through glass than DeskDive's 94% so the screen shows through (the user asked for it).
+    const FACE: u32 = 0xB8141518;
+    const CARD_FACE: u32 = 0xDC141518;
+    const RIM: u32 = 0x99747477;
+    const STOP_BG: u32 = 0x40D94E28;
+    const PIXEL_FORMAT_32BPP_PARGB: i32 = 0xE200B;
+    /// Largest drawing in logical pixels; the window shows only the part in use.
+    const MAX_W: f32 = 470.0;
+    const MAX_H: f32 = 260.0;
+
+    struct Surface {
+        dc: HDC,
+        bits: *mut u8,
+        w: i32,
+        h: i32,
+    }
+
+    thread_local! {
+        static SCALE: Cell<f32> = const { Cell::new(1.0) };
+        static LAST: Cell<(u64, u64)> = const { Cell::new((u64::MAX, u64::MAX)) };
+        static SHOWN: RefCell<Option<(Layout, View)>> = const { RefCell::new(None) };
+        static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
+        static DOWN: Cell<Option<Target>> = const { Cell::new(None) };
+        /// The proposal on the card and when it first appeared.
+        static CARD_SINCE: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Creates the hidden pill window on this (message-loop) thread; it shows itself when a report comes in.
+    pub fn create() -> Result<HWND, String> {
+        let class = wide("MayaHud");
+        // SAFETY: plain Win32/GDI+ setup with valid pointers that outlive each call.
+        unsafe {
+            let hinst = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            let mut token = 0usize;
+            let input = GdiplusStartupInput { GdiplusVersion: 1, DebugEventCallback: 0, SuppressBackgroundThread: 0, SuppressExternalCodecs: 0 };
+            if GdiplusStartup(&mut token, &input, std::ptr::null_mut()) != Ok {
+                return Err("Could not start Windows drawing (GDI+)".into());
+            }
+            let screen = GetDC(std::ptr::null_mut());
+            SCALE.set(GetDeviceCaps(screen, LOGPIXELSX as i32) as f32 / 96.0);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return Err("Could not create the status pill".into());
+            }
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            SetTimer(hwnd, 1, 100, None);
+            Result::Ok(hwnd)
+        }
+    }
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_TIMER => tick(hwnd),
+            // Clicking the pill must not take the keyboard from the app the user is in.
+            WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+            WM_LBUTTONDOWN => DOWN.set(at(lparam)),
+            WM_LBUTTONUP => click(at(lparam)),
+            // SAFETY: forwarding the window's own message unchanged.
+            _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+        0
+    }
+
+    /// What the mouse is on, from a client-area lParam (physical pixels; drawing starts at 1,1).
+    fn at(lparam: LPARAM) -> Option<Target> {
+        let s = SCALE.get();
+        let (x, y) = ((lparam & 0xffff) as i16 as f32 / s - 1.0, ((lparam >> 16) & 0xffff) as i16 as f32 / s - 1.0);
+        SHOWN.with_borrow(|shown| shown.as_ref().and_then(|(l, v)| target(l, v.confirm.is_some(), x, y)))
+    }
+
+    fn click(up: Option<Target>) {
+        let age = CARD_SINCE.with_borrow(|c| c.as_ref().map_or(std::time::Duration::ZERO, |(_, t)| t.elapsed()));
+        let Some(t) = accept(DOWN.take(), up, age) else { return };
+        let id = SHOWN.with_borrow(|s| s.as_ref().and_then(|(_, v)| v.confirm.as_ref().map(|c| c.0.clone())));
+        match (t, id) {
+            (Target::Confirm, Some(id)) => press_decide(&id, true),
+            (Target::Cancel, Some(id)) => press_decide(&id, false),
+            (Target::Stop, _) => press_stop(),
+            (Target::Pill, _) => crate::maya::desktop::toggle_quick(),
+            _ => {}
+        }
+    }
+
+    fn tick(hwnd: HWND) {
+        let Some((version, v)) = view() else {
+            if SHOWN.with_borrow(|s| s.is_some()) {
+                SHOWN.set(None);
+                LAST.set((u64::MAX, u64::MAX));
+                // SAFETY: hwnd is this thread's own window.
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            return;
+        };
+        let secs = v.confirm.as_ref().map_or(0, |c| c.2);
+        if LAST.get() == (version, secs) {
+            return;
+        }
+        LAST.set((version, secs));
+        if let Err(e) = paint(hwnd, v) {
+            eprintln!("status pill: {e}");
+        }
+    }
+
+    fn surface(s: f32) -> Result<(HDC, *mut u8, i32, i32), String> {
+        SURFACE.with_borrow_mut(|slot| {
+            if let Some(sf) = slot {
+                return Result::Ok((sf.dc, sf.bits, sf.w, sf.h));
+            }
+            let (w, h) = ((MAX_W * s).ceil() as i32, (MAX_H * s).ceil() as i32);
+            // SAFETY: a top-down 32-bit DIB selected into its own memory DC; both live for the process.
+            unsafe {
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -h;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                let dc = CreateCompatibleDC(std::ptr::null_mut());
+                let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                if bmp.is_null() || bits.is_null() {
+                    DeleteDC(dc);
+                    return Err("Could not allocate the pill picture".into());
+                }
+                SelectObject(dc, bmp);
+                *slot = Some(Surface { dc, bits: bits as *mut u8, w, h });
+                Result::Ok((dc, bits as *mut u8, w, h))
+            }
+        })
+    }
+
+    /// GDI+ objects freed when dropped.
+    struct G(*mut GpGraphics);
+    impl Drop for G {
+        fn drop(&mut self) {
+            // SAFETY: created by GdipGetImageGraphicsContext and used only through this wrapper.
+            unsafe { GdipDeleteGraphics(self.0) };
+        }
+    }
+
+    fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
+        let mut p = std::ptr::null_mut();
+        let d = (2.0 * r).min(w).min(h);
+        // SAFETY: builds a closed path; the caller deletes it.
+        unsafe {
+            GdipCreatePath(FillModeAlternate, &mut p);
+            GdipAddPathArc(p, x, y, d, d, 180.0, 90.0);
+            GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0);
+            GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            GdipAddPathArc(p, x, y + h - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(p);
+        }
+        p
+    }
+
+    struct Ink {
+        g: *mut GpGraphics,
+        s: f32,
+        semibold: *mut GpFontFamily,
+        regular: *mut GpFontFamily,
+        one_line: *mut GpStringFormat,
+        wrap: *mut GpStringFormat,
+    }
+
+    impl Ink {
+        fn fill_round(&self, [x, y, w, h]: [f32; 4], r: f32, color: u32) {
+            let s = self.s;
+            let p = rounded(x * s, y * s, w * s, h * s, r * s);
+            let mut b = std::ptr::null_mut();
+            // SAFETY: brush and path are created and deleted here.
+            unsafe {
+                GdipCreateSolidFill(color, &mut b);
+                GdipFillPath(self.g, b as *mut GpBrush, p);
+                GdipDeleteBrush(b as *mut GpBrush);
+                GdipDeletePath(p);
+            }
+        }
+        fn stroke_round(&self, [x, y, w, h]: [f32; 4], r: f32, color: u32, width: f32) {
+            let s = self.s;
+            let p = rounded(x * s, y * s, w * s, h * s, r * s);
+            let mut pen = std::ptr::null_mut();
+            // SAFETY: pen and path are created and deleted here.
+            unsafe {
+                GdipCreatePen1(color, width * s, UnitPixel, &mut pen);
+                GdipDrawPath(self.g, pen, p);
+                GdipDeletePen(pen);
+                GdipDeletePath(p);
+            }
+        }
+        fn circle(&self, cx: f32, cy: f32, r: f32, color: u32, stroke: Option<f32>) {
+            let s = self.s;
+            // SAFETY: brush/pen created and deleted here.
+            unsafe {
+                if let Some(wd) = stroke {
+                    let mut pen = std::ptr::null_mut();
+                    GdipCreatePen1(color, wd * s, UnitPixel, &mut pen);
+                    GdipDrawEllipse(self.g, pen, (cx - r) * s, (cy - r) * s, 2.0 * r * s, 2.0 * r * s);
+                    GdipDeletePen(pen);
+                } else {
+                    let mut b = std::ptr::null_mut();
+                    GdipCreateSolidFill(color, &mut b);
+                    GdipFillEllipse(self.g, b as *mut GpBrush, (cx - r) * s, (cy - r) * s, 2.0 * r * s, 2.0 * r * s);
+                    GdipDeleteBrush(b as *mut GpBrush);
+                }
+            }
+        }
+        fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: u32, wd: f32) {
+            let s = self.s;
+            let mut pen = std::ptr::null_mut();
+            // SAFETY: pen created and deleted here.
+            unsafe {
+                GdipCreatePen1(color, wd * s, UnitPixel, &mut pen);
+                GdipSetPenStartCap(pen, LineCapRound);
+                GdipSetPenEndCap(pen, LineCapRound);
+                GdipDrawLine(self.g, pen, x1 * s, y1 * s, x2 * s, y2 * s);
+                GdipDeletePen(pen);
+            }
+        }
+        fn font(&self, bold: bool, size: f32) -> *mut GpFont {
+            let mut f = std::ptr::null_mut();
+            // SAFETY: the family outlives the font; the caller deletes the font.
+            unsafe { GdipCreateFont(if bold { self.semibold } else { self.regular }, size * self.s, FontStyleRegular, UnitPixel, &mut f) };
+            f
+        }
+        /// Width and height (logical) of text in a box `max_w` wide.
+        fn measure(&self, text: &str, bold: bool, size: f32, max_w: f32, wrap: bool) -> (f32, f32) {
+            let t: Vec<u16> = text.encode_utf16().collect();
+            let f = self.font(bold, size);
+            let rect = RectF { X: 0.0, Y: 0.0, Width: max_w * self.s, Height: 1000.0 };
+            let mut out = RectF::default();
+            // SAFETY: text, font and format are valid for the call; the font is deleted after.
+            unsafe {
+                GdipMeasureString(self.g, t.as_ptr(), t.len() as i32, f, &rect, if wrap { self.wrap } else { self.one_line }, &mut out, std::ptr::null_mut(), std::ptr::null_mut());
+                GdipDeleteFont(f);
+            }
+            (out.Width / self.s, out.Height / self.s)
+        }
+        fn text(&self, text: &str, bold: bool, size: f32, color: u32, [x, y, w, h]: [f32; 4], wrap: bool) {
+            let s = self.s;
+            let t: Vec<u16> = text.encode_utf16().collect();
+            let f = self.font(bold, size);
+            let rect = RectF { X: x * s, Y: y * s, Width: w * s, Height: h * s };
+            let mut b = std::ptr::null_mut();
+            // SAFETY: text, font, format and brush are valid for the call and freed after.
+            unsafe {
+                GdipCreateSolidFill(color, &mut b);
+                GdipDrawString(self.g, t.as_ptr(), t.len() as i32, f, &rect, if wrap { self.wrap } else { self.one_line }, b as *mut GpBrush);
+                GdipDeleteBrush(b as *mut GpBrush);
+                GdipDeleteFont(f);
+            }
+        }
+    }
+
+    fn paint(hwnd: HWND, v: View) -> Result<(), String> {
+        let s = SCALE.get();
+        let (dc, bits, bw, bh) = surface(s)?;
+        // SAFETY: clears the DIB this thread owns (bw*bh 32-bit pixels).
+        unsafe { std::ptr::write_bytes(bits, 0, (bw * bh * 4) as usize) };
+        let mut bmp = std::ptr::null_mut();
+        let mut g = std::ptr::null_mut();
+        // SAFETY: a GDI+ bitmap over the DIB's memory (premultiplied alpha, what layered windows expect).
+        unsafe {
+            if GdipCreateBitmapFromScan0(bw, bh, bw * 4, PIXEL_FORMAT_32BPP_PARGB, bits, &mut bmp) != Ok {
+                return Err("Could not draw the pill".into());
+            }
+            GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g);
+            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+        }
+        let layout = {
+            let _g = G(g);
+            let mut ink = Ink { g, s, semibold: std::ptr::null_mut(), regular: std::ptr::null_mut(), one_line: std::ptr::null_mut(), wrap: std::ptr::null_mut() };
+            let (semi, reg) = (wide("Segoe UI Semibold"), wide("Segoe UI"));
+            // SAFETY: font families and formats are created here and deleted at the end of this block.
+            unsafe {
+                GdipCreateFontFamilyFromName(semi.as_ptr(), std::ptr::null_mut(), &mut ink.semibold);
+                if ink.semibold.is_null() {
+                    GdipCreateFontFamilyFromName(reg.as_ptr(), std::ptr::null_mut(), &mut ink.semibold);
+                }
+                GdipCreateFontFamilyFromName(reg.as_ptr(), std::ptr::null_mut(), &mut ink.regular);
+                GdipCreateStringFormat(StringFormatFlagsNoWrap, 0, &mut ink.one_line);
+                GdipSetStringFormatTrimming(ink.one_line, StringTrimmingEllipsisCharacter);
+                GdipSetStringFormatLineAlign(ink.one_line, StringAlignmentCenter);
+                GdipCreateStringFormat(0, 0, &mut ink.wrap);
+                GdipSetStringFormatTrimming(ink.wrap, StringTrimmingEllipsisCharacter);
+            }
+            let fonts_ok = !ink.semibold.is_null() && !ink.regular.is_null();
+            let l = fonts_ok.then(|| draw(&ink, &v));
+            // SAFETY: deleting what this block created (null ones were never made), on every path.
+            unsafe {
+                GdipDeleteStringFormat(ink.one_line);
+                GdipDeleteStringFormat(ink.wrap);
+                if !ink.semibold.is_null() {
+                    GdipDeleteFontFamily(ink.semibold);
+                }
+                if !ink.regular.is_null() {
+                    GdipDeleteFontFamily(ink.regular);
+                }
+            }
+            l
+        };
+        // SAFETY: the GDI+ bitmap only wrapped the DIB memory, which stays; its graphics is gone.
+        unsafe { GdipDisposeImage(bmp as *mut GpImage) };
+        let layout = layout.ok_or("Segoe UI is missing")?;
+        let (w, h) = (((layout.w + 2.0) * s).ceil() as i32, ((layout.h + 2.0) * s).ceil() as i32);
+        let mut work = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        // SAFETY: valid RECT for SPI_GETWORKAREA; DCs and structs are valid for the layered update.
+        unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut core::ffi::c_void, 0);
+            let pos = POINT { x: work.left + ((work.right - work.left) - w) / 2, y: work.top + (18.0 * s) as i32 };
+            let size = SIZE { cx: w.min(bw), cy: h.min(bh) };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let screen = GetDC(std::ptr::null_mut());
+            UpdateLayeredWindow(hwnd, screen, &pos, &size, dc, &src, 0, &blend, ULW_ALPHA);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let card = v.confirm.as_ref().map(|c| c.0.clone());
+        CARD_SINCE.with_borrow_mut(|since| match (card, since.as_ref()) {
+            (Some(id), Some((old, _))) if *old == id => {}
+            (Some(id), _) => *since = Some((id, Instant::now())),
+            (None, _) => *since = None,
+        });
+        SHOWN.set(Some((layout, v)));
+        Result::Ok(())
+    }
+
+    /// Draws the pill or the confirm card at (1,1) and returns where its buttons are.
+    fn draw(ink: &Ink, v: &View) -> Layout {
+        if let Some((_, summary, secs)) = &v.confirm {
+            let (_, th) = ink.measure(summary, false, 14.0, super::CARD_W - 36.0, true);
+            let th = th.min(120.0);
+            let l = layout("confirm", 0.0, Some(th));
+            let card = [1.0, 1.0, l.w, l.h];
+            ink.fill_round(card, 18.0, CARD_FACE);
+            ink.stroke_round([2.0, 2.0, l.w - 2.0, l.h - 2.0], 17.0, ACCENT, 2.0);
+            ink.text(label("confirm"), true, 16.0, INK, [19.0, 19.0, l.w - 36.0, 22.0], false);
+            ink.text(summary, false, 14.0, MUTED, [19.0, 49.0, l.w - 36.0, th + 2.0], true);
+            for (r, bg, fg, word) in [(l.confirm, INK, COAL, "Confirm"), (l.cancel, CANCEL_BG, INK, "Cancel")] {
+                if let Some([x, y, w, h]) = r {
+                    ink.fill_round([x + 1.0, y + 1.0, w, h], 10.0, bg);
+                    let (tw, _) = ink.measure(word, true, 14.0, w, false);
+                    ink.text(word, true, 14.0, fg, [x + 1.0 + (w - tw) / 2.0, y + 1.0, tw + 2.0, h], false);
+                }
+            }
+            ink.text(&format!("Cancels in {secs}s"), false, 13.0, AMBER, [19.0, l.h - 18.0 - 36.0 + 1.0, 140.0, 36.0], false);
+            return l;
+        }
+        let words = if v.caption.is_empty() { label(&v.phase).to_string() } else { v.caption.clone() };
+        let (tw, _) = ink.measure(&words, true, 14.0, 340.0, false);
+        let l = layout(&v.phase, tw.min(340.0), None);
+        ink.fill_round([1.0, 1.0, l.w, PILL_H], PILL_H / 2.0, FACE);
+        ink.stroke_round([1.0, 1.0, l.w, PILL_H], PILL_H / 2.0, RIM, 1.0);
+        // The orb: DeskDive's per-state mark, centred in the 32 px control at x=5.
+        let (cx, cy) = (1.0 + 5.0 + 16.0, 1.0 + PILL_H / 2.0);
+        match v.phase.as_str() {
+            "listening" | "speaking" => {
+                let mid = if v.caption.is_empty() { INK } else { ACCENT };
+                ink.line(cx - 5.0, cy - 3.0, cx - 5.0, cy + 3.0, INK, 2.4);
+                ink.line(cx, cy - 6.0, cx, cy + 6.0, mid, 2.4);
+                ink.line(cx + 5.0, cy - 3.0, cx + 5.0, cy + 3.0, INK, 2.4);
+            }
+            "thinking" => {
+                ink.circle(cx, cy, 6.0, ACCENT, None);
+                ink.line(cx - 2.5, cy, cx + 2.5, cy, INK, 1.6);
+            }
+            "stopped" => ink.circle(cx, cy, 5.0, MUTED, None),
+            _ => ink.circle(cx, cy, 5.0, INK, Some(1.8)),
+        }
+        let text_right = l.stop.map_or(l.w - 10.0, |r| r[0] - 8.0);
+        ink.text(&words, true, 14.0, INK, [1.0 + 45.0, 1.0, (text_right - 45.0).max(10.0), PILL_H], false);
+        if let Some([x, y, w, h]) = l.stop {
+            ink.fill_round([x + 1.0, y + 1.0, w, h], 16.0, STOP_BG);
+            ink.fill_round([x + 1.0 + 12.0, y + 1.0 + 11.0, 10.0, 10.0], 2.0, ACCENT);
+            ink.text("Stop", true, 14.0, STOP_TEXT, [x + 1.0 + 28.0, y + 1.0, w - 30.0, h], false);
+        }
+        l
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pill_layout_grows_with_text_and_shows_stop_only_when_busy() {
+        let idle = layout("ready", 40.0, None);
+        assert_eq!((idle.w, idle.h, idle.stop), (234.0, PILL_H, None));
+        let busy = layout("thinking", 200.0, None);
+        assert_eq!(busy.w, 5.0 + 32.0 + 8.0 + 200.0 + 14.0 + 74.0);
+        assert!(hit(&busy.stop, busy.w - 30.0, 20.0) && !hit(&busy.stop, 10.0, 20.0));
+        assert_eq!(layout("speaking", 2000.0, None).w, 448.0);
+        let card = layout("confirm", 0.0, Some(40.0));
+        assert_eq!(card.w, CARD_W);
+        let (c, x) = (card.confirm.unwrap_or_default(), card.cancel.unwrap_or_default());
+        assert!(x[0] + x[2] < c[0], "Cancel sits left of Confirm without overlap");
+        assert_eq!(c[1] + c[3] + 18.0, card.h);
+    }
+
+    #[test]
+    fn test_only_deliberate_clicks_count() {
+        let card = layout("confirm", 0.0, Some(40.0));
+        let [cx, cy, ..] = card.confirm.unwrap_or_default();
+        let on_confirm = target(&card, true, cx + 5.0, cy + 5.0);
+        assert_eq!(on_confirm, Some(Target::Confirm));
+        assert_eq!(target(&card, true, 5.0, 5.0), None, "the card's text is not a button");
+        let late = CONFIRM_ARM + Duration::from_millis(1);
+        assert_eq!(accept(on_confirm, on_confirm, late), Some(Target::Confirm));
+        assert_eq!(accept(on_confirm, on_confirm, Duration::from_millis(100)), None, "Confirm right after the card appeared");
+        assert_eq!(accept(None, on_confirm, late), None, "press began before the card was there");
+        assert_eq!(accept(Some(Target::Cancel), on_confirm, late), None, "pressed on Cancel, released on Confirm");
+        assert_eq!(accept(Some(Target::Cancel), Some(Target::Cancel), Duration::ZERO), Some(Target::Cancel), "Cancel needs no wait");
+        let pill = layout("thinking", 100.0, None);
+        assert_eq!(target(&pill, false, pill.w - 20.0, 20.0), Some(Target::Stop));
+        assert_eq!(target(&pill, false, 30.0, 20.0), Some(Target::Pill));
+    }
+
+    #[test]
+    fn test_reports_are_checked_and_clicks_come_back_once() {
+        assert!(report("dance", "", None).is_err());
+        assert!(report("confirm", "", Some(("not-hex!", "x", 30))).is_err());
+        assert!(report("confirm", "", Some(("abc", "x", 999))).is_err());
+        let (stop0, _) = report("listening", "hello\u{7}world", None).unwrap_or_default();
+        assert_eq!(view().map(|(_, v)| v.caption), Some("hello world".to_string()));
+        press_stop();
+        report("confirm", "", Some(("ab12", "Open Notepad", 30))).unwrap_or_default();
+        assert_eq!(view().map(|(_, v)| v.phase), Some("confirm".to_string()));
+        press_decide("ab12", true);
+        let (stop1, decided) = report("thinking", "", None).unwrap_or_default();
+        assert_eq!(stop1, stop0 + 1);
+        assert_eq!(decided, vec![("ab12".to_string(), true)]);
+        assert!(report("thinking", "", None).unwrap_or_default().1.is_empty(), "a click is handed out once");
+        report("off", "", None).unwrap_or_default();
+        assert_eq!(view(), None);
+    }
+}

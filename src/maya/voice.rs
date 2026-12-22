@@ -52,29 +52,38 @@ fn read_json(r: &mut BufReader<ChildStdout>) -> Result<serde_json::Value, String
 
 impl Sidecar {
     pub fn start(python: &Path, model: &Path) -> Result<Self, String> {
+        Self::start_script(python, SIDECAR, &[model.as_os_str()])
+    }
+
+    /// Starts `script` under isolated Python (`-I`) and waits for its `{"ready": true}` line.
+    pub fn start_script(python: &Path, script: &str, args: &[&std::ffi::OsStr]) -> Result<Self, String> {
         let mut child = Command::new(python)
-            .args(["-I", "-c", SIDECAR])
-            .arg(model)
+            .args(["-I", "-c", script])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("could not start the speech sidecar: {e}"))?;
+            .map_err(|e| format!("could not start the Python helper: {e}"))?;
         let stdin = child.stdin.take().ok_or("no sidecar stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("no sidecar stdout")?);
         let mut s = Self { child, stdin, stdout };
         let ready = read_json(&mut s.stdout)?;
         if ready["ready"] != true {
-            return Err("speech sidecar failed to load the model".into());
+            return Err("the Python helper failed to load its model".into());
         }
         Ok(s)
     }
 
-    pub fn transcribe(&mut self, wav: &[u8]) -> Result<String, String> {
-        let hex = crate::maya::crypto::hex(wav);
-        writeln!(self.stdin, "{}", serde_json::json!({ "wav_hex": hex })).map_err(|e| e.to_string())?;
+    /// Sends one JSON request line and reads one JSON reply line.
+    pub fn ask(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+        writeln!(self.stdin, "{req}").map_err(|e| e.to_string())?;
         self.stdin.flush().map_err(|e| e.to_string())?;
-        let reply = read_json(&mut self.stdout)?;
+        read_json(&mut self.stdout)
+    }
+
+    pub fn transcribe(&mut self, wav: &[u8]) -> Result<String, String> {
+        let reply = self.ask(&serde_json::json!({ "wav_hex": crate::maya::crypto::hex(wav) }))?;
         match (reply["text"].as_str(), reply["error"].as_str()) {
             (Some(t), _) => Ok(t.to_string()),
             (_, Some(e)) => Err(e.to_string()),

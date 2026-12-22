@@ -164,8 +164,15 @@ main:focus { outline: none; }
 .prompt-bar:focus-within { border-color: var(--accent); }
 .prompt-bar textarea { border: 0; background: transparent; resize: none; min-height: 42px; max-height: 220px; padding: 10px 6px; font-size: var(--fs-16); }
 .prompt-bar textarea:focus-visible { outline: none; }
+.pic { flex: none; width: 40px; height: 40px; border-radius: 50%; padding: 0; justify-content: center; background: transparent; color: var(--ink); border: 1px solid var(--line-strong); font-size: var(--fs-16); }
+.pics { display: flex; gap: 8px; padding: 0 4px 8px; }
+.pic-thumb { position: relative; }
+.pic-thumb img { display: block; height: 56px; border-radius: 10px; border: 1px solid var(--line-strong); }
+.pic-x { position: absolute; top: -6px; right: -6px; width: 22px; height: 22px; padding: 0; border-radius: 50%; justify-content: center; font-size: var(--fs-14); }
+.msg-pic { display: block; max-width: 240px; max-height: 180px; border-radius: 10px; margin-bottom: 6px; }
 .send { flex: none; width: 40px; height: 40px; border-radius: 50%; padding: 0; justify-content: center; background: var(--ink); color: var(--bg); border: 0; font-size: var(--fs-14); font-weight: 700; }
 .send:hover { background: var(--ink); }
+#message-list:empty::before { content: "No messages yet. Write the first one below."; color: var(--muted); font-size: var(--fs-14); }
 .orb { flex: none; width: 44px; height: 44px; padding: 0; border-radius: 50%; border: 2px solid var(--line); background: var(--bg); justify-content: center; }
 .orb canvas { width: 40px; height: 40px; border-radius: 50%; }
 .orb:hover { border-color: var(--accent); background: var(--bg); }
@@ -443,4 +450,12 @@ main:has(.ide-view:not([hidden])) { padding: 12px 14px; }
 
 /* "Ask Maya" quick window: chat only. */
 html.quick .shell { grid-template-columns: minmax(0, 1fr); }
-html.quick .rail, html.quick .rail-open, html.quick #inspector-toggle, html.quick #logout, html.quick .options, html.quick .prompt-nav { display: none !important; }
+html.quick .rail, html.quick .rail-open, html.quick #inspector-toggle, html.quick #logout, html.quick .options, html.quick .prompt-nav, html.quick .view-title, html.quick .who .toggle { display: none !important; }
+html.quick .who { flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+html.quick .voice-caption { max-width: 100%; }
+html.quick .greet { font-size: var(--fs-20); text-align: center; padding: 0 16px; }
+.control-steps { margin: 6px 0 2px; padding-left: 22px; font-size: var(--fs-12); color: var(--muted); }
+.control-steps li { margin: 2px 0; }
+.pic-tag { position: absolute; left: 4px; bottom: 3px; font-size: var(--fs-12); color: #fff; text-shadow: 0 0 3px #000; }
+.pic-clip { display: inline-flex; align-items: center; height: 56px; padding: 0 26px 0 12px; border: 1px solid var(--line-strong); border-radius: 10px; font-size: var(--fs-12); color: var(--muted); }
+.msg-clip { display: block; font-size: var(--fs-12); color: var(--muted); margin-bottom: 4px; }

@@ -59,9 +59,9 @@ mod tray {
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetCursorPos, GetMessageW, GetWindowTextW, IsIconic, IsWindowVisible, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG,
-        SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
+        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextW, IsIconic, IsWindowVisible, LoadIconW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, SetProcessDPIAware, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG,
+        SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
         WM_RBUTTONUP, WNDCLASSW,
     };
 
@@ -104,15 +104,43 @@ mod tray {
         (!found.is_null()).then_some(found)
     }
 
+    /// Screen pixels per logical pixel (this process is DPI-aware, so Win32 sizes are physical).
+    fn scale() -> f32 {
+        use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+        // SAFETY: the screen DC is borrowed and released here.
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
+        }
+    }
+
     /// Pins the quick window on top of every app, bottom-right, and gives it the keyboard.
     fn pin(hwnd: HWND) {
         let mut work = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        let s = scale();
+        let size = ((super::QUICK_SIZE.0 as f32 * s) as i32, (super::QUICK_SIZE.1 as f32 * s) as i32);
         // SAFETY: `work` is a valid RECT for SPI_GETWORKAREA; hwnd came from EnumWindows.
         unsafe {
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut core::ffi::c_void, 0);
-            let (x, y) = super::corner((work.left, work.top, work.right, work.bottom), super::QUICK_SIZE);
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, super::QUICK_SIZE.0, super::QUICK_SIZE.1, SWP_SHOWWINDOW);
+            let (x, y) = super::corner((work.left, work.top, work.right, work.bottom), size);
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, size.0, size.1, SWP_SHOWWINDOW);
             SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// The status pill was clicked: tuck the chat window away, or bring it back.
+    pub fn toggle_quick() {
+        let Some(hwnd) = find_quick() else { return ask() };
+        // SAFETY: hwnd came from EnumWindows.
+        unsafe {
+            if IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            } else {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
         }
     }
 
@@ -192,6 +220,8 @@ mod tray {
         // SAFETY: plain Win32 calls; every pointer passed is valid for the duration of its call, and
         // the structs are zero-initialised C structs (null handles, None window procedure) before use.
         unsafe {
+            // Sharp text and true sizes on scaled screens (the pill and the quick window are sized here).
+            SetProcessDPIAware();
             let hinst = GetModuleHandleW(std::ptr::null());
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.lpfnWndProc = Some(wndproc);
@@ -219,6 +249,9 @@ mod tray {
                 DestroyWindow(hwnd);
                 return Err("Could not add the tray icon".into());
             }
+            if let Err(e) = crate::maya::hud::overlay::create() {
+                println!("{e}; Maya works without the status pill.");
+            }
             // Another app may already own the shortcut; the tray menu still opens the quick window.
             let hotkey = RegisterHotKey(hwnd, HOTKEY, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, u32::from(VK_SPACE)) != 0;
             if !hotkey {
@@ -237,6 +270,12 @@ mod tray {
         }
         Ok(())
     }
+}
+
+/// The status pill was clicked: show or tuck away the "Ask Maya" window.
+#[cfg(windows)]
+pub fn toggle_quick() {
+    tray::toggle_quick()
 }
 
 /// Runs the tray icon until the user quits. Blocks the calling thread.

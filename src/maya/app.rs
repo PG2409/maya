@@ -19,7 +19,7 @@ use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
 use crate::maya::otp::{self, Mail, Otp, OtpError};
-use crate::maya::{computer, drive, hub, neel, scrub, vak};
+use crate::maya::{computer, control, drive, hub, neel, omni, scrub, vak};
 use crate::server::{format_chat_prompt, OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
@@ -77,6 +77,8 @@ pub struct AppState {
     jobs: Arc<Mutex<Jobs>>,
     hub_lock: Arc<Mutex<()>>,
     voice: Mutex<Option<Voice>>,
+    /// Qwen3-Omni image encoder, set only when the loaded model is Qwen3-Omni.
+    omni: Mutex<Option<omni::Omni>>,
     /// Python for code-team checks and the speech sidecar (`SRI_PYTHON`).
     pub python: Option<PathBuf>,
     /// Cloud provider name if one is configured. Every cloud call goes through `gateway`.
@@ -162,6 +164,7 @@ impl AppState {
             jobs: Arc::new(Mutex::new(Jobs::default())),
             hub_lock: Arc::new(Mutex::new(())),
             voice: Mutex::new(None),
+            omni: Mutex::new(None),
             python: None,
             cloud: None,
             verified_emotions: Vec::new(),
@@ -180,6 +183,11 @@ impl AppState {
     /// Turns on speech-to-text with a local Whisper model (loaded on first use).
     pub fn enable_voice(&mut self, python: PathBuf, model: PathBuf) {
         self.voice = Mutex::new(Some(Voice { python, model, sidecar: None }));
+    }
+
+    /// Turns on pictures in chat with the Qwen3-Omni encoders in `model` (loaded on first use).
+    pub fn enable_omni(&mut self, python: PathBuf, model: PathBuf) {
+        self.omni = Mutex::new(Some(omni::Omni::new(python, model)));
     }
 
     pub fn account_count(&self) -> usize {
@@ -590,6 +598,8 @@ pub fn handle<W: Write>(
             Ok(json!({ "ok": true }))
         }
         ("POST", "/api/password") => change_password_route(app, &ctx, body),
+        ("GET", "/api/accounts") => accounts_list(app, &ctx),
+        ("POST", "/api/accounts") => accounts_add(app, &ctx, body),
         ("GET", "/api/me") => Ok(me(app, &ctx)),
         ("GET", "/api/egress") => Ok(json!({ "entries": gateway::read_egress(&ctx.space, 50) })),
         ("POST", "/api/chat") => return chat(app, engine, &ctx, body, w),
@@ -618,6 +628,7 @@ pub fn handle<W: Write>(
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
         ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
         ("POST", "/api/desktop/decide") => desktop_decide(app, &ctx, body),
+        ("POST", "/api/control") => return control_run(app, engine, &ctx, body, w),
         ("POST", "/api/jobs") => parse::<JobReq>(body)
             .map_err(|e| refuse("400 Bad Request", &e))
             .and_then(|req| start_job(app, engine, &ctx, req))
@@ -659,6 +670,7 @@ pub fn handle<W: Write>(
         ("POST", "/api/org/terms") => terms_save(app, &ctx, body),
         ("GET", "/api/team-status") => team_status(app),
         ("GET", "/api/actions") => Ok(json!({ "actions": read_actions(&ctx, 100) })),
+        ("POST", "/api/hud") => hud_report(app, body),
         ("POST", "/api/passkey/register/begin") => passkey_register_begin(app, &ctx),
         ("POST", "/api/passkey/register/finish") => passkey_register_finish(app, &ctx, body),
         ("POST", "/api/scrub") => scrub_preview(app, &ctx, body),
@@ -868,25 +880,25 @@ fn finish_sign_in(app: &AppState, acc: &Account) -> Result<Value, Refusal> {
     Ok(json!({ "otp_required": true, "ticket": ticket, "to": otp::mask(email) }))
 }
 
-fn setup_first_account(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
-    if !app.local_files {
-        return Err(refuse("403 Forbidden", "First-run setup is allowed only from this computer"));
-    }
-    #[derive(Deserialize)]
-    struct SetupReq {
-        name: String,
-        password: String,
-        kind: String,
-    }
-    let req: SetupReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+#[derive(Deserialize)]
+struct NewAccount {
+    name: String,
+    password: String,
+    kind: String,
+}
+
+/// Stores a new account. `first` is first-run setup: allowed only while there are no accounts,
+/// and an office first account becomes the administrator.
+fn add_account(app: &AppState, body: &[u8], first: bool) -> Result<Account, Refusal> {
+    let req: NewAccount = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     let kind = AccountKind::parse(&req.kind).ok_or_else(|| refuse("400 Bad Request", "Account type must be office or personal"))?;
     let path = AppState::accounts_path(&app.root);
     let acc = AccountStore::update_locked(&path, &app.accounts, |accounts| {
-        if !accounts.accounts.is_empty() {
+        if first && !accounts.accounts.is_empty() {
             return Err("ALREADY_EXISTS".into());
         }
         accounts.add(&req.name, kind, &req.password, 600_000)?;
-        if kind == AccountKind::Office {
+        if first && kind == AccountKind::Office {
             if let Some(a) = accounts.find_mut(&req.name) {
                 a.admin = true;
             }
@@ -904,7 +916,34 @@ fn setup_first_account(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
         }
     })?;
     app.record_accounts_mtime();
+    Ok(acc)
+}
+
+fn setup_first_account(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "First-run setup is allowed only from this computer"));
+    }
+    let acc = add_account(app, body, true)?;
     start_session(app, &acc)
+}
+
+/// Office administrators add accounts from Settings (before this, only `sri user add` could).
+fn accounts_add(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    if !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an office administrator can add accounts"));
+    }
+    let acc = add_account(app, body, false)?;
+    Ok(json!({ "name": acc.name, "kind": acc.kind.as_str() }))
+}
+
+/// Names and types only; password hashes, emails and passkeys never leave the server.
+fn accounts_list(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
+    if !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an office administrator can see accounts"));
+    }
+    let accounts = lock(&app.accounts).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    let list: Vec<Value> = accounts.accounts.iter().map(|a| json!({ "name": a.name, "kind": a.kind.as_str(), "admin": a.admin })).collect();
+    Ok(json!({ "accounts": list }))
 }
 
 fn change_password_route(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
@@ -1034,6 +1073,7 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
         "models": provider_router::describe(ctx.kind),
         "python": app.python.is_some(),
         "voice": app.voice.lock().map(|v| v.is_some()).unwrap_or(false),
+        "pictures": app.omni.lock().map(|o| o.is_some()).unwrap_or(false),
         "local_files": app.local_files,
         "admin": is_admin(app, ctx),
         "cloud": app.cloud,
@@ -1058,6 +1098,70 @@ struct ChatReq {
     /// Spoken conversation: the reply is read aloud, so it must be short.
     #[serde(default)]
     voice: bool,
+    /// Pictures for this message (base64 PNG, JPEG or WebP, optionally as a data: URL).
+    #[serde(default)]
+    images: Vec<String>,
+    /// A sound clip for this message (base64 16-bit mono WAV, optionally as a data: URL).
+    #[serde(default)]
+    audio: Vec<String>,
+    /// When set, `images` are frames of one video, taken at these seconds.
+    #[serde(default)]
+    video_secs: Vec<f32>,
+}
+
+const MAX_CHAT_IMAGES: usize = 2;
+const MAX_VIDEO_FRAMES: usize = 8;
+
+/// Standard or URL-safe base64, optionally as a data: URL.
+fn decode_b64(s: &str) -> Option<Vec<u8>> {
+    let b64 = s.split_once("base64,").map_or(s, |(_, b)| b);
+    let url: String = b64.trim().trim_end_matches('=').chars().map(|c| match c { '+' => '-', '/' => '_', c => c }).collect();
+    passkey::unb64url(&url)
+}
+
+/// Decodes chat pictures (or video frames) at the trust boundary: only PNG, JPEG or WebP.
+fn decode_images(list: &[String], max: usize) -> Result<Vec<Vec<u8>>, &'static str> {
+    if list.len() > max {
+        return Err("Send at most two pictures, or one short video, per message");
+    }
+    list.iter()
+        .map(|s| {
+            let bytes = decode_b64(s).ok_or("A picture could not be read")?;
+            let known = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+                || (bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+            if known { Ok(bytes) } else { Err("Send a PNG, JPEG or WebP picture") }
+        })
+        .collect()
+}
+
+/// (pictures or video frames, sound clips, note for the model when the pictures are video frames).
+type Media = (Vec<Vec<u8>>, Vec<Vec<u8>>, Option<String>);
+
+/// Pictures, video frames and a sound clip, checked at the trust boundary.
+fn decode_media(req: &ChatReq) -> Result<Media, &'static str> {
+    let video = !req.video_secs.is_empty();
+    let images = decode_images(&req.images, if video { MAX_VIDEO_FRAMES } else { MAX_CHAT_IMAGES })?;
+    if video && (req.video_secs.len() != images.len() || req.video_secs.iter().any(|t| !t.is_finite() || !(0.0..=3600.0).contains(t))) {
+        return Err("Video frames need one time each");
+    }
+    if req.audio.len() > 1 {
+        return Err("Send one sound clip per message");
+    }
+    let audio = req
+        .audio
+        .iter()
+        .map(|a| {
+            let wav = decode_b64(a).ok_or("The sound clip could not be read")?;
+            check_wav(&wav)?;
+            Ok(wav)
+        })
+        .collect::<Result<Vec<_>, &'static str>>()?;
+    let note = video.then(|| {
+        let at: Vec<String> = req.video_secs.iter().map(|t| format!("{t:.1} s")).collect();
+        format!("(The pictures are frames of one video, at {}{}.)", at.join(", "), if audio.is_empty() { "" } else { "; the sound clip is its audio" })
+    });
+    Ok((images, audio, note))
 }
 
 fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8], w: &mut W) -> Result<(), String> {
@@ -1069,11 +1173,24 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     if message.is_empty() || message.chars().count() > MAX_MESSAGE_CHARS {
         return json_err(w, "400 Bad Request", "Message must be 1-8000 characters");
     }
+    let (images, audio, media_note) = match decode_media(&req) {
+        Ok(v) => v,
+        Err(e) => return json_err(w, "400 Bad Request", e),
+    };
+    let has_media = !images.is_empty() || !audio.is_empty();
+    if has_media && !app.omni.lock().is_ok_and(|o| o.is_some()) {
+        return json_err(w, "400 Bad Request", "The model running now can't see pictures or hear sound clips. Start Maya with Qwen3-Omni (--omni) to use them.");
+    }
     let plan = match provider_router::plan(ctx.kind, Task::Chat, req.read_mood, app.cloud.as_deref(), req.cloud) {
         Ok(p) => p,
         Err(e) => return json_err(w, "403 Forbidden", e),
     };
+    // Taken before the cloud branch: what was read on the screen is used only by the local model.
+    let screen = take_screen(app, ctx);
     if let Provider::Cloud(provider) = &plan.provider {
+        if has_media {
+            return json_err(w, "400 Bad Request", "Pictures, videos and sound clips stay on this laptop. Turn off the cloud model to ask about them.");
+        }
         return cloud_chat(app, ctx, provider, &message, w);
     }
     let router = Router::parse(&req.style);
@@ -1094,7 +1211,8 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     }
     // "open downloads": a desktop action the user must allow; the model is not involved.
     supersede(app, ctx);
-    if let Some(offer) = desktop_offer(app, ctx, doc.is_none(), &message) {
+    let offer = if screen.is_some() { None } else { desktop_offer(app, ctx, doc.is_none(), &message) };
+    if let Some(offer) = offer {
         sse_start(w)?;
         let text = format!("{}?", offer["summary"].as_str().unwrap_or_default());
         sse(w, &json!({ "desktop": offer }));
@@ -1129,7 +1247,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         let budget = (CONTEXT_TOKENS - max_tokens - 64) * CHARS_PER_TOKEN;
         let mut first = s.history.len().saturating_sub(1);
         let mut used = system.len() + s.history.last().map_or(0, |m| m.content.len());
-        let reserve = if doc.is_some() { DOC_CHARS_IN_CHAT + 200 } else { 0 };
+        let reserve = (if doc.is_some() { DOC_CHARS_IN_CHAT + 200 } else { 0 }) + screen.as_ref().map_or(0, |t| t.len() + 300);
         while first > model_floor && used + s.history[first - 1].content.len() <= budget.saturating_sub(reserve) {
             first -= 1;
             used += s.history[first].content.len();
@@ -1152,6 +1270,13 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
                 "\n\nThe user mentioned the file \"{name}\", but it could not be read ({e}). Say that in one sentence; do not guess what it contains."
             )),
             None => {}
+        }
+        if let Some(text) = &screen {
+            let room = budget.saturating_sub(used).saturating_sub(300).min(computer::SCREEN_CHARS);
+            let part: String = text.chars().take(room).collect();
+            system.push_str(&format!(
+                "\n\nThe user allowed you to look at their screen just now. This is what is on it, read on this laptop (open windows, then the words on the screen):\n<<<\n{part}\n>>>\nYou can see this text. Answer from it in plain words; if something is not in it, say you can't make it out."
+            ));
         }
         let mut msgs = vec![OpenAiChatMessage { role: "system".into(), content: system }];
         msgs.extend(s.history[first..].iter().cloned());
@@ -1193,6 +1318,18 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     let prompt = format_chat_prompt(&msgs, &st.model_type);
     let cfg = TefqGenerateConfig { max_tokens, greedy: temperature <= 1e-6, temperature: temperature.max(0.0), seed: 42 };
     let res = st.engine.set_steering(steering).and_then(|()| {
+        let mm = if !has_media {
+            None
+        } else {
+            let what = if media_note.is_some() { "your video" } else if images.is_empty() { "your sound clip" } else { "your picture" };
+            sse(w, &json!({ "reading": what }));
+            let mut turns: Vec<(String, String)> = msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
+            if let (Some(note), Some(last)) = (&media_note, turns.last_mut()) {
+                last.1 = format!("{note}\n{}", last.1);
+            }
+            let mut omni = app.omni.lock().map_err(|_| "picture lock poisoned".to_string())?;
+            Some(omni.as_mut().ok_or("pictures are off")?.prepare(&turns, &images, &audio)?)
+        };
         let mut on_text = |d: &str| {
             if d.is_empty() {
                 sse_keepalive(w)
@@ -1200,7 +1337,10 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
                 sse(w, &json!({ "delta": d }))
             }
         };
-        st.engine.generate_streaming(&prompt, &cfg, Some(&mut on_text))
+        match &mm {
+            None => st.engine.generate_streaming(&prompt, &cfg, Some(&mut on_text)),
+            Some(mm) => st.engine.generate_multimodal(mm, &cfg, Some(&mut on_text)),
+        }
     });
     // Steering is per request: never let one user's state leak into the next request.
     let _ = st.engine.set_steering(Vec::new());
@@ -1492,15 +1632,24 @@ fn cloud_chat<W: Write>(app: &AppState, ctx: &Ctx, provider: &str, message: &str
 // ---------- voice ----------
 
 fn voice(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
-    check_wav(body).map_err(|e| refuse("400 Bad Request", e))?;
-    let mut guard = app.voice.lock().map_err(|_| refuse("500 Internal Server Error", "voice lock poisoned"))?;
-    let v = guard
-        .as_mut()
-        .ok_or_else(|| refuse("503 Service Unavailable", "Voice is not set up. Start Maya with --whisper <model dir>"))?;
-    v.transcribe(body).map(|text| json!({ "text": text })).map_err(|e| {
-        eprintln!("voice failed: {e}");
-        refuse("500 Internal Server Error", "Speech recognition failed; see server log")
-    })
+    app.transcribe_wav(body)
+        .map(|text| json!({ "text": text }))
+        .map_err(|(status, msg)| refuse(status, &msg))
+}
+
+impl AppState {
+    /// Shared local Whisper transcription for both Maya UI (`/api/voice`) and OpenAI `/v1/audio/transcriptions` (DeskDive).
+    pub fn transcribe_wav(&self, body: &[u8]) -> Result<String, (&'static str, String)> {
+        check_wav(body).map_err(|e| ("400 Bad Request", e.to_string()))?;
+        let mut guard = self.voice.lock().map_err(|_| ("500 Internal Server Error", "voice lock poisoned".to_string()))?;
+        let v = guard
+            .as_mut()
+            .ok_or(("503 Service Unavailable", "Voice is not set up. Start Maya with --whisper <model dir>".to_string()))?;
+        v.transcribe(body).map_err(|e| {
+            eprintln!("voice failed: {e}");
+            ("500 Internal Server Error", "Speech recognition failed; see server log".to_string())
+        })
+    }
 }
 
 // ---------- jobs ----------
@@ -2134,6 +2283,17 @@ struct Proposal {
     summary: String,
     created: Instant,
     outcome: Option<Value>,
+    /// Screen text the user allowed Maya to read; taken by the next local answer, never stored or sent.
+    seen: Option<String>,
+}
+
+/// How long allowed screen text waits for the answer it was read for.
+const SCREEN_KEEP_SECS: u64 = 180;
+
+/// The screen text this session just allowed, handed out once.
+fn take_screen(app: &AppState, ctx: &Ctx) -> Option<String> {
+    let mut map = app.proposals.lock().ok()?;
+    map.values_mut().filter(|p| p.token == ctx.token && p.created.elapsed().as_secs() < SCREEN_KEEP_SECS).find_map(|p| p.seen.take())
 }
 
 /// Offers the desktop action this whole text asks for (when Maya runs on this laptop), as a new proposal.
@@ -2152,7 +2312,11 @@ fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> 
     };
     let mut map = app.proposals.lock().ok()?;
     map.retain(|_, p| p.created.elapsed().as_secs() < PROPOSAL_KEEP_SECS);
-    map.insert(id.clone(), Proposal { token: ctx.token.clone(), action, summary: summary.clone(), created: Instant::now(), outcome: None });
+    // Screen text is waiting for its answer: this text is that question, not a new request.
+    if map.values().any(|p| p.token == ctx.token && p.seen.is_some() && p.created.elapsed().as_secs() < SCREEN_KEEP_SECS) {
+        return None;
+    }
+    map.insert(id.clone(), Proposal { token: ctx.token.clone(), action, summary: summary.clone(), created: Instant::now(), outcome: None, seen: None });
     Some(json!({ "proposal": id, "summary": summary, "expires_in": PROPOSAL_SECS }))
 }
 
@@ -2224,6 +2388,18 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
         json!({ "status": "expired", "message": "This request expired before it was allowed. Ask again." })
     } else if !req.allow {
         json!({ "status": "declined", "message": "Cancelled. Nothing was opened." })
+    } else if matches!(p.action, computer::Action::Control(_)) {
+        // The task itself runs in /api/control, streamed to the window that allowed it.
+        json!({ "status": "allowed", "control": true, "message": "Maya is using your computer. Press Esc to stop." })
+    } else if p.action == computer::Action::Screen {
+        // shortcut: reads (about 1 s) while holding the proposals lock; move outside it if several people share one Maya.
+        match computer::read_screen() {
+            Ok(text) => {
+                p.seen = Some(text);
+                json!({ "status": "done", "message": "Maya looked at your screen.", "answer": true })
+            }
+            Err(e) => json!({ "status": "failed", "message": e }),
+        }
     } else {
         // The browser sends the address out: record it like any other data leaving this laptop.
         let logged = match computer::address(&p.action) {
@@ -2238,6 +2414,149 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
     audit_action(ctx, &req.proposal, &p.summary, &outcome);
     p.outcome = Some(outcome.clone());
     Ok(outcome)
+}
+
+// ---------- computer control ----------
+
+#[derive(Deserialize)]
+struct ControlReq {
+    proposal: String,
+}
+
+/// Runs one allowed "use my computer to ..." task, streaming each step. Runs once per allowed proposal.
+fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8], w: &mut W) -> Result<(), String> {
+    let req: ControlReq = match parse(body) {
+        Ok(r) => r,
+        Err(e) => return json_err(w, "400 Bad Request", &e),
+    };
+    if ctx.flagged.is_some() {
+        return json_err(w, "403 Forbidden", "This session is flagged, so desktop actions are off.");
+    }
+    if !cfg!(windows) {
+        return json_err(w, "501 Not Implemented", "Using the mouse and keyboard works on Windows only");
+    }
+    let task = {
+        let mut map = lock(&app.proposals)?;
+        let Some(p) = map.get_mut(&req.proposal) else { return json_err(w, "410 Gone", "This request has expired. Ask again.") };
+        if p.token != ctx.token {
+            drop(map);
+            flag_session(app, &ctx.token, "computer control from another session");
+            return json_err(w, "403 Forbidden", "This action belongs to another session. The session is flagged.");
+        }
+        let computer::Action::Control(task) = &p.action else { return json_err(w, "400 Bad Request", "This is not a computer task") };
+        if p.outcome.as_ref().is_none_or(|o| o["status"] != "allowed") || p.created.elapsed().as_secs() >= PROPOSAL_SECS * 2 {
+            return json_err(w, "409 Conflict", "Allow this task first. Each allowed task runs once.");
+        }
+        let Some(engine) = engine else { return json_err(w, "503 Service Unavailable", "No model is loaded") };
+        let task = (task.clone(), engine);
+        p.outcome = Some(json!({ "status": "running", "message": "Maya is using your computer." }));
+        task
+    };
+    let (task, engine) = task;
+    sse_start(w)?;
+    let end = run_on_desk(app, engine, &task, w);
+    if let control::End::Blocked(e) = &end {
+        flag_session(app, &ctx.token, &format!("computer control: {e}"));
+    }
+    let (status, message) = control::end_message(&end);
+    let outcome = json!({ "status": status, "message": message });
+    if let Ok(mut map) = app.proposals.lock() {
+        if let Some(p) = map.get_mut(&req.proposal) {
+            audit_action(ctx, &req.proposal, &p.summary, &outcome);
+            p.outcome = Some(outcome.clone());
+        }
+    }
+    let _ = crate::maya::hud::report("ready", &message, None);
+    sse(w, &json!({ "done": true, "status": status, "text": message }));
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_on_desk<W: Write>(app: &AppState, engine: &Engine, task: &str, w: &mut W) -> control::End {
+    let picture = app.omni.lock().map(|o| o.is_some()).unwrap_or(false);
+    let hud_stop = crate::maya::hud::report("thinking", "Using your computer \u{b7} Esc to stop", None).map_or(0, |r| r.0);
+    let mut host = DeskHost { app, engine, w, desk: control::Desk::start(), picture, hud_stop, caption: String::new(), gone: false };
+    control::run_task(task, &mut host)
+}
+
+#[cfg(not(windows))]
+fn run_on_desk<W: Write>(_: &AppState, _: &Engine, _: &str, _: &mut W) -> control::End {
+    control::End::Failed("using the mouse and keyboard works on Windows only".into())
+}
+
+/// The real computer and the loaded model, for one task.
+#[cfg(windows)]
+struct DeskHost<'a, W: Write> {
+    app: &'a AppState,
+    engine: &'a Engine,
+    w: &'a mut W,
+    desk: control::Desk,
+    picture: bool,
+    hud_stop: u64,
+    caption: String,
+    gone: bool,
+}
+
+#[cfg(windows)]
+impl<W: Write> DeskHost<'_, W> {
+    /// Keeps the status pill showing the task (Maya's own windows are tucked away) and notes its Stop.
+    fn pill(&mut self) -> bool {
+        !matches!(crate::maya::hud::report("thinking", &self.caption, None), Ok((seq, _)) if seq > self.hud_stop)
+    }
+}
+
+#[cfg(windows)]
+impl<W: Write> control::Host for DeskHost<'_, W> {
+    fn observe(&mut self) -> Result<control::Observation, String> {
+        self.desk.observe(self.picture)
+    }
+
+    fn think(&mut self, system: &str, user: &str, picture: Option<&[u8]>) -> Result<String, String> {
+        let mut guard = lock_engine(self.app, Some(self.engine), self.w)?;
+        let st = &mut *guard;
+        let msgs = [OpenAiChatMessage { role: "system".into(), content: system.into() }, OpenAiChatMessage { role: "user".into(), content: user.into() }];
+        let cfg = TefqGenerateConfig { max_tokens: 160, greedy: true, temperature: 0.0, seed: 42 };
+        st.engine.set_steering(Vec::new())?;
+        let mm = match picture {
+            Some(png) => {
+                let turns: Vec<(String, String)> = msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
+                let mut omni = self.app.omni.lock().map_err(|_| "picture lock poisoned".to_string())?;
+                Some(omni.as_mut().ok_or("pictures are off")?.prepare(&turns, &[png.to_vec()], &[])?)
+            }
+            None => None,
+        };
+        let prompt = format_chat_prompt(&msgs, &st.model_type);
+        let (w, esc, caption, hud_stop) = (&mut *self.w, &self.desk, self.caption.clone(), self.hud_stop);
+        // Every token: still watched, no Esc, no Stop on the pill (and the pill stays up).
+        let mut on_text = |_: &str| {
+            let pill_ok = crate::maya::hud::report("thinking", &caption, None).map_or(true, |(seq, _)| seq <= hud_stop);
+            sse_keepalive(w) && !esc.esc_pressed() && pill_ok
+        };
+        let r = match &mm {
+            Some(mm) => st.engine.generate_multimodal(mm, &cfg, Some(&mut on_text)),
+            None => st.engine.generate_streaming(&prompt, &cfg, Some(&mut on_text)),
+        };
+        r.map(|r| r.text)
+    }
+
+    fn act(&mut self, step: &control::Step, obs: &control::Observation) -> Result<(), String> {
+        self.desk.act(step, obs)
+    }
+
+    fn stopped(&mut self) -> bool {
+        if self.desk.esc_pressed() || !self.pill() {
+            self.gone = true;
+        }
+        self.gone
+    }
+
+    fn report(&mut self, n: usize, thought: &str, did: &str) -> bool {
+        self.caption = format!("Step {n}: {did} \u{b7} Esc to stop");
+        if !sse(self.w, &json!({ "step": n, "thought": thought, "did": did })) {
+            self.gone = true;
+        }
+        !self.gone && self.pill()
+    }
 }
 
 // ---------- profile ----------
@@ -2367,6 +2686,34 @@ fn team_status(app: &AppState) -> Result<Value, Refusal> {
 }
 
 /// The user's own desktop-action history, newest first.
+#[derive(Deserialize)]
+struct HudConfirm {
+    proposal: String,
+    summary: String,
+    expires_in: u64,
+}
+
+#[derive(Deserialize)]
+struct HudReq {
+    phase: String,
+    #[serde(default)]
+    caption: String,
+    #[serde(default)]
+    confirm: Option<HudConfirm>,
+}
+
+/// The "Ask Maya" window reports its state for the status pill and collects the pill's clicks.
+fn hud_report(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "The status pill works only when Maya runs on this laptop"));
+    }
+    let req: HudReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let confirm = req.confirm.as_ref().map(|c| (c.proposal.as_str(), c.summary.as_str(), c.expires_in));
+    let (stop, decided) = crate::maya::hud::report(&req.phase, &req.caption, confirm).map_err(|e| refuse("400 Bad Request", &e))?;
+    let decide: Vec<Value> = decided.into_iter().map(|(proposal, allow)| json!({ "proposal": proposal, "allow": allow })).collect();
+    Ok(json!({ "stop": stop, "decide": decide }))
+}
+
 fn read_actions(ctx: &Ctx, limit: usize) -> Vec<Value> {
     let text = std::fs::read_to_string(ctx.space.join("actions.jsonl")).unwrap_or_default();
     text.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).take(limit).collect()
@@ -2756,6 +3103,30 @@ mod tests {
         let log = std::fs::read_to_string(space_dir(&app.root, AccountKind::Personal, &asha_id(&app)).join("actions.jsonl")).unwrap();
         let statuses: Vec<String> = log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["status"].as_str().unwrap().to_string()).collect();
         assert_eq!(statuses, ["stale", "declined", "stale", "stale", "expired", "declined"]);
+    }
+
+    #[test]
+    fn test_computer_tasks_need_one_allow_in_their_session() {
+        // Nothing here moves the mouse: without a model the task is refused before it starts.
+        let mut app = app("control");
+        app.local_files = true;
+        let app = app;
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let o = body_of(&call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"use my computer to open notepad and type hello"}"#));
+        assert!(o["summary"].as_str().unwrap().starts_with("Use your mouse and keyboard to: open notepad and type hello"), "{o}");
+        let run = |tok: &str, id: &Value| call(&app, "POST", "/api/control", Some(tok), &json!({ "proposal": id }).to_string());
+        assert!(run(&asha, &o["proposal"]).starts_with("HTTP/1.1 409"), "not allowed yet");
+        let allowed = body_of(&call(&app, "POST", "/api/desktop/decide", Some(&asha), &json!({ "proposal": o["proposal"], "allow": true }).to_string()));
+        assert_eq!((allowed["status"].as_str(), allowed["control"].as_bool()), (Some("allowed"), Some(true)));
+        assert!(run(&asha, &o["proposal"]).starts_with("HTTP/1.1 503"), "no model loaded");
+        assert_eq!(app.proposals.lock().unwrap()[o["proposal"].as_str().unwrap()].outcome.as_ref().unwrap()["status"], "allowed", "a refused start does not use up the OK");
+        let plain = body_of(&call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open paint"}"#));
+        assert!(run(&asha, &plain["proposal"]).starts_with("HTTP/1.1 400"));
+        assert!(run(&asha, &json!("nope")).starts_with("HTTP/1.1 410"));
+        assert!(run(&ravi, &o["proposal"]).starts_with("HTTP/1.1 403"));
+        assert!(body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""))["flagged"].is_string());
+        assert!(run(&ravi, &o["proposal"]).starts_with("HTTP/1.1 403"), "a flagged session cannot start tasks");
     }
 
     fn asha_id(app: &AppState) -> String {
@@ -3547,6 +3918,34 @@ mod tests {
     }
 
     #[test]
+    fn test_only_admins_add_and_list_accounts() {
+        let app = app("accounts_admin");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+            a.save(&AppState::accounts_path(&app.root)).unwrap();
+        }
+        let new = |name: &str| json!({ "name": name, "password": "long-password-1", "kind": "personal" }).to_string();
+        for (who, pw) in [("asha", "correct horse"), ("ravi", "battery staple")] {
+            let t = sign_in(&app, who, pw);
+            assert!(call(&app, "POST", "/api/accounts", Some(&t), &new("sneaky")).starts_with("HTTP/1.1 403"), "{who} added an account");
+            assert!(call(&app, "GET", "/api/accounts", Some(&t), "").starts_with("HTTP/1.1 403"), "{who} listed accounts");
+        }
+        let boss = sign_in(&app, "boss", "battery staple");
+        let r = call(&app, "POST", "/api/accounts", Some(&boss), &new("mira"));
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(call(&app, "POST", "/api/accounts", Some(&boss), &new("MIRA")).starts_with("HTTP/1.1 400"), "duplicate name");
+        let short = json!({ "name": "x", "password": "short", "kind": "personal" }).to_string();
+        assert!(call(&app, "POST", "/api/accounts", Some(&boss), &short).starts_with("HTTP/1.1 400"), "short password");
+        sign_in(&app, "mira", "long-password-1");
+        let list = call(&app, "GET", "/api/accounts", Some(&boss), "");
+        assert!(list.contains("\"mira\"") && list.contains("\"personal\""), "{list}");
+        assert!(!list.contains("hash") && !list.contains("salt"), "secrets listed: {list}");
+        assert!(!body_of(&list)["accounts"].as_array().unwrap().iter().any(|a| a["name"] == "mira" && a["admin"] == true), "new accounts are not admins");
+    }
+
+    #[test]
     fn test_step2_drive_permission_table_all_cells() {
         let app = app("s2_perms");
         {
@@ -4136,6 +4535,59 @@ mod tests {
         assert_eq!(got, [("Open Desktop", "declined"), ("Open Downloads", "done")]);
         let theirs = body_of(&call(&app, "GET", "/api/actions", Some(&boss), ""));
         assert_eq!(theirs["actions"].as_array().unwrap().len(), 0, "another user's actions leaked");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_chat_pictures_are_checked_and_need_the_omni_model() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        assert_eq!(decode_images(&[png.to_string()], MAX_CHAT_IMAGES).unwrap()[0][..4], *b"\x89PNG");
+        assert!(decode_images(&[STD_B64_TEXT.to_string()], MAX_CHAT_IMAGES).is_err(), "not a picture");
+        assert!(decode_images(&vec![png.to_string(); 3], MAX_CHAT_IMAGES).is_err(), "at most two");
+        assert!(decode_images(&["%%%".to_string()], MAX_CHAT_IMAGES).is_err());
+
+        // A video is up to 8 frames, each with its time; a sound clip is one WAV.
+        let wav = format!("data:audio/wav;base64,{}", crate::maya::passkey::b64url(&{
+            let mut h = b"RIFF\0\0\0\0WAVE".to_vec();
+            h.resize(44, 0);
+            h
+        }));
+        let req = |v: Value| serde_json::from_value::<ChatReq>(v).unwrap();
+        let (frames, clip, note) = decode_media(&req(json!({ "message": "m", "images": vec![png; 3], "video_secs": [0.0, 1.5, 3.0], "audio": [wav] }))).unwrap();
+        assert_eq!((frames.len(), clip.len()), (3, 1));
+        assert_eq!(note.as_deref(), Some("(The pictures are frames of one video, at 0.0 s, 1.5 s, 3.0 s; the sound clip is its audio.)"));
+        assert!(decode_media(&req(json!({ "message": "m", "images": vec![png; 9], "video_secs": vec![0.0; 9] }))).is_err(), "at most 8 frames");
+        assert!(decode_media(&req(json!({ "message": "m", "images": vec![png; 2], "video_secs": [0.0] }))).is_err(), "a time per frame");
+        assert!(decode_media(&req(json!({ "message": "m", "images": [png], "video_secs": [-1.0] }))).is_err());
+        assert!(decode_media(&req(json!({ "message": "m", "audio": [STD_B64_TEXT] }))).is_err(), "not a WAV");
+        assert!(decode_media(&req(json!({ "message": "m", "audio": [wav, wav] }))).is_err(), "one clip");
+        assert_eq!(decode_media(&req(json!({ "message": "m", "audio": [wav] }))).unwrap().2, None);
+
+        let app = app("pictures");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let body = json!({ "message": "what is this?", "images": [png] }).to_string();
+        let r = call(&app, "POST", "/api/chat", Some(&asha), &body);
+        assert!(r.starts_with("HTTP/1.1 400") && r.contains("can't see pictures"), "{r}");
+        let r = call(&app, "POST", "/api/chat", Some(&asha), &json!({ "message": "what is this sound?", "audio": [wav] }).to_string());
+        assert!(r.starts_with("HTTP/1.1 400") && r.contains("hear sound clips"), "{r}");
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["pictures"], false);
+    }
+
+    /// "hello world" in standard base64.
+    const STD_B64_TEXT: &str = "aGVsbG8gd29ybGQ=";
+
+    #[test]
+    fn test_screen_text_is_used_once_by_its_own_session() {
+        let (app, boss, emp) = office_with_prod_rule("screen");
+        let emp_ctx = authorize(&app, Some(&format!("Bearer {emp}"))).unwrap();
+        let boss_ctx = authorize(&app, Some(&format!("Bearer {boss}"))).unwrap();
+        let p = Proposal { token: emp.clone(), action: computer::Action::Screen, summary: "Look".into(), created: Instant::now(), outcome: None, seen: Some("Words on the screen:\nhello".into()) };
+        app.proposals.lock().unwrap().insert("p1".into(), p);
+        assert_eq!(take_screen(&app, &boss_ctx), None, "another session read this screen");
+        // The follow-up question is answered from the screen text, not offered as a new card.
+        let out = call(&app, "POST", "/api/chat", Some(&emp), r#"{"message":"can you see my screen"}"#);
+        assert!(!out.contains("\"desktop\""), "asked again instead of answering: {out}");
+        assert_eq!(take_screen(&app, &emp_ctx), None, "screen text was kept after the answer");
         let _ = std::fs::remove_dir_all(&app.root);
     }
 }

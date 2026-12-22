@@ -258,9 +258,12 @@ impl Sessions {
 
     /// Refuses a name with too many recent failed sign-ins (password or passkey).
     pub fn check_rate(&mut self, name: &str, now: Instant) -> Result<(), LoginError> {
-        let recent = self.failures.entry(name.to_ascii_lowercase()).or_default();
-        recent.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-        if recent.len() >= MAX_FAILED_PER_MINUTE {
+        // Drop old entries for every name, so guessing many names can't grow this map forever.
+        self.failures.retain(|_, v| {
+            v.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+            !v.is_empty()
+        });
+        if self.failures.get(&name.to_ascii_lowercase()).is_some_and(|v| v.len() >= MAX_FAILED_PER_MINUTE) {
             return Err(LoginError::TooManyAttempts);
         }
         Ok(())
@@ -413,6 +416,11 @@ mod tests {
 
         let tok = sess.login(&s, "ravi", "battery staple", t1).unwrap();
         assert!(sess.get_mut(&tok, t1).is_some());
+        for i in 0..50 {
+            sess.fail(&format!("guess{i}"), t1);
+        }
+        sess.check_rate("asha", t1 + Duration::from_secs(61)).unwrap();
+        assert!(sess.failures.is_empty(), "old failed sign-ins for other names are dropped");
         sess.logout(&tok);
         assert!(sess.get_mut(&tok, t1).is_none(), "logout is server-side");
     }

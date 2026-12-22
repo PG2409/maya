@@ -32,6 +32,13 @@ pub fn is_reserved_name(name: &str) -> bool {
     low == TRASH || low.starts_with(".maya-")
 }
 
+/// `con`, `nul.txt`, `COM1` and the like open a device on Windows, not a file.
+pub fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
+}
+
 pub fn valid_name(name: &str) -> bool {
     (1..=120).contains(&name.chars().count())
         && name != "."
@@ -39,6 +46,7 @@ pub fn valid_name(name: &str) -> bool {
         && !name.ends_with('.')
         && !name.ends_with(' ')
         && !is_reserved_name(name)
+        && !is_windows_device(name)
         && !name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
 }
 
@@ -707,11 +715,12 @@ mod tests {
     #[test]
     fn test_paths_cannot_escape() {
         let base = tmp("escape");
-        for bad in ["..", "../x", "a/../../x", "C:", "a\\b", "x:y", "con?", "dot."] {
+        for bad in ["..", "../x", "a/../../x", "C:", "a\\b", "x:y", "con?", "dot.", "con", "NUL.txt", "a/Com1.md", "lpt9"] {
             assert!(resolve(&base, bad).is_err(), "{bad}");
         }
         assert_eq!(resolve(&base, "a/b.txt").unwrap(), base.join("a").join("b.txt"));
         assert_eq!(resolve(&base, "").unwrap(), base);
+        assert!(resolve(&base, "console.txt").is_ok() && resolve(&base, "com10").is_ok());
     }
 
     #[test]

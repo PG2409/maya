@@ -15,9 +15,24 @@ pub enum Action {
     Url(String),
     /// A web search, opened in the default browser.
     Search(String),
+    /// Read the words on the screen and the open windows' titles, for the next answer only.
+    Screen,
+    /// Use the mouse and keyboard, step by step, to finish this task (see `control`).
+    Control(String),
 }
 
-pub const HELP: &str = "I can open a folder (Downloads, Documents, Desktop, Pictures, Music, Videos), an app (Notepad, Calculator, Paint, File Explorer, Settings), a website (open example.com) or a web search (search the web for ...).";
+pub const HELP: &str = "I can open a folder (Downloads, Documents, Desktop, Pictures, Music, Videos), an app (Notepad, Calculator, Paint, File Explorer, Settings), a website (open example.com), a web search (search the web for ...) look at your screen (what's on my screen?) or do a task with your mouse and keyboard (use my computer to ...).";
+
+const CONTROL_PREFIXES: [&str; 13] = [
+    "use my computer to ", "use the computer to ", "use my pc to ", "use my laptop to ", "take control and ", "take control to ",
+    "take over and ", "take over to ", "control my computer and ", "control my computer to ", "on my computer, ",
+    "do this on my computer: ", "do it on my computer: ",
+];
+
+const SCREEN_VERBS: [&str; 9] = ["see ", "look at ", "read ", "check ", "what's on ", "whats on ", "what is on ", "describe ", "what do you see on "];
+const SCREEN_NOUNS: [&str; 6] = ["my screen", "my desktop", "the screen", "my display", "my computer screen", "this screen"];
+/// Longest screen text handed to the model.
+pub const SCREEN_CHARS: usize = 3000;
 
 const FOLDERS: [(&str, &str, &str); 6] = [
     ("downloads", "Downloads", "Downloads"),
@@ -48,11 +63,18 @@ const MAX_QUERY: usize = 200;
 /// The action this whole request asks for, or None (then it is an ordinary chat message).
 pub fn parse(text: &str) -> Option<Action> {
     let mut t = text.trim().trim_end_matches(['.', '!', '?']).trim();
-    for p in ["please ", "maya, ", "maya ", "can you ", "could you ", "please "] {
+    for p in ["hi ", "hey ", "hello ", "please ", "maya, ", "maya ", "can you ", "could you ", "do you ", "please "] {
         t = strip_prefix_ci(t, p).unwrap_or(t).trim_start();
     }
     for s in [" please", " for me"] {
         t = strip_suffix_ci(t, s).unwrap_or(t).trim_end();
+    }
+    if let Some(task) = CONTROL_PREFIXES.iter().find_map(|p| strip_prefix_ci(t, p)) {
+        let task = task.trim();
+        return (!task.is_empty() && task.chars().count() <= crate::maya::control::MAX_TASK_CHARS).then(|| Action::Control(task.to_string()));
+    }
+    if let Some(rest) = SCREEN_VERBS.iter().find_map(|v| strip_prefix_ci(t, v)) {
+        return SCREEN_NOUNS.iter().any(|n| rest.trim().eq_ignore_ascii_case(n)).then_some(Action::Screen);
     }
     for p in ["search the web for ", "search online for ", "search google for ", "web search ", "google "] {
         if let Some(q) = strip_prefix_ci(t, p) {
@@ -85,6 +107,8 @@ pub fn describe(a: &Action) -> String {
         Action::App(label, ..) => format!("Open {label}"),
         Action::Url(u) => format!("Open {u} in your browser"),
         Action::Search(q) => format!("Search the web for \u{201c}{q}\u{201d} in your browser"),
+        Action::Screen => "Look at your screen: read its words and the names of open windows, on this laptop only, for one answer".into(),
+        Action::Control(t) => format!("Use your mouse and keyboard to: {t} (up to {} steps; press Esc to stop)", crate::maya::control::MAX_STEPS),
     }
 }
 
@@ -106,6 +130,8 @@ pub fn run(a: &Action) -> Result<(), String> {
         Action::Folder(_, shell) => ("explorer.exe", format!("shell:{shell}")),
         Action::App(_, prog, arg) => (*prog, arg.to_string()),
         Action::Url(_) | Action::Search(_) => ("explorer.exe", address(a).unwrap_or_default()),
+        Action::Screen => return Err("Use read_screen for this".into()),
+        Action::Control(_) => return Err("Use control::run_task for this".into()),
     };
     let mut cmd = std::process::Command::new(program);
     if !arg.is_empty() {
@@ -117,6 +143,81 @@ pub fn run(a: &Action) -> Result<(), String> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+// Primary screen at full resolution (DPI-aware), recognised by the OCR built into Windows. The
+// picture stays in memory and is never written to disk; only the text comes back.
+const SCREEN_PS: &str = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Runtime.WindowsRuntime; \
+Add-Type -Name Dpi -Namespace Maya -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'; \
+$null = [Maya.Dpi]::SetProcessDPIAware(); \
+'Open windows:'; Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { '- ' + $_.MainWindowTitle }; \
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \
+$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; \
+$g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); $g.Dispose(); \
+$ms = New-Object System.IO.MemoryStream; $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $bmp.Dispose(); $ms.Position = 0; \
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]; \
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]; \
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
+function Wait-Op($op, $type) { $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op)); $null = $task.Wait(-1); $task.Result }; \
+$ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms); \
+$dec = Wait-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
+$sb = Wait-Op ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
+$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
+if (-not $eng) { throw 'No Windows text-recognition language is installed' }; \
+$r = Wait-Op ($eng.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult]); \
+'Words on the screen:'; $r.Lines | ForEach-Object { $_.Text }";
+
+/// What is on the screen right now, as text: open window titles, then the words seen on screen.
+/// shortcut: words only (Windows OCR), no pictures or layout; use a local vision model once the user approves downloading one.
+pub fn read_screen() -> Result<String, String> {
+    if !cfg!(windows) {
+        return Err("Reading the screen works on Windows only".into());
+    }
+    let text = powershell(SCREEN_PS, 20).map_err(|e| if e.contains("too long") { "Reading the screen took too long".to_string() } else { "Could not read the screen".to_string() })?;
+    tidy_screen(&text).ok_or_else(|| "No words could be read on the screen".into())
+}
+
+/// Runs a fixed PowerShell script (never user text) and returns what it printed, or an error
+/// when it fails or runs past `secs`.
+pub fn powershell(script: &str, secs: u64) -> Result<String, String> {
+    let mut child = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not start PowerShell: {e}"))?;
+    let mut out = child.stdout.take().ok_or("PowerShell gave no output")?;
+    // Read while it runs, so a full pipe can never stall it.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(st) => break st,
+            None if std::time::Instant::now() > deadline => {
+                let _ = child.kill();
+                return Err("PowerShell took too long".into());
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    };
+    let text = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    if !status.success() {
+        return Err("PowerShell failed".into());
+    }
+    Ok(text)
+}
+
+/// Trims blank lines and caps the length; None when no words were read.
+fn tidy_screen(raw: &str) -> Option<String> {
+    let text = raw.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+    let seen = text.split_once("Words on the screen:").is_some_and(|(_, w)| !w.trim().is_empty());
+    seen.then(|| text.chars().take(SCREEN_CHARS).collect())
 }
 
 /// "example.com/docs" or "https://example.com": an http(s) address with a plain host name.
@@ -200,5 +301,25 @@ mod tests {
             assert_eq!(parse(chat), None, "{chat}");
         }
         assert!(describe(&parse("open notepad").unwrap_or(Action::Url(String::new()))).contains("Notepad"));
+    }
+
+    #[test]
+    fn test_screen_requests_and_tidy() {
+        for ask in ["hi can you see my desktop", "Can you see my screen?", "what's on my screen", "look at my screen please", "Maya, read the screen", "do you see my desktop"] {
+            assert_eq!(parse(ask), Some(Action::Screen), "{ask}");
+        }
+        for chat in ["see my screen and delete everything", "look at my screen recorder settings", "open desktop", "read my email"] {
+            assert_ne!(parse(chat), Some(Action::Screen), "{chat}");
+        }
+        assert_eq!(parse("open desktop"), Some(Action::Folder("Desktop", "Desktop")));
+        assert_eq!(parse("Maya, use my computer to open notepad and type hello."), Some(Action::Control("open notepad and type hello".into())));
+        assert_eq!(parse("take control and rename the file"), Some(Action::Control("rename the file".into())));
+        assert_eq!(parse("use my computer to "), None);
+        assert_eq!(parse(&format!("use my computer to {}", "x".repeat(600))), None);
+        assert!(run(&Action::Control("x".into())).is_err());
+        assert!(run(&Action::Screen).is_err());
+        assert_eq!(tidy_screen("Open windows:\r\n- Notepad\r\n\r\nWords on the screen:\r\n  \r\n"), None);
+        assert_eq!(tidy_screen("Open windows:\n- Notepad\n\nWords on the screen:\nHello  \n").as_deref(), Some("Open windows:\n- Notepad\nWords on the screen:\nHello"));
+        assert_eq!(tidy_screen(&format!("Words on the screen:\n{}", "x".repeat(9000))).map(|t| t.chars().count()), Some(SCREEN_CHARS));
     }
 }

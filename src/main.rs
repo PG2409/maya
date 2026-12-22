@@ -2534,6 +2534,36 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "deskdive-config" {
+        let mut model_id = "olmoe_tefq".to_string();
+        let mut port = 11435u16;
+        let mut whisper = false;
+        let mut i = 0;
+        while i < raw_args.len() {
+            if raw_args[i] == "--model-id" && i + 1 < raw_args.len() {
+                model_id = raw_args[i + 1].clone();
+                i += 2;
+            } else if (raw_args[i] == "--port" || raw_args[i] == "-p") && i + 1 < raw_args.len() {
+                if let Ok(p) = raw_args[i + 1].parse::<u16>() {
+                    port = p;
+                }
+                i += 2;
+            } else if raw_args[i] == "--whisper" {
+                whisper = true;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        let speech = if whisper { "sri_whisper" } else { "disabled" };
+        println!("[routing]\nbrain = \"sri_local\"\nspeech = \"{speech}\"\nmotor = \"direct\"\nverify = \"os\"\n");
+        println!("[profiles.sri_local]\nadapter = \"openai-compat\"\nmodel = \"{model_id}\"\nendpoint = \"http://127.0.0.1:{port}/v1\"\n");
+        if whisper {
+            println!("[profiles.sri_whisper]\nadapter = \"openai-transcribe\"\nmodel = \"whisper-large-v3-turbo\"\nendpoint = \"http://127.0.0.1:{port}/v1\"");
+        }
+        return Ok(());
+    }
+
     if command == "serve" || command == "app" {
         let mut port = 11435u16;
         let mut host = "127.0.0.1".to_string();
@@ -2546,6 +2576,7 @@ fn run() -> Result<(), String> {
         let mut ui = command == "app";
         let mut desktop = command == "app";
         let mut whisper: Option<std::path::PathBuf> = None;
+        let mut omni_dir: Option<std::path::PathBuf> = None;
         let mut harness_dir: Option<std::path::PathBuf> = Some(std::path::PathBuf::from("harness")).filter(|p| p.join("base").join("base.json").is_file());
         let mut i = 0;
         while i < raw_args.len() {
@@ -2558,6 +2589,9 @@ fn run() -> Result<(), String> {
                 i += 1;
             } else if raw_args[i] == "--whisper" && i + 1 < raw_args.len() {
                 whisper = Some(std::path::PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            } else if raw_args[i] == "--omni" && i + 1 < raw_args.len() {
+                omni_dir = Some(std::path::PathBuf::from(&raw_args[i + 1]));
                 i += 2;
             } else if raw_args[i] == "--harness" && i + 1 < raw_args.len() {
                 harness_dir = Some(std::path::PathBuf::from(&raw_args[i + 1]));
@@ -2634,6 +2668,20 @@ fn run() -> Result<(), String> {
                     (None, Some(_)) => println!("Voice needs SRI_PYTHON (a Python with torch + transformers); voice is off."),
                     _ => {}
                 }
+                if let Some(dir) = omni_dir {
+                    // The encoders only make sense next to the Qwen3-Omni language model they were trained with.
+                    let omni_lm = loaded.engine.manifest.model_name.to_ascii_lowercase().contains("omni");
+                    match &app.python {
+                        Some(py) if omni_lm && sri::maya::omni::Omni::looks_ready(&dir) => {
+                            println!("Pictures: Qwen3-Omni image encoder on the CPU from {} (loads on first use)", dir.display());
+                            app.enable_omni(py.clone(), dir);
+                        }
+                        _ => println!(
+                            "Pictures are off: they need SRI_PYTHON, a Qwen3-Omni --model, and the original Qwen3-Omni folder for --omni ({}).",
+                            dir.display()
+                        ),
+                    }
+                }
                 if let Some(dir) = &harness_dir {
                     let rt = sri::maya::harness::Runtime::load(dir, &model_dir)?;
                     println!("Harness: base hooks on, {} promoted artifact(s) for this model ({})", rt.promoted_count(), dir.display());
@@ -2706,7 +2754,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(feature = "research"))]
         {
             let _ = manifest_opt;
-            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--desktop] [--whisper <dir>] [--harness <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY). `sri app --model <dir> ...` = serve --ui --desktop".into());
+            return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--desktop] [--whisper <dir>] [--omni <dir>] [--harness <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY). `sri app --model <dir> ...` = serve --ui --desktop".into());
         }
     }
 

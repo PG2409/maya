@@ -17,6 +17,7 @@ pub struct Message {
 
 pub fn valid_channel(name: &str) -> bool {
     (1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !super::drive::is_windows_device(name)
 }
 
 fn now() -> u64 {
@@ -103,6 +104,7 @@ mod tests {
         assert_eq!(channels(&org), vec!["general", "meetings"]);
         assert!(create_channel(&org, "../etc").is_err());
         assert!(create_channel(&org, "Billing").is_err());
+        assert!(create_channel(&org, "con").is_err() && create_channel(&org, "com1").is_err(), "Windows device names");
         create_channel(&org, "billing").unwrap();
         assert!(channels(&org).contains(&"billing".to_string()));
         assert!(post(&org, "nope", "ravi", "hi").is_err());

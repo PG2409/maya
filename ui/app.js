@@ -9,6 +9,9 @@ const QUICK = new URLSearchParams(location.search).has("quick");
 if (QUICK) { document.documentElement.classList.add("quick"); document.title = "Ask Maya"; }
 // Esc stops whatever Maya is doing; rebuilt by each initShell so it sees the current state.
 let stopAll = () => false;
+// The desktop app's see-through status pill mirrors the "Ask Maya" window (rebuilt per initShell).
+let hudSync = async () => {};
+let hudTimer = null;
 let me = null;
 let pendingUnsent = null; // In-memory only: restores unsent chat input for the same user after 401 re-login.
 
@@ -321,7 +324,7 @@ function initShell() {
   $("who").hidden = false;
   $("who-name").textContent = me.name;
   $("account-switch").textContent = me.kind + " ▾";
-  $("settings-who").textContent = me.name + " · " + me.kind + (me.admin ? " (administrator)" : "");
+  $("settings-who").textContent = me.name + " · " + (me.kind === "office" ? "Office" : "Personal") + (me.admin ? " (administrator)" : "");
   document.body.dataset.kind = me.kind;
   const hour = new Date().getHours();
   $("greet").textContent = (hour < 12 ? "Good morning, " : hour < 18 ? "Good afternoon, " : "Good evening, ") + me.name + ".";
@@ -330,8 +333,12 @@ function initShell() {
   $("chat-cloud-wrap").hidden = !(me.kind === "office" && me.cloud);
   $("details-send").hidden = $("chat-cloud-wrap").hidden;
   $("code-tests").disabled = !me.python;
-  document.querySelectorAll(".orb").forEach((o) => { o.title = me.voice ? "Talk (Ctrl+M)" : "Voice is not set up on this laptop"; });
+  // Without a speech model the mic can't work, so the button would be an empty circle.
+  document.querySelectorAll(".orb").forEach((o) => { o.hidden = !me.voice; });
+  if (me.voice) drawOrbs();
+  $("people-form").hidden = !me.admin;
   $("converse-wrap").hidden = !me.voice;
+  $("chat-pic").hidden = !me.pictures;
   document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
   setStatusLine();
   $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
@@ -342,7 +349,18 @@ function initShell() {
   showFlag(me.flagged);
   syncChatEmpty();
   show(QUICK ? "chat" : me.features[0]);
-  if (QUICK) $("chat-input").focus();
+  if (QUICK) {
+    // Voice first, like a desktop companion: answers are spoken and Maya listens right away.
+    $("greet").textContent = "Ask me anything, or say \u201cwhat\u2019s on my screen?\u201d";
+    $("chat-input").focus();
+    clearInterval(hudTimer);
+    hudTimer = setInterval(() => hudSync(), 600);
+    if (me.voice) {
+      if (!$("speak").disabled) $("speak").checked = true;
+      $("converse").checked = true;
+      startListening();
+    }
+  }
   if (pendingUnsent) {
     const saved = pendingUnsent;
     pendingUnsent = null;
@@ -402,6 +420,7 @@ function show(feature) {
   }
   if (view === "settings" && me.kind === "office") loadOrg();
   if (view === "settings") loadActions();
+  if (view === "settings" && me.admin) loadPeople();
   if (document.documentElement.getAttribute("data-rail") === "overlay") {
     setRailMode("closed");
   }
@@ -810,7 +829,7 @@ function statusText(ev, target) {
 // A desktop action is a proposal: it runs only after the user allows exactly what is shown, at
 // most once, before it expires. A newer request replaces it (the server enforces all of this too).
 const pendingCards = new Set();
-function desktopCard(parent, d) {
+function desktopCard(parent, d, onAnswer) {
   const secs = d.expires_in || 60;
   const end = Date.now() + secs * 1000;
   parent.classList.add("action-card");
@@ -826,6 +845,7 @@ function desktopCard(parent, d) {
   bar.append(fill);
   const tick = setInterval(() => { note.textContent = "Expires in " + Math.max(0, Math.ceil((end - Date.now()) / 1000)) + " s"; }, 1000);
   const card = {
+    d, end,
     settle(msg, ok) {
       yes.remove(); no.remove(); note.textContent = msg;
       parent.classList.add("settled");
@@ -838,18 +858,53 @@ function desktopCard(parent, d) {
     yes.disabled = no.disabled = true;
     const r = await api("POST", "/api/desktop/decide", { proposal: d.proposal, allow });
     card.settle(r.ok ? r.data.message : r.data.error || "Could not do that", r.ok && r.data.status === "done");
+    // "What's on my screen?": once allowed, ask the same question again so Maya answers from what she read.
+    if (r.ok && r.data.answer && onAnswer) onAnswer();
+    if (r.ok && r.data.control) runControl(parent, d.proposal);
     if (/flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
   };
   // Only a real click or key press on this laptop approves; a script-made click does nothing.
   yes.addEventListener("click", (e) => { if (e.isTrusted) decide(true); });
   no.addEventListener("click", () => decide(false));
   card.cancel = () => { if (!no.disabled) decide(false); };
+  // A click on the status pill's Confirm/Cancel: a real click in Maya's own window on this laptop.
+  card.decide = (allow) => { if (!no.disabled) decide(allow); };
   card.timer = setTimeout(() => card.settle("Expired. Ask again if you still want it."), secs * 1000);
   pendingCards.add(card);
   setStatusLine();
   row.append(yes, no, note);
   // No auto-focus: an Enter meant for the next message must never approve an action.
   parent.append(row, bar);
+}
+// "Use my computer to ...": after the one OK, Maya works step by step and shows each step here.
+// Esc anywhere, the pill's Stop, or Stop in this window ends it at once.
+async function runControl(bot, proposal) {
+  const steps = el("ol", null, "control-steps");
+  const status = el("span", "Starting\u2026 Press Esc to stop.", "meta");
+  bot.append(steps, status);
+  hudBody = status;
+  chatAbort = new AbortController();
+  setVoice("thinking");
+  const res = await stream("/api/control", { proposal }, (e) => {
+    if (e.queue) status.textContent = "Waiting, " + e.queue + " ahead";
+    if (e.step) {
+      const li = el("li", e.did);
+      if (e.thought) li.title = e.thought;
+      steps.append(li);
+      status.textContent = "Step " + e.step + ": " + e.did + " \u00b7 Esc to stop";
+    }
+    if (e.done) {
+      status.textContent = e.text;
+      bot.classList.toggle("error", e.status === "blocked" || e.status === "failed");
+      speak(e.text);
+      if (e.status === "blocked") api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+    }
+    if (e.error) { status.textContent = e.error; bot.classList.add("error"); }
+  }, chatAbort.signal);
+  if (res.aborted) status.textContent = "Stopped. You have the mouse and keyboard back.";
+  chatAbort = null;
+  if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+  setStatusLine();
 }
 function supersedeCards() {
   for (const c of [...pendingCards]) c.settle("Replaced by your newer request. Nothing was opened.");
@@ -885,6 +940,137 @@ function addPromptTick(msg, text) {
 }
 
 let chatAbort = null;
+let hudBody = null; // the reply being written, for the status pill
+
+// Pictures for the next chat message, as small JPEG data URLs (the model sees ~512x512 anyway).
+let chatPics = [];
+const PIC_MAX_AREA = 512 * 512;
+function shrinkPicture(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, Math.sqrt(PIC_MAX_AREA / (img.naturalWidth * img.naturalHeight)));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.naturalWidth * k));
+      c.height = Math.max(1, Math.round(img.naturalHeight * k));
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL("image/jpeg", 0.85));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("not a picture")); };
+    img.src = url;
+  });
+}
+// A video becomes up to 8 small frames plus its sound; a sound file becomes a 16 kHz mono WAV.
+// Both are made here in the browser, and the 1 MB request limit caps the sound at 20 s.
+let chatVideo = null; // { frames: [dataURL], secs: [number] }
+let chatClip = null; // { wav: dataURL, secs: number }
+const FRAME_MAX_AREA = 256 * 256, MAX_FRAMES = 8, CLIP_MAX_SECS = 20;
+async function toWav(file) {
+  const audio = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(await file.arrayBuffer());
+  const n = Math.min(audio.length, CLIP_MAX_SECS * 16000);
+  const mix = new Float32Array(n);
+  for (let c = 0; c < audio.numberOfChannels; c++) {
+    const d = audio.getChannelData(c);
+    for (let i = 0; i < n; i++) mix[i] += d[i] / audio.numberOfChannels;
+  }
+  const v = new DataView(new ArrayBuffer(44 + n * 2));
+  const tag = (o, t) => { for (let i = 0; i < 4; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  tag(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); tag(8, "WAVE"); tag(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true);
+  v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); tag(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, mix[i])) * 32767, true);
+  const wav = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(new Blob([v.buffer], { type: "audio/wav" })); });
+  return { wav, secs: Math.round(n / 1600) / 10 };
+}
+async function videoFrames(file) {
+  const url = URL.createObjectURL(file);
+  const v = document.createElement("video");
+  v.muted = true;
+  v.preload = "auto";
+  try {
+    await new Promise((ok, bad) => { v.onloadeddata = ok; v.onerror = () => bad(new Error("not a video")); v.src = url; });
+    const dur = Number.isFinite(v.duration) ? v.duration : 0;
+    const n = Math.max(1, Math.min(MAX_FRAMES, Math.ceil(dur / 2)));
+    const k = Math.min(1, Math.sqrt(FRAME_MAX_AREA / (v.videoWidth * v.videoHeight)));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(v.videoWidth * k));
+    c.height = Math.max(1, Math.round(v.videoHeight * k));
+    const frames = [], secs = [];
+    for (let i = 0; i < n; i++) {
+      const t = dur * (i + 0.5) / n;
+      await new Promise((ok) => { v.onseeked = ok; v.currentTime = t; });
+      c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+      frames.push(c.toDataURL("image/jpeg", 0.8));
+      secs.push(Math.round(t * 10) / 10);
+    }
+    return { frames, secs };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+function thumb(src, label, onRemove) {
+  const wrap = el("span", null, "pic-thumb");
+  const im = document.createElement("img");
+  im.src = src;
+  im.alt = label;
+  const x = el("button", "×", "pic-x");
+  x.type = "button";
+  x.setAttribute("aria-label", "Remove " + label.toLowerCase());
+  x.addEventListener("click", () => { onRemove(); drawPics(); });
+  wrap.append(im, x);
+  return wrap;
+}
+function drawPics() {
+  const box = $("chat-pics");
+  const items = chatPics.map((src, i) => thumb(src, "Picture " + (i + 1), () => chatPics.splice(i, 1)));
+  if (chatVideo) {
+    const t = thumb(chatVideo.frames[0], "Video", () => { chatVideo = null; });
+    t.append(el("span", "\u25b6 " + chatVideo.frames.length, "pic-tag"));
+    items.push(t);
+  }
+  if (chatClip) {
+    const chip = el("span", "\u266a " + chatClip.secs + " s", "pic-thumb pic-clip");
+    const x = el("button", "×", "pic-x");
+    x.type = "button";
+    x.setAttribute("aria-label", "Remove sound clip");
+    x.addEventListener("click", () => { chatClip = null; drawPics(); });
+    chip.append(x);
+    items.push(chip);
+  }
+  box.replaceChildren(...items);
+  box.hidden = !items.length;
+}
+async function addPictures(files) {
+  if (!me || !me.pictures) return;
+  for (const f of files) {
+    try {
+      if (/^image\/(png|jpeg|webp)$/.test(f.type) && chatPics.length < 2) {
+        chatVideo = null; // a message carries pictures or one video
+        chatPics.push(await shrinkPicture(f));
+      } else if (f.type.startsWith("video/")) {
+        chatPics = [];
+        chatVideo = await videoFrames(f);
+        chatClip = await toWav(f).catch(() => null); // a silent video has no sound track
+      } else if (f.type.startsWith("audio/")) {
+        chatClip = await toWav(f);
+      }
+    } catch { /* skipped: a file the browser cannot read */ }
+  }
+  drawPics();
+}
+$("chat-pic").addEventListener("click", () => $("chat-pic-file").click());
+$("chat-pic-file").addEventListener("change", (ev) => { addPictures(ev.target.files); ev.target.value = ""; });
+$("chat-input").addEventListener("paste", (ev) => {
+  const files = [...(ev.clipboardData ? ev.clipboardData.files : [])].filter((f) => /^(image|audio|video)\//.test(f.type));
+  if (files.length && me && me.pictures) { ev.preventDefault(); addPictures(files); }
+});
+$("chat-form").addEventListener("drop", (ev) => {
+  const files = [...(ev.dataTransfer ? ev.dataTransfer.files : [])].filter((f) => /^(image|audio|video)\//.test(f.type));
+  if (files.length && me && me.pictures) { ev.preventDefault(); addPictures(files); }
+});
+$("chat-form").addEventListener("dragover", (ev) => { if (me && me.pictures) ev.preventDefault(); });
 $("chat-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
   if (chatAbort) { chatAbort.abort(); return; }
@@ -958,10 +1144,11 @@ async function openSavedChat(id) {
   log.scrollTop = log.scrollHeight;
 }
 
-async function sendChat(text, fromVoice) {
+// `again`: the same question re-asked after the user allowed a screen look; no second bubble.
+async function sendChat(text, fromVoice, again) {
   text = text.trim();
   if (!text) return;
-  $("chat-input").value = "";
+  if (!again) $("chat-input").value = "";
   supersedeCards();
   const btn = $("chat-send");
   btn.textContent = "■";
@@ -972,13 +1159,29 @@ async function sendChat(text, fromVoice) {
   chatAbort = new AbortController();
 
   const log = $("chat-log");
-  const mine = el("div", text, "msg user");
-  log.append(mine);
-  addPromptTick(mine, text);
+  const vid = again ? null : chatVideo;
+  const clip = again ? null : chatClip;
+  const pics = again ? [] : vid ? vid.frames : chatPics.splice(0);
+  if (!again) { chatVideo = null; chatClip = null; }
+  drawPics();
+  if (!again) {
+    const mine = el("div", text, "msg user");
+    if (clip) mine.prepend(el("span", "\u266a Sound clip, " + clip.secs + " s", "msg-clip"));
+    for (const src of vid ? pics.slice(0, 1) : pics) {
+      const im = document.createElement("img");
+      im.src = src;
+      im.alt = vid ? "Your video" : "Your picture";
+      im.className = "msg-pic";
+      mine.prepend(im);
+    }
+    log.append(mine);
+    addPromptTick(mine, text);
+  }
   syncChatEmpty();
   log.scrollTop = log.scrollHeight;
   const bot = el("div", null, "msg bot");
   const body = el("span", "…");
+  hudBody = body;
   const meta = el("span", "", "meta");
   bot.append(body, meta);
   log.append(bot);
@@ -996,13 +1199,13 @@ async function sendChat(text, fromVoice) {
   const senderName = me ? me.name : null;
   try {
     let chatText = text;
-    if (!$("chat-cloud").checked) {
+    if (!$("chat-cloud").checked && !pics.length && !clip) {
       const d = await api("POST", "/api/dispatch", { text }).catch(() => ({ ok: false }));
       if (d.ok && d.data) {
         if (d.data.desktop) {
           clearSlow();
           body.textContent = d.data.desktop.summary + "?";
-          desktopCard(bot, d.data.desktop);
+          desktopCard(bot, d.data.desktop, () => sendChat(text, fromVoice, true));
           speak(d.data.desktop.summary + "?");
           if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
           return;
@@ -1027,13 +1230,13 @@ async function sendChat(text, fromVoice) {
       }
     }
 
-    const res = await stream("/api/chat", { message: chatText, read_mood: $("chat-mood").checked, style: $("chat-style").value, cloud: $("chat-cloud").checked, voice: !!fromVoice }, (e) => {
+    const res = await stream("/api/chat", { message: chatText, read_mood: $("chat-mood").checked, style: $("chat-style").value, cloud: $("chat-cloud").checked, voice: !!fromVoice, images: pics, audio: clip ? [clip.wav] : [], video_secs: vid ? vid.secs : [] }, (e) => {
       // Follow the answer only while the user is at the bottom; never yank them back while they read.
       const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
       if (e.queue) { meta.textContent = "Waiting, " + e.queue + " ahead"; setStatusLine(e.queue); }
       if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
       if (e.reading) { clearSlow(); if (meta.textContent.startsWith("Waiting, ")) meta.textContent = ""; meta.textContent = "Reading " + e.reading + " in parts…"; }
-      if (e.desktop) desktopCard(bot, e.desktop);
+      if (e.desktop) desktopCard(bot, e.desktop, () => sendChat(text, fromVoice, true));
       if (e.steer) $("details-mood").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
       if (e.delta) {
         clearSlow();
@@ -1226,7 +1429,7 @@ function renderFiles(hits) {
   const hot = new Set(hits || []);
   const filtered = ide.files.filter((p) => p.toLowerCase().includes(f)).slice(0, 400);
   if (!filtered.length) {
-    $("ide-files").replaceChildren(el("li", ide.root.startsWith("drive:") ? "No code here yet. Upload your project in Drive, or open a folder." : "No code files found.", "muted small"));
+    $("ide-files").replaceChildren(el("li", ide.root.startsWith("drive:") ? "No code here yet. Upload your project in Files, or open a folder." : "No code files found.", "muted small"));
     return;
   }
   const tree = { dirs: new Map(), files: [] };
@@ -2532,6 +2735,13 @@ $("converse").addEventListener("change", () => {
   }
 });
 
+const MIC_ERROR = {
+  NotAllowedError: "Microphone blocked for Maya. Click the icon at the top-left of this window and set Microphone to Allow",
+  SecurityError: "Microphone blocked for Maya. Click the icon at the top-left of this window and set Microphone to Allow",
+  NotFoundError: "No microphone found",
+  NotReadableError: "Another app is using the microphone",
+};
+
 function toggleMic() {
   if (!me || !me.voice) { $("voice-state").textContent = "Voice is not set up on this laptop"; return; }
   if (rec) finishUtterance(rec.speech); else startListening();
@@ -2547,8 +2757,23 @@ async function startListening() {
   if (rec) return;
   let media;
   try { media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
-  catch (_) { $("voice-state").textContent = "Microphone blocked"; return; }
+  catch (e) {
+    const why = MIC_ERROR[e && e.name] || "Microphone unavailable";
+    $("voice-state").textContent = why;
+    $("voice-state").title = why;
+    $("converse").checked = false;
+    setVoice("idle");
+    return;
+  }
   const ctx = new AudioContext();
+  // Opened by the hotkey (no click in the page), audio may start paused; resume() then waits for a click.
+  if (ctx.state === "suspended") await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 300))]);
+  if (ctx.state !== "running") {
+    media.getTracks().forEach((t) => t.stop());
+    ctx.close();
+    $("voice-state").textContent = "Click the circle to talk";
+    return;
+  }
   let proc;
   try {
     await ctx.audioWorklet.addModule("/voice-worklet.js");
@@ -2773,6 +2998,23 @@ $("passkey-add").addEventListener("click", async () => {
   if (r.ok) { me.passkeys = r.data.passkeys; setupPasskeyCard(); }
 });
 
+async function loadPeople() {
+  const r = await api("GET", "/api/accounts").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  $("people-list").replaceChildren(...r.data.accounts.map((a) => el("li", a.name + " \u00b7 " + (a.kind === "office" ? "Office" : "Personal") + (a.admin ? " (administrator)" : ""))));
+}
+
+$("people-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const name = $("people-name").value.trim();
+  $("people-status").textContent = "Adding\u2026";
+  const r = await api("POST", "/api/accounts", { name, password: $("people-pass").value, kind: $("people-kind").value });
+  $("people-pass").value = "";
+  if (r.ok) $("people-name").value = "";
+  $("people-status").textContent = r.ok ? name + " can sign in now." : (r.data.error || "Could not add the account");
+  if (r.ok) loadPeople();
+});
+
 $("pw-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("pw-status").textContent = "";
@@ -2782,6 +3024,28 @@ $("pw-form").addEventListener("submit", async (ev) => {
   $("pw-status").textContent = r.ok ? "Password updated. Other sessions signed out." : (r.data.error || "Could not update password");
 });
 
+  let hudOn = true, hudStopSeen = null;
+  hudSync = async () => {
+    if (!hudOn || !me) return;
+    const card = [...pendingCards].pop();
+    let state;
+    if (card) {
+      state = { phase: "confirm", caption: "", confirm: { proposal: card.d.proposal, summary: card.d.summary, expires_in: Math.max(0, Math.ceil((card.end - Date.now()) / 1000)) } };
+    } else {
+      const phase = voiceState === "speaking" ? "speaking" : voiceState === "listening" ? "listening" : chatAbort || voiceState !== "idle" ? "thinking" : "ready";
+      let caption = $("voice-caption").textContent;
+      if (!caption && chatAbort && hudBody && hudBody.textContent !== "…") caption = hudBody.textContent.slice(-160);
+      state = { phase, caption: caption.slice(0, 300) };
+    }
+    const r = await api("POST", "/api/hud", state).catch(() => ({ ok: false, status: 0 }));
+    if (!r.ok) { if (r.status === 403 || r.status === 404) hudOn = false; return; }
+    if (hudStopSeen === null) hudStopSeen = r.data.stop;
+    else if (r.data.stop > hudStopSeen) { hudStopSeen = r.data.stop; stopAll(); }
+    for (const d of r.data.decide || []) {
+      const c = [...pendingCards].find((x) => x.d.proposal === d.proposal);
+      if (c) c.decide(!!d.allow);
+    }
+  };
   stopAll = () => {
     const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking;
     if (chatAbort) chatAbort.abort();
@@ -2795,6 +3059,7 @@ $("pw-form").addEventListener("submit", async (ev) => {
   globalBound = true;
   shellEnter = enter;
   shellCleanup = () => {
+    clearInterval(hudTimer);
     clearTimeout(jobsTimer);
     clearTimeout(hubTimer);
     stopListening();
@@ -2826,3 +3091,9 @@ signInChannel.onmessage = (e) => {
 };
 
 if (token) enter(); else { checkSetup(); if (QUICK) signInChannel.postMessage("who?"); }
+
+// Closing the "Ask Maya" window hides the status pill at once (it also hides after 5 s of silence).
+addEventListener("pagehide", () => {
+  if (!QUICK || !token) return;
+  fetch("/api/hud", { method: "POST", keepalive: true, headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ phase: "off" }) }).catch(() => {});
+});

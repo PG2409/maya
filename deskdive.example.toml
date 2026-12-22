@@ -1,0 +1,25 @@
+# DeskDive configuration tailored to route 100% locally through baseairouting (sri / Maya).
+#
+# 1. Start Maya / sri server on this laptop:
+#      .\target\release\sri.exe serve --model C:\onep\models\olmoe_tefq --shree C:\onep\models\olmoe_tefq\shree_profile_v3.json --ui --whisper C:\onep\models\whisper-large-v3-turbo
+#    Or desktop mode:
+#      .\target\release\sri.exe app --model C:\onep\models\olmoe_tefq --shree C:\onep\models\olmoe_tefq\shree_profile_v3.json --whisper C:\onep\models\whisper-large-v3-turbo
+# 2. Run DeskDive with this config:
+#      deskdive run --config deskdive.example.toml
+
+[routing]
+brain = "sri_local"
+speech = "sri_whisper" # change to "disabled" if --whisper is not enabled
+motor = "direct"
+verify = "os"
+
+[profiles.sri_local]
+adapter = "openai-compat"
+model = "olmoe_tefq" # or "qwen3_30b_tefq" when serving qwen3_30b_tefq
+endpoint = "http://127.0.0.1:11435/v1"
+# api_key_env = "SRI_API_KEY" # required only if sri was started with --host 0.0.0.0
+
+[profiles.sri_whisper]
+adapter = "openai-transcribe"
+endpoint = "http://127.0.0.1:11435/v1"
+model = "whisper-large-v3-turbo"
