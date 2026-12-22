@@ -1,4 +1,4 @@
-//! Generalized TEFQ Sparse MoE Inference Engine (`OLMoE`, `Qwen3-30B-A3B`, etc.),
+﻿//! Generalized TEFQ Sparse MoE Inference Engine (`OLMoE`, `Qwen3-30B-A3B`, etc.),
 //! Embedded GGUF BPE Tokenizer (`olmo` + `qwen2`/`qwen3`), Pre-RoPE `q_norm`/`k_norm`,
 //! and Dual Direct-GPU / Capped 4-Tier `WindowsIoRingStorage` Streaming Runtime.
 
@@ -28,6 +28,10 @@ use std::path::Path;
 use std::time::Instant;
 use tokenizers::{AddedToken, Tokenizer};
 
+/// Prompt tokens run together per layer on the GPU (see `prefill_gpu`). Large, because each chunk
+/// loads every expert it uses once per layer: 64 meant ~10x more expert loads (README prompt:
+/// 50.7k vs 5.4k) and no speedup. Host memory is ~24 KiB per chunk token.
+const PREFILL_CHUNK: usize = 1024;
 const INITIAL_GPU_KV_TOKENS: usize = 256;
 
 /// Build a `tokenizers::Tokenizer` directly from GGUF KV tokenizer metadata.
@@ -540,13 +544,89 @@ pub struct TefqMoeEngine {
     steering: Vec<SteeringDelta>,
     /// When set, each forward step adds the post-layer residual of every layer here (`[layer][dim]`).
     capture: Option<Vec<Vec<f32>>>,
+    /// Set by `generate_multimodal` before each forward step, taken by that step.
+    step: Option<StepInput>,
+}
+
+/// An image, audio or video position: the encoder's embedding replaces the token lookup, and each
+/// `deepstack[i]` row is added to the residual after decoder layer `i` (Qwen3-VL / Omni DeepStack).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MmSlot {
+    pub embed: Vec<f32>,
+    pub deepstack: Vec<Vec<f32>>,
+}
+
+/// A prompt prepared by the multimodal encoder: token ids, one `[t, h, w]` M-RoPE position per
+/// token, the M-RoPE section sizes, and the encoder slots keyed by prompt index.
+#[derive(Clone, Debug, Default)]
+pub struct MmPrompt {
+    pub ids: Vec<u32>,
+    pub pos: Vec<[usize; 3]>,
+    pub sections: [usize; 3],
+    pub slots: HashMap<usize, MmSlot>,
+}
+
+impl MmPrompt {
+    /// Checks a prompt that came from outside the engine (the encoder sidecar).
+    pub fn validate(&self, hidden: usize, num_layers: usize, vocab: usize) -> Result<(), String> {
+        if self.ids.is_empty() || self.ids.len() != self.pos.len() {
+            return Err(format!("multimodal prompt has {} ids and {} positions", self.ids.len(), self.pos.len()));
+        }
+        if let Some(bad) = self.ids.iter().find(|&&t| t as usize >= vocab) {
+            return Err(format!("token id {bad} is outside the vocabulary ({vocab})"));
+        }
+        if self.sections.iter().sum::<usize>() * 2 > 4096 {
+            return Err("M-RoPE sections are too large".into());
+        }
+        // Video timestamps make positions larger than the token count, but never this large.
+        if self.pos.iter().flatten().any(|&p| p > MM_MAX_POSITION) {
+            return Err("multimodal position out of range".into());
+        }
+        for (&i, slot) in &self.slots {
+            let rows_ok = slot.embed.len() == hidden && slot.deepstack.iter().all(|r| r.len() == hidden);
+            if i >= self.ids.len() || !rows_ok || slot.deepstack.len() > num_layers {
+                return Err(format!("multimodal slot {i} does not fit the model"));
+            }
+            if !slot.embed.iter().chain(slot.deepstack.iter().flatten()).all(|x| x.is_finite()) {
+                return Err(format!("multimodal slot {i} has non-finite values"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The input for step `p`: the prompt's own entry, or a text position after the prompt
+    /// (decoding continues from the largest prompt position + 1, as the reference model does).
+    fn step_at(&self, p: usize) -> StepInput {
+        if p < self.ids.len() {
+            let slot = self.slots.get(&p);
+            return StepInput {
+                embed: slot.map(|s| s.embed.clone()),
+                rope: self.pos[p],
+                sections: self.sections,
+                deepstack: slot.map(|s| s.deepstack.clone()).unwrap_or_default(),
+            };
+        }
+        let next = self.pos.iter().flatten().max().map_or(0, |m| m + 1) + (p - self.ids.len());
+        StepInput { embed: None, rope: [next; 3], sections: self.sections, deepstack: Vec::new() }
+    }
+}
+
+const MM_MAX_POSITION: usize = 1 << 24;
+
+/// What one forward step uses in place of the plain token lookup and scalar RoPE position.
+#[derive(Clone, Debug, Default)]
+struct StepInput {
+    embed: Option<Vec<f32>>,
+    rope: [usize; 3],
+    sections: [usize; 3],
+    deepstack: Vec<Vec<f32>>,
 }
 
 /// One activation-steering term at the output of decoder layer `layer`.
 ///
 /// - `floor: None` (additive): `h += delta` on every token.
 /// - `floor: Some(t)` (self-limiting clamp): `delta` is a unit direction `u` and the residual is
-///   pushed only as far as needed so that `h·u ≥ t`: `h += max(0, t − h·u)·u`. Tokens already past
+///   pushed only as far as needed so that `hÂ·u â‰¥ t`: `h += max(0, t âˆ’ hÂ·u)Â·u`. Tokens already past
 ///   the target get no push, so the steering cannot overshoot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SteeringDelta {
@@ -637,10 +717,16 @@ fn rms_norm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
     }
 }
 
-fn apply_neox_rope(
+/// NeoX RoPE with interleaved multimodal positions (Qwen3-VL / Qwen3-Omni M-RoPE): rotary pair `i`
+/// turns by the height position when `i % 3 == 1` and by the width position when `i % 3 == 2`
+/// (inside `3 * sections[1]` / `3 * sections[2]`), otherwise by the time position. Equal
+/// positions, or zero sections, give plain RoPE.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mrope(
     q: &mut [f32],
     k: &mut [f32],
-    pos: usize,
+    pos: [usize; 3],
+    sections: [usize; 3],
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -650,29 +736,27 @@ fn apply_neox_rope(
     let mut cos = vec![0.0f32; half_dim];
     let mut sin = vec![0.0f32; half_dim];
     for i in 0..half_dim {
+        let axis = if i % 3 == 1 && i < 3 * sections[1] {
+            1
+        } else if i % 3 == 2 && i < 3 * sections[2] {
+            2
+        } else {
+            0
+        };
         let freq = 1.0f32 / rope_theta.powf((2 * i) as f32 / head_dim as f32);
-        let angle = (pos as f32) * freq;
+        let angle = (pos[axis] as f32) * freq;
         cos[i] = angle.cos();
         sin[i] = angle.sin();
     }
-
-    for h in 0..num_heads {
-        let base = h * head_dim;
-        for i in 0..half_dim {
-            let x0 = q[base + i];
-            let x1 = q[base + i + half_dim];
-            q[base + i] = x0 * cos[i] - x1 * sin[i];
-            q[base + i + half_dim] = x0 * sin[i] + x1 * cos[i];
-        }
-    }
-
-    for h in 0..num_kv_heads {
-        let base = h * head_dim;
-        for i in 0..half_dim {
-            let x0 = k[base + i];
-            let x1 = k[base + i + half_dim];
-            k[base + i] = x0 * cos[i] - x1 * sin[i];
-            k[base + i + half_dim] = x0 * sin[i] + x1 * cos[i];
+    for (x, heads) in [(q, num_heads), (k, num_kv_heads)] {
+        for h in 0..heads {
+            let base = h * head_dim;
+            for i in 0..half_dim {
+                let x0 = x[base + i];
+                let x1 = x[base + i + half_dim];
+                x[base + i] = x0 * cos[i] - x1 * sin[i];
+                x[base + i + half_dim] = x0 * sin[i] + x1 * cos[i];
+            }
         }
     }
 }
@@ -1427,6 +1511,7 @@ impl TefqMoeEngine {
             mode_name,
             steering: Vec::new(),
             capture: None,
+            step: None,
         })
     }
 
@@ -1447,7 +1532,7 @@ impl TefqMoeEngine {
         for s in &steering {
             if s.layer >= self.num_layers || s.delta.len() != self.hidden_size {
                 return Err(format!(
-                    "steering term for layer {} has dim {}; model has {} layers × {} dims",
+                    "steering term for layer {} has dim {}; model has {} layers Ã— {} dims",
                     s.layer,
                     s.delta.len(),
                     self.num_layers,
@@ -1889,6 +1974,198 @@ impl TefqMoeEngine {
         ranked
     }
 
+    /// One layer's attention for the token in `d_h` (rotated at `rope`) with its residual add, then
+    /// the FFN norm (left in `d_in_hidden`), the router logits and a zeroed `d_ffn_accum`.
+    fn gpu_attention(&mut self, l: usize, kv_cache: &mut GpuKvCache, rope: [usize; 3], sections: [usize; 3], router_logits: &mut [f32]) -> Result<(), String> {
+        let q_dim = self.num_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let rt = self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?;
+        let scratch = self.gpu_scratch.as_mut().ok_or_else(|| "GPU scratch missing".to_string())?;
+            let layer = &self.layers[l];
+            let d_attn_norm = layer
+                .attn_norm_gpu
+                .as_ref()
+                .ok_or_else(|| format!("Layer {l} missing GPU attn_norm"))?;
+            let d_ffn_norm = layer
+                .ffn_norm_gpu
+                .as_ref()
+                .ok_or_else(|| format!("Layer {l} missing GPU ffn_norm"))?;
+            let d_gate_inp = layer
+                .ffn_gate_inp_gpu
+                .as_ref()
+                .ok_or_else(|| format!("Layer {l} missing GPU ffn_gate_inp"))?;
+
+            rt.rms_norm_f32_into(
+                &mut scratch.d_in_hidden,
+                &scratch.d_h,
+                d_attn_norm,
+                1,
+                self.hidden_size,
+                self.rms_eps,
+            )?;
+            Self::run_matvec_gpu(rt, &layer.attn_q, &scratch.d_in_hidden, &mut scratch.d_q)?;
+            Self::run_matvec_gpu(rt, &layer.attn_k, &scratch.d_in_hidden, &mut scratch.d_k)?;
+            Self::run_matvec_gpu(rt, &layer.attn_v, &scratch.d_in_hidden, &mut scratch.d_v)?;
+
+            if let Some(d_qn) = layer.attn_q_norm_gpu.as_ref() {
+                let (n_vecs, v_dim) = if layer.attn_q_norm_per_head {
+                    (self.num_heads, self.head_dim)
+                } else {
+                    (1, q_dim)
+                };
+                rt.rms_norm_f32_inplace(&mut scratch.d_q, d_qn, n_vecs, v_dim, self.rms_eps)?;
+            }
+            if let Some(d_kn) = layer.attn_k_norm_gpu.as_ref() {
+                let (n_vecs, v_dim) = if layer.attn_k_norm_per_head {
+                    (self.num_kv_heads, self.head_dim)
+                } else {
+                    (1, kv_dim)
+                };
+                rt.rms_norm_f32_inplace(&mut scratch.d_k, d_kn, n_vecs, v_dim, self.rms_eps)?;
+            }
+
+            if rope[0] == rope[1] && rope[1] == rope[2] {
+                rt.rope_neox_f32_inplace(&mut scratch.d_q, self.num_heads, self.head_dim, rope[0], self.rope_theta)?;
+                rt.rope_neox_f32_inplace(&mut scratch.d_k, self.num_kv_heads, self.head_dim, rope[0], self.rope_theta)?;
+            } else {
+                // shortcut: image/video positions rotate on the host (one q and k per token,
+                // prefill only); add an M-RoPE kernel if image prefill becomes the bottleneck.
+                let mut q_host = rt.download_f32(&scratch.d_q)?;
+                let mut k_host = rt.download_f32(&scratch.d_k)?;
+                apply_mrope(&mut q_host, &mut k_host, rope, sections, self.num_heads, self.num_kv_heads, self.head_dim, self.rope_theta);
+                rt.upload_f32_into(&q_host, &mut scratch.d_q)?;
+                rt.upload_f32_into(&k_host, &mut scratch.d_k)?;
+            }
+
+            kv_cache.append(rt, &scratch.d_k, &scratch.d_v)?;
+            rt.attn_decode_gqa_f32_into(
+                &mut scratch.d_attn_out,
+                &scratch.d_q,
+                &kv_cache.k,
+                &kv_cache.v,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                kv_cache.len,
+                kv_cache.cap,
+                scale,
+            )?;
+
+            Self::run_matvec_gpu(
+                rt,
+                &layer.attn_output,
+                &scratch.d_attn_out,
+                &mut scratch.d_o,
+            )?;
+            rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, 1.0, self.hidden_size)?;
+
+            rt.rms_norm_f32_into(
+                &mut scratch.d_in_hidden,
+                &scratch.d_h,
+                d_ffn_norm,
+                1,
+                self.hidden_size,
+                self.rms_eps,
+            )?;
+            rt.matvec_f32_into(
+                d_gate_inp,
+                &scratch.d_in_hidden,
+                &mut scratch.d_router_logits,
+                self.num_experts,
+                self.hidden_size,
+            )?;
+            rt.download_f32_into(&scratch.d_router_logits, router_logits)?;
+            rt.zero_f32(&mut scratch.d_ffn_accum)?;
+        Ok(())
+    }
+
+    /// Adds the experts' sum (`d_ffn_accum`) to `d_h`, then the DeepStack row, steering and capture.
+    fn gpu_finish_layer(&mut self, l: usize, deepstack: Option<&Vec<f32>>) -> Result<(), String> {
+        let rt = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| "GPU runtime missing".to_string())?;
+        let scratch = self
+            .gpu_scratch
+            .as_mut()
+            .ok_or_else(|| "GPU scratch missing".to_string())?;
+        rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_ffn_accum, 1.0, self.hidden_size)?;
+        if let Some(row) = deepstack {
+            rt.upload_f32_into(row, &mut scratch.d_o)?;
+            rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, 1.0, self.hidden_size)?;
+        }
+        // Shree steering: d_o is free again here (attention output was already added).
+        for s in self.steering.iter().filter(|s| s.layer == l) {
+            let scale = if s.floor.is_some() {
+                let mut h_host = vec![0.0f32; self.hidden_size];
+                rt.download_f32_into(&scratch.d_h, &mut h_host)?;
+                s.push_scale(&h_host)
+            } else {
+                1.0
+            };
+            if scale > 0.0 {
+                rt.upload_f32_into(&s.delta, &mut scratch.d_o)?;
+                rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, scale, self.hidden_size)?;
+            }
+        }
+        if let Some(capture) = self.capture.as_mut() {
+            let mut h_host = vec![0.0f32; self.hidden_size];
+            rt.download_f32_into(&scratch.d_h, &mut h_host)?;
+            for (acc, x) in capture[l].iter_mut().zip(&h_host) {
+                *acc += x;
+            }
+        }
+        Ok(())
+    }
+
+    /// Output norm and LM head for the token in `d_h`.
+    fn gpu_logits(&mut self, logits_out: &mut [f32]) -> Result<(), String> {
+        let rt = self
+            .gpu
+            .as_ref()
+            .ok_or_else(|| "GPU runtime missing".to_string())?;
+        let scratch = self
+            .gpu_scratch
+            .as_mut()
+            .ok_or_else(|| "GPU scratch missing".to_string())?;
+        let d_out_norm = self
+            .output_norm_gpu
+            .as_ref()
+            .ok_or_else(|| "Missing GPU output_norm".to_string())?;
+        rt.rms_norm_f32_into(
+            &mut scratch.d_in_hidden,
+            &scratch.d_h,
+            d_out_norm,
+            1,
+            self.hidden_size,
+            self.rms_eps,
+        )?;
+        Self::run_matvec_gpu(
+            rt,
+            &self.output_weight,
+            &scratch.d_in_hidden,
+            &mut scratch.d_logits_vocab,
+        )?;
+        rt.download_f32_into(&scratch.d_logits_vocab, &mut logits_out[..self.vocab_size])
+    }
+
+    fn upload_h(&mut self, h: &[f32]) -> Result<(), String> {
+        let rt = self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?;
+        let scratch = self.gpu_scratch.as_mut().ok_or_else(|| "GPU scratch missing".to_string())?;
+        rt.upload_f32_into(h, &mut scratch.d_h)
+    }
+
+    fn download_h(&mut self, h: &mut [f32], normed: Option<&mut [f32]>) -> Result<(), String> {
+        let rt = self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?;
+        let scratch = self.gpu_scratch.as_mut().ok_or_else(|| "GPU scratch missing".to_string())?;
+        rt.download_f32_into(&scratch.d_h, h)?;
+        match normed {
+            Some(x) => rt.download_f32_into(&scratch.d_in_hidden, x),
+            None => Ok(()),
+        }
+    }
+
     fn forward_step_gpu_prof(
         &mut self,
         token_id: u32,
@@ -1897,137 +2174,23 @@ impl TefqMoeEngine {
         logits_out: &mut [f32],
         mut prof: Option<StepProfTuple<'_>>,
     ) -> Result<(), String> {
-        let h_init = self.embed_token(token_id)?;
-        let q_dim = self.num_heads * self.head_dim;
-        let kv_dim = self.num_kv_heads * self.head_dim;
-        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let step = self.step.take();
+        let h_init = match step.as_ref().and_then(|s| s.embed.clone()) {
+            Some(e) => e,
+            None => self.embed_token(token_id)?,
+        };
+        let rope = step.as_ref().map_or([pos; 3], |s| s.rope);
+        let sections = step.as_ref().map_or([0; 3], |s| s.sections);
         let mut router_logits = vec![0.0f32; self.num_experts];
         let mut router_probs = Vec::with_capacity(self.num_experts);
         let mut ranked = Vec::with_capacity(self.num_experts);
         let mut cold_ids = Vec::with_capacity(self.top_k);
         let mut expert_locs: Vec<Option<usize>> = Vec::with_capacity(self.top_k);
-
-        {
-            let rt = self
-                .gpu
-                .as_ref()
-                .ok_or_else(|| "forward_step_gpu called without GPU runtime".to_string())?;
-            let scratch = self
-                .gpu_scratch
-                .as_mut()
-                .ok_or_else(|| "forward_step_gpu called without GPU scratch".to_string())?;
-            rt.upload_f32_into(&h_init, &mut scratch.d_h)?;
-        }
+        self.upload_h(&h_init)?;
 
         for (l, kv_cache) in kv_caches.iter_mut().enumerate().take(self.num_layers) {
             let t_d = Instant::now();
-            {
-                let rt = self
-                    .gpu
-                    .as_ref()
-                    .ok_or_else(|| "GPU runtime missing".to_string())?;
-                let scratch = self
-                    .gpu_scratch
-                    .as_mut()
-                    .ok_or_else(|| "GPU scratch missing".to_string())?;
-                let layer = &self.layers[l];
-                let d_attn_norm = layer
-                    .attn_norm_gpu
-                    .as_ref()
-                    .ok_or_else(|| format!("Layer {l} missing GPU attn_norm"))?;
-                let d_ffn_norm = layer
-                    .ffn_norm_gpu
-                    .as_ref()
-                    .ok_or_else(|| format!("Layer {l} missing GPU ffn_norm"))?;
-                let d_gate_inp = layer
-                    .ffn_gate_inp_gpu
-                    .as_ref()
-                    .ok_or_else(|| format!("Layer {l} missing GPU ffn_gate_inp"))?;
-
-                rt.rms_norm_f32_into(
-                    &mut scratch.d_in_hidden,
-                    &scratch.d_h,
-                    d_attn_norm,
-                    1,
-                    self.hidden_size,
-                    self.rms_eps,
-                )?;
-                Self::run_matvec_gpu(rt, &layer.attn_q, &scratch.d_in_hidden, &mut scratch.d_q)?;
-                Self::run_matvec_gpu(rt, &layer.attn_k, &scratch.d_in_hidden, &mut scratch.d_k)?;
-                Self::run_matvec_gpu(rt, &layer.attn_v, &scratch.d_in_hidden, &mut scratch.d_v)?;
-
-                if let Some(d_qn) = layer.attn_q_norm_gpu.as_ref() {
-                    let (n_vecs, v_dim) = if layer.attn_q_norm_per_head {
-                        (self.num_heads, self.head_dim)
-                    } else {
-                        (1, q_dim)
-                    };
-                    rt.rms_norm_f32_inplace(&mut scratch.d_q, d_qn, n_vecs, v_dim, self.rms_eps)?;
-                }
-                if let Some(d_kn) = layer.attn_k_norm_gpu.as_ref() {
-                    let (n_vecs, v_dim) = if layer.attn_k_norm_per_head {
-                        (self.num_kv_heads, self.head_dim)
-                    } else {
-                        (1, kv_dim)
-                    };
-                    rt.rms_norm_f32_inplace(&mut scratch.d_k, d_kn, n_vecs, v_dim, self.rms_eps)?;
-                }
-
-                rt.rope_neox_f32_inplace(
-                    &mut scratch.d_q,
-                    self.num_heads,
-                    self.head_dim,
-                    pos,
-                    self.rope_theta,
-                )?;
-                rt.rope_neox_f32_inplace(
-                    &mut scratch.d_k,
-                    self.num_kv_heads,
-                    self.head_dim,
-                    pos,
-                    self.rope_theta,
-                )?;
-
-                kv_cache.append(rt, &scratch.d_k, &scratch.d_v)?;
-                rt.attn_decode_gqa_f32_into(
-                    &mut scratch.d_attn_out,
-                    &scratch.d_q,
-                    &kv_cache.k,
-                    &kv_cache.v,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.head_dim,
-                    kv_cache.len,
-                    kv_cache.cap,
-                    scale,
-                )?;
-
-                Self::run_matvec_gpu(
-                    rt,
-                    &layer.attn_output,
-                    &scratch.d_attn_out,
-                    &mut scratch.d_o,
-                )?;
-                rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, 1.0, self.hidden_size)?;
-
-                rt.rms_norm_f32_into(
-                    &mut scratch.d_in_hidden,
-                    &scratch.d_h,
-                    d_ffn_norm,
-                    1,
-                    self.hidden_size,
-                    self.rms_eps,
-                )?;
-                rt.matvec_f32_into(
-                    d_gate_inp,
-                    &scratch.d_in_hidden,
-                    &mut scratch.d_router_logits,
-                    self.num_experts,
-                    self.hidden_size,
-                )?;
-                rt.download_f32_into(&scratch.d_router_logits, &mut router_logits)?;
-                rt.zero_f32(&mut scratch.d_ffn_accum)?;
-            }
+            self.gpu_attention(l, kv_cache, rope, sections, &mut router_logits)?;
             if let Some(ref mut p) = prof {
                 *p.1 += t_d.elapsed().as_nanos() as u64;
             }
@@ -2173,73 +2336,124 @@ impl TefqMoeEngine {
                 }
             }
 
-            let rt = self
-                .gpu
-                .as_ref()
-                .ok_or_else(|| "GPU runtime missing".to_string())?;
-            let scratch = self
-                .gpu_scratch
-                .as_mut()
-                .ok_or_else(|| "GPU scratch missing".to_string())?;
-            rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_ffn_accum, 1.0, self.hidden_size)?;
-            // Shree steering: d_o is free again here (attention output was already added).
-            for s in self.steering.iter().filter(|s| s.layer == l) {
-                let scale = if s.floor.is_some() {
-                    let mut h_host = vec![0.0f32; self.hidden_size];
-                    rt.download_f32_into(&scratch.d_h, &mut h_host)?;
-                    s.push_scale(&h_host)
-                } else {
-                    1.0
-                };
-                if scale > 0.0 {
-                    rt.upload_f32_into(&s.delta, &mut scratch.d_o)?;
-                    rt.axpy_f32_inplace(&mut scratch.d_h, &scratch.d_o, scale, self.hidden_size)?;
-                }
-            }
-            if let Some(capture) = self.capture.as_mut() {
-                let mut h_host = vec![0.0f32; self.hidden_size];
-                rt.download_f32_into(&scratch.d_h, &mut h_host)?;
-                for (acc, x) in capture[l].iter_mut().zip(&h_host) {
-                    *acc += x;
-                }
-            }
+            self.gpu_finish_layer(l, step.as_ref().and_then(|s| s.deepstack.get(l)))?;
             if let Some(ref mut p) = prof {
                 *p.3 += t_e.elapsed().as_nanos() as u64;
             }
         }
 
         let t_l = Instant::now();
-        let rt = self
-            .gpu
-            .as_ref()
-            .ok_or_else(|| "GPU runtime missing".to_string())?;
-        let scratch = self
-            .gpu_scratch
-            .as_mut()
-            .ok_or_else(|| "GPU scratch missing".to_string())?;
-        let d_out_norm = self
-            .output_norm_gpu
-            .as_ref()
-            .ok_or_else(|| "Missing GPU output_norm".to_string())?;
-        rt.rms_norm_f32_into(
-            &mut scratch.d_in_hidden,
-            &scratch.d_h,
-            d_out_norm,
-            1,
-            self.hidden_size,
-            self.rms_eps,
-        )?;
-        Self::run_matvec_gpu(
-            rt,
-            &self.output_weight,
-            &scratch.d_in_hidden,
-            &mut scratch.d_logits_vocab,
-        )?;
-        let r = rt.download_f32_into(&scratch.d_logits_vocab, &mut logits_out[..self.vocab_size]);
+        let r = self.gpu_logits(logits_out);
         if let Some(ref mut p) = prof {
             *p.4 += t_l.elapsed().as_nanos() as u64;
         }
         r
+    }
+
+    /// The prompt in chunks, layer by layer. Within a layer each token's attention runs in order
+    /// (so it sees only earlier tokens); then every expert the chunk routed to is staged and loaded
+    /// once and run for all of its tokens, instead of once per token, which is what made prefill
+    /// slower than decoding. Logits come from the last prompt token only.
+    fn prefill_gpu(
+        &mut self,
+        tokens: &[u32],
+        mm: Option<&MmPrompt>,
+        kv: &mut [GpuKvCache],
+        logits_out: &mut [f32],
+        chunk_len: usize,
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> Result<(), String> {
+        let hidden = self.hidden_size;
+        let dims = (self.hidden_size, self.intermediate_size);
+        let mut router_logits = vec![0.0f32; self.num_experts];
+        let (mut probs, mut ranked) = (Vec::with_capacity(self.num_experts), Vec::with_capacity(self.num_experts));
+        let mut out = vec![0.0f32; hidden];
+        for (c, chunk) in tokens.chunks(chunk_len).enumerate() {
+            let first = c * chunk_len;
+            let steps: Vec<Option<StepInput>> = (0..chunk.len()).map(|i| mm.map(|m| m.step_at(first + i))).collect();
+            let mut hs = chunk
+                .iter()
+                .zip(&steps)
+                .map(|(&tok, s)| match s.as_ref().and_then(|s| s.embed.clone()) {
+                    Some(e) => Ok(e),
+                    None => self.embed_token(tok),
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut xs = vec![vec![0.0f32; hidden]; chunk.len()];
+            let mut routes: Vec<Vec<(usize, f32)>> = vec![Vec::new(); chunk.len()];
+            for (l, kv_cache) in kv.iter_mut().enumerate().take(self.num_layers) {
+                if !keep_going() {
+                    return Err("Generation cancelled by client".into());
+                }
+                for t in 0..chunk.len() {
+                    let (rope, sections) = steps[t].as_ref().map_or(([first + t; 3], [0; 3]), |s| (s.rope, s.sections));
+                    self.upload_h(&hs[t])?;
+                    self.gpu_attention(l, kv_cache, rope, sections, &mut router_logits)?;
+                    self.download_h(&mut hs[t], Some(&mut xs[t]))?;
+                    self.select_top_k_into(&router_logits, &mut probs, &mut ranked);
+                    routes[t].clone_from(&ranked);
+                }
+                // Each expert with the tokens (and weights) that chose it.
+                let mut users: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = std::collections::BTreeMap::new();
+                for (t, r) in routes.iter().enumerate() {
+                    for &(e, p) in r {
+                        users.entry(e).or_default().push((t, p));
+                    }
+                }
+                let mut acc = vec![vec![0.0f32; hidden]; chunk.len()];
+                let experts: Vec<usize> = users.keys().copied().collect();
+                for group in experts.chunks(8) {
+                    let cold: Vec<u32> = group.iter().filter(|&&e| !self.store.contains_hot(l, e) && !self.store.contains_warm(l, e)).map(|&e| e as u32).collect();
+                    if !cold.is_empty() {
+                        self.store.stage_cold_experts_to_warm_batch(l, &cold)?;
+                    }
+                    for &eid in group {
+                        self.store.record_uses(l, eid, users[&eid].len() - 1);
+                        let loc = self.store.prepare_expert_for_gpu(l, eid, self.gpu.as_ref())?;
+                        let entry = self.store.catalog_entry(l, eid).ok_or_else(|| format!("Expert ({l}, {eid}) missing from catalog"))?.clone();
+                        let rt = self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?;
+                        let scratch = self.gpu_scratch.as_mut().ok_or_else(|| "GPU scratch missing".to_string())?;
+                        let pack = match loc {
+                            ExpertLocation::Hot => match self.store.hot_expert(l, eid) {
+                                Some(CachedExpert::Gpu { pack, .. }) => Some(pack),
+                                _ => return Err(format!("Expert ({l}, {eid}) missing from HOT cache")),
+                            },
+                            ExpertLocation::Warm => {
+                                let bytes = self.store.warm_pack(l, eid).ok_or_else(|| format!("Expert ({l}, {eid}) missing from WARM cache"))?;
+                                rt.upload_u8_into(bytes, &mut scratch.d_stage_slots[0])?;
+                                None
+                            }
+                        };
+                        for &(t, prob) in &users[&eid] {
+                            rt.upload_f32_into(&xs[t], &mut scratch.d_in_hidden)?;
+                            rt.zero_f32(&mut scratch.d_ffn_accum)?;
+                            Self::run_gpu_pack_accum(rt, scratch, &entry, pack, 0, prob, dims)?;
+                            rt.download_f32_into(&scratch.d_ffn_accum, &mut out)?;
+                            for (a, x) in acc[t].iter_mut().zip(&out) {
+                                *a += x;
+                            }
+                        }
+                    }
+                }
+                for (t, sum) in acc.iter().enumerate() {
+                    self.upload_h(&hs[t])?;
+                    {
+                        let rt = self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?;
+                        let scratch = self.gpu_scratch.as_mut().ok_or_else(|| "GPU scratch missing".to_string())?;
+                        rt.upload_f32_into(sum, &mut scratch.d_ffn_accum)?;
+                    }
+                    self.gpu_finish_layer(l, steps[t].as_ref().and_then(|s| s.deepstack.get(l)))?;
+                    self.download_h(&mut hs[t], None)?;
+                }
+            }
+            if first + chunk.len() == tokens.len() {
+                if let Some(h) = hs.last() {
+                    self.upload_h(h)?;
+                    self.gpu_logits(logits_out)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn forward_step_cpu(
@@ -2249,7 +2463,13 @@ impl TefqMoeEngine {
         kv_caches: &mut [LayerKvCache],
         logits_out: &mut [f32],
     ) -> Result<(), String> {
-        let mut h = self.embed_token(token_id)?;
+        let step = self.step.take();
+        let mut h = match step.as_ref().and_then(|s| s.embed.clone()) {
+            Some(e) => e,
+            None => self.embed_token(token_id)?,
+        };
+        let rope = step.as_ref().map_or([pos; 3], |s| s.rope);
+        let sections = step.as_ref().map_or([0; 3], |s| s.sections);
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
         let mut h_norm = vec![0.0f32; self.hidden_size];
@@ -2278,15 +2498,7 @@ impl TefqMoeEngine {
                 apply_pre_rope_qk_norm(&mut k, kn, self.head_dim, self.rms_eps)?;
             }
 
-            apply_neox_rope(
-                &mut q,
-                &mut k,
-                pos,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                self.rope_theta,
-            );
+            apply_mrope(&mut q, &mut k, rope, sections, self.num_heads, self.num_kv_heads, self.head_dim, self.rope_theta);
 
             kv_cache.keys.push(k.clone());
             kv_cache.values.push(v.clone());
@@ -2360,6 +2572,11 @@ impl TefqMoeEngine {
             for d in 0..self.hidden_size {
                 h[d] += ffn_out[d];
             }
+            if let Some(row) = step.as_ref().and_then(|s| s.deepstack.get(l)) {
+                for (x, d) in h.iter_mut().zip(row) {
+                    *x += d;
+                }
+            }
             for s in self.steering.iter().filter(|s| s.layer == l) {
                 let scale = s.push_scale(&h);
                 for (x, d) in h.iter_mut().zip(&s.delta) {
@@ -2391,20 +2608,8 @@ impl TefqMoeEngine {
         &mut self,
         prompt: &str,
         cfg: &TefqGenerateConfig,
-        mut on_text: Option<&mut dyn FnMut(&str) -> bool>,
+        on_text: Option<&mut dyn FnMut(&str) -> bool>,
     ) -> Result<TefqGenerateResult, String> {
-        let mut sent = String::new();
-        let mut emit = |tokenizer: &Tokenizer, generated: &[u32]| -> bool {
-            let Some(cb) = on_text.as_mut() else { return true };
-            if generated.is_empty() {
-                return cb("");
-            }
-            let Ok(full) = tokenizer.decode(generated, true) else { return true };
-            match text_delta(&mut sent, &full) {
-                Some(d) => cb(&d),
-                None => true,
-            }
-        };
         let enc = self
             .tokenizer
             .encode(prompt, false)
@@ -2420,7 +2625,29 @@ impl TefqMoeEngine {
         if prompt_tokens.is_empty() {
             return Err("Empty prompt produced zero tokens".into());
         }
+        self.generate_tokens(prompt_tokens, None, cfg, on_text)
+    }
 
+    /// Generates from a prompt prepared by the multimodal encoder (images, audio, video).
+    pub fn generate_multimodal(
+        &mut self,
+        mm: &MmPrompt,
+        cfg: &TefqGenerateConfig,
+        on_text: Option<&mut dyn FnMut(&str) -> bool>,
+    ) -> Result<TefqGenerateResult, String> {
+        mm.validate(self.hidden_size, self.num_layers, self.vocab_size)?;
+        self.generate_tokens(mm.ids.clone(), Some(mm), cfg, on_text)
+    }
+
+    /// Prefill and decode shared by text and multimodal prompts.
+    fn generate_tokens(
+        &mut self,
+        prompt_tokens: Vec<u32>,
+        mm: Option<&MmPrompt>,
+        cfg: &TefqGenerateConfig,
+        mut on_text: Option<&mut dyn FnMut(&str) -> bool>,
+    ) -> Result<TefqGenerateResult, String> {
+        let mut sent = String::new();
         self.store.reset_stats();
         let mut logits = vec![0.0f32; self.vocab_size];
         let mut pos = 0usize;
@@ -2456,25 +2683,9 @@ impl TefqMoeEngine {
                     }
                 }
             }
-            for &tok in &prompt_tokens {
-                if !emit(&self.tokenizer, &[]) {
-                    return Err("Generation cancelled by client".into());
-                }
-                self.forward_step_gpu_prof(
-                    tok,
-                    pos,
-                    &mut gpu_kv,
-                    &mut logits,
-                    do_prof.then_some((
-                        &mut hit_counts,
-                        &mut prof_dense_ns,
-                        &mut prof_stage_ns,
-                        &mut prof_expert_ns,
-                        &mut prof_logits_ns,
-                    )),
-                )?;
-                pos += 1;
-            }
+            let mut keep_going = || on_text.as_mut().is_none_or(|cb| cb(""));
+            self.prefill_gpu(&prompt_tokens, mm, &mut gpu_kv, &mut logits, PREFILL_CHUNK, &mut keep_going)?;
+            pos = prompt_tokens.len();
             prefill_secs = prefill_start.elapsed().as_secs_f64().max(1e-6);
             if do_prof {
                 let sp = &self.store.profile;
@@ -2507,9 +2718,10 @@ impl TefqMoeEngine {
             for _ in 0..cfg.max_tokens {
                 let next_tok = sample_next_token(&logits, cfg, &mut rng_state);
                 generated.push(next_tok);
-                if Some(next_tok) == self.eos_token_id || !emit(&self.tokenizer, &generated) {
+                if Some(next_tok) == self.eos_token_id || !emit_text(&mut on_text, &mut sent, &self.tokenizer, &generated) {
                     break;
                 }
+                self.step = mm.map(|m| m.step_at(pos));
                 self.forward_step_gpu_prof(
                     next_tok,
                     pos,
@@ -2565,9 +2777,10 @@ impl TefqMoeEngine {
 
             let prefill_start = Instant::now();
             for &tok in &prompt_tokens {
-                if !emit(&self.tokenizer, &[]) {
+                if !emit_text(&mut on_text, &mut sent, &self.tokenizer, &[]) {
                     return Err("Generation cancelled by client".into());
                 }
+                self.step = mm.map(|m| m.step_at(pos));
                 self.forward_step_cpu(tok, pos, &mut kv_caches, &mut logits)?;
                 pos += 1;
             }
@@ -2577,9 +2790,10 @@ impl TefqMoeEngine {
             for _ in 0..cfg.max_tokens {
                 let next_tok = sample_next_token(&logits, cfg, &mut rng_state);
                 generated.push(next_tok);
-                if Some(next_tok) == self.eos_token_id || !emit(&self.tokenizer, &generated) {
+                if Some(next_tok) == self.eos_token_id || !emit_text(&mut on_text, &mut sent, &self.tokenizer, &generated) {
                     break;
                 }
+                self.step = mm.map(|m| m.step_at(pos));
                 self.forward_step_cpu(next_tok, pos, &mut kv_caches, &mut logits)?;
                 pos += 1;
             }
@@ -2617,6 +2831,19 @@ impl TefqMoeEngine {
             generated_count: generated.len(),
             telemetry,
         })
+    }
+}
+
+/// Sends the text decoded so far (or a keepalive for an empty `generated`); false = cancelled.
+fn emit_text(on_text: &mut Option<&mut dyn FnMut(&str) -> bool>, sent: &mut String, tokenizer: &Tokenizer, generated: &[u32]) -> bool {
+    let Some(cb) = on_text.as_mut() else { return true };
+    if generated.is_empty() {
+        return cb("");
+    }
+    let Ok(full) = tokenizer.decode(generated, true) else { return true };
+    match text_delta(sent, &full) {
+        Some(d) => cb(&d),
+        None => true,
     }
 }
 
@@ -2700,6 +2927,30 @@ mod tests {
     };
     use crate::quant::{quantize_q4_k_slice, quantize_q5_k_slice, quantize_q6_k_slice};
     use std::io::Write;
+
+    #[test]
+    fn test_mrope_axes_and_plain_rope_equivalence() {
+        let (hd, theta) = (128usize, 1_000_000.0f32);
+        let base: Vec<f32> = (0..hd).map(|i| (i as f32 * 0.37).sin()).collect();
+        let rot = |pos: [usize; 3], sections: [usize; 3]| {
+            let (mut q, mut k) = (base.clone(), base.clone());
+            apply_mrope(&mut q, &mut k, pos, sections, 1, 1, hd, theta);
+            assert_eq!(q, k);
+            q
+        };
+        // Pair i of plain RoPE at position p.
+        let pair = |i: usize, p: usize| {
+            let a = p as f32 / theta.powf((2 * i) as f32 / hd as f32);
+            let (x0, x1) = (base[i], base[i + hd / 2]);
+            (x0 * a.cos() - x1 * a.sin(), x0 * a.sin() + x1 * a.cos())
+        };
+        let got = rot([7, 3, 5], [24, 20, 20]);
+        for (i, p) in [(0, 7), (1, 3), (2, 5), (3, 7), (58, 3), (59, 5), (60, 7), (61, 7), (62, 7), (63, 7)] {
+            let (a, b) = pair(i, p);
+            assert!((got[i] - a).abs() < 1e-5 && (got[i + hd / 2] - b).abs() < 1e-5, "pair {i} should use position {p}");
+        }
+        assert_eq!(rot([9; 3], [24, 20, 20]), rot([9; 3], [0; 3]), "equal positions are plain RoPE");
+    }
 
     #[test]
     fn test_apply_pre_rope_qk_norm_full_per_head_and_mismatch_err() {
@@ -3249,10 +3500,63 @@ mod tests {
             .expect("generate synthetic .tefq");
 
         assert_eq!(res.generated_count, 3);
+
+        // A text-only multimodal prompt with sequential positions must decode exactly like text,
+        // also when slot 0 carries the token's own embedding.
+        let prompt_len = res.tokens.len() - res.generated_count;
+        let ids = res.tokens[..prompt_len].to_vec();
+        let cfg = TefqGenerateConfig { max_tokens: 3, greedy: true, temperature: 0.0, seed: 42 };
+        let mut mm = MmPrompt { pos: (0..ids.len()).map(|p| [p; 3]).collect(), ids: ids.clone(), sections: [24, 20, 20], ..Default::default() };
+        assert_eq!(engine.generate_multimodal(&mm, &cfg, None).expect("mm text").tokens, res.tokens);
+        mm.slots.insert(0, MmSlot { embed: engine.embed_token(ids[0]).unwrap(), deepstack: Vec::new() });
+        assert_eq!(engine.generate_multimodal(&mm, &cfg, None).expect("mm slot").tokens, res.tokens);
+        mm.slots.insert(0, MmSlot { embed: vec![0.0; 3], deepstack: Vec::new() });
+        assert!(engine.generate_multimodal(&mm, &cfg, None).is_err(), "wrong embedding size is refused");
+        mm.slots.clear();
+        mm.pos.pop();
+        assert!(engine.generate_multimodal(&mm, &cfg, None).is_err(), "positions must match ids");
+        mm.pos.push([usize::MAX; 3]);
+        assert!(engine.generate_multimodal(&mm, &cfg, None).is_err(), "huge positions are refused");
         assert!(res.telemetry.store.cold_reads > 0, "Expected cold reads");
         assert!(res.telemetry.store.cold_bytes > 0, "Expected cold bytes read");
         assert!(res.telemetry.prefill_tok_per_sec > 0.0);
         assert!(res.telemetry.decode_tok_per_sec > 0.0);
+        drop(engine);
+
+        // On a GPU the chunked prefill must give the logits of one-token-at-a-time, across a chunk
+        // boundary, with experts on the GPU or streamed, and for a picture-style prompt.
+        fn fresh_kv(g: &TefqMoeEngine) -> Vec<GpuKvCache> {
+            let rt = g.gpu.as_ref().unwrap();
+            (0..g.num_layers).map(|_| GpuKvCache::new(rt, g.num_kv_heads, g.head_dim, g.context_len).unwrap()).collect()
+        }
+        let tokens: Vec<u32> = (0..70u32).map(|i| i * 7 % 16).collect();
+        let mut slots = HashMap::new();
+        slots.insert(3, MmSlot { embed: vec![0.01; 256], deepstack: vec![vec![0.02; 256]] });
+        let pos = (0..70).map(|i| if (3..5).contains(&i) { [3, 3 + i % 2, 4] } else { [i; 3] }).collect();
+        let picture = MmPrompt { ids: tokens.clone(), pos, sections: [4, 2, 2], slots };
+        picture.validate(256, 2, 16).expect("valid test prompt");
+        for cap in [Some(1), None] {
+            let opts = TefqLoadOptions { vram_cap_mb: cap, ram_cap_mb: cap, is_looped: false, force_cpu: false };
+            let Ok(mut g) = TefqMoeEngine::load(&dir, opts) else { break };
+            if g.gpu.is_none() {
+                break;
+            }
+            for (mm, chunk_len) in [(None, 64), (Some(&picture), 64), (Some(&picture), PREFILL_CHUNK)] {
+                let (mut kv_a, mut la) = (fresh_kv(&g), vec![0.0f32; g.vocab_size]);
+                g.prefill_gpu(&tokens, mm, &mut kv_a, &mut la, chunk_len, &mut || true).unwrap();
+                let (mut kv_b, mut lb) = (fresh_kv(&g), vec![0.0f32; g.vocab_size]);
+                for (p, &t) in tokens.iter().enumerate() {
+                    g.step = mm.map(|m| m.step_at(p));
+                    g.forward_step_gpu_prof(t, p, &mut kv_b, &mut lb, None).unwrap();
+                }
+                let scale = lb.iter().fold(1.0f32, |m, x| m.max(x.abs()));
+                let diff = la.iter().zip(&lb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(diff <= 1e-3 * scale, "batched prefill logits differ by {diff} (cap {cap:?}, picture {}, chunk {chunk_len})", mm.is_some());
+                assert_eq!(kv_a[1].len, tokens.len());
+            }
+            let mut l = vec![0.0f32; g.vocab_size];
+            assert!(g.prefill_gpu(&tokens, None, &mut fresh_kv(&g), &mut l, PREFILL_CHUNK, &mut || false).is_err(), "cancelled");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -414,6 +414,14 @@ impl FourTierExpertStore {
         };
     }
 
+    /// Counts `n` extra uses, so a batched prefill (one load serving many tokens) leaves the same
+    /// use counts as running the tokens one by one, and the cache keeps the right experts hot.
+    pub fn record_uses(&mut self, layer: usize, expert: usize, n: usize) {
+        for _ in 0..n {
+            self.record_access((layer, expert));
+        }
+    }
+
     fn record_access(&mut self, key: (usize, usize)) -> u32 {
         self.access_ticks = self.access_ticks.wrapping_add(1);
         if self.access_ticks.is_multiple_of(8_192) {
