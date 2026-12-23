@@ -30,6 +30,9 @@ Set `LOCALAPPDATA` to an empty folder in one console, and start Maya from there,
 - [ ] Sign in: a short greeting is spoken. Esc stops it. The microphone opens only when pressed.
 - [ ] Each flow in Offline mode: a bug fix with tests (Apply, then Undo), a learning plan, a chart, a timeline, meeting notes and Post, a shared goal, a personal agent.
 - [ ] Pause, Resume and Cancel on a long goal.
+- [ ] An office bug fix with tests, set to start in two minutes, then sign out. It is done when you sign in again, and the file is unchanged until Apply.
+- [ ] "Use my computer to ...", Allow once, Esc, move something, "continue". Maya asks again, then carries on from the new screen.
+- [ ] Settings, Trusted agent: the switch can't be used before the model earned it.
 - [ ] With a real key: one goal in Hybrid and one in Online. "What was sent" shows only the notes for that step.
 - [ ] Settings shows only the last 4 characters of a key.
 

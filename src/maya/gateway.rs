@@ -133,7 +133,8 @@ pub fn log_egress(space: &Path, entry: &EgressEntry) -> Result<(), String> {
         .open(&path)
         .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
     let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
-    writeln!(f, "{line}").map_err(|e| e.to_string())
+    // One write, so lines from calls that end together never mix.
+    f.write_all(format!("{line}\n").as_bytes()).map_err(|e| e.to_string())
 }
 
 /// The newest `limit` entries of this space's egress log (empty when nothing ever left).

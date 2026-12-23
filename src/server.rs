@@ -3049,6 +3049,14 @@ pub fn serve_tefq(
         println!("Maya app: open http://{addr}/ in your browser");
     }
 
+    if let Some(app) = app.clone() {
+        let engine = Arc::clone(&api.engine);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            app.run_waiting_goals(&engine);
+        });
+    }
+
     // Each connection gets a thread; cap them so a flood can't exhaust threads or memory.
     const MAX_CONNECTIONS: usize = 128;
     let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));

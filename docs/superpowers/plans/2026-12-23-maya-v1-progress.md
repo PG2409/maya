@@ -57,3 +57,12 @@ Ruling: limit bars are per goal (time, spending), not per step - the limits them
 Ruling: Cancel removes an unfinished goal for good, after a question; a finished goal stays. Cost if wrong: a plan is typed again.
 Ruling: skipping the setup means offline. Cost if wrong: one more click to go online.
 Final review: self-review only (no subagents unless asked).
+
+## After Week 4: pair mode, earned trust, parallel steps, office code fix without the user
+Complete (control.rs carry_on, trust.rs, swarm.rs run_beside, later.rs, routes, page).
+Ruling: only reading steps run side by side, 1 on this computer and up to 4 online - one graphics card holds one model. Cost if wrong: offline goals are no faster.
+Ruling: "continue" needs Allow once again - the screen may have changed. Cost if wrong: one extra click.
+Ruling: trust needs 20 clean runs judged by the user's tests plus a check test (90% caught, 20% false alarms); off by default; only for changes with an Undo in the user's own files, never team files; online models can't earn it. Cost if wrong: more clicks on Apply.
+Ruling: a goal that runs alone needs tests, uses only this computer, and is started once - after a problem the user sets it again. Cost if wrong: a night without a fix.
+Ruling: a missed time starts when Maya is next opened. Cost if wrong: a fix runs in the morning instead of at night.
+Final review: self-review only (no subagents unless asked).

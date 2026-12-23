@@ -18,9 +18,15 @@ Maya is then in the tray, near the clock. Click the icon to open the window agai
 
 ## Models
 
-- Choose your models folder on the setup page, then press **Use** next to a model.
+- Choose your models folder on the setup page or in **Settings → Models folder, Python and speech**, then press **Use** next to a model.
 - To download one: **Settings → Models**. The size is shown first, and nothing downloads until you press Download. A GGUF file must then be converted: press **Convert a GGUF file**.
 - A small model answers fast, but makes more mistakes. When Maya can't check an answer, it says "Not checked".
+
+## Work without you
+
+- **Office code fixes:** make a goal with a project folder and tests, then choose a time under **Run it without me**. Maya must be open. The fix waits until you press Apply.
+- **Trusted agent:** in **Settings**, a model that passed your tests 20 times in a row and the check test may put fixes into your own files by itself. This is off until you switch it on, and Undo takes a fix back.
+- **You and Maya on one task:** press **Esc** to take over the mouse, do your part, then say or type "continue". Maya asks before it goes on.
 
 ## Speech, Python tests and documents
 

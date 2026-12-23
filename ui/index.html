@@ -133,6 +133,7 @@
             </div>
             <div class="options">
               <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Cloud model (private details removed first)</label>
+              <span id="ask-hint" class="muted small" hidden>Ctrl+Shift+Space opens Ask Maya over any app</span>
             </div>
           </form>
         </section>
@@ -301,9 +302,10 @@
 
         <!-- Setup (both): shown once after the first sign-in, and again from Settings -->
         <section id="view-setup" class="view narrow" data-title="Set up Maya" hidden>
-          <p class="muted">Three short questions. Skip any of them: everything can be changed later in Settings.</p>
+          <p class="muted">Skip anything you like: everything here can be changed later in Settings.</p>
+          <div id="pc-slot"><div id="pc-box">
           <form id="pc-form" class="card" hidden>
-            <h2>1. What is on this computer?</h2>
+            <h2 id="pc-title">Models folder, Python and speech</h2>
             <label for="pc-models">Models folder</label>
             <input id="pc-models" autocomplete="off" spellcheck="false" placeholder="C:\models" aria-describedby="pc-models-help">
             <p id="pc-models-help" class="muted small">The folder that holds your converted AI models. Leave it empty if you have none.</p>
@@ -320,13 +322,19 @@
             <ul id="pc-models-list" class="plain"></ul>
             <span id="pc-model-status" class="muted small" role="status"></span>
           </form>
+          <section id="pc-locked" class="card" aria-labelledby="pc-locked-title" hidden>
+            <h2 id="pc-locked-title">Models folder, Python and speech</h2>
+            <p class="muted small">This computer also has office accounts, so only the office administrator can change these, and only on the computer Maya runs on. Sign in with that account to set them up for everyone here.</p>
+            <button type="button" id="pc-switch" class="ghost">Switch account</button>
+          </section>
+          </div></div>
           <section class="card" aria-labelledby="pc-key-title">
-            <h2 id="pc-key-title">2. Do you have an API key or your own server?</h2>
+            <h2 id="pc-key-title">Do you have an API key or your own server?</h2>
             <p class="muted small">Optional. A key is kept encrypted on this computer and sent only to its own provider.</p>
             <details id="pc-key-details"><summary>Add a key or a server</summary><div id="pc-key-slot"></div></details>
           </section>
           <form id="pc-mode-form" class="card">
-            <h2>3. Where should AI run?</h2>
+            <h2>Where should AI run?</h2>
             <ul id="pc-advice" class="plain"></ul>
             <div class="choices">
               <label class="choice"><input type="radio" name="pc-mode" value="offline"> <span><strong>Offline</strong> <span id="pc-tip-offline" class="chip ok" hidden>Suggested</span><br>Every answer is made on this computer.</span></label>
@@ -343,6 +351,7 @@
         <section id="view-settings" class="view narrow" data-title="Settings" hidden>
           <nav class="jump" aria-label="Settings sections">
             <a href="#mode-title">Where AI runs</a>
+            <a href="#settings-pc-slot">Models folder, Python and speech</a>
             <a href="#models-title">Models</a>
             <a href="#doctor-title">This computer</a>
             <a href="#taste-title">What Maya has learned</a>
@@ -411,6 +420,14 @@
             <div id="agent-places"></div>
             <span id="agent-status" class="muted small" role="status"></span>
           </section>
+          <section class="card" aria-labelledby="trust-title">
+            <h2 id="trust-title">Trusted agent</h2>
+            <p class="muted small">A model on this computer earns trust when its fixes pass your tests many times in a row and it passes the check test. You can then let it put a fix into your own files without asking, and Undo takes it back. Sending, buying, deleting, team files and your computer's mouse always ask.</p>
+            <p id="trust-state"></p>
+            <label><input id="trust-apply" type="checkbox" disabled> Apply fixes that pass my tests without asking</label>
+            <button type="button" id="trust-test" class="ghost">Run the check test</button>
+            <span id="trust-status" class="muted small" role="status"></span>
+          </section>
           <form id="spend-form" class="card" aria-labelledby="spend-title">
             <h2 id="spend-title">Spending limits</h2>
             <p class="muted small">Worked out from the prices you typed, so they are estimates. Leave empty for no limit.</p>
@@ -425,15 +442,16 @@
             <h2 id="doctor-title">This computer</h2>
             <ul id="hardware" class="plain"></ul>
             <ul id="doctor-advice" class="plain"></ul>
-            <button type="button" id="setup-again" class="ghost">Set up Python, models and speech</button>
           </section>
+          <div id="settings-pc-slot"></div>
           <section class="card" aria-labelledby="models-title">
             <h2 id="models-title">AI model</h2>
             <p class="muted small">The model that answers on this computer. Changing it pauses answers while it loads.</p>
             <ul id="models-list" class="plain"></ul>
             <form id="models-form">
-              <label for="models-path">Add your own model weights (folder path)</label>
-              <input id="models-path" autocomplete="off" spellcheck="false" placeholder="C:\models\my_model" required>
+              <label for="models-path">Add one model (its folder path)</label>
+              <input id="models-path" autocomplete="off" spellcheck="false" placeholder="C:\models\my_model" aria-describedby="models-path-help" required>
+              <p id="models-path-help" class="muted small">The folder of one converted model. It has a file named manifest.json inside.</p>
               <button type="submit" class="ghost">Add model</button>
             </form>
             <span id="models-status" class="muted small" role="status"></span>
@@ -594,7 +612,7 @@
             <textarea id="goal-material" rows="5"></textarea>
             <label for="goal-root">Or your project's folder (optional)</label>
             <input id="goal-root" autocomplete="off" maxlength="400" placeholder="C:\my-site" aria-describedby="goal-root-help">
-            <p id="goal-root-help" class="muted small">Maya reads the files that match your request. Your files change only when you press Apply.</p>
+            <p id="goal-root-help" class="muted small">Maya reads the files that match your request. Your files change only when you press Apply, or when you switched on a trusted agent in Settings.</p>
             <label for="goal-tests">Tests the code must pass (optional, Python or JavaScript)</label>
             <textarea id="goal-tests" rows="3" maxlength="4000" placeholder="add(2, 2) == 4" aria-describedby="goal-tests-help"></textarea>
             <p id="goal-tests-help" class="muted small">One per line. Maya runs the new code on this computer to try them, and shows no answer until all pass.</p>
@@ -615,8 +633,8 @@
               <span id="team-status" class="muted small" role="status"></span>
             </form>
           </details>
-          <section class="card personal-only" aria-labelledby="agents-title">
-            <h2 id="agents-title">My agents</h2>
+          <section class="card personal-only" aria-labelledby="my-agents-title">
+            <h2 id="my-agents-title">My agents</h2>
             <ul id="agent-list" class="plain"></ul>
             <form id="agent-form">
               <label for="agent-text">Make an agent (typing or saying this in chat works too)</label>
@@ -641,6 +659,19 @@
             <button type="button" id="goal-start" class="primary">Start</button>
             <button type="button" id="goal-stop" class="ghost" hidden>Pause</button>
             <button type="button" id="goal-discard" class="ghost" hidden>Cancel goal</button>
+            <div id="goal-alone" hidden>
+              <h3>Run it without me</h3>
+              <p class="muted small">Maya must stay open. It uses only models on this computer, and your tests decide. The fix then waits for you, unless you switched on a trusted agent.</p>
+              <div class="row">
+                <label for="goal-at">Start at (empty: as soon as possible)</label>
+                <input id="goal-at" type="time">
+                <button type="button" id="goal-later" class="ghost">Run it by itself</button>
+              </div>
+            </div>
+            <div id="goal-waiting" class="row" hidden>
+              <span id="goal-waiting-text"></span>
+              <button type="button" id="goal-later-off" class="ghost">Don't run it by itself</button>
+            </div>
             <p id="goal-weak" role="status" hidden></p>
             <div id="goal-answer" class="answer quiet" hidden></div>
             <ol id="goal-plan" class="playlist" hidden></ol>

@@ -116,6 +116,16 @@ pub fn auroc_se(a: f32, n_pos: usize, n_neg: usize) -> f32 {
     var.max(0.0).sqrt() as f32
 }
 
+/// Grades every question's right and wrong answer. Without a mood this is the plain condition.
+pub fn grade_all(agent: &mut dyn Agent, name: &str, mood: &str) -> Result<ReviewResult, String> {
+    let mut res = ReviewResult { name: name.to_string(), good_scores: vec![], bad_scores: vec![] };
+    for item in ITEMS {
+        res.good_scores.push(leader_score(agent, mood, item.question, item.good)?);
+        res.bad_scores.push(leader_score(agent, mood, item.question, item.bad)?);
+    }
+    Ok(res)
+}
+
 /// Runs every condition. `steering_note` describes the vectors used (verified or forced).
 pub fn run_review_bench(
     agent: &mut dyn Agent,
@@ -125,28 +135,10 @@ pub fn run_review_bench(
 ) -> Result<(Vec<ReviewResult>, String), String> {
     let mut results = Vec::new();
     for cond in conditions(with_steering) {
-        let mood = cond.mood_prompt.unwrap_or("");
         agent.set_persona(&cond.steer)?;
-        let mut res = ReviewResult { name: cond.name.to_string(), good_scores: vec![], bad_scores: vec![] };
-        let mut failed = None;
-        for item in ITEMS {
-            match leader_score(agent, mood, item.question, item.good)
-                .and_then(|g| leader_score(agent, mood, item.question, item.bad).map(|b| (g, b)))
-            {
-                Ok((g, b)) => {
-                    res.good_scores.push(g);
-                    res.bad_scores.push(b);
-                }
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            }
-        }
+        let res = grade_all(agent, cond.name, cond.mood_prompt.unwrap_or(""));
         agent.set_persona(&[])?;
-        if let Some(e) = failed {
-            return Err(e);
-        }
+        let res = res?;
         log(&format!(
             "[review] {:<38} AUROC {:.3}  catch {:>5.1}%  false alarm {:>5.1}%",
             res.name,

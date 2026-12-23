@@ -325,10 +325,12 @@ function initShell() {
 
   function showAbilities() {
     $("code-tests").disabled = !me.python;
-    // Without a speech model the mic can't work, so the button would be an empty circle.
-    document.querySelectorAll(".orb").forEach((o) => { o.hidden = !me.voice; });
+    // The microphone stays visible without a speech model: pressing it says what is missing.
+    document.querySelectorAll(".orb").forEach((o) => { o.title = me.voice ? "Talk (Ctrl+M)" : "Talking is not set up yet. Click to see how."; });
     $("converse-wrap").hidden = !me.voice;
-    if (me.voice) drawOrbs();
+    // Only Maya's own window has the shortcut, not a browser tab.
+    $("ask-hint").hidden = QUICK || !(window.chrome && window.chrome.webview);
+    drawOrbs();
   }
 
   async function enter() {
@@ -460,10 +462,11 @@ function show(feature) {
   if (view === "settings") loadModels();
   if (view === "settings" || view === "setup") {
     $(view === "setup" ? "pc-key-slot" : "mode-key-slot").append($("key-box"));
+    $(view === "setup" ? "pc-slot" : "settings-pc-slot").append($("pc-box"));
+    loadComputer();
     loadRunMode();
   }
   if (view === "settings") loadHardware();
-  if (view === "setup") loadComputer();
   if (view === "settings") loadTaste();
   if (view === "settings") watchDownload();
   if (view === "settings" && me.admin) loadPeople();
@@ -935,6 +938,14 @@ function desktopCard(parent, d, onAnswer) {
   // No auto-focus: an Enter meant for the next message must never approve an action.
   parent.append(row, bar);
 }
+// Asks for the rest of a stopped task. Maya then shows it and waits for Allow once again.
+function continueButton(bot) {
+  const go = el("button", "Continue", "more");
+  go.type = "button";
+  go.addEventListener("click", () => { go.remove(); sendChat("continue"); });
+  bot.append(go);
+}
+
 // "Use my computer to ...": after the one OK, Maya works step by step and shows each step here.
 // Esc anywhere, the pill's Stop, or Stop in this window ends it at once.
 async function runControl(bot, proposal) {
@@ -957,11 +968,15 @@ async function runControl(bot, proposal) {
       status.textContent = e.text;
       bot.classList.toggle("error", e.status === "blocked" || e.status === "failed");
       speak(e.text);
+      if (e.can_continue) continueButton(bot);
       if (e.status === "blocked") api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
     }
     if (e.error) { status.textContent = e.error; bot.classList.add("error"); }
   }, mine.signal);
-  if (res.aborted) status.textContent = "Stopped. You have the mouse and keyboard back.";
+  if (res.aborted) {
+    status.textContent = "Stopped. You have the mouse and keyboard back.";
+    continueButton(bot);
+  }
   if (chatAbort !== mine) return; // a newer message has taken over
   chatAbort = null;
   if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
@@ -1367,6 +1382,8 @@ async function sendChat(text, fromVoice, again, kept) {
     clearSlow();
     if (chatAbort === mine) {
       chatAbort = null;
+      // Also after an error, or the top bar would say "Thinking" for ever.
+      if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
       setStatusLine();
       delete $("chat-form").dataset.busy;
       btn.textContent = "↑";
@@ -2787,7 +2804,7 @@ async function loadModels() {
   });
   for (const id of ["models-list", "pc-models-list"]) {
     const list = rows();
-    $(id).replaceChildren(...(list.length ? list : [el("li", "No models found yet. You can download one in Settings, under Models. Its size is shown first.")]));
+    $(id).replaceChildren(...(list.length ? list : [el("li", id === "models-list" ? "No models found yet. Add one below, or download one: its size is shown first." : "No models found yet. Choose your models folder above, or download a model later in Settings.")]));
   }
 }
 
@@ -2883,7 +2900,8 @@ async function loadGoals() {
   const r = await api("GET", "/api/goals").catch(() => ({ ok: false }));
   if (!r.ok) return;
   $("goal-list").replaceChildren(...(r.data.goals || []).map((g) => {
-    const b = el("button", g.text + " · " + g.state, "ghost");
+    const more = g.state === "running" ? "" : g.later ? " · " + laterText(g.later) : g.to_apply ? " · waiting for you to apply it" : "";
+    const b = el("button", g.text + " · " + g.state + more, "ghost");
     b.type = "button";
     b.addEventListener("click", () => openGoal(g.id));
     const li = el("li");
@@ -2998,6 +3016,8 @@ function goalGraph(g) {
   });
 }
 
+const laterText = (l) => l.problem ? "It didn't start by itself: " + l.problem : "Starts by itself at " + l.at + ", if Maya is open";
+
 function showGoal(g) {
   if (g.id !== goalId) goalPicks = {};
   goalId = g.id;
@@ -3023,6 +3043,10 @@ function showGoal(g) {
   $("goal-path").textContent = c ? c.path : "";
   $("goal-old").textContent = c ? c.old : "";
   $("goal-new").textContent = c ? c.new : "";
+  if (c && c.by_itself && !g.note) $("goal-note").textContent = "A trusted agent put this into your file. Undo takes it back.";
+  $("goal-alone").hidden = !g.can_run_alone || !!g.later;
+  $("goal-waiting").hidden = !g.later || g.state === "running";
+  $("goal-waiting-text").textContent = g.later ? laterText(g.later) : "";
   $("goal-apply").hidden = !c || c.applied;
   $("goal-undo").hidden = !c || !c.applied;
   $("goal-answer").hidden = !(g.answer || g.draft) || !!c || !!g.plan;
@@ -3143,7 +3167,11 @@ async function openGoal(id) {
   if (!r.ok) return;
   showGoal(r.data);
   if (r.data.state === "running") goalTimer = setTimeout(() => openGoal(id), 1500);
-  else await loadGoals();
+  else {
+    // It starts without a click here, so the page has to look.
+    if (r.data.later && !r.data.later.problem) goalTimer = setTimeout(() => openGoal(id), 5000);
+    await loadGoals();
+  }
 }
 
 const goalInput = () => ({ text: $("goal-text").value, material: $("goal-material").value, tests: $("goal-tests").value, root: $("goal-root").value.trim() });
@@ -3188,6 +3216,14 @@ $("goal-start").addEventListener("click", async () => {
     $("goal-note").textContent = r.data.error || "Could not start";
     $("goal-start").hidden = false;
   }
+});
+
+$("goal-later").addEventListener("click", async () => {
+  const [h, m] = $("goal-at").value.split(":").map(Number);
+  if (await changeGoal("later", $("goal-at").value ? { at: h * 60 + m } : {}, "Could not set that")) await openGoal(goalId);
+});
+$("goal-later-off").addEventListener("click", async () => {
+  if (await changeGoal("later", { off: true }, "Could not change that")) await openGoal(goalId);
 });
 
 $("goal-stop").addEventListener("click", async () => {
@@ -3286,8 +3322,38 @@ async function loadRunMode() {
   });
   modelKeys = (r.data.keys || []).filter((k) => k.kind !== "videos").length;
   $("key-list").replaceChildren(...(rows.length ? rows : [el("li", "No keys yet. Without one, Maya works offline.")]));
-  await Promise.all([loadPlacement(), loadSpend(), loadDoctor()]);
+  await Promise.all([loadPlacement(), loadSpend(), loadDoctor(), loadTrust()]);
 }
+
+let trustTimer = null;
+
+function showTrust(t) {
+  const test = !t.test ? "The check test has not been run." : "Check test " + (t.test.passed ? "passed" : "not passed") + ": it caught " + Math.round(t.test.caught * 100) + "% of the wrong answers and refused " + Math.round(t.test.false_alarms * 100) + "% of the right ones.";
+  $("trust-state").textContent = t.model
+    ? t.model + ": " + (t.earned ? "trusted. " : "not trusted yet. ") + Math.min(t.runs, t.needed) + " of " + t.needed + " clean runs in a row. " + test
+    : "Choose a model on this computer first. Online models can't earn trust.";
+  $("trust-apply").checked = t.apply && t.earned;
+  $("trust-apply").disabled = !t.earned;
+  $("trust-test").hidden = !t.model || !t.can_test;
+  $("trust-test").disabled = t.testing;
+  $("trust-status").textContent = t.testing ? "Testing. This takes about 5 minutes with a small model and much longer with a large one. Answers may be slower." : t.note;
+  clearTimeout(trustTimer);
+  if (t.testing) trustTimer = setTimeout(() => { if (current === "settings") loadTrust(); }, 3000);
+}
+
+async function loadTrust() {
+  const r = await api("GET", "/api/trust").catch(() => ({ ok: false }));
+  if (r.ok && "needed" in r.data) showTrust(r.data);
+}
+
+async function changeTrust(url, body) {
+  const r = await api("POST", url, body).catch(() => ({ ok: false, data: {} }));
+  if (r.ok) return showTrust(r.data);
+  await loadTrust();
+  $("trust-status").textContent = r.data.error || "Could not change that";
+}
+$("trust-apply").addEventListener("change", () => changeTrust("/api/trust", { apply: $("trust-apply").checked }));
+$("trust-test").addEventListener("click", () => changeTrust("/api/trust/test", {}));
 
 async function loadPlacement() {
   const r = await api("GET", "/api/placement").catch(() => ({ ok: false }));
@@ -3346,6 +3412,8 @@ const modeInputs = () => [...document.querySelectorAll("input[name=pc-mode]")];
 
 function showComputer(d) {
   $("pc-form").hidden = !d.can_change;
+  $("pc-locked").hidden = d.can_change;
+  $("pc-models-list").hidden = current === "settings"; // Settings lists the models right below
   if (!d.can_change) return;
   const options = (list) => list.map((p) => { const o = el("option"); o.value = p; return o; });
   $("pc-models").value = d.models_dir || "";
@@ -3386,7 +3454,7 @@ $("pc-mode-form").addEventListener("submit", async (ev) => {
   const mode = chosen ? chosen.value : "offline";
   if (mode !== "offline" && !modelKeys) {
     $("pc-key-details").open = true;
-    $("pc-mode-status").textContent = "To work online, add a key or a server in question 2 first. Or choose Offline.";
+    $("pc-mode-status").textContent = "To work online, add a key or a server above first. Or choose Offline.";
     return;
   }
   await finishSetup(mode);
@@ -3394,12 +3462,15 @@ $("pc-mode-form").addEventListener("submit", async (ev) => {
 // Skipping never goes online: the first time it means offline, later it changes nothing.
 $("pc-skip").addEventListener("click", () => finishSetup(me.first_run ? "offline" : null));
 // A plain #link would scroll the whole window, top bar included; only the page itself may move.
+function jumpTo(id) {
+  const top = (e) => e.getBoundingClientRect().top;
+  $("main").scrollTop += top($(id)) - top($("main")) - 16;
+}
 document.querySelectorAll(".jump a").forEach((a) => a.addEventListener("click", (ev) => {
   ev.preventDefault();
-  const to = $(a.getAttribute("href").slice(1)), top = (e) => e.getBoundingClientRect().top;
-  $("main").scrollTop += top(to) - top($("main")) - 16;
+  jumpTo(a.getAttribute("href").slice(1));
 }));
-$("setup-again").addEventListener("click", () => show("setup"));
+$("pc-switch").addEventListener("click", () => $("settings-switch").click());
 
 async function finishSetup(mode) {
   $("pc-mode-status").textContent = "";
@@ -3566,7 +3637,12 @@ const MIC_ERROR = {
 };
 
 function toggleMic() {
-  if (!me || !me.voice) { $("voice-state").textContent = "Voice is not set up on this laptop"; return; }
+  if (!me) return;
+  if (!me.voice) {
+    $("voice-state").textContent = "Talking needs Python and a speech model: choose them in Settings";
+    if (!QUICK) { show("settings"); jumpTo("settings-pc-slot"); }
+    return;
+  }
   if (rec) finishUtterance(rec.speech); else startListening();
 }
 

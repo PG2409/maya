@@ -17,7 +17,7 @@ function world(meExtra = {}) {
       querySelectorAll: () => [], querySelector: () => null, contains: () => false,
       setAttribute(k, v) { base["@" + k] = v; }, getAttribute(k) { return base["@" + k] || null; }, removeAttribute() {},
       append(...c) { base.children.push(...c); }, prepend(...c) { base.children.unshift(...c); }, replaceChildren(...c) { base.children = c; },
-      remove() {}, focus() {}, select() {}, click() {}, close() {}, scrollIntoView() {}, requestSubmit() {}, showModal() {},
+      remove() {}, focus() {}, select() {}, click() {}, close() {}, scrollIntoView() {}, getBoundingClientRect: () => ({ top: 0 }), requestSubmit() {}, showModal() {},
       getContext: () => new Proxy({}, { get: () => () => {}, set: () => true }),
       parentElement: { title: "" }, options: [], firstChild: { remove() {} },
     };
@@ -457,6 +457,34 @@ const tests = {
       w.get("logout").L.click[0]();
     }
   },
+  async "Settings holds the models folder, Python and speech, and says who may change them"() {
+    for (const can of [true, false]) {
+      const w = await open();
+      const plain = w.ctx.fetch;
+      w.ctx.fetch = async (url, o) => (url === "/api/computer" ? w.json(can ? { can_change: true, models_dir: "C:\\models", pythons: [], voices: [] } : { can_change: false }) : plain(url, o));
+      w.get("settings-btn").L.click[0]();
+      await sleep(50);
+      assert.ok(all(w.get("settings-pc-slot")).some((e) => e.id === "pc-box"));
+      assert.deepEqual([w.get("pc-form").hidden, w.get("pc-locked").hidden], [!can, can], "never just missing");
+      assert.equal(w.get("pc-models").value, can ? "C:\\models" : "");
+    }
+  },
+  async "without speech the microphone stays, and leads to where it is set up"() {
+    const w = await open({ voice: false });
+    const plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => (url === "/api/computer" ? w.json({ can_change: false }) : plain(url, o));
+    await mic(w); await sleep(60);
+    assert.equal(w.log.openMics, 0);
+    assert.equal(w.get("view-title").textContent, w.get("view-settings").dataset.title);
+    assert.match(w.get("voice-state").textContent, /Python and a speech model/);
+  },
+  async "a chat that fails doesn't leave Maya thinking"() {
+    const w = await open();
+    w.setChatReply(() => sse([{ error: "No model is loaded" }]));
+    w.get("chat-input").value = "hello";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+    assert.notEqual(w.get("voice-state").textContent, "Thinking");
+  },
   async "a saved key shows only its last 4 characters"() {
     const w = await open();
     const plain = w.ctx.fetch;
@@ -516,6 +544,79 @@ const tests = {
     w.get("logout").L.click[0](); await sleep(20);
     await signIn();
     assert.equal(said.length, 1);
+  },
+  async "a code goal can be left to run by itself, and says when or why not"() {
+    const w = await open({ kind: "office" });
+    const plain = w.ctx.fetch, sent = [];
+    let now;
+    const goal = { id: "g5", text: "fix the tax", state: "planned", note: "", steps: [], places: [], can_run_alone: true, later: null };
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/goals" && o.method === "POST") return w.json(goal);
+      if (url === "/api/goals") return w.json({ goals: [{ id: "g5", text: "fix the tax", state: "done", to_apply: true }, { id: "g6", text: "old", state: "planned", later: { at: "22:00", problem: "no model" } }] });
+      if (url === "/api/goals/g5") return w.json(now);
+      if (url !== "/api/goals/g5/later") return plain(url, o);
+      sent.push(JSON.parse(o.body));
+      return w.json(now = { ...goal, later: sent.at(-1).off ? null : { at: "22:05", problem: "" } });
+    };
+    w.get("goal-form").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.ok(!w.get("goal-alone").hidden && w.get("goal-waiting").hidden);
+    w.get("goal-at").value = "22:05";
+    w.get("goal-later").L.click[0](); await sleep(30);
+    assert.deepEqual(sent[0], { at: 1325 });
+    assert.ok(w.get("goal-alone").hidden && !w.get("goal-waiting").hidden);
+    assert.match(w.get("goal-waiting-text").textContent, /at 22:05, if Maya is open/);
+    const list = all(w.get("goal-list")).map((e) => e.textContent).join("|");
+    assert.match(list, /fix the tax · done · waiting for you to apply it/);
+    assert.match(list, /didn't start by itself: no model/);
+    w.get("goal-later-off").L.click[0](); await sleep(30);
+    assert.deepEqual(sent[1], { off: true });
+    w.get("goal-at").value = "";
+    w.get("goal-later").L.click[0](); await sleep(30);
+    assert.deepEqual(sent[2], {}, "no time means as soon as possible");
+    now = { ...goal, state: "done", can_run_alone: false };
+    await sleep(5300);
+    assert.ok(w.get("goal-waiting").hidden, "the open page notices that it ran");
+  },
+  async "a stopped computer task offers Continue, which only asks again"() {
+    const w = await open();
+    const plain = w.ctx.fetch, asked = [];
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/dispatch") {
+        asked.push(JSON.parse(o.body).text);
+        return w.json({ jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "p" + asked.length, summary: "Use your mouse", expires_in: 60 } });
+      }
+      if (url === "/api/desktop/decide") return w.json({ status: "allowed", control: true, message: "Working" });
+      if (url === "/api/control") { asked.push("ran"); return sse([{ step: 1, did: "Click" }, { done: true, status: "stopped", text: "Stopped.", can_continue: true }]); }
+      return plain(url, o);
+    };
+    const button = (name) => all(w.get("chat-log")).filter((e) => e.textContent === name).at(-1);
+    w.get("chat-input").value = "use my computer to tidy up";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+    button("Allow once").L.click[0]({ isTrusted: true }); await sleep(80);
+    button("Continue").L.click[0](); await sleep(60);
+    assert.deepEqual(asked, ["use my computer to tidy up", "ran", "continue"], "nothing runs again before a new Allow once");
+    assert.ok(button("Allow once"));
+  },
+  async "trust is shown as it is, and can only be used once earned"() {
+    const w = await open();
+    const plain = w.ctx.fetch, sent = [];
+    const t = { model: "small, on this computer", runs: 3, needed: 20, test: { caught: 0.71, false_alarms: 0.04, passed: false }, testing: false, note: "", earned: false, apply: false, can_test: true };
+    let now = t;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/run-mode") return w.json({ mode: "offline", keys: [], can_change: true });
+      if (url === "/api/trust" && o.method === "GET") return w.json(now);
+      if (url === "/api/trust") { sent.push(JSON.parse(o.body)); return w.json({ ...now, apply: true }); }
+      return plain(url, o);
+    };
+    w.get("settings-btn").L.click[0](); await sleep(60);
+    assert.match(w.get("trust-state").textContent, /not trusted yet\. 3 of 20 .* not passed: it caught 71%/);
+    assert.equal(w.get("trust-apply").disabled, true);
+    now = { ...t, runs: 25, earned: true, test: { caught: 0.95, false_alarms: 0, passed: true } };
+    w.get("settings-btn").L.click[0](); await sleep(60);
+    assert.equal(w.get("trust-apply").disabled, false);
+    w.get("trust-apply").checked = true;
+    w.get("trust-apply").L.change[0](); await sleep(30);
+    assert.deepEqual(sent, [{ apply: true }]);
   },
   async "a running goal keeps updating after one lost request"() {
     const w = await open();

@@ -92,7 +92,7 @@ pub fn end_message(end: &End) -> (&'static str, String) {
         End::Done(s) if s.trim().is_empty() => ("done", "Done.".into()),
         End::Done(s) => ("done", format!("Done: {s}")),
         End::Question(q) => ("question", q.clone()),
-        End::Stopped => ("stopped", "Stopped. You have the mouse and keyboard back.".into()),
+        End::Stopped => ("stopped", "Stopped. You have the mouse and keyboard back. Say \u{201c}continue\u{201d} when Maya should carry on.".into()),
         End::Blocked(e) => ("blocked", format!("Maya stopped: {e}. This session is flagged.")),
         End::Failed(e) => ("failed", format!("Maya stopped: {e}.")),
         End::OutOfSteps => ("failed", format!("Maya stopped after {MAX_STEPS} steps without finishing. Try a smaller task.")),
@@ -612,13 +612,31 @@ fn open_chat(name: &str, host: &mut dyn Host) -> Result<String, String> {
     Ok(format!("Opened the chat with {name}"))
 }
 
-/// Runs one allowed task to its end.
-pub fn run_task(task: &str, host: &mut dyn Host) -> End {
+/// What Maya is told when a task goes on after the user had the mouse and keyboard.
+const TOOK_OVER: &str = "(the user took over for a while and may have done part of the task, or something else: look at the screen as it is now and do only what is left)";
+
+/// Whether these words only ask to go on with a task that was stopped.
+pub fn is_continue(text: &str) -> bool {
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !["hey", "ok", "okay", "maya", "please", "now"].contains(w)).collect();
+    matches!(words[..], ["continue"] | ["carry", "on"] | ["go", "on"] | ["keep", "going"] | ["resume"] | ["continue", "the" | "my" | "that", "task"])
+}
+
+#[cfg(test)]
+fn run_task(task: &str, host: &mut dyn Host) -> End {
+    carry_on(task, &mut Vec::new(), host)
+}
+
+/// Runs one allowed task to its end. `history` holds the steps of an earlier part of it, if the
+/// user took over, and afterwards the steps so far.
+pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> End {
+    if !history.is_empty() {
+        history.push(TOOK_OVER.into());
+    }
     // (contact, words) the task asks for: the goal check below ends the task once both are done.
     let goal = whatsapp_message(task);
     // The chat open_chat opened; until then, typing in WhatsApp could reach the wrong person.
     let mut chat: Option<String> = None;
-    let mut history: Vec<String> = Vec::new();
     let mut unclear = 0;
     for n in 1..=MAX_STEPS {
         if host.stopped() {
@@ -628,7 +646,7 @@ pub fn run_task(task: &str, host: &mut dyn Host) -> End {
             Ok(o) => o,
             Err(e) => return End::Failed(format!("could not read the screen ({e})")),
         };
-        let (system, user) = prompt(task, &history, &obs);
+        let (system, user) = prompt(task, history, &obs);
         let reply = match host.think(&system, &user, obs.picture.as_deref()) {
             Ok(r) => r,
             Err(e) => return End::Failed(format!("the model could not answer ({e})")),
@@ -1312,6 +1330,50 @@ mod tests {
         assert_eq!(f.acted.len(), MAX_STEPS);
         assert_eq!(end_message(&End::Stopped).0, "stopped");
         assert!(end_message(&End::Blocked("x".into())).1.contains("flagged"));
+    }
+
+    #[test]
+    fn test_after_esc_the_rest_is_planned_from_the_screen_as_it_is_now() {
+        struct Watch(Fake, Vec<String>);
+        impl Host for Watch {
+            fn observe(&mut self) -> Result<Observation, String> {
+                self.0.observe()
+            }
+            fn think(&mut self, s: &str, user: &str, p: Option<&[u8]>) -> Result<String, String> {
+                self.1.push(user.into());
+                self.0.think(s, user, p)
+            }
+            fn act(&mut self, step: &Step, obs: &Observation) -> Result<(), String> {
+                self.0.act(step, obs)
+            }
+            fn stopped(&mut self) -> bool {
+                self.0.stopped()
+            }
+            fn report(&mut self, n: usize, t: &str, d: &str) -> bool {
+                self.0.report(n, t, d)
+            }
+        }
+        let mut history = Vec::new();
+        let mut f = fake(vec!["Action: click(1)", "Action: click(2)"]);
+        f.stop_after = 2;
+        assert_eq!(carry_on("x", &mut history, &mut f), End::Stopped);
+        assert_eq!(history.len(), 1, "only what was done");
+
+        // The user did something on the screen in between.
+        let mut f = fake(vec!["Action: done(\"finished\")"]);
+        f.screen.elements = vec![Element { kind: "Button".into(), name: "Placed by the user".into(), rect: [0, 0, 10, 10] }];
+        let mut w = Watch(f, Vec::new());
+        assert_eq!(carry_on("x", &mut history, &mut w), End::Done("finished".into()));
+        assert!(w.0.acted.is_empty(), "nothing is done twice");
+        let seen = &w.1[0];
+        assert!(seen.contains("Placed by the user") && seen.contains(TOOK_OVER) && seen.contains(&history[0]), "{seen}");
+
+        for yes in ["continue", "Continue.", "ok maya, please carry on", "keep going", "continue the task"] {
+            assert!(is_continue(yes), "{yes}");
+        }
+        for no in ["", "continue the story", "go on a trip", "how do I continue", "maya"] {
+            assert!(!is_continue(no), "{no}");
+        }
     }
 
     /// WhatsApp messages: the model decides each step, open_chat reads the screen to pick the chat,

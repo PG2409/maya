@@ -23,6 +23,8 @@ const MAX_PARTS: usize = 10;
 /// Tries on this computer before Hybrid mode asks a model elsewhere.
 const LOCAL_TRIES: u32 = 2;
 const WHOLE_GOAL: usize = usize::MAX;
+/// shortcut: fixed, make it a setting when a provider allows or needs another number.
+const ONLINE_AT_ONCE: usize = 4;
 
 /// The most tests a goal may carry: each may run for 5 seconds.
 const MAX_TESTS: usize = 10;
@@ -366,15 +368,36 @@ pub fn change(b: &Board) -> Option<Change> {
     Some(Change { path: block.source.clone(), old: block.text.clone(), new })
 }
 
-/// Records that the user applied the change or took it back.
-pub fn mark_applied(store: &mut BoardStore, applied: bool) -> Result<(), String> {
+const BY_MAYA: &str = "applied by a trusted agent";
+
+/// Records that the change was applied or taken back.
+pub fn mark_applied(store: &mut BoardStore, applied: bool, by_maya: bool) -> Result<(), String> {
     let n = store.board().contexts.values().filter(|n| n.source == BY_YOU).count() + 1;
-    let mark = node(format!("you{n}"), ContextKind::Decision, BY_YOU, if applied { "applied" } else { "undone" }, u32::try_from(n).unwrap_or(u32::MAX));
+    let mark = node(format!("you{n}"), ContextKind::Decision, BY_YOU, if !applied { "undone" } else if by_maya { BY_MAYA } else { "applied" }, u32::try_from(n).unwrap_or(u32::MAX));
     store.append(Event::Context(ContextNode { confidential: true, ..mark })).map(drop)
 }
 
+fn last_mark(b: &Board) -> Option<&str> {
+    b.contexts.values().filter(|n| n.source == BY_YOU).max_by_key(|n| n.version).map(|n| n.text.as_str())
+}
+
 pub fn is_applied(b: &Board) -> bool {
-    b.contexts.values().filter(|n| n.source == BY_YOU).max_by_key(|n| n.version).is_some_and(|n| n.text == "applied")
+    last_mark(b).is_some_and(|m| m != "undone")
+}
+
+/// Whether the change was ever applied, also if it was taken back since.
+pub fn is_touched(b: &Board) -> bool {
+    last_mark(b).is_some()
+}
+
+/// Whether a trusted agent applied it, not the user.
+pub fn applied_itself(b: &Board) -> bool {
+    last_mark(b) == Some(BY_MAYA)
+}
+
+/// How often the check refused this goal's result.
+pub fn refusals(b: &Board) -> u32 {
+    failures(b, "write")
 }
 
 /// What to show a model that suggests tests: the blocks that share most words with the request.
@@ -440,6 +463,11 @@ pub enum ThinkError {
 
 pub trait Thinker {
     fn think(&mut self, to: &Thinking, view: &View, shape: &str) -> Result<String, ThinkError>;
+
+    /// A second one of these for a step that runs beside this one. `None`: one step at a time.
+    fn fork(&self) -> Option<Box<dyn Thinker + Send>> {
+        None
+    }
 
     /// Whether this model's verdict is worth anything (see `exam`).
     fn can_check(&mut self, _to: &Thinking) -> bool {
@@ -712,14 +740,30 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
             return Ok(Outcome::Stopped);
         }
         let b = store.board();
-        let ready = order.iter().find(|id| {
-            b.tasks.get(*id).is_some_and(|t| {
-                t.status == TaskStatus::Pending && t.deps.iter().all(|d| b.tasks.get(d).is_some_and(|d| d.status == TaskStatus::Verified))
+        let ready: Vec<String> = order
+            .iter()
+            .filter(|id| {
+                b.tasks.get(*id).is_some_and(|t| {
+                    t.status == TaskStatus::Pending && t.deps.iter().all(|d| b.tasks.get(d).is_some_and(|d| d.status == TaskStatus::Verified))
+                })
             })
-        });
-        let Some(id) = ready.cloned() else {
+            .cloned()
+            .collect();
+        let Some(id) = ready.first().cloned() else {
             return Ok(Outcome::Done);
         };
+        let left = if started.elapsed() < limits.time { limits.calls.saturating_sub(calls) } else { 0 };
+        let group = beside(store.board(), places, &ready, &down, left as usize);
+        if group.len() > 1 {
+            let forks: Vec<_> = group.iter().filter_map(|_| thinker.fork()).collect();
+            if forks.len() == group.len() {
+                calls += u32::try_from(group.len()).unwrap_or(u32::MAX);
+                match run_beside(store, places, group.into_iter().zip(forks).collect(), &mut down)? {
+                    Some(out) => return Ok(out),
+                    None => continue,
+                }
+            }
+        }
         let task = b.tasks[&id].clone();
         let role = task.role.unwrap_or(Role::Coder);
         // The check tries again when the work does, so it counts the work's failures.
@@ -828,30 +872,116 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
             continue;
         }
 
-        let old = output(store.board(), &id).map(|n| (n.id.clone(), n.version));
-        let version = old.as_ref().map_or(1, |(_, v)| v + 1);
-        // The coder's notes are its reasoning, which the checker must not read.
-        let kind = if id == "find" { ContextKind::Reasoning } else { ContextKind::ToolOutput };
-        let made = node(format!("{id}.v{version}"), kind, &id, reply.trim(), version);
-        let op = match old {
-            Some((old, _)) => Op::Supersede { old, node: made },
-            None => Op::Add(made),
-        };
-        if let Err(why) = merge(store, &Patch { task: id.clone(), read: read.clone(), ops: vec![op] }) {
-            return give_up(store, &id, why);
-        }
-        recipes::after_step(store, &id, &format!("{id}.v{version}"))?;
-        set(store, &id, TaskStatus::Verified)?;
-        if let Some(block) = block {
-            require(store, "write", &block)?;
-            require(store, "check", &block)?;
-        } else if id == "find" {
-            // The writer works on the same code the finder read.
-            for section in read.iter().filter(|r| store.board().contexts.get(*r).is_some_and(|n| n.kind == ContextKind::Symbol)).cloned().collect::<Vec<_>>() {
-                require(store, "write", &section)?;
-            }
+        if let Some(out) = finish(store, &id, read, &reply, block)? {
+            return Ok(out);
         }
     }
+}
+
+/// The ready steps that can run at the same time: this computer's one graphics card takes one of
+/// them, and up to `ONLINE_AT_ONCE` go elsewhere. Only reading steps ever wait for nothing together.
+fn beside(b: &Board, places: &Places, ready: &[String], down: &[Thinking], calls: usize) -> Vec<(String, Thinking)> {
+    let (mut here, mut away) = (0, 0);
+    let steps = ready.iter().filter_map(|id| Some((id, b.tasks.get(id)?.role.filter(|r| *r == Role::Doc)?)));
+    steps
+        .filter_map(|(id, role)| Some((id.clone(), places.choose(id, role, failures(b, id), down).ok()?)))
+        .filter(|(_, to)| {
+            let (n, most) = if leaves(to) { (&mut away, ONLINE_AT_ONCE) } else { (&mut here, 1) };
+            *n += 1;
+            *n <= most
+        })
+        .take(calls)
+        .collect()
+}
+
+/// Runs these steps at the same time. Each result is saved as it arrives, so one that fails takes
+/// nothing from the others.
+fn run_beside(store: &mut BoardStore, places: &Places, group: Vec<((String, Thinking), Box<dyn Thinker + Send>)>, down: &mut Vec<Thinking>) -> Result<Option<Outcome>, String> {
+    let mut work = Vec::new();
+    for ((id, to), fork) in group {
+        match view_for(store, &id, &to) {
+            Ok(view) => work.push((shape_for(store.board(), &id), id, to, view, fork)),
+            Err(why) => return give_up(store, &id, why).map(Some),
+        }
+    }
+    for (_, id, ..) in &work {
+        set(store, id, TaskStatus::Running)?;
+    }
+    let mut missing: Vec<String> = work.iter().map(|w| w.1.clone()).collect();
+    let mut stop: Option<(String, String)> = None;
+    std::thread::scope(|s| -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (shape, id, to, view, mut fork) in work {
+            let tx = tx.clone();
+            s.spawn(move || {
+                // A panic must not take the goal down; the step then counts as unanswered.
+                let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fork.think(&to, &view, shape)));
+                let reply = reply.unwrap_or_else(|_| Err(ThinkError::Refused("This step stopped unexpectedly".into())));
+                let _ = tx.send((id, to, view, reply));
+            });
+        }
+        drop(tx);
+        for (id, to, view, reply) in rx {
+            missing.retain(|m| *m != id);
+            match reply {
+                Ok(reply) => {
+                    let read: Vec<String> = view.nodes.iter().map(|n| n.id.clone()).collect();
+                    store.append(Event::Placed { task: id.clone(), actual: to, read: read.clone() })?;
+                    if let Some(Outcome::NeedsYou(why)) = finish(store, &id, read, &reply, None)? {
+                        stop.get_or_insert((id, why));
+                    }
+                }
+                Err(ThinkError::Unreachable(why)) => {
+                    if !down.contains(&to) {
+                        down.push(to);
+                    }
+                    let role = store.board().tasks.get(&id).and_then(|t| t.role).unwrap_or(Role::Doc);
+                    if places.choose(&id, role, failures(store.board(), &id), down).is_ok() {
+                        store.append(Event::Rejected { task: id.clone(), reason: format!("{why} Carrying on with another model.") })?;
+                        set(store, &id, TaskStatus::Pending)?;
+                    } else {
+                        stop.get_or_insert((id, why));
+                    }
+                }
+                Err(ThinkError::Refused(why)) => {
+                    stop.get_or_insert((id, why));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    for id in missing {
+        stop.get_or_insert((id, "This step stopped unexpectedly".into()));
+    }
+    stop.map(|(id, why)| give_up(store, &id, why)).transpose()
+}
+
+/// Saves what a working step produced. `Some` when the goal has to stop.
+fn finish(store: &mut BoardStore, id: &str, read: Vec<String>, reply: &str, block: Option<String>) -> Result<Option<Outcome>, String> {
+    let old = output(store.board(), id).map(|n| (n.id.clone(), n.version));
+    let version = old.as_ref().map_or(1, |(_, v)| v + 1);
+    // The coder's notes are its reasoning, which the checker must not read.
+    let kind = if id == "find" { ContextKind::Reasoning } else { ContextKind::ToolOutput };
+    let made = node(format!("{id}.v{version}"), kind, id, reply.trim(), version);
+    let op = match old {
+        Some((old, _)) => Op::Supersede { old, node: made },
+        None => Op::Add(made),
+    };
+    if let Err(why) = merge(store, &Patch { task: id.to_string(), read: read.clone(), ops: vec![op] }) {
+        return give_up(store, id, why).map(Some);
+    }
+    recipes::after_step(store, id, &format!("{id}.v{version}"))?;
+    set(store, id, TaskStatus::Verified)?;
+    if let Some(block) = block {
+        require(store, "write", &block)?;
+        require(store, "check", &block)?;
+    } else if id == "find" {
+        // The writer works on the same code the finder read.
+        for section in read.iter().filter(|r| store.board().contexts.get(*r).is_some_and(|n| n.kind == ContextKind::Symbol)).cloned().collect::<Vec<_>>() {
+            require(store, "write", &section)?;
+        }
+    }
+    Ok(None)
 }
 
 fn give_up(store: &mut BoardStore, task: &str, why: String) -> Result<Outcome, String> {
@@ -962,9 +1092,10 @@ mod tests {
         let c = change(store.board()).unwrap();
         assert_eq!((c.path.as_str(), c.new.as_str()), ("cart.js", "function f(t) {\n  return t === '';\n}\n\n"));
         assert!(!is_applied(store.board()));
-        mark_applied(&mut store, true).unwrap();
+        mark_applied(&mut store, true, false).unwrap();
+        assert!(!applied_itself(store.board()));
         assert!(is_applied(store.board()));
-        mark_applied(&mut store, false).unwrap();
+        mark_applied(&mut store, false, false).unwrap();
         assert!(!is_applied(store.board()));
         let _ = std::fs::remove_dir_all(dir);
 
@@ -1061,6 +1192,90 @@ mod tests {
         let checker = &s.seen[2].1;
         assert!(checker.nodes.iter().all(|n| n.kind != ContextKind::Reasoning), "the checker never reads the coder's notes");
         assert!(checker.nodes.iter().any(|n| n.id == "write.v1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Counts how many steps think at once; "k" can be made unreachable.
+    #[derive(Clone, Default)]
+    struct Crowd {
+        now: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        most: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        lost: bool,
+        panics: bool,
+    }
+
+    impl Thinker for Crowd {
+        fn fork(&self) -> Option<Box<dyn Thinker + Send>> {
+            Some(Box::new(self.clone()))
+        }
+        fn think(&mut self, to: &Thinking, view: &View, shape: &str) -> Result<String, ThinkError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(n, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            self.now.fetch_sub(1, Ordering::SeqCst);
+            assert!(!(self.panics && view.task == "read2"), "a broken step");
+            if self.lost && *to == online("k") && view.task != "read1" {
+                return Err(ThinkError::Unreachable("No network.".into()));
+            }
+            Ok(if shape == CHECK_SHAPE { PASS.into() } else { format!("notes of {}", view.task) })
+        }
+    }
+
+    #[test]
+    fn test_steps_that_wait_for_nothing_run_side_by_side() {
+        let long: String = (0..40).map(|i| format!("Paragraph {i} {}\n\n", "words ".repeat(150))).collect();
+        let most = |c: &Crowd| c.most.load(Ordering::SeqCst);
+        let reads = |s: &BoardStore| s.board().tasks.keys().filter(|k| k.starts_with("read")).count();
+
+        let (dir, mut store) = goal("beside", "sum it up", &long);
+        assert!(reads(&store) > ONLINE_AT_ONCE);
+        let stop = AtomicBool::new(false);
+        let mut c = Crowd::default();
+        let online_only = places(RunMode::Online, false, true);
+        assert_eq!(run(&mut store, &online_only, &mut c, &stop, &Limits::default()), Ok(Outcome::Done));
+        assert_eq!(most(&c), ONLINE_AT_ONCE);
+        assert_eq!(answer(store.board()).as_deref(), Some("notes of write"));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // One graphics card: one at a time, unless a step was placed elsewhere.
+        for (picked, together) in [(false, 1), (true, 2)] {
+            let (dir, mut store) = goal(&format!("beside{picked}"), "sum it up", &long);
+            let mut p = places(RunMode::Hybrid, true, true);
+            if picked {
+                p.picks.insert("read2".into(), online("k"));
+            }
+            let mut c = Crowd::default();
+            assert_eq!(run(&mut store, &p, &mut c, &stop, &Limits::default()), Ok(Outcome::Done));
+            assert_eq!(most(&c), together);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // A lost connection costs only the steps it hit, and they move to the other model.
+        let (dir, mut store) = goal("besidelost", "sum it up", &long);
+        let mut p = online_only.clone();
+        p.away.push(online("k2"));
+        let mut c = Crowd { lost: true, ..Crowd::default() };
+        assert_eq!(run(&mut store, &p, &mut c, &stop, &Limits::default()), Ok(Outcome::Done));
+        assert_eq!(store.board().tasks["read1"].actual, Some(online("k")), "the finished step is kept");
+        assert_eq!(store.board().tasks["read2"].actual, Some(online("k2")));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // With nowhere else to go, or a step that breaks, the goal stops and keeps what is done.
+        for c in [Crowd { lost: true, ..Crowd::default() }, Crowd { panics: true, ..Crowd::default() }] {
+            let (dir, mut store) = goal(&format!("besidestop{}", c.lost), "sum it up", &long);
+            assert!(matches!(run(&mut store, &online_only, &mut c.clone(), &stop, &Limits::default()), Ok(Outcome::NeedsYou(_))));
+            assert_eq!(store.board().tasks["read1"].status, TaskStatus::Verified);
+            assert_eq!(run(&mut store, &online_only, &mut Crowd::default(), &stop, &Limits::default()), Ok(Outcome::Done), "and carries on later");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // The limit counts every one of them.
+        let (dir, mut store) = goal("besidelimit", "sum it up", &long);
+        let mut c = Crowd::default();
+        let out = run(&mut store, &online_only, &mut c, &stop, &Limits { calls: 3, ..Limits::default() });
+        assert!(matches!(&out, Ok(Outcome::NeedsYou(w)) if w.contains("limit")) && c.asked.load(Ordering::SeqCst) == 3, "{out:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

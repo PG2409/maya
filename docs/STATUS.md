@@ -31,7 +31,7 @@ On six new code answers the 30B model judged 4 correctly with the label "The ori
 
 So a local model sits a three-question exam once per start before its approval counts (`swarm::exam`). Online models are not examined, because that would spend the user's money.
 
-Week 2, not built: permission tickets and draft folders (no goal writes files yet), steps running side by side, forced-JSON sampling and confidence, the success estimate and earned trust, shared context between goals, and moving the older job pages onto recipes.
+Week 2, not built: permission tickets and draft folders, forced-JSON sampling and confidence, the success estimate, shared context between goals, and moving the older job pages onto recipes.
 
 Not verified: goals against a real online provider or a real local server (stubs only).
 
@@ -64,7 +64,20 @@ Every Week 3 flow was run again for real, Offline. OLMoE 1B, 12 to 25 s each: th
 
 Not verified: the spoken greeting and speech input by ear, **Start Maya.cmd** with its window and tray, a real online provider, Hybrid for these flows, and a computer other than the one Maya is built on. In two of the browser runs one page request failed inside Edge with a Windows "no buffer space" error; the page asked again and carried on. 2,400 requests in a direct comparison, with and without a model loaded, gave no failure, so the cause is not known.
 
-Not built in v1.0: pair mode, earned trust, the office code task.
+Added after Week 4, built and tested:
+
+- **Side by side** ([src/maya/swarm.rs](../src/maya/swarm.rs), `run_beside`): reading steps that wait for nothing run together, up to 4 online and 1 on this computer, which has one graphics card. Offline goals are therefore not faster.
+- **Pair mode** ([src/maya/control.rs](../src/maya/control.rs), `carry_on`): after Esc or a question, "continue" offers the rest of the task, planned from the screen as it is then. It needs Allow once again, and works for 30 minutes in the same session.
+- **An office code fix without you** ([src/maya/later.rs](../src/maya/later.rs)): starts at a set time while Maya is open, or when Maya is next opened. Only with a project folder and tests, only on this computer. The company's rules are asked again at the start. The fix waits for Apply.
+- **Earned trust** ([src/maya/trust.rs](../src/maya/trust.rs)): after 20 clean runs in a row judged by the user's tests, and a check test (at least 90% of wrong answers caught, at most 20% of right ones refused), the user may let a model on this computer apply its fix without asking. Never team files. One refused result, or one Undo of such a change, starts the count again.
+
+Real Offline runs with the person signed out: OLMoE 1B and Qwen3-Coder-30B both started at the set minute, passed both tests, left the file alone until Apply, and Undo gave back the same file. OLMoE took the check test in 314 s and failed it (71% caught, 4% refused), so it can't be trusted yet.
+
+Not verified: a check test or 20 real clean runs on the 30B, so no real model has earned trust; steps side by side with a real online provider; "continue" on a real screen (all three with stand-ins only).
+
+Fixed on the way: a goal that ended while the page was asking about it could show as "stopped" until the page was opened again.
+
+Not built in v1.0: permission tickets, the success estimate, code signing.
 
 ---
 

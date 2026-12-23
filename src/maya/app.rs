@@ -89,6 +89,9 @@ pub struct AppState {
     /// How each key or server has been answering.
     health: goals::Health,
     checkers: goals::Checkers,
+    check_test: Arc<Mutex<goals::CheckTest>>,
+    /// Computer tasks a person took over, by session, so "continue" can pick them up.
+    paused: Mutex<std::collections::HashMap<String, Paused>>,
     waiting: AtomicUsize,
     jobs: Arc<Mutex<Jobs>>,
     hub_lock: Arc<Mutex<()>>,
@@ -192,6 +195,8 @@ impl AppState {
             goals: Arc::default(),
             health: Arc::default(),
             checkers: Arc::default(),
+            check_test: Arc::default(),
+            paused: Mutex::default(),
             waiting: AtomicUsize::new(0),
             jobs: Arc::new(Mutex::new(Jobs::default())),
             hub_lock: Arc::new(Mutex::new(())),
@@ -231,6 +236,11 @@ impl AppState {
     pub fn set_model_dir(&mut self, dir: &Path) {
         self.start_model = Some(dir.to_path_buf());
         self.current_model = Mutex::new(Some(dir.to_path_buf()));
+    }
+
+    /// Starts the goals whose time has come. Called every few seconds while Maya is open.
+    pub fn run_waiting_goals(&self, engine: &Arc<Mutex<TefqServerState>>) {
+        goals::run_due(self, Some(engine));
     }
 
     fn setup(&self) -> Setup {
@@ -724,6 +734,9 @@ pub fn handle<W: Write>(
         ("POST", "/api/keys") => add_key(app, &ctx, body),
         ("GET", "/api/placement") => Ok(goals::placement_view(app, &ctx, engine)),
         ("POST", "/api/placement") => goals::set_placement(app, &ctx, engine, body),
+        ("GET", "/api/trust") => Ok(goals::trust_view(app, &ctx, engine)),
+        ("POST", "/api/trust") => goals::set_trust(app, &ctx, engine, body),
+        ("POST", "/api/trust/test") => goals::test_model(app, &ctx, engine),
         ("GET", "/api/spend") => spend_view(app, &ctx),
         ("POST", "/api/spend") => set_spend(app, &ctx, body),
         ("GET", "/api/doctor") => Ok(doctor_advice(app, &ctx)),
@@ -740,6 +753,7 @@ pub fn handle<W: Write>(
         ("POST", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
             [id, "start"] => goals::start(app, &ctx, engine, id, body),
             [id, "cancel"] => goals::cancel(app, &ctx, id),
+            [id, "later"] => goals::run_later(app, &ctx, engine, id, body),
             [id, "discard"] => goals::discard(app, &ctx, id),
             [id, "apply"] => goals::apply(app, &ctx, engine, id, true),
             [id, "undo"] => goals::apply(app, &ctx, engine, id, false),
@@ -2175,7 +2189,7 @@ fn online_chat<W: Write>(app: &AppState, ctx: &Ctx, settings: &RunSettings, key:
         ProviderKind::ApiKey | ProviderKind::LocalServer | ProviderKind::Videos => Thinking::Online { provider: key.id.clone(), model: key.model.clone() },
     };
     let most = env.payload.len() / 4 + ONLINE_MAX_TOKENS as usize;
-    if let Err(why) = spend::allow(&keys_dir(app, ctx), now_unix(), 0.0, key.price, most) {
+    if let Err(why) = spend::allow(&keys_dir(app, ctx), now_unix(), 0.0, 0.0, key.price, most) {
         return json_err(w, "409 Conflict", &why);
     }
     // Only history that stays on this computer is used; the provider gets this message alone.
@@ -3005,11 +3019,29 @@ const PROPOSAL_KEEP_SECS: u64 = 600;
 struct Proposal {
     token: String,
     action: computer::Action,
+    /// What was already done, when this goes on with a task the user took over.
+    history: Vec<String>,
     summary: String,
     created: Instant,
     outcome: Option<Value>,
     /// Screen text the user allowed Maya to read; taken by the next local answer, never stored or sent.
     seen: Option<String>,
+}
+
+/// A computer task the user took over with Esc, or that asked them something.
+struct Paused {
+    task: String,
+    history: Vec<String>,
+    at: Instant,
+}
+
+/// How long "continue" can pick up a stopped task.
+const PAUSED_SECS: u64 = 30 * 60;
+
+fn paused_task(app: &AppState, ctx: &Ctx) -> Option<(String, Vec<String>)> {
+    let mut map = app.paused.lock().ok()?;
+    map.retain(|_, p| p.at.elapsed().as_secs() < PAUSED_SECS);
+    map.get(&ctx.token).map(|p| (p.task.clone(), p.history.clone()))
 }
 
 /// How long allowed screen text waits for the answer it was read for.
@@ -3027,12 +3059,24 @@ fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> 
     if !app.local_files || !no_file_named {
         return Ok(None);
     }
+    let paused = control::is_continue(text).then(|| paused_task(app, ctx)).flatten();
+    // The company's rules look at the task itself, not at the word "continue".
+    let text = paused.as_ref().map_or(text, |(task, _)| task.as_str());
+    if let Some((task, history)) = &paused {
+        desktop_rules(app, ctx, text)?;
+        return Ok(new_proposal(app, ctx, computer::Action::Control(task.clone()), history.clone()));
+    }
     let action = match computer::parse(text) {
         // Offered only if Windows has an app by that name; otherwise the text is ordinary chat.
         Some(computer::Action::Installed(name, id)) if id.is_empty() => computer::find_app(&name),
         a => a,
     };
     let Some(action) = action else { return Ok(None) };
+    desktop_rules(app, ctx, text)?;
+    Ok(new_proposal(app, ctx, action, Vec::new()))
+}
+
+fn desktop_rules(app: &AppState, ctx: &Ctx, text: &str) -> Result<(), Refusal> {
     if ctx.kind == AccountKind::Office {
         let verdict = company_verdict(app, "desktop", text)?;
         let title = verdict.title.unwrap_or_default();
@@ -3045,11 +3089,14 @@ fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> 
             _ => {}
         }
     }
-    Ok(new_proposal(app, ctx, action))
+    Ok(())
 }
 
-fn new_proposal(app: &AppState, ctx: &Ctx, action: computer::Action) -> Option<Value> {
-    let summary = computer::describe(&action);
+fn new_proposal(app: &AppState, ctx: &Ctx, action: computer::Action, history: Vec<String>) -> Option<Value> {
+    let summary = match &action {
+        computer::Action::Control(task) if !history.is_empty() => format!("Carry on from your screen as it is now with: {task} (up to {} steps; press Esc to stop)", control::MAX_STEPS),
+        a => computer::describe(a),
+    };
     let id = match random_bytes(8) {
         Ok(b) => hex(&b),
         Err(e) => {
@@ -3063,7 +3110,7 @@ fn new_proposal(app: &AppState, ctx: &Ctx, action: computer::Action) -> Option<V
     if map.values().any(|p| p.token == ctx.token && p.seen.is_some() && p.created.elapsed().as_secs() < SCREEN_KEEP_SECS) {
         return None;
     }
-    map.insert(id.clone(), Proposal { token: ctx.token.clone(), action, summary: summary.clone(), created: Instant::now(), outcome: None, seen: None });
+    map.insert(id.clone(), Proposal { token: ctx.token.clone(), action, history, summary: summary.clone(), created: Instant::now(), outcome: None, seen: None });
     Some(json!({ "proposal": id, "summary": summary, "expires_in": PROPOSAL_SECS }))
 }
 
@@ -3213,13 +3260,23 @@ fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, bod
             return json_err(w, "409 Conflict", "Allow this task first. Each allowed task runs once.");
         }
         let Some(engine) = engine else { return json_err(w, "503 Service Unavailable", "No model is loaded") };
-        let task = (task.clone(), engine);
+        let task = (task.clone(), engine, p.history.clone());
         p.outcome = Some(json!({ "status": "running", "message": "Maya is using your computer." }));
         task
     };
-    let (task, engine) = task;
+    let (task, engine, mut history) = task;
+    // A new task replaces the one that was stopped.
+    lock(&app.paused)?.remove(&ctx.token);
     sse_start(w)?;
-    let end = run_on_desk(app, engine, &task, w);
+    let end = run_on_desk(app, engine, &task, &mut history, w);
+    let can_continue = matches!(end, control::End::Stopped | control::End::Question(_));
+    if can_continue {
+        // Something must mark it as begun, or "continue" would start it over.
+        if history.is_empty() {
+            history.push("(nothing was done yet)".into());
+        }
+        lock(&app.paused)?.insert(ctx.token.clone(), Paused { task, history, at: Instant::now() });
+    }
     if let control::End::Blocked(e) = &end {
         flag_session(app, &ctx.token, &format!("computer control: {e}"));
     }
@@ -3232,20 +3289,20 @@ fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, bod
         }
     }
     let _ = crate::maya::hud::report("ready", &message, None);
-    sse(w, &json!({ "done": true, "status": status, "text": message }));
+    sse(w, &json!({ "done": true, "status": status, "text": message, "can_continue": can_continue }));
     Ok(())
 }
 
 #[cfg(windows)]
-fn run_on_desk<W: Write>(app: &AppState, engine: &Engine, task: &str, w: &mut W) -> control::End {
+fn run_on_desk<W: Write>(app: &AppState, engine: &Engine, task: &str, history: &mut Vec<String>, w: &mut W) -> control::End {
     let picture = app.pictures();
     let hud_stop = crate::maya::hud::report("thinking", "Using your computer \u{b7} Esc to stop", None).map_or(0, |r| r.0);
     let mut host = DeskHost { app, engine, w, desk: control::Desk::start(move || crate::maya::hud::stops() > hud_stop), picture, hud_stop, caption: String::new(), gone: false };
-    control::run_task(task, &mut host)
+    control::carry_on(task, history, &mut host)
 }
 
 #[cfg(not(windows))]
-fn run_on_desk<W: Write>(_: &AppState, _: &Engine, _: &str, _: &mut W) -> control::End {
+fn run_on_desk<W: Write>(_: &AppState, _: &Engine, _: &str, _: &mut Vec<String>, _: &mut W) -> control::End {
     control::End::Failed("using the mouse and keyboard works on Windows only".into())
 }
 
@@ -4685,6 +4742,190 @@ mod tests {
             let _ = std::fs::remove_dir_all(&app.root);
         }
         let _ = std::fs::remove_dir_all(site);
+    }
+
+    /// An office with a small project, a model server on this computer and an online key.
+    fn office_project(tag: &str) -> (AppState, String, String, PathBuf) {
+        let (mut app, _boss, ravi) = office_with_prod_rule(tag);
+        app.local_files = true;
+        app.transport = Arc::new(Fixer::default());
+        let org = app.org_dir();
+        keys::add(&org, ProviderKind::LocalServer, "Ollama", "http://127.0.0.1:11434/v1", "llama3", "").unwrap();
+        keys::add(&org, ProviderKind::ApiKey, "Work", "https://api.example.com/v1", "m1", "test-key-000000000000WXYZ").unwrap();
+        let site = std::env::temp_dir().join(format!("maya_shop_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&site);
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("cart.js"), SHOP).unwrap();
+        let asha = sign_in(&app, "asha", "correct horse");
+        (app, ravi, asha, site)
+    }
+
+    const SHOP: &str = "const shop = 'x';\n\nfunction total(price) {\n  return price;\n}\n";
+    const FIXED: &str = "const shop = 'x';\n\nfunction total(price) {\n  return price * 1.2;\n}\n";
+
+    fn fix(root: &str) -> Value {
+        json!({ "text": "the cart total must add 20% tax", "root": root, "tests": "total(10) == 12" })
+    }
+
+    fn settled(app: &AppState, token: &str, id: &str) -> Value {
+        finished_goal(app, token, id)
+    }
+
+    #[test]
+    fn test_an_office_fix_runs_by_itself_on_this_computer_only_and_waits_for_apply() {
+        let (app, ravi, asha, site) = office_project("alone");
+        let root = site.to_string_lossy().to_string();
+        if app.node.is_none() {
+            return; // its tests can't run here
+        }
+        let later = |tok: &str, id: &str, body: &str| call(&app, "POST", &format!("/api/goals/{id}/later"), Some(tok), body);
+        let list = |tok: &str| body_of(&call(&app, "GET", "/api/goals", Some(tok), ""))["goals"].clone();
+
+        call(&app, "POST", "/api/keys", Some(&asha), r#"{"kind":"local_server","label":"Ollama","base_url":"http://127.0.0.1:11434/v1","model":"llama3"}"#);
+        let own = new_goal(&app, &asha, &fix(&root));
+        assert!(later(&asha, &own, "{}").starts_with("HTTP/1.1 409"), "part of the office space");
+        let untested = new_goal(&app, &ravi, &json!({ "text": "the cart total must add 20% tax", "root": root }));
+        assert!(later(&ravi, &untested, "{}").starts_with("HTTP/1.1 409"), "nobody is there to judge it");
+
+        // Online for goals started by hand; alone it still stays here.
+        run_mode::save(&app.root, AccountKind::Office, &app.org_dir(), &RunSettings { mode: RunMode::Online, no_internet: false }).unwrap();
+        let (a, b) = (new_goal(&app, &ravi, &fix(&root)), new_goal(&app, &ravi, &fix(&root)));
+        assert!(later(&asha, &a, "{}").starts_with("HTTP/1.1 404"));
+        assert!(later(&ravi, &a, r#"{"at":1440}"#).starts_with("HTTP/1.1 400"));
+        let v = body_of(&later(&ravi, &a, r#"{"at":1325}"#));
+        assert_eq!((v["later"]["at"].as_str(), v["state"].as_str()), (Some("22:05"), Some("planned")), "{v}");
+        goals::run_due(&app, None);
+        assert_eq!(body_of(&call(&app, "GET", &format!("/api/goals/{a}"), Some(&ravi), ""))["state"], "planned", "not its time yet");
+        assert!(later(&ravi, &a, "{}").starts_with("HTTP/1.1 200") && later(&ravi, &b, "{}").starts_with("HTTP/1.1 200"));
+
+        call(&app, "POST", "/api/logout", Some(&ravi), "");
+        goals::run_due(&app, None);
+        goals::run_due(&app, None); // the second waits for the first, or runs after it
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        for _ in 0..200 {
+            goals::run_due(&app, None);
+            if [&a, &b].iter().all(|id| settled(&app, &ravi, id)["state"] == "done") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for id in [&a, &b] {
+            let g = settled(&app, &ravi, id);
+            assert_eq!((g["state"].as_str(), g["steps"][0]["place"].as_str(), g["later"].is_null()), (Some("done"), Some("local server: Ollama"), true), "{g}");
+        }
+        assert!(gateway::read_egress(&space_dir(&app.root, AccountKind::Office, &authorize(&app, Some(&format!("Bearer {ravi}"))).unwrap().user_id), 10).is_empty(), "nothing left this computer");
+        assert_eq!(std::fs::read_to_string(site.join("cart.js")).unwrap(), SHOP, "it waits for Apply");
+        assert_eq!(list(&ravi).as_array().unwrap().iter().filter(|g| g["to_apply"] == true).count(), 2);
+
+        // The company's rules are asked again when it starts, not only when it was planned.
+        let c = new_goal(&app, &ravi, &fix(&root));
+        later(&ravi, &c, "{}");
+        let boss = sign_in(&app, "boss", "correct horse");
+        assert!(call(&app, "POST", "/api/rules", Some(&boss), r#"{"rules":[{"id":"R","title":"No tax changes","when":{"field":"text","op":"contains","value":"tax"},"then":"deny","severity":"high"}]}"#).starts_with("HTTP/1.1 200"));
+        goals::run_due(&app, None);
+        let g = settled(&app, &ravi, &c);
+        assert!(g["state"] == "planned" && g["later"]["problem"].as_str().unwrap().contains("No tax changes"), "{g}");
+        assert!(body_of(&later(&ravi, &c, r#"{"off":true}"#))["later"].is_null());
+        let _ = std::fs::remove_dir_all(site);
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a_trusted_agent_skips_only_apply_on_the_users_own_files() {
+        use crate::maya::trust;
+        let (app, ravi, _, site) = office_project("trust");
+        let root = site.to_string_lossy().to_string();
+        let file = site.join("cart.js");
+        if app.node.is_none() {
+            return;
+        }
+        let get = || body_of(&call(&app, "GET", "/api/trust", Some(&ravi), ""));
+        let turn_on = || call(&app, "POST", "/api/trust", Some(&ravi), r#"{"apply":true}"#);
+        let run = |body: &Value| {
+            let id = new_goal(&app, &ravi, body);
+            assert!(call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&ravi), "").starts_with("HTTP/1.1 200"));
+            (settled(&app, &ravi, &id), id)
+        };
+        let (g, _) = run(&fix(&root));
+        assert_eq!((g["state"].as_str(), get()["runs"].as_u64()), (Some("done"), Some(1)), "{g}");
+        assert!(turn_on().starts_with("HTTP/1.1 409"), "one run is not enough");
+        assert!(call(&app, "POST", "/api/trust/test", Some(&ravi), "").starts_with("HTTP/1.1 403"), "an administrator's job");
+        let boss = sign_in(&app, "boss", "correct horse");
+        assert!(call(&app, "POST", "/api/trust/test", Some(&boss), "").starts_with("HTTP/1.1 200"));
+        while get()["testing"] == true {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(get()["test"]["passed"], false, "this stand-in can't tell right from wrong: {}", get());
+
+        let ctx = authorize(&app, Some(&format!("Bearer {ravi}"))).unwrap();
+        let model = trust::load(&ctx.space).runs.keys().next().unwrap().clone();
+        for _ in 1..trust::RUNS {
+            trust::record(&ctx.space, &model, true).unwrap();
+        }
+        assert!(turn_on().starts_with("HTTP/1.1 409"), "the check test counts too");
+        trust::save_bench(&app.root, &model, trust::Bench { caught: 1.0, false_alarms: 0.0 }).unwrap();
+        assert!(turn_on().starts_with("HTTP/1.1 200"));
+
+        // Files that belong to the team always wait for a person.
+        let team = drive_base(&app, &ctx, "?area=team").unwrap();
+        std::fs::write(team.join("cart.js"), SHOP).unwrap();
+        drive::set_confidential(&team, "cart.js", false).unwrap();
+        let (g, _) = run(&fix("drive:team"));
+        assert_eq!((g["state"].as_str(), g["change"]["applied"].as_bool()), (Some("done"), Some(false)), "{g}");
+        assert_eq!(std::fs::read_to_string(team.join("cart.js")).unwrap(), SHOP);
+
+        let (g, id) = run(&fix(&root));
+        assert_eq!((g["change"]["applied"].as_bool(), g["change"]["by_itself"].as_bool()), (Some(true), Some(true)), "{g}");
+        assert!(g["note"].as_str().unwrap().contains("already in your file"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), FIXED);
+        // Trust changes nothing about what the mouse, or anything else that asks, needs.
+        let offer = body_of(&call(&app, "POST", "/api/desktop", Some(&ravi), r#"{"text":"use my computer to open notepad"}"#));
+        assert!(offer["proposal"].is_string(), "{offer}");
+
+        // Undo says it was wrong: the count starts again.
+        assert!(call(&app, "POST", &format!("/api/goals/{id}/undo"), Some(&ravi), "").starts_with("HTTP/1.1 200"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), SHOP);
+        assert_eq!((get()["runs"].as_u64(), get()["earned"].as_bool()), (Some(0), Some(false)));
+        let (g, _) = run(&fix(&root));
+        assert_eq!(g["change"]["applied"], false, "{g}");
+
+        // So does one failed check.
+        let wrong = json!({ "text": "the cart total must add 20% tax", "root": root, "tests": "total(10) == 13" });
+        assert_eq!(get()["runs"], 1);
+        assert_eq!(run(&wrong).0["state"], "needs you");
+        assert_eq!(get()["runs"], 0);
+        let _ = std::fs::remove_dir_all(site);
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_continue_offers_the_stopped_task_again_to_its_own_session_only() {
+        let (mut app, _boss, ravi) = office_with_prod_rule("goon");
+        app.local_files = true;
+        let asha = sign_in(&app, "asha", "correct horse");
+        let say = |tok: &str| body_of(&call(&app, "POST", "/api/dispatch", Some(tok), r#"{"text":"continue"}"#));
+        let pause = |tok: &str, task: &str, at: Instant| {
+            app.paused.lock().unwrap().insert(tok.into(), Paused { task: task.into(), history: vec!["Clicked Save".into()], at });
+        };
+        assert!(say(&asha)["desktop"].is_null(), "nothing was stopped: an ordinary message");
+        pause(&asha, "tidy the desktop", Instant::now());
+        let offer = say(&asha);
+        let id = offer["desktop"]["proposal"].as_str().unwrap().to_string();
+        assert!(offer["desktop"]["summary"].as_str().unwrap().contains("Carry on from your screen as it is now with: tidy the desktop"), "{offer}");
+        {
+            let map = app.proposals.lock().unwrap();
+            assert!(map[&id].outcome.is_none(), "it waits for Allow once");
+            assert_eq!(map[&id].history, ["Clicked Save"]);
+        }
+        assert!(call(&app, "POST", "/api/control", Some(&asha), &json!({ "proposal": id }).to_string()).starts_with("HTTP/1.1 409"));
+        assert!(say(&ravi)["desktop"].is_null(), "another session's task");
+        pause(&ravi, "push to prod", Instant::now());
+        assert!(call(&app, "POST", "/api/dispatch", Some(&ravi), r#"{"text":"continue"}"#).starts_with("HTTP/1.1 403"), "the rule sees the task, not the word");
+        if let Some(old) = Instant::now().checked_sub(Duration::from_secs(PAUSED_SECS + 1)) {
+            pause(&asha, "tidy the desktop", old);
+            assert!(say(&asha)["desktop"].is_null(), "too long ago");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
     }
 
     #[test]
@@ -6131,7 +6372,7 @@ mod tests {
         let (app, boss, emp) = office_with_prod_rule("screen");
         let emp_ctx = authorize(&app, Some(&format!("Bearer {emp}"))).unwrap();
         let boss_ctx = authorize(&app, Some(&format!("Bearer {boss}"))).unwrap();
-        let p = Proposal { token: emp.clone(), action: computer::Action::Screen, summary: "Look".into(), created: Instant::now(), outcome: None, seen: Some("Words on the screen:\nhello".into()) };
+        let p = Proposal { token: emp.clone(), action: computer::Action::Screen, history: Vec::new(), summary: "Look".into(), created: Instant::now(), outcome: None, seen: Some("Words on the screen:\nhello".into()) };
         app.proposals.lock().unwrap().insert("p1".into(), p);
         assert_eq!(take_screen(&app, &boss_ctx), None, "another session read this screen");
         // The follow-up question is answered from the screen text, not offered as a new card.
