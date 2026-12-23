@@ -102,7 +102,7 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - Talking over her interrupts her.
   - Esc stops listening and turns conversation mode off.
 - **Personal accounts** get:
-  - **Home**: one sentence can start several agents (for example a Learn job and a code job). They run in the background and show under Running now. Sending the same request again while it runs joins the running job instead of starting a duplicate.
+  - **Home**: one sentence can start several agents (for example a learning plan and a code job). They run in the background and show under Running now. Sending the same request again while it runs joins the running job instead of starting a duplicate.
   - **Chat**, Answers run up to 1,200 tokens and stop only when complete; if one hits the limit, a **Continue** button picks up where it stopped. The ticks on the right edge list your earlier messages: hover to read one, click to jump back to it.
     - Name a Drive file in a message ("summarise Lab07.pdf") and Maya reads it on this laptop (text files; PDF, Word .docx and Excel .xlsx through PyMuPDF, python-docx and openpyxl in `SRI_PYTHON`). If the file is not in your Drive, Maya says so instead of making up a summary.
   - **Drive**: your files on this laptop (`spaces\<kind>\<id>\drive`). Upload or drag files in (up to 1 MB each), make folders, preview (PDF, Word and Excel files as text), edit text files, download, ask Maya to summarise, or open code in the IDE. Delete moves to a `.trash` folder; uploads never overwrite.
@@ -113,16 +113,18 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
     - **Run** (Python) executes the open file in the test sandbox after you confirm: no files, network or other programs, 5 s limit. Output and errors go to the **Terminal** tab, and an error jumps to its line.
 
     After each run a **Walkthrough** tab shows the proof of work: the task and file, the plan, which coder the Leader picked, how it was checked (Inspector review, Python syntax check, sandboxed tests), open issues, lines changed, and whether you applied or undid it.
-  - **Learn**: a YouTube search playlist sized to your time budget and your learning profile.
+  - **Learn**: a learning plan that fits your time and your learning profile. With your own YouTube key (Settings, type "YouTube search") and Online or Hybrid mode, Maya picks real videos with their real lengths through the official YouTube Data API. Without a key, or offline, each topic opens a YouTube search. Asking in chat or by voice ("teach me ML in 3 hours") starts a plan too.
+  - **My agents** (in Goals): type or say "make an agent that reads me the news every morning at 8". At that time Maya offers it while the page is open. Pressing Run, or saying "run my news agent", sends its words to Maya as if you typed them, so opening an app still asks for **Allow once**.
   - **My profile**: your pace, depth and formats, plus a style scan of your code. Scanning a folder works only on a loopback server.
 - **Office accounts** get:
   - **Drive**, modelled on a team drive: My files plus shared **Team folders**. A CSV can go straight to a chart.
     - Team files are **confidential** by default: anyone in the office can view them in Maya, but not download, edit or delete them. An office administrator marks a file or folder **not confidential** (a folder's mark covers its files; the nearest mark wins), and then it can be edited and downloaded. The server enforces this; the UI only hides the buttons.
   - **Chat**.
-  - **Canvas**: drop a CSV to get a bar chart, or ask the model about a document.
+  - **Canvas**: turns a document (up to about 4,800 characters) into a chart, table, timeline or flow diagram with a short summary. A chart's numbers are read from the document by code, never written by the model. A table cell, date or longer number that isn't in the document is refused, and dated or numbered rows that a chart or timeline left out are listed. If the checking model refuses a draft that passed these rules, you see the draft with the reason.
   - **Code**: the same IDE, also on Team folders.
   - **Agent team**: Leader, Auditor and Follower, with moods.
-  - **Hub**: channels, posts, and meeting notes turned into a digest that is posted to a channel.
+  - **Hub**: channels, posts, and meeting notes. Maya writes the summary, decisions and actions; a number or an action owner that isn't in the transcript is refused. Nothing is posted until you press **Post**.
+  - **Shared goals** (in Goals): two or three people share one goal. Each hands notes to their own part, which only that part's agent reads. Teammates see the finished result, not each other's notes. The person who made the goal starts it once everyone is ready.
   - **Team & rules**:
     - Team mood: a map built from the agents' work only (internally Neel).
     - Company rules (internally Vak). Some rules block a task; others need a named person's approval before it runs, and that approval is logged. The rules also cover desktop actions and computer control; there only an administrator can do what needs an approval.
@@ -167,7 +169,7 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 - Each account's leaderboard and egress log live in `%LOCALAPPDATA%\maya\spaces\<kind>\<id>\`. Chat history stays in memory only.
 - Passwords are stored as PBKDF2-HMAC-SHA256 (600k iterations, Windows CNG). Sessions end after 12 h without use. Five failed sign-ins lock a name for a minute.
 - **Privacy gateway** ([src/maya/gateway.rs](src/maya/gateway.rs)): anything bound for a cloud model is checked first. Tools, secrets, oversize payloads or internal Maya state block it and flag the session, after which nothing more may leave. The egress log (size and hash only) stays on disk and is served at `/api/egress`; it is no longer a page in the app.
-- **Where AI runs** (Settings; a whole office shares one choice, made by an administrator): **Offline** (the default) sends nothing. **Online** sends each chat message, with private details replaced, to your own API key or server (any OpenAI-compatible `https` address). **Hybrid** answers on this computer; chat goes online when you tick the box, and a goal when its result keeps failing the check. "No internet at all" blocks both chat and downloads. Keys are encrypted with Windows DPAPI and never shown again. Chat and Goals can go online; the agent team, code page and documents stay local.
+- **Where AI runs** (Settings; a whole office shares one choice, made by an administrator): **Offline** (the default) sends nothing. **Online** sends each chat message, with private details replaced, to your own API key or server (any OpenAI-compatible `https` address). **Hybrid** answers on this computer; chat goes online when you tick the box, and a goal when its result keeps failing the check. "No internet at all" blocks both chat and downloads. Keys are encrypted with Windows DPAPI and never shown again. Chat and Goals (which include learning plans, pictures, meeting notes and shared goals) can go online; the agent team and code page stay local.
 - **Goals** (both spaces): say what you want and attach text or code. Maya shows the steps first, gives each agent only the related parts, has a separate step check the result, and shows "What was sent" for any step that left this computer. On the small 1B model the check often passes wrong work, so read the answer before relying on it.
 - **Choosing models** (Settings): add an Ollama or LM Studio server on this computer (`http://127.0.0.1:…`), pick a model for each agent, or change one step before you press Start. If a model can't be reached, the next allowed one carries on. You can cap spending per goal and per 30 days from prices you type in.
 - **Fix a bug in your project** (Goals): name the folder and say what is wrong. Maya reads the files that match, picks one function, rewrites it in your measured style and checks it. You see before and after, then press **Apply**; **Undo** puts the file back. JavaScript tests run in the Node.js already on this computer, with files, programs and network locked. "Suggest tests" uses only a model on this computer, and you should read them before you use them.
@@ -179,10 +181,11 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 
 | Space / feature | Agent moods + Shree steering | Model |
 |---|---|---|
-| Personal chat, code, learning | no | local |
+| Personal chat, code | no | local, chat also online through the gateway |
+| Goals (learning plans, pictures, meeting notes) | no | as set under Where AI runs |
 | Office chat | no | local, or online through the gateway |
-| Office agent team and code team | yes (the only place) | local |
-| Office documents and meetings | no | local |
+| Office agent team and code team | yes | local |
+| Office shared goals | yes, in the writer's prompt only, never online | as set under Where AI runs |
 
 Maya never reads a person's emotions. Grading is always mood-neutral, because [docs/review_bench.md](docs/review_bench.md) showed emotional grading catches fewer errors. Only Shree vectors that passed every gate are applied.
 

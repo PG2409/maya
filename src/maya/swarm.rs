@@ -6,7 +6,7 @@ use crate::maya::board::store::BoardStore;
 use crate::maya::board::{Board, ContextKind, ContextNode, Edge, EdgeKind, Event, Role, TaskStatus, Thinking};
 use crate::maya::graph1::code_team::TestOutcome;
 use crate::maya::graph1::graph::TaskNode;
-use crate::maya::project;
+use crate::maya::{project, recipes};
 use crate::maya::run_mode::RunMode;
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,7 +43,7 @@ const TESTS: &str = "tests";
 const CHECK_SHAPE: &str = r#"Check the result against the objective. Reply with one line of JSON: {"pass":true or false,"why":"short reason"}"#;
 
 /// Roughly four bytes to a token; only used to keep a view inside the model's window.
-fn tokens(text: &str) -> usize {
+pub(crate) fn tokens(text: &str) -> usize {
     text.len() / 4 + 1
 }
 
@@ -80,14 +80,13 @@ fn looks_like_code(s: &str) -> bool {
     ["fn ", "def ", "function ", "class ", "=> {", "#include", "public static", "const "].iter().any(|m| s.contains(m))
 }
 
-fn step(id: &str, role: Role, goal: String, deps: &[String]) -> TaskNode {
+pub(crate) fn step(id: &str, role: Role, goal: String, deps: &[String]) -> TaskNode {
     TaskNode { id: id.into(), goal, deps: deps.to_vec(), role: Some(role), ..Default::default() }
 }
 
 /// The recipe for a request: its steps, and which sections each must read.
-fn recipe(text: &str, material: &[String]) -> Result<Vec<(TaskNode, Vec<usize>)>, String> {
+fn recipe(text: &str, material: &[String], code: bool) -> Result<Vec<(TaskNode, Vec<usize>)>, String> {
     let all: Vec<usize> = (0..material.len()).collect();
-    let code = material.iter().any(|s| looks_like_code(s));
     let mut steps = Vec::new();
     let last = if code {
         steps.push((step("find", Role::Coder, format!("Find what in the code matters for this request, and say why. Request: {text}"), &[]), Vec::new()));
@@ -129,8 +128,20 @@ fn recipe(text: &str, material: &[String]) -> Result<Vec<(TaskNode, Vec<usize>)>
 /// Creates the goal and its plan on a new board. Nothing runs yet.
 pub fn create(space: &Path, text: &str, material: &str, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
     let parts = sections(material);
-    let steps = recipe(text, &parts)?;
-    let kind = if parts.iter().any(|s| looks_like_code(s)) { ContextKind::Symbol } else { ContextKind::DocSection };
+    let steps = recipe(text, &parts, parts.iter().any(|s| looks_like_code(s)))?;
+    create_from(space, text, &parts, steps, space_kind, user_id)
+}
+
+/// The same for a document, with the agents' request (`ask`) separate from the goal's name.
+pub fn create_as(space: &Path, text: &str, ask: &str, material: &str, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
+    let parts = sections(material);
+    let steps = recipe(ask, &parts, false)?;
+    create_from(space, text, &parts, steps, space_kind, user_id)
+}
+
+fn create_from(space: &Path, text: &str, parts: &[String], steps: Vec<(TaskNode, Vec<usize>)>, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
+    let code = steps.iter().any(|(t, _)| t.role == Some(Role::Coder));
+    let kind = if code { ContextKind::Symbol } else { ContextKind::DocSection };
     let mut store = BoardStore::create(space, text, space_kind, user_id)?;
     for (i, part) in parts.iter().enumerate() {
         store.append(Event::Context(node(format!("s{}", i + 1), kind, ATTACHED, part, 1)))?;
@@ -203,7 +214,7 @@ fn run_tests(thinker: &mut dyn Thinker, path: &str, code: &str, tests: &[(String
     Ok((true, format!("{} of your tests passed", tests.len())))
 }
 
-fn node(id: String, kind: ContextKind, source: &str, text: &str, version: u32) -> ContextNode {
+pub(crate) fn node(id: String, kind: ContextKind, source: &str, text: &str, version: u32) -> ContextNode {
     ContextNode {
         id,
         kind,
@@ -220,7 +231,7 @@ fn edge(kind: EdgeKind, from: &str, to: &str) -> Event {
     Event::Edge(Edge { kind, from: from.into(), to: to.into() })
 }
 
-fn require(store: &mut BoardStore, task: &str, context: &str) -> Result<(), String> {
+pub(crate) fn require(store: &mut BoardStore, task: &str, context: &str) -> Result<(), String> {
     store.append(edge(EdgeKind::RequiresContext, task, context)).map(drop)
 }
 
@@ -394,6 +405,9 @@ pub fn tests_in(reply: &str, view: &View) -> String {
 /// The checks that need no model, cheapest first. `None` when only a model can judge the result;
 /// `Err` when a check couldn't run, which is never a pass.
 fn judge(b: &Board, thinker: &mut dyn Thinker) -> Result<Option<(bool, String)>, String> {
+    if let Some(r) = recipes::of(b) {
+        return Ok(recipes::judge(b, &r));
+    }
     let tests = tests_of(b);
     let (path, code) = if project_root(b).is_some() {
         let c = change(b).ok_or("There is no result to check")?;
@@ -435,6 +449,11 @@ pub trait Thinker {
     /// Runs one of the user's tests against the code. `None` when nothing here can run it.
     /// `path` is the file the code is from, or empty for pasted code.
     fn test(&mut self, _path: &str, _code: &str, _call: &str, _expected: &str) -> Option<TestOutcome> {
+        None
+    }
+
+    /// Does a step that needs no model, such as a video search. `None` for every other step.
+    fn tool(&mut self, _b: &Board, _step: &str) -> Option<Result<String, String>> {
         None
     }
 
@@ -545,7 +564,7 @@ fn set(store: &mut BoardStore, task: &str, to: TaskStatus) -> Result<(), String>
 }
 
 /// The result a step last produced.
-fn output<'a>(b: &'a Board, task: &str) -> Option<&'a ContextNode> {
+pub(crate) fn output<'a>(b: &'a Board, task: &str) -> Option<&'a ContextNode> {
     let first = b.edges.iter().find(|e| e.kind == EdgeKind::ProducedBy && e.to == task)?;
     b.newest(&first.from)
 }
@@ -631,6 +650,7 @@ pub fn unchecked(b: &Board) -> bool {
 pub fn shape_for(b: &Board, step: &str) -> &'static str {
     match (b.tasks.get(step).and_then(|t| t.role), project_root(b).is_some(), step) {
         (Some(Role::Auditor), ..) => CHECK_SHAPE,
+        (_, _, "write") if recipes::of(b).is_some_and(|r| !matches!(r, recipes::Recipe::Shared { .. })) => recipes::SHAPE,
         (_, true, "find") => FIND_SHAPE,
         (_, true, "write") => WRITE_SHAPE,
         _ => PLAIN_SHAPE,
@@ -713,7 +733,16 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
             _ => None,
         };
         let mut block = None;
-        let (to, read, reply) = if let Some((pass, why)) = judged {
+        let done = if role == Role::Auditor { None } else { thinker.tool(store.board(), &id) };
+        let (to, read, reply) = if let Some(done) = done {
+            match done {
+                Ok(reply) => {
+                    set(store, &id, TaskStatus::Running)?;
+                    (Thinking::None, Vec::new(), reply)
+                }
+                Err(why) => return give_up(store, &id, why),
+            }
+        } else if let Some((pass, why)) = judged {
             set(store, &id, TaskStatus::Running)?;
             let read = output(store.board(), "write").map(|n| n.id.clone()).into_iter().collect();
             (Thinking::None, read, serde_json::json!({ "pass": pass, "why": why }).to_string())
@@ -788,6 +817,7 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
                 continue;
             }
             require(store, "write", &review.id)?;
+            recipes::after_refusal(store)?;
             let rounds = LOCAL_TRIES + u32::from(places.mode == RunMode::Hybrid && !places.away.is_empty());
             if n >= rounds {
                 set(store, "write", TaskStatus::Failed)?;
@@ -810,6 +840,7 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
         if let Err(why) = merge(store, &Patch { task: id.clone(), read: read.clone(), ops: vec![op] }) {
             return give_up(store, &id, why);
         }
+        recipes::after_step(store, &id, &format!("{id}.v{version}"))?;
         set(store, &id, TaskStatus::Verified)?;
         if let Some(block) = block {
             require(store, "write", &block)?;
@@ -1009,12 +1040,12 @@ mod tests {
     fn test_every_recipe_ends_in_a_check_by_another_agent() {
         let long: String = (0..40).map(|i| format!("Paragraph {i} {}\n\n", "words ".repeat(150))).collect();
         for material in ["", "A short note.", "fn main() {}", long.as_str()] {
-            let steps = recipe("do it", &sections(material)).unwrap();
+            let steps = recipe("do it", &sections(material), material.starts_with("fn ")).unwrap();
             let (check, _) = steps.last().unwrap();
             assert_eq!((check.role, check.deps.as_slice()), (Some(Role::Auditor), &["write".to_string()][..]));
             assert!(steps.len() <= 12);
         }
-        assert!(recipe("x", &sections(&long.repeat(4))).is_err(), "too long is said, not cut");
+        assert!(recipe("x", &sections(&long.repeat(4)), false).is_err(), "too long is said, not cut");
         assert!(sections(&"é".repeat(5000)).iter().all(|s| tokens(s) <= SECTION_TOKENS + 1));
     }
 

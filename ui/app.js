@@ -351,6 +351,7 @@ function initShell() {
   showFlag(me.flagged);
   showGpu(me.gpu_error);
   syncChatEmpty();
+  loadAgents();
   show(QUICK ? "chat" : me.features[0]);
   if (QUICK) {
     // Voice first, like a desktop companion: answers are spoken and Maya listens right away.
@@ -435,7 +436,7 @@ function show(feature) {
   $("view-title").textContent = $("view-" + view).dataset.title;
   if (view === "code") ideInit();
   if (view === "drive") loadDrive();
-  if (view === "goals") loadGoals();
+  if (view === "goals") { loadGoals(); loadAgents(); }
   if (view === "code" || view === "learn" || (view === "settings" && me.kind === "personal")) loadProfile();
   if (view === "hub") {
     loadChannels();
@@ -797,7 +798,7 @@ function plainError(err) {
   return e ? e.slice(0, 160) : "Something went wrong. Try again.";
 }
 
-const KIND_LABEL = { agents: "Agent team", code_fix: "Code fix", learn: "Learning playlist", digest: "Meeting digest", doc: "Document" };
+const KIND_LABEL = { agents: "Agent team", code_fix: "Code fix", doc: "Document" };
 
 function jobCard(j) {
   const card = el("article", null, "job " + j.status);
@@ -822,8 +823,7 @@ async function showJob(j) {
   const r = await api("GET", "/api/jobs/" + j.id + "?after=0");
   if (!r.ok) return;
   r.data.events.forEach(cleanEvent);
-  if (j.kind === "learn") { show("learn"); resetLearn(); r.data.events.forEach(learnEvent); }
-  else if (j.kind === "code_fix") { show(me.kind === "office" ? "ide" : "code"); resetRun(); ide.fix = null; r.data.events.forEach(codeEvent); }
+  if (j.kind === "code_fix") { show(me.kind === "office" ? "ide" : "code"); resetRun(); ide.fix = null; r.data.events.forEach(codeEvent); }
   else if (j.kind === "agents") {
     show("chat");
     const bot = el("div", null, "msg bot");
@@ -839,7 +839,6 @@ async function showJob(j) {
     if (!body.textContent) body.textContent = "Agent run: " + j.status;
   }
   else if (j.kind === "doc") { show("canvas"); r.data.events.forEach(canvasEvent); }
-  else if (j.kind === "digest") { show("hub"); }
 }
 
 function statusText(ev, target) {
@@ -938,10 +937,8 @@ function supersedeCards() {
 }
 
 function handlersFor(kind) {
-  if (kind === "learn") return { onEvent: learnEvent };
   if (kind === "code_fix") return { onEvent: codeEvent };
   if (kind === "agents") return { onEvent: agentsEvent };
-  if (kind === "digest") return { onEvent: (e) => { if (e.posted_to) speak("Meeting notes posted to " + e.posted_to + "."); } };
   return {};
 }
 
@@ -1239,7 +1236,19 @@ async function sendChat(text, fromVoice, again, kept) {
           if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
           return;
         }
+        if (d.data.agent) {
+          clearSlow();
+          const { made, run } = d.data.agent;
+          body.textContent = made ? "Made the agent “" + made.name + "”. " + agentTime(made) : "Running “" + run.name + "”: " + run.text;
+          loadAgents();
+          if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+          // After this message has finished, as if the user typed the agent's words.
+          if (run) setTimeout(() => sendChat(run.text, fromVoice), 0);
+          else speak(body.textContent);
+          return;
+        }
         for (const j of d.data.jobs || []) watch(j.id, handlersFor(j.kind));
+        for (const g of d.data.goals || []) learnFromChat(g.id, bot);
         const probs = (d.data.problems || []).map((p) => (p.detail && p.detail.error) || p.status);
         if ((d.data.jobs && d.data.jobs.length) || (d.data.problems && d.data.problems.some((p) => p.detail && p.detail.waiting_admin))) refreshJobs();
         if (!d.data.chat || !d.data.chat.length) {
@@ -1247,6 +1256,9 @@ async function sendChat(text, fromVoice, again, kept) {
           if (d.data.jobs && d.data.jobs.length) {
             body.textContent = "Started " + d.data.jobs.length + " agent(s). Watch them under Running now.";
             speak(d.data.jobs.length === 1 ? "On it." : "On it. " + d.data.jobs.length + " agents started.");
+          } else if (d.data.goals && d.data.goals.length) {
+            body.textContent = "Making your learning plan…";
+            speak("On it.");
           } else if (probs.length) {
             body.textContent = probs.join("\n");
             bot.classList.add("error");
@@ -2228,35 +2240,48 @@ drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove
 
 // ---------- learn ----------
 
-function resetLearn() {
-  $("playlist").replaceChildren();
-  $("learn-note").textContent = "";
-  $("learn-status").textContent = "";
+function planRows(plan) {
+  return plan.items.map((it) => {
+    const li = el("li");
+    const a = el("a", it.title ? "Watch" : "Search YouTube");
+    // Only YouTube's own pages are linked, whatever a plan says.
+    if (String(it.url).startsWith("https://www.youtube.com/")) a.href = it.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    li.append(el("span", it.topic + (it.title ? " · " + it.title + " (" + it.channel + ")" : "")), el("span", it.minutes + " min", "mins"), a);
+    return li;
+  });
+}
+
+const planLine = (p) => p.items.length + " topics, " + p.minutes + " of " + p.budget + " minutes.";
+
+function showPlan(g) {
+  $("playlist").replaceChildren(...(g.plan ? planRows(g.plan) : []));
+  $("learn-status").textContent = g.plan ? "Your plan: " + planLine(g.plan) : (g.note || "Could not make a plan");
+  $("learn-note").textContent = g.plan ? g.plan.note : "";
+  $("learn-trust").textContent = goalTrust(g);
 }
 
 $("learn-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  resetLearn();
-  await startJob({ kind: "learn", task: $("learn-task").value }, { onEvent: learnEvent });
+  showPlan({ plan: { items: [], note: "" } });
+  const g = await runGoal({ kind: "learn", text: $("learn-task").value }, $("learn-status"));
+  if (g) showPlan(g);
 });
 
-function learnEvent(ev) {
-  statusText(ev, $("learn-status"));
-  if (ev.playlist) {
-    $("playlist").replaceChildren(...ev.playlist.map((it) => {
-      const li = el("li");
-      const a = el("a", "Search YouTube");
-      a.href = it.url;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      li.append(el("span", it.topic), el("span", it.minutes + " min", "mins"), a);
-      return li;
-    }));
-    $("learn-status").textContent = "Playlist: " + ev.total_minutes + " of " + ev.budget_minutes + " minutes.";
-    $("learn-note").textContent = ev.note;
-    if (current !== "learn" && current !== "home") return;
-    speak("Your playlist is ready: " + ev.playlist.length + " topics, " + ev.total_minutes + " minutes.");
+// A plan asked for in chat or by voice.
+async function learnFromChat(id, bubble) {
+  const g = await followGoal(id, null);
+  if (!g) return;
+  const said = g.plan ? "Your learning plan is ready: " + planLine(g.plan) : (g.note || "Could not make a plan");
+  bubble.append(el("p", said));
+  if (g.plan) {
+    const b = el("button", "Open the plan", "more");
+    b.type = "button";
+    b.addEventListener("click", () => { show("learn"); showPlan(g); });
+    bubble.append(b);
   }
+  speak(said);
 }
 
 // ---------- profile ----------
@@ -2365,6 +2390,11 @@ function drawChart() {
   if (!csvRows) return;
   const c = Number($("chart-col").value);
   const data = csvRows.slice(1, 31).map((r, idx) => [r[0], Number(r[c].replace(/[%$,]/g, "")), idx + 2]);
+  $("chart").replaceChildren(barChart(data, csvRows[0][c] + " by " + csvRows[0][0]));
+}
+
+// data: [label, value, document row]
+function barChart(data, name) {
   const max = Math.max(...data.map((d) => Math.abs(d[1])), 1);
   const ns = "http://www.w3.org/2000/svg";
   const rowH = 24, labelW = 140, w = 640, h = data.length * rowH + 10;
@@ -2372,7 +2402,7 @@ function drawChart() {
   svg.setAttribute("viewBox", "0 0 " + w + " " + h);
   svg.setAttribute("role", "img");
   const title = document.createElementNS(ns, "title");
-  title.textContent = csvRows[0][c] + " by " + csvRows[0][0];
+  title.textContent = name;
   svg.append(title);
   data.forEach(([label, v, rowNum], i) => {
     const y = i * rowH + 5;
@@ -2389,7 +2419,7 @@ function drawChart() {
     g.append(t, r, vt);
     svg.append(g);
   });
-  $("chart").replaceChildren(svg);
+  return svg;
 }
 
 function renderCanvasVisual(v) {
@@ -2411,10 +2441,10 @@ function renderCanvasVisual(v) {
     v.rows.slice(0, 50).forEach((r, idx) => {
       const tr = el("tr", null, "row-link");
       const cells = Array.isArray(r.cells) ? r.cells : (Array.isArray(r) ? r : []);
-      const rowNum = Number(r.row) || idx + 1;
+      const rowNum = Number(r.row) || (r.row === null ? 0 : idx + 1);
       cells.forEach((c) => tr.append(el("td", String(c))));
-      tr.append(el("td", "L" + rowNum));
-      tr.addEventListener("click", () => selectCanvasRow(rowNum));
+      tr.append(el("td", rowNum ? "L" + rowNum : ""));
+      if (rowNum) tr.addEventListener("click", () => selectCanvasRow(rowNum));
       tbody.append(tr);
     });
     tbl.append(tbody);
@@ -2434,13 +2464,13 @@ function renderCanvasVisual(v) {
       const y = 24 + i * 36;
       const g = document.createElementNS(ns, "g");
       g.setAttribute("class", "row-link");
-      g.addEventListener("click", () => selectCanvasRow(ev.row || i + 1));
+      if (ev.row) g.addEventListener("click", () => selectCanvasRow(ev.row));
       const dt = document.createElementNS(ns, "text");
       dt.setAttribute("x", "4"); dt.setAttribute("y", String(y + 4)); dt.textContent = String(ev.date || "not stated").slice(0, 14);
       const dot = document.createElementNS(ns, "circle");
       dot.setAttribute("cx", "110"); dot.setAttribute("cy", String(y)); dot.setAttribute("r", "5");
       const lb = document.createElementNS(ns, "text");
-      lb.setAttribute("x", "126"); lb.setAttribute("y", String(y + 4)); lb.textContent = String(ev.label || "") + " (row " + (ev.row || i + 1) + ")";
+      lb.setAttribute("x", "126"); lb.setAttribute("y", String(y + 4)); lb.textContent = String(ev.label || "") + (ev.row ? " (row " + ev.row + ")" : "");
       g.append(dt, dot, lb);
       svg.append(g);
     });
@@ -2456,12 +2486,12 @@ function renderCanvasVisual(v) {
       const y = 8 + i * 46;
       const g = document.createElementNS(ns, "g");
       g.setAttribute("class", "row-link");
-      g.addEventListener("click", () => selectCanvasRow(st.row || i + 1));
+      if (st.row) g.addEventListener("click", () => selectCanvasRow(st.row));
       const rect = document.createElementNS(ns, "rect");
       rect.setAttribute("x", "10"); rect.setAttribute("y", String(y)); rect.setAttribute("width", "360"); rect.setAttribute("height", "30"); rect.setAttribute("rx", "6");
       rect.setAttribute("fill", "none"); rect.setAttribute("stroke", "currentColor");
       const txt = document.createElementNS(ns, "text");
-      txt.setAttribute("x", "22"); txt.setAttribute("y", String(y + 20)); txt.textContent = String(st.label || st.id || "") + " (row " + (st.row || i + 1) + ")";
+      txt.setAttribute("x", "22"); txt.setAttribute("y", String(y + 20)); txt.textContent = String(st.label || st.id || "") + (st.row ? " (row " + st.row + ")" : "");
       g.append(rect, txt);
       svg.append(g);
       if (i + 1 < steps.length) {
@@ -2472,6 +2502,14 @@ function renderCanvasVisual(v) {
       }
     });
     box.append(svg);
+    box.hidden = false;
+  } else if (v.kind === "chart" && Array.isArray(v.data)) {
+    // Labels and numbers read from the document by code, never written by the model.
+    $("chart-wrap").hidden = true;
+    // The chart's colours belong to this class.
+    const chart = el("div", null, "chart");
+    chart.append(barChart(v.data.map((d) => [d.label, d.value, d.row]), String(v.title || "Chart")));
+    box.append(chart);
     box.hidden = false;
   } else if (v.kind === "chart") {
     renderCsvChart($("canvas-text").value, true);
@@ -2489,14 +2527,23 @@ function renderCanvasVisual(v) {
   } else {
     box.hidden = true;
   }
+  // Found by code, because a model may forget a row.
+  if (!box.hidden && v.left_out && v.left_out.length) box.append(el("p", "Not shown here: " + v.left_out.map((d) => "row " + d.row + " (" + d.label + ")").join(", ") + ".", "muted small"));
 }
 
 $("canvas-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  $("canvas-answer").textContent = "";
-  $("canvas-visual").hidden = true;
-  await startJob({ kind: "doc", mode: $("canvas-mode").value, task: $("canvas-ask").value || "Explain this for the team", text: $("canvas-text").value }, { onEvent: canvasEvent });
+  showPicture({});
+  const g = await runGoal({ kind: "picture", mode: $("canvas-mode").value, text: $("canvas-ask").value || "Explain this for the team", material: $("canvas-text").value }, $("canvas-status"));
+  if (g) showPicture(g);
 });
+
+function showPicture(g) {
+  $("canvas-status").textContent = g.note || "";
+  $("canvas-answer").textContent = g.answer || g.draft || "";
+  $("canvas-trust").textContent = goalTrust(g);
+  renderCanvasVisual(g.picture);
+}
 
 function canvasEvent(ev) {
   statusText(ev, $("canvas-status"));
@@ -2646,11 +2693,29 @@ $("post-form").addEventListener("submit", async (ev) => {
 
 $("digest-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  $("digest-status").textContent = "Summarising…";
-  await startJob({ kind: "digest", task: $("digest-title").value || "Meeting", text: $("digest-text").value, channel }, {
-    onEvent: (e) => { statusText(e, $("digest-status")); if (e.posted_to) { $("digest-status").textContent = "Posted to #" + e.posted_to + "."; loadMessages(); } },
-  });
+  showNotes({});
+  const g = await runGoal({ kind: "meeting", text: $("digest-title").value || "Meeting", material: $("digest-text").value }, $("digest-status"));
+  if (g) showNotes(g);
 });
+
+// The notes stay on the page until the user posts them.
+function showNotes(g) {
+  $("digest-answer").hidden = !g.answer && !g.draft;
+  $("digest-answer").textContent = g.answer || g.draft || "";
+  $("digest-trust").textContent = goalTrust(g);
+  $("digest-status").textContent = g.posted_to ? "Posted to #" + g.posted_to + "." : g.note || "";
+  const to = channel;
+  $("digest-post").hidden = !g.answer || !!g.posted_to;
+  $("digest-post").textContent = "Post to #" + to;
+  $("digest-post").onclick = async () => {
+    $("digest-post").disabled = true;
+    const r = await api("POST", "/api/goals/" + g.id + "/post", { channel: to }).catch(() => ({ ok: false, data: {} }));
+    $("digest-post").disabled = false;
+    if (!r.ok) { $("digest-status").textContent = r.data.error || "Could not post"; return; }
+    showNotes(r.data);
+    loadMessages();
+  };
+}
 
 // ---------- settings: computer action history ----------
 
@@ -2737,6 +2802,43 @@ $("taste-forget").addEventListener("click", () => changeTaste("DELETE", "/api/ta
 
 let goalId = "", goalTimer = null, goalPicks = {};
 
+// Waits for a goal to finish and returns it; null when the page can't reach it.
+async function followGoal(id, status) {
+  for (;;) {
+    const r = await api("GET", "/api/goals/" + id).catch(() => ({ ok: false, data: {} }));
+    if (!r.ok) {
+      if (status) status.textContent = (r.data && r.data.error) || "Lost sight of this goal. It is listed under Goals.";
+      return null;
+    }
+    if (r.data.state !== "running") return r.data;
+    const now = (r.data.steps || []).find((s) => s.status === "running");
+    if (status) status.textContent = "Working" + (now && now.place ? " on " + now.place : "") + "…";
+    await new Promise((go) => setTimeout(go, 1500));
+  }
+}
+
+// Plans and starts a goal in one go, for pages whose button already says what will happen.
+async function runGoal(body, status) {
+  status.textContent = "Planning…";
+  const fail = (r) => { status.textContent = (r.data && r.data.error) || "Could not start"; return null; };
+  const made = await api("POST", "/api/goals", body).catch(() => ({ ok: false, data: {} }));
+  if (!made.ok) return fail(made);
+  const started = await api("POST", "/api/goals/" + made.data.id + "/start", {}).catch(() => ({ ok: false, data: {} }));
+  return started.ok ? followGoal(made.data.id, status) : fail(started);
+}
+
+// How far a result can be trusted, in plain words.
+function goalTrust(g) {
+  if (g.draft) return "The checker refused this draft. It passed the fixed rules, and a strict checker can also refuse right work, so compare it with the original before you use it.";
+  if (!g.answer) return "";
+  if (g.kind === "learn") return "The times were added up by Maya. The choice of topics is the model's own.";
+  const rules = { picture: "Its numbers were found in the document. ", meeting: "Its numbers and the people named for actions were found in the transcript. " }[g.kind] || "";
+  const partly = g.partly_read ? " The checker could read only part of the original." : "";
+  if (g.tests_passed) return "Passed your tests (" + g.tests_passed + "). Only what they cover is proven.";
+  if (g.state === "not checked") return rules + (rules ? "The rest is not checked. " : "Not checked. ") + "The model in use approves wrong answers too, so this may be wrong. Choose a bigger model in Settings, under Models.";
+  return (rules || "Not tested. ") + (g.same_model_check ? "The same model wrote and checked this" : "Only a model checked " + (rules ? "the rest" : "this")) + ", so it can be wrong." + partly;
+}
+
 async function loadGoals() {
   const r = await api("GET", "/api/goals").catch(() => ({ ok: false }));
   if (!r.ok) return;
@@ -2782,19 +2884,16 @@ function showGoal(g) {
   $("goal-new").textContent = c ? c.new : "";
   $("goal-apply").hidden = !c || c.applied;
   $("goal-undo").hidden = !c || !c.applied;
-  $("goal-answer").hidden = !g.answer || !!c;
-  $("goal-answer").textContent = g.answer || "";
-  $("goal-weak").hidden = !g.answer;
-  $("goal-weak").textContent = g.tests_passed
-    ? "Passed your tests (" + g.tests_passed + "). Only what they cover is proven."
-    : g.state === "not checked"
-    ? "Not checked. The model in use approves wrong answers too, so this may be wrong. Choose a bigger model in Settings, under Models."
-    : "Not tested. " + (g.same_model_check ? "The same model wrote and checked this" : "Only a model checked this") + ", so it can be wrong.";
+  $("goal-answer").hidden = !(g.answer || g.draft) || !!c || !!g.plan;
+  $("goal-answer").textContent = g.answer || g.draft || "";
+  $("goal-weak").hidden = !g.answer && !g.draft;
+  $("goal-weak").textContent = goalTrust(g);
+  showGoalExtras(g);
   $("goal-steps").replaceChildren(...g.steps.map((s) => {
     const li = el("li", "", "row");
     const read = s.read ? " · read " + s.read + (g.notes ? " notes, you attached " + g.notes : " notes") : "";
     li.append(el("span", s.agent + " · " + s.status + " · " + (s.problem || s.place) + read));
-    if (s.status === "pending" && g.state !== "running" && (g.places || []).length > 1) {
+    if (!s.no_model && s.status === "pending" && g.state !== "running" && (g.places || []).length > 1) {
       li.append(placeSelect(g.places, goalPicks[s.id], "Model for " + s.agent, (v) => { goalPicks[s.id] = v; }));
     }
     if (s.left_computer) {
@@ -2810,6 +2909,108 @@ function showGoal(g) {
     return li;
   }));
 }
+
+// What only some goals have: a plan, a picture, notes to post, or teammates.
+function showGoalExtras(g) {
+  $("goal-plan").hidden = $("goal-plan-note").hidden = !g.plan;
+  $("goal-plan").replaceChildren(...(g.plan ? planRows(g.plan) : []));
+  $("goal-plan-note").textContent = g.plan ? planLine(g.plan) + " " + g.plan.note : "";
+  $("goal-picture").hidden = !g.picture;
+  $("goal-picture").onclick = () => { show("canvas"); showPicture(g); };
+  const teams = g.teams || [];
+  $("goal-people").hidden = !teams.length;
+  $("goal-people").replaceChildren(...teams.map((t) => el("li", t.name + (t.you ? " (you)" : "") + ": " + t.task + " · " + (t.ready ? "ready" : "not handed over yet"))));
+  if (g.manner && g.state === "running") $("goal-people").append(el("li", "The agents are " + g.manner + ".", "muted"));
+  $("goal-notes-form").hidden = !teams.some((t) => t.you && !t.ready);
+  if (teams.length && (!g.mine || g.state === "waiting")) $("goal-start").hidden = true;
+  if (teams.length && !g.mine) $("goal-stop").hidden = true;
+  const post = g.kind === "meeting" && !!g.answer;
+  $("goal-post").hidden = !post || !!g.posted_to;
+  if (post && g.posted_to) $("goal-note").textContent = "Posted to #" + g.posted_to + ".";
+  else if (post) loadPostChannels();
+}
+
+async function loadPostChannels() {
+  const r = await api("GET", "/api/hub/channels").catch(() => ({ ok: false }));
+  if (r.ok) $("goal-channel").replaceChildren(...r.data.channels.map((c) => { const o = el("option", "# " + c); o.value = c; return o; }));
+}
+
+async function changeGoal(what, body, failed) {
+  const r = await api("POST", "/api/goals/" + goalId + "/" + what, body).catch(() => ({ ok: false, data: {} }));
+  if (r.ok) showGoal(r.data);
+  else $("goal-note").textContent = r.data.error || failed;
+  return r.ok;
+}
+
+$("goal-post-go").addEventListener("click", () => changeGoal("post", { channel: $("goal-channel").value }, "Could not post"));
+
+$("goal-notes-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (await changeGoal("ready", { notes: $("goal-notes").value }, "Could not hand this over")) $("goal-notes").value = "";
+});
+
+$("team-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("team-status").textContent = "Planning…";
+  const r = await api("POST", "/api/goals", { kind: "team", text: $("team-text").value, people: $("team-people").value }).catch(() => ({ ok: false, data: {} }));
+  $("team-status").textContent = r.ok ? "Shared. Everyone finds it under Goals." : (r.data.error || "Could not plan that");
+  if (!r.ok) return;
+  showGoal(r.data);
+  await loadGoals();
+});
+
+// ---------- a person's own agents ----------
+
+let agentTimer = null;
+
+function agentTime(a) {
+  if (a.at === null || a.at === undefined) return "Say “run my " + a.name + " agent” to use it.";
+  return "Maya offers it every day at " + Math.floor(a.at / 60) + ":" + String(a.at % 60).padStart(2, "0") + " while it is open. Nothing runs until you press Run.";
+}
+
+function showAgents(list) {
+  const button = (text, run) => { const b = el("button", text, "ghost"); b.type = "button"; b.addEventListener("click", run); return b; };
+  const run = async (a) => {
+    const r = await api("POST", "/api/agents/" + a.id + "/run").catch(() => ({ ok: false }));
+    loadAgents();
+    if (!r.ok) return;
+    show("chat");
+    await sendChat(r.data.text);
+  };
+  $("agent-list").replaceChildren(...(list.length ? list.map((a) => {
+    const li = el("li", "", "row");
+    li.append(el("span", a.name + ": " + a.text + (a.at === null ? "" : " · every day at " + Math.floor(a.at / 60) + ":" + String(a.at % 60).padStart(2, "0"))));
+    li.append(button("Run", () => run(a)), button("Remove", async () => {
+      const r = await api("DELETE", "/api/agents/" + a.id).catch(() => ({ ok: false }));
+      if (r.ok) showAgents(r.data.agents);
+    }));
+    return li;
+  }) : [el("li", "No agents yet.")]));
+  $("agents-due").replaceChildren(...list.filter((a) => a.due).map((a) => {
+    const li = el("li");
+    li.append(button("Run “" + a.name + "” now", () => run(a)));
+    return li;
+  }));
+}
+
+// Looks again every minute while the page is open, so a daily agent is offered at its time.
+async function loadAgents() {
+  clearTimeout(agentTimer);
+  if (!token || !me || me.kind !== "personal") return;
+  const r = await api("GET", "/api/agents").catch(() => ({ ok: false }));
+  if (r.ok) showAgents(r.data.agents || []);
+  clearTimeout(agentTimer);
+  agentTimer = setTimeout(loadAgents, 60000);
+}
+
+$("agent-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const r = await api("POST", "/api/agents", { text: $("agent-text").value }).catch(() => ({ ok: false, data: {} }));
+  $("agent-made").textContent = r.ok ? "Made." : (r.data.error || "Could not make it");
+  if (!r.ok) return;
+  $("agent-text").value = "";
+  showAgents(r.data.agents);
+});
 
 async function openGoal(id) {
   clearTimeout(goalTimer);
@@ -2993,6 +3194,8 @@ $("spend-form").addEventListener("submit", async (ev) => {
 $("key-kind").addEventListener("change", () => {
   const local = $("key-kind").value === "local_server";
   $("key-value").required = !local;
+  // Video searches have one fixed address and no model.
+  for (const id of ["key-url", "key-model", "key-price"]) $(id).disabled = $("key-kind").value === "videos";
   $("key-url").placeholder = local ? "http://127.0.0.1:11434/v1" : "https://api.example.com/v1";
 });
 
@@ -3469,6 +3672,7 @@ $("pw-form").addEventListener("submit", async (ev) => {
     clearInterval(hudTimer);
     clearTimeout(jobsTimer);
     clearTimeout(hubTimer);
+    clearTimeout(agentTimer);
     stopListening();
     speechSynthesis.cancel();
   };

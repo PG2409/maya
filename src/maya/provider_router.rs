@@ -3,10 +3,12 @@
 //! | Space / task                | Agent moods (+ steering) | Model |
 //! |-----------------------------|--------------------------|-------|
 //! | personal chat               | no                       | local, or online via the gateway |
-//! | personal code, learn        | no                       | local |
+//! | personal code               | no                       | local |
 //! | office chat                 | no                       | local, or online via the gateway |
-//! | office agents / code        | yes (the only place)     | local |
-//! | office doc / meeting digest | no                       | local |
+//! | office agents / code        | yes                      | local |
+//! | office doc summary          | no                       | local |
+//!
+//! Goals choose per step (`swarm::Places`); only a shared office goal has a mood (`recipes`).
 //!
 //! A person's emotions are never read. Grading is always mood-neutral (docs/review_bench.md).
 
@@ -19,10 +21,6 @@ pub enum Task {
     AgentTeam,
     /// Code team on the user's request or pasted code.
     CodeFix,
-    /// Personal: learning playlist built from the stated LearningProfile.
-    Learn,
-    /// Office: meeting transcript digest posted to a hub channel.
-    Digest,
     /// Office canvas: document summary for non-coders.
     Doc,
 }
@@ -59,10 +57,8 @@ pub fn plan(kind: AccountKind, task: Task, cloud: Option<&str>, prefer_cloud: bo
         },
         (AccountKind::Personal, Task::CodeFix) => local(false),
         (AccountKind::Personal, Task::AgentTeam) => return Err("Agent teams are part of the office space"),
-        (AccountKind::Personal, Task::Learn) => local(false),
-        (AccountKind::Personal, Task::Digest | Task::Doc) => return Err("Meeting digests and the document canvas are part of the office space"),
-        (AccountKind::Office, Task::Learn) => return Err("Learning playlists are part of the personal space"),
-        (AccountKind::Office, Task::Digest | Task::Doc) => local(false),
+        (AccountKind::Personal, Task::Doc) => return Err("The document canvas is part of the office space"),
+        (AccountKind::Office, Task::Doc) => local(false),
         (AccountKind::Office, Task::Chat) => match cloud {
             Some(name) if prefer_cloud => Plan { provider: Provider::Cloud(name.to_string()), ..local(false) },
             _ => local(false),
@@ -77,14 +73,14 @@ pub fn describe(kind: AccountKind) -> Vec<String> {
         AccountKind::Personal => vec![
             "Chat: the model on this laptop.".into(),
             "Code: the model on this laptop with two coders, a reviewer and a lead, matched to your coding style.".into(),
-            "Learn: the model on this laptop plans a playlist from your learning profile (pace, depth, time).".into(),
+            "Learn: a learning plan from your learning profile (pace, depth, time), with a check that it fits your time.".into(),
             "Voice: speech is turned into text on this laptop; audio never leaves it.".into(),
         ],
         AccountKind::Office => vec![
             "Chat: the model on this laptop. Nobody's emotions are read.".into(),
             "Agent team: a lead, an auditor and a follower plan and check each task.".into(),
             "Code: two coders, a reviewer and a lead; tests run in a sandbox when you ask.".into(),
-            "Canvas and meeting notes: the model on this laptop; every task is checked against company rules first.".into(),
+            "Canvas and meeting notes: checked against the original, and against company rules first.".into(),
             "Team status: built from agent work only.".into(),
         ],
     }
@@ -104,7 +100,6 @@ mod tests {
         for (kind, t) in [
             (AccountKind::Personal, Task::Chat),
             (AccountKind::Personal, Task::CodeFix),
-            (AccountKind::Personal, Task::Learn),
             (AccountKind::Office, Task::Chat),
             (AccountKind::Office, Task::Doc),
         ] {
@@ -113,7 +108,6 @@ mod tests {
         }
         assert!(plan(AccountKind::Personal, Task::AgentTeam, None, false).is_err());
         assert!(plan(AccountKind::Personal, Task::Doc, None, false).is_err());
-        assert!(plan(AccountKind::Office, Task::Learn, None, false).is_err());
     }
 
     #[test]

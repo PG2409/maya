@@ -39,7 +39,20 @@ Week 3, built and tested: story 2, a bug fixed in the user's own project (index,
 
 Story 2 limits: one function per fix; only the 8 best matching files are read; a test sees one file without its imports or a page; only .py and .js files can be tested.
 
-Weeks 3 and 4, not built: the drawn live graph, story 1 (the YouTube learning plan), voice-made agents, office teams with moods on one goal, the first-run setup screen and the release folder.
+Week 3, the other flows, built and tested ([src/maya/recipes.rs](../src/maya/recipes.rs), [src/maya/agents.rs](../src/maya/agents.rs)):
+
+- Story 1, the learning plan: topics, a time check by rule, then videos. With the user's own YouTube key in Online or Hybrid mode it uses the official Data API; otherwise search links.
+- Documents to charts, tables, timelines and flows, and meetings to notes, each with fixed rules before the model's check. Notes are posted only when the user presses Post.
+- One office goal shared by 2 or 3 people. Each person's notes reach only their own agent. After a refusal the writer's mood changes its prompt, on this computer only.
+- Personal agents made by typing or voice, offered at a daily time, run only when the user asks.
+
+Real Offline runs: on OLMoE 1B each flow took 13 to 21 s. The learning plan was done; pictures and meeting notes ended "not checked"; the shared report was refused twice because the model kept an invented percentage. On Qwen3-Coder-30B the learning plan, timeline and shared report were done (30 to 123 s); the checker refused a correct chart and correct meeting notes over wording. The page now shows such a draft with the reason; that change was tested with a stub, not run again on the 30B.
+
+Limits: a picture's document is at most about 4,800 characters; fixed rules can't see a wrong owner who is named in the transcript (OLMoE made that mistake); the agent schedule works only while the page is open.
+
+Not verified: a real YouTube key, a real online provider, and Hybrid for these flows (stubs only).
+
+Weeks 3 and 4, not built: pair mode, earned trust, the office code task, the drawn live graph, the first-run setup screen and the release folder.
 
 ---
 

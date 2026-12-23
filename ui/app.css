@@ -222,6 +222,7 @@ main:has(.chat-view:not([hidden])) { padding-bottom: 10px; }
 .canvas-visual { margin-bottom: 12px; overflow-x: auto; }
 .canvas-visual table { width: 100%; border-collapse: collapse; font-size: var(--fs-12); }
 .canvas-visual th, .canvas-visual td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
+.canvas-visual text { fill: currentColor; }
 .canvas-visual .row-link { cursor: pointer; }
 .canvas-visual .row-link:hover { background: var(--raise); }
 .chat-body { flex: 1; min-height: 0; position: relative; display: flex; }

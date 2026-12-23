@@ -12,7 +12,19 @@ pub enum ProviderKind {
     MyServer,
     /// Ollama, LM Studio or llama.cpp on this computer.
     LocalServer,
+    /// Finds videos for a learning plan. No model.
+    Videos,
 }
+
+impl ProviderKind {
+    /// A model that runs somewhere else.
+    pub fn is_model_away(self) -> bool {
+        matches!(self, Self::ApiKey | Self::MyServer)
+    }
+}
+
+/// The official YouTube Data API; Maya never reads YouTube's pages.
+const VIDEOS_URL: &str = "https://www.googleapis.com/youtube/v3";
 
 /// Safe to show: it holds no key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +89,8 @@ fn check_local_url(url: &str) -> Result<String, String> {
 }
 
 pub fn add(dir: &Path, kind: ProviderKind, label: &str, base_url: &str, model: &str, key: &str) -> Result<KeyInfo, String> {
+    // The address is fixed, so this key can't be sent anywhere else.
+    let (base_url, model) = if kind == ProviderKind::Videos { (VIDEOS_URL, "YouTube search") } else { (base_url, model) };
     let (label, model, key) = (label.trim(), model.trim(), key.trim());
     if label.is_empty() || label.chars().count() > 40 {
         return Err("Give it a short name (up to 40 characters)".into());

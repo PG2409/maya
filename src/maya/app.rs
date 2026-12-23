@@ -23,6 +23,7 @@ use crate::maya::harness::{library::Selection, subagent, Runtime};
 use crate::maya::jobs::{self, Intent, JobKind, JobStatus, Jobs};
 use crate::maya::taste::{Length, Taste};
 use crate::maya::provider_router::{self, Plan, Provider, Task};
+use crate::maya::agents;
 use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
@@ -678,13 +679,16 @@ pub fn handle<W: Write>(
         Ok(c) => c,
         Err((status, msg)) => return json_err(w, status, msg),
     };
-    // The page reports its status pill on a timer; that alone is not somebody using Maya.
-    if p != "/api/hud" {
+    // The page reports its status pill and looks for due agents on a timer; that alone is not somebody using Maya.
+    if p != "/api/hud" && (method, p) != ("GET", "/api/agents") {
         lock(&app.sessions)?.touch(&ctx.token, Instant::now());
     }
     let office_only = matches!(p, "/api/team-status" | "/api/rules" | "/api/org/terms") || p.starts_with("/api/hub/");
     if office_only && ctx.kind != AccountKind::Office {
         return json_err(w, "403 Forbidden", "This is part of the office space");
+    }
+    if p.starts_with("/api/agents") && ctx.kind != AccountKind::Personal {
+        return json_err(w, "403 Forbidden", "Your own agents are part of the personal space");
     }
     let res: Result<Value, Refusal> = match (method, p) {
         ("POST", "/api/logout") => {
@@ -719,8 +723,19 @@ pub fn handle<W: Write>(
             [id, "cancel"] => goals::cancel(app, &ctx, id),
             [id, "apply"] => goals::apply(app, &ctx, engine, id, true),
             [id, "undo"] => goals::apply(app, &ctx, engine, id, false),
+            [id, "ready"] => goals::ready(app, &ctx, engine, id, body),
+            [id, "post"] => goals::post(app, &ctx, engine, id, body),
             _ => Err(refuse("404 Not Found", "No such page")),
         },
+        ("GET", "/api/agents") => agents_view(&ctx),
+        ("POST", "/api/agents") => agents_add(&ctx, body),
+        ("POST", _) if p.starts_with("/api/agents/") && p.ends_with("/run") => {
+            let id = &p["/api/agents/".len()..p.len() - "/run".len()];
+            agents::run(&ctx.space, id, local_now()).map(|a| json!(a)).map_err(|e| refuse("404 Not Found", &e))
+        }
+        ("DELETE", _) if p.starts_with("/api/agents/") => {
+            agents::remove(&ctx.space, &p["/api/agents/".len()..]).map_err(|e| refuse("404 Not Found", &e)).and_then(|()| agents_view(&ctx))
+        }
         ("GET", "/api/models") => Ok(model_list(app, &ctx)),
         ("POST", "/api/models/use") => use_model(app, engine, &ctx, body),
         ("POST", "/api/models/add") => add_model(app, &ctx, body),
@@ -2055,8 +2070,8 @@ fn online_chat<W: Write>(app: &AppState, ctx: &Ctx, settings: &RunSettings, key:
     let env = RoutingEnvelope { payload: scrubbed.text, node_ids: Vec::new(), map: scrubbed.map };
     let to = match key.kind {
         ProviderKind::MyServer => Thinking::MyServer { id: key.id.clone(), model: key.model.clone() },
-        // `online_key` never returns a local server.
-        ProviderKind::ApiKey | ProviderKind::LocalServer => Thinking::Online { provider: key.id.clone(), model: key.model.clone() },
+        // `online_key` returns only models elsewhere.
+        ProviderKind::ApiKey | ProviderKind::LocalServer | ProviderKind::Videos => Thinking::Online { provider: key.id.clone(), model: key.model.clone() },
     };
     let most = env.payload.len() / 4 + ONLINE_MAX_TOKENS as usize;
     if let Err(why) = spend::allow(&keys_dir(app, ctx), now_unix(), 0.0, key.price, most) {
@@ -2149,7 +2164,7 @@ fn online_key(app: &AppState, ctx: &Ctx) -> Option<KeyInfo> {
         return None;
     }
     // shortcut: chat uses the first key; goals choose per agent.
-    keys::list(&keys_dir(app, ctx)).into_iter().find(|k| k.kind != ProviderKind::LocalServer)
+    keys::list(&keys_dir(app, ctx)).into_iter().find(|k| k.kind.is_model_away())
 }
 
 fn spend_view(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
@@ -2177,7 +2192,7 @@ fn doctor_advice(app: &AppState, ctx: &Ctx) -> Value {
     models::add_fit(&mut list);
     let fits: Vec<models::Fit> = list.iter().filter_map(|(e, _)| e.fit).collect();
     let best = [models::Fit::Fits, models::Fit::Slow, models::Fit::WontFit].into_iter().find(|f| fits.contains(f));
-    let has_key = keys::list(&keys_dir(app, ctx)).iter().any(|k| k.kind != ProviderKind::LocalServer);
+    let has_key = keys::list(&keys_dir(app, ctx)).iter().any(|k| k.kind.is_model_away());
     let free_ram = crate::doctor::DoctorEngine::probe().memory.free_ram_bytes / (1024 * 1024);
     let (mode, lines) = advice::recommend(best, has_key, free_ram);
     json!({ "mode": mode, "advice": lines })
@@ -2279,12 +2294,9 @@ struct JobReq {
     /// Code the user pasted for the code team to fix.
     #[serde(default)]
     code: String,
-    /// Document or meeting transcript.
+    /// The document to explain.
     #[serde(default)]
     text: String,
-    /// Hub channel for a meeting digest.
-    #[serde(default)]
-    channel: String,
     /// Run Inspector tests in the Python sandbox (executes model-written code).
     #[serde(default)]
     run_tests: bool,
@@ -2328,8 +2340,6 @@ fn task_for(kind: JobKind) -> Task {
     match kind {
         JobKind::Agents => Task::AgentTeam,
         JobKind::CodeFix => Task::CodeFix,
-        JobKind::Learn => Task::Learn,
-        JobKind::Digest => Task::Digest,
         JobKind::Doc => Task::Doc,
     }
 }
@@ -2426,8 +2436,8 @@ fn start_job_as(
     if req.text.chars().count() > MAX_DOC_CHARS {
         return Err(refuse("400 Bad Request", "Documents must be at most 12,000 characters; split longer ones"));
     }
-    if matches!(kind, JobKind::Digest | JobKind::Doc) && req.text.trim().is_empty() {
-        return Err(refuse("400 Bad Request", "Paste or upload the document or transcript first"));
+    if kind == JobKind::Doc && req.text.trim().is_empty() {
+        return Err(refuse("400 Bad Request", "Paste or upload the document first"));
     }
     if ctx.kind == AccountKind::Office && req.approved && approved_by.is_none() && !is_admin(app, ctx) {
         return Err(refuse("403 Forbidden", "Only an administrator can approve office tasks"));
@@ -2435,7 +2445,7 @@ fn start_job_as(
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (kind.as_str(), &task, &req.code, &req.text, &req.channel, &req.path, req.run_tests, req.approved, req.plan_only).hash(&mut h);
+        (kind.as_str(), &task, &req.code, &req.text, &req.path, req.run_tests, req.approved, req.plan_only).hash(&mut h);
         h.finish()
     };
     if let Some(id) = lock(&app.jobs).map_err(|e| refuse("500 Internal Server Error", &e))?.active_with_key(&ctx.user_id, key) {
@@ -2443,14 +2453,6 @@ fn start_job_as(
     }
     let plan = provider_router::plan(ctx.kind, task_for(kind), None, false).map_err(|e| refuse("403 Forbidden", e))?;
     let org = app.org_dir();
-    if kind == JobKind::Digest {
-        if req.channel.is_empty() {
-            req.channel = "meetings".into();
-        }
-        if !hub::channels(&org).contains(&req.channel) {
-            return Err(refuse("400 Bad Request", "Unknown channel"));
-        }
-    }
 
     // Vak: the company's rules are checked before any agent acts.
     if ctx.kind == AccountKind::Office {
@@ -2502,12 +2504,10 @@ fn start_job_as(
         id: id.clone(),
         kind,
         space: ctx.space.clone(),
-        org,
         python: app.python.clone(),
         plan,
         profile: style::load(&ctx.space),
         jobs: Arc::clone(&app.jobs),
-        hub_lock: Arc::clone(&app.hub_lock),
         harness: app.harness.as_ref().map(|h| h.select(kind.as_str(), language_of(&req.path), &task)).unwrap_or_default(),
         engine_queue: Arc::clone(&app.engine_queue),
     };
@@ -2563,7 +2563,6 @@ fn same_request(a: &JobReq, b: &JobReq) -> bool {
         && a.text == b.text
         && a.code == b.code
         && a.path == b.path
-        && a.channel == b.channel
         && a.mode == b.mode
         && a.run_tests == b.run_tests
         && a.plan_only == b.plan_only
@@ -2633,12 +2632,10 @@ struct JobCtx {
     id: String,
     kind: JobKind,
     space: PathBuf,
-    org: PathBuf,
     python: Option<PathBuf>,
     plan: Plan,
     profile: UserStyleProfile,
     jobs: Arc<Mutex<Jobs>>,
-    hub_lock: Arc<Mutex<()>>,
     harness: Selection,
     engine_queue: Arc<EngineQueue>,
 }
@@ -2718,8 +2715,6 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
     let hooks = jc.harness.hooks.iter().filter(|h| !matches!(h, HookSpec::ContextGuard { .. })).cloned().collect();
     let mut hooked = HookedAgent::new(&mut agent, hooks, jc.harness.skills.clone());
     let fallback = match jc.kind {
-        JobKind::Learn => "Curator",
-        JobKind::Digest => "Scribe",
         JobKind::Doc => "Analyst",
         JobKind::Agents | JobKind::CodeFix => "Maya",
     };
@@ -2795,44 +2790,6 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
             done["needs_approval"] = json!(!req.approved && trace.iter().any(|l| l.contains("(G-3)")));
             emit(done);
         }
-        JobKind::Learn => {
-            let budget = jobs::time_budget(&req.task).unwrap_or(jc.profile.learning.max_session_minutes);
-            // Short videos: about 20 minutes each, so a 3-hour budget becomes about 9 topics.
-            let count = (budget / 20).clamp(3, 12);
-            let user = format!(
-                "Make a learning playlist for this request: {}\nLearner: {}.\nWrite exactly {count} lines and nothing else, from basics to advanced. Each line is one short video of 10 to 30 minutes, written like this example:\n1. What is machine learning | 15 | machine learning explained simply",
-                req.task,
-                jc.profile.learning.describe()
-            );
-            let reply = tap.complete("You plan short, high-signal learning playlists.", &user, 600)?;
-            let items = jobs::parse_playlist(&reply, budget);
-            if items.is_empty() {
-                return Err("The model did not produce a usable playlist; try rephrasing".into());
-            }
-            let total: u32 = items.iter().map(|i| i.minutes).sum();
-            emit(json!({
-                "done": true,
-                "playlist": items,
-                "total_minutes": total,
-                "budget_minutes": budget,
-                "note": "Minutes are targets. Each item opens a YouTube search; videos are not checked without a YouTube API key.",
-            }));
-        }
-        JobKind::Digest => {
-            let user = format!(
-                "Meeting transcript:\n{}\n\nWrite exactly these sections, using only what the transcript says. Never invent an owner or date; write \"not stated\" if missing:\nSummary: <two sentences>\nDecisions:\n- ...\nActions:\n- <owner or not stated>: <task> (<date or not stated>)",
-                req.text.trim()
-            );
-            let reply = tap.complete("You turn meeting transcripts into clear, short notes.", &user, 500)?;
-            drop(agent);
-            drop(guard);
-            let formatted = format_meeting_summary(&req.task, &reply, &req.channel);
-            let posted = {
-                let _g = jc.hub_lock.lock().map_err(|_| "hub lock poisoned".to_string())?;
-                hub::post(&jc.org, &req.channel, "maya", &formatted)?
-            };
-            emit(json!({ "done": true, "answer": formatted, "posted_to": req.channel, "message_id": posted.id }));
-        }
         JobKind::Doc => {
             let mode = match req.mode.as_str() {
                 "table" | "timeline" | "flow" | "chart" => req.mode.as_str(),
@@ -2873,24 +2830,64 @@ fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> 
         return Err(refuse("400 Bad Request", "Say or type 1-4000 characters"));
     }
     supersede(app, ctx);
-    if let Some(offer) = desktop_offer(app, ctx, true, &req.text)? {
-        return Ok(json!({ "jobs": [], "chat": [], "problems": [], "desktop": offer }));
+    if let Some(command) = agents::parse(&req.text).filter(|_| ctx.kind == AccountKind::Personal) {
+        let bad = |e: String| refuse("400 Bad Request", &e);
+        let agent = match command {
+            agents::Command::Make { name, text, at } => json!({ "made": agents::add(&ctx.space, &name, &text, at, local_now()).map_err(bad)? }),
+            // The page says the agent's words to Maya, as if typed.
+            agents::Command::Run(name) => json!({ "run": agents::run(&ctx.space, &name, local_now()).map_err(bad)? }),
+        };
+        return Ok(json!({ "jobs": [], "goals": [], "chat": [], "problems": [], "agent": agent }));
     }
-    let (mut started, mut chat, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(offer) = desktop_offer(app, ctx, true, &req.text)? {
+        return Ok(json!({ "jobs": [], "goals": [], "chat": [], "problems": [], "desktop": offer }));
+    }
+    let (mut started, mut goals, mut chat, mut problems) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for intent in jobs::classify(&req.text) {
         match intent {
-            Intent::Job(kind, task) if provider_router::plan(ctx.kind, task_for(kind), None, false).is_ok() && kind != JobKind::Digest => {
+            Intent::Job(kind, task) if provider_router::plan(ctx.kind, task_for(kind), None, false).is_ok() => {
                 let jr = JobReq { kind: kind.as_str().into(), task: task.clone(), code: req.code.clone(), approved: req.approved, ..JobReq::default() };
                 match start_job(app, engine, ctx, jr) {
                     Ok(id) => started.push(json!({ "id": id, "kind": kind, "title": task })),
                     Err((status, v)) => problems.push(json!({ "task": task, "status": status, "detail": v })),
                 }
             }
-            // Not available in this space (or needs a pasted transcript): answer in chat instead.
-            Intent::Job(_, t) | Intent::Chat(t) => chat.push(t),
+            Intent::Learn(task) if ctx.kind == AccountKind::Personal => match goals::learn_now(app, ctx, engine, &task) {
+                Ok(goal) => goals.push(goal),
+                Err((status, v)) => problems.push(json!({ "task": task, "status": status, "detail": v })),
+            },
+            // Not available in this space: answer in chat instead.
+            Intent::Job(_, t) | Intent::Learn(t) | Intent::Chat(t) => chat.push(t),
         }
     }
-    Ok(json!({ "jobs": started, "chat": chat, "problems": problems }))
+    Ok(json!({ "jobs": started, "goals": goals, "chat": chat, "problems": problems }))
+}
+
+// ---------- a person's own agents ----------
+
+/// This computer's clock, in seconds.
+fn local_now() -> i64 {
+    i64::try_from(now_unix()).unwrap_or(0) + utc_offset()
+}
+
+fn agents_view(ctx: &Ctx) -> Result<Value, Refusal> {
+    let now = local_now();
+    let all = agents::load(&ctx.space).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    let rows: Vec<Value> = all.iter().map(|a| json!({ "id": a.id, "name": a.name, "text": a.text, "at": a.at, "due": a.due(now) })).collect();
+    Ok(json!({ "agents": rows }))
+}
+
+#[derive(Deserialize)]
+struct NewAgent {
+    text: String,
+}
+
+fn agents_add(ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: NewAgent = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if let agents::Command::Make { name, text, at } = agents::described(&req.text) {
+        agents::add(&ctx.space, &name, &text, at, local_now()).map_err(|e| refuse("400 Bad Request", &e))?;
+    }
+    agents_view(ctx)
 }
 
 // ---------- desktop actions ----------
@@ -3834,7 +3831,7 @@ mod tests {
     #[test]
     fn test_a_job_that_panics_is_marked_failed() {
         let jobs = Arc::new(Mutex::new(Jobs::default()));
-        jobs.lock().unwrap().create("j1", "u", JobKind::Learn, "t", 0, 7);
+        jobs.lock().unwrap().create("j1", "u", JobKind::Doc, "t", 0, 7);
         finish_job(&jobs, "j1", || panic!("test panic"));
         let j = jobs.lock().unwrap();
         assert_eq!(j.list("u")[0]["status"], "failed");
@@ -3952,7 +3949,7 @@ mod tests {
         let me = body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""));
         assert!(me["features"].as_array().unwrap().contains(&json!("hub")));
         assert!(!me["features"].as_array().unwrap().contains(&json!("learn")));
-        assert!(call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"learn","task":"ml in 3 hours"}"#).starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "POST", "/api/goals", Some(&ravi), r#"{"kind":"learn","text":"ml in 3 hours"}"#).starts_with("HTTP/1.1 403"));
         // An office account passes the checks and only then needs the model.
         let r = call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"agents","task":"plan a launch"}"#);
         assert!(r.starts_with("HTTP/1.1 503") && r.contains("No model is loaded"), "{r}");
@@ -4211,6 +4208,241 @@ mod tests {
             };
             Ok((200, json!({ "choices": [{ "message": { "content": text } }] }).to_string()))
         }
+    }
+
+    /// Answers each kind of request by its words, and keeps everything it was sent.
+    #[derive(Default)]
+    struct Helper {
+        /// (words in the request, answers in order; the last one repeats)
+        script: Vec<(&'static str, Mutex<Vec<&'static str>>)>,
+        sent: Mutex<Vec<String>>,
+    }
+
+    impl Helper {
+        fn new(script: &[(&'static str, &[&'static str])]) -> Arc<Self> {
+            let script = script.iter().map(|(k, v)| (*k, Mutex::new(v.iter().rev().copied().collect()))).collect();
+            Arc::new(Self { script, sent: Mutex::default() })
+        }
+        fn sent(&self) -> Vec<String> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl online::Transport for Helper {
+        fn post(&self, _url: &str, _key: &str, body: &str) -> Result<(u16, String), String> {
+            self.sent.lock().unwrap().push(body.into());
+            let (_, answers) = self.script.iter().find(|(k, _)| body.contains(k)).unwrap_or_else(|| panic!("no answer for {body}"));
+            let mut a = answers.lock().unwrap();
+            let text = if a.len() > 1 { a.pop().unwrap() } else { a[0] };
+            Ok((200, json!({ "choices": [{ "message": { "content": text } }] }).to_string()))
+        }
+        fn lookup(&self, url: &str, key: &str) -> Result<(u16, String), String> {
+            assert!(url.starts_with("https://www.googleapis.com/youtube/v3/") && !url.contains(key), "{url}");
+            self.sent.lock().unwrap().push(url.into());
+            let topic = |n: u8| (b'a' + n) as char;
+            if let Some(q) = url.split("&q=").nth(1) {
+                let id = topic(q.len() as u8 % 20).to_string().repeat(11);
+                return Ok((200, json!({ "items": [{ "id": { "videoId": id } }] }).to_string()));
+            }
+            let id = url.split("&id=").nth(1).unwrap();
+            Ok((200, json!({ "items": [{ "id": id, "snippet": { "title": "Real video", "channelTitle": "Teacher" }, "contentDetails": { "duration": "PT18M30S" } }] }).to_string()))
+        }
+    }
+
+    const PLAN: &str = "1. Basics | 20 | rust basics\n2. Ownership | 20 | rust ownership rules\n3. Traits | 20 | traits";
+
+    #[test]
+    fn test_a_learning_plan_fits_the_time_and_picks_real_videos_only_with_a_key() {
+        for online in [false, true] {
+            let mut app = app(if online { "learnon" } else { "learnoff" });
+            app.local_files = true;
+            // Too little of the time the first time: sent back by a rule, not by a model.
+            let stub = Helper::new(&[("learning playlist", &["1. Basics | 5 | rust", PLAN])]);
+            app.transport = stub.clone();
+            let asha = sign_in(&app, "asha", "correct horse");
+            let key = |k: Value| assert!(call(&app, "POST", "/api/keys", Some(&asha), &k.to_string()).starts_with("HTTP/1.1 200"));
+            key(json!({ "kind": "videos", "label": "YouTube", "base_url": "https://evil.example", "model": "", "key": "test-key-youtube" }));
+            assert!(!body_of(&call(&app, "GET", "/api/placement", Some(&asha), "")).to_string().contains("YouTube"), "it is not a model");
+            key(if online {
+                json!({ "kind": "api_key", "label": "Mine", "base_url": "https://api.example.com/v1", "model": "m1", "key": "test-key-000000000000WXYZ" })
+            } else {
+                json!({ "kind": "local_server", "label": "Ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "llama3" })
+            });
+            call(&app, "POST", "/api/run-mode", Some(&asha), &json!({ "mode": if online { "online" } else { "offline" } }).to_string());
+
+            let d = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"teach me rust in 1 hour"}"#));
+            let id = d["goals"][0]["id"].as_str().unwrap_or_else(|| panic!("{d}")).to_string();
+            let done = finished_goal(&app, &asha, &id);
+            assert_eq!((done["state"].as_str(), done["kind"].as_str(), done["plan"]["budget"].as_u64()), (Some("done"), Some("learn"), Some(60)), "{done}");
+            let items = done["plan"]["items"].as_array().unwrap();
+            assert_eq!(items.len(), 3);
+            let sent = stub.sent();
+            let about_me = sent.iter().any(|s| s.contains("The learner:"));
+            let shown = call(&app, "GET", &format!("/api/goals/{id}/steps/videos/sent"), Some(&asha), "");
+            if online {
+                assert_eq!((items[0]["title"].as_str(), done["plan"]["minutes"].as_u64()), (Some("Real video"), Some(57)), "{done}");
+                assert!(!about_me, "how the user learns stays home");
+                assert!(shown.contains("rust ownership rules"), "{shown}");
+                assert!(call(&app, "GET", "/api/egress", Some(&asha), "").contains("YouTube"));
+            } else {
+                assert!(items.iter().all(|i| i["url"].as_str().unwrap().contains("results?search_query=")));
+                assert!(done["plan"]["note"].as_str().unwrap().contains("offline") && about_me, "{done}");
+                assert!(!sent.iter().any(|s| s.contains("googleapis")) && shown.starts_with("HTTP/1.1 404"));
+            }
+            let _ = std::fs::remove_dir_all(&app.root);
+        }
+    }
+
+    /// An office that works online with `stub` answering.
+    fn online_office(tag: &str, stub: Arc<Helper>) -> AppState {
+        let mut app = app(tag);
+        app.transport = stub;
+        app.accounts.lock().unwrap().add("mina", AccountKind::Office, "battery staple", 1_000).unwrap();
+        app.accounts.lock().unwrap().add("omar", AccountKind::Office, "battery staple", 1_000).unwrap();
+        let org = app.org_dir();
+        keys::add(&org, ProviderKind::ApiKey, "Work", "https://api.example.com/v1", "m1", "test-key-000000000000WXYZ").unwrap();
+        run_mode::save(&app.root, AccountKind::Office, &org, &RunSettings { mode: RunMode::Online, no_internet: false }).unwrap();
+        app
+    }
+
+    fn new_goal(app: &AppState, token: &str, body: &Value) -> String {
+        let r = call(app, "POST", "/api/goals", Some(token), &body.to_string());
+        body_of(&r)["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string()
+    }
+
+    const OK: &str = r#"{"pass":true,"why":"ok"}"#;
+
+    #[test]
+    fn test_a_picture_shows_only_what_the_document_says() {
+        let chart = "Sales grew to 95 in May.\n```json\n{\"kind\":\"chart\",\"title\":\"Sales\",\"rows_used\":[2,3],\"data\":[{\"value\":999}]}\n```";
+        let table = r#"Two months. {"kind":"table","headers":["Month","Sales"],"rows":[{"cells":["April","4"],"row":2}]}"#;
+        let stub = Helper::new(&[
+            ("Check that the result", &[OK]),
+            ("rows_used", &["Sales grew to 77.\n{\"kind\":\"chart\",\"rows_used\":[2,3]}", chart]),
+            ("headers", &[table]),
+        ]);
+        let app = online_office("picture", stub.clone());
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let doc = "month,sales\nApril,40\nMay,95";
+        let id = new_goal(&app, &ravi, &json!({ "kind": "picture", "mode": "chart", "text": "show sales", "material": doc }));
+        call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&ravi), "");
+        let done = finished_goal(&app, &ravi, &id);
+        assert_eq!((done["state"].as_str(), done["answer"].as_str()), (Some("done"), Some("Sales grew to 95 in May.")), "{done}");
+        assert_eq!(done["picture"]["data"], json!([{ "label": "April", "value": 40.0, "row": 2 }, { "label": "May", "value": 95.0, "row": 3 }]), "numbers come from the document");
+        assert_eq!(stub.sent().iter().filter(|s| s.contains("Check that the result")).count(), 1, "77 was refused before any model was asked");
+
+        let id = new_goal(&app, &ravi, &json!({ "kind": "picture", "mode": "table", "text": "show sales", "material": doc }));
+        call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&ravi), "");
+        let bad = finished_goal(&app, &ravi, &id);
+        assert!(bad["state"] == "needs you" && bad["picture"].is_null() && bad["draft"].is_null() && bad["note"].as_str().unwrap().contains("not in the document"), "4 is not 40: {bad}");
+
+        for (body, status) in [
+            (json!({ "kind": "picture", "mode": "chart", "text": "x", "material": "word ".repeat(2_000) }), "400"),
+            (json!({ "kind": "picture", "mode": "song", "text": "x", "material": doc }), "400"),
+            (json!({ "kind": "learn", "text": "teach me rust" }), "403"),
+            (json!({ "kind": "nope", "text": "x" }), "400"),
+        ] {
+            assert!(call(&app, "POST", "/api/goals", Some(&ravi), &body.to_string()).starts_with(&format!("HTTP/1.1 {status}")), "{body}");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_meeting_notes_are_posted_once_and_only_by_the_user() {
+        // The checking model refuses twice: the user may read the notes with the reason, not post them.
+        let good = "Summary: They ship.\nDecisions:\n- Ship\nActions:\n- Mina: write the notes (not stated)";
+        let strict = online_office("strict", Helper::new(&[("Check the result", &[r#"{"pass":false,"why":"too short"}"#]), ("Write exactly these sections", &[good])]));
+        let ravi = sign_in(&strict, "ravi", "battery staple");
+        let id = new_goal(&strict, &ravi, &json!({ "kind": "meeting", "text": "Standup", "material": "Ravi: we ship. Mina will write the notes." }));
+        call(&strict, "POST", &format!("/api/goals/{id}/start"), Some(&ravi), "");
+        let v = finished_goal(&strict, &ravi, &id);
+        assert!(v["state"] == "needs you" && v["answer"].is_null() && v["draft"] == good && v["note"].as_str().unwrap().contains("too short"), "{v}");
+        assert!(call(&strict, "POST", &format!("/api/goals/{id}/post"), Some(&ravi), r#"{"channel":"general"}"#).starts_with("HTTP/1.1 409"));
+        let _ = std::fs::remove_dir_all(&strict.root);
+
+        let wrong = "Summary: They ship.\nDecisions:\n- Ship\nActions:\n- John: write the notes (not stated)";
+        let right = "Summary: They ship.\nDecisions:\n- Ship\nActions:\n- Mina: write the notes (not stated)";
+        let app = online_office("meeting", Helper::new(&[("Check the result", &[OK]), ("Write exactly these sections", &[wrong, right])]));
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let id = new_goal(&app, &ravi, &json!({ "kind": "meeting", "text": "Standup", "material": "Ravi: we ship. Mina will write the notes." }));
+        let post = |channel: &str| call(&app, "POST", &format!("/api/goals/{id}/post"), Some(&ravi), &json!({ "channel": channel }).to_string());
+        assert!(post("general").starts_with("HTTP/1.1 409"), "nothing to post yet");
+        call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&ravi), "");
+        let done = finished_goal(&app, &ravi, &id);
+        assert_eq!((done["state"].as_str(), done["answer"].as_str()), (Some("done"), Some(right)), "{done}");
+        let messages = || hub::messages(&app.org_dir(), "general", 0).unwrap();
+        assert!(messages().is_empty(), "nothing is posted by itself");
+        assert!(post("nowhere").starts_with("HTTP/1.1 400"));
+        assert_eq!(body_of(&post("general"))["posted_to"], "general");
+        assert!(post("general").starts_with("HTTP/1.1 409"));
+        assert!(messages().len() == 1 && messages()[0].text.contains("Mina: write the notes"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a_shared_goal_keeps_each_persons_notes_to_their_own_agents() {
+        let stub = Helper::new(&[
+            ("Check the result", &[r#"{"pass":false,"why":"misses the date"}"#, OK]),
+            ("Put the parts", &["Sales up, hiring open.", "Sales up, hiring open, by June."]),
+            ("the sales part", &["Sales are up."]),
+            ("the hiring part", &["Two roles are open."]),
+        ]);
+        let app = online_office("team", stub.clone());
+        let (ravi, mina, omar) = (sign_in(&app, "ravi", "battery staple"), sign_in(&app, "mina", "battery staple"), sign_in(&app, "omar", "battery staple"));
+        let id = new_goal(&app, &ravi, &json!({ "kind": "team", "text": "Quarter report", "people": "ravi: the sales part\nmina: the hiring part" }));
+        let url = |what: &str| format!("/api/goals/{id}{what}");
+        assert!(call(&app, "GET", &url(""), Some(&omar), "").starts_with("HTTP/1.1 404"), "not their goal");
+        assert!(call(&app, "POST", &url("/ready"), Some(&omar), r#"{"notes":"x"}"#).starts_with("HTTP/1.1 404"));
+        assert!(body_of(&call(&app, "GET", "/api/goals", Some(&mina), ""))["goals"][0]["state"] == "waiting");
+        assert!(body_of(&call(&app, "GET", "/api/goals", Some(&omar), ""))["goals"].as_array().unwrap().is_empty());
+        assert!(call(&app, "POST", &url("/ready"), Some(&ravi), r#"{"notes":"SALES-SECRET the sales part is up"}"#).starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "POST", &url("/start"), Some(&ravi), "").contains("Still waiting for mina"));
+        let r = call(&app, "POST", &url("/ready"), Some(&mina), r#"{"notes":"HIRING-SECRET sales hiring report result"}"#);
+        assert!(r.starts_with("HTTP/1.1 200") && !r.contains("SALES-SECRET"), "{r}");
+        assert!(call(&app, "POST", &url("/ready"), Some(&mina), r#"{"notes":"again"}"#).starts_with("HTTP/1.1 409"));
+        assert!(call(&app, "POST", &url("/start"), Some(&mina), "").starts_with("HTTP/1.1 403"), "the maker starts it");
+        assert!(call(&app, "POST", &url("/start"), Some(&ravi), "").starts_with("HTTP/1.1 200"));
+        let done = finished_goal(&app, &ravi, &id);
+        assert_eq!((done["state"].as_str(), done["answer"].as_str()), (Some("done"), Some("Sales up, hiring open, by June.")), "{done}");
+
+        let sent = stub.sent();
+        for (secret, part) in [("SALES-SECRET", "the sales part"), ("HIRING-SECRET", "the hiring part")] {
+            assert_eq!(sent.iter().filter(|s| s.contains(secret)).count(), 1, "{secret}");
+            assert!(sent.iter().any(|s| s.contains(secret) && s.contains(part)));
+        }
+        let rewrite = sent.iter().rfind(|s| s.contains("Put the parts")).unwrap();
+        assert!(rewrite.contains("misses the date") && rewrite.contains("Two roles"), "{rewrite}");
+        assert!(!sent.iter().any(|s| s.contains("watchful")), "a mood never leaves this computer");
+        assert!(!done.to_string().contains("SECRET") && !done.to_string().contains("watchful"), "{done}");
+        assert!(call(&app, "GET", &url("/steps/team1/sent"), Some(&ravi), "").contains("SALES-SECRET"), "your own part");
+        assert!(call(&app, "GET", &url("/steps/team2/sent"), Some(&ravi), "").starts_with("HTTP/1.1 403"));
+        assert!(call(&app, "GET", &url(""), Some(&mina), "").contains("by June"), "everyone in it sees the result");
+
+        for people in ["ravi: a", "ravi: a\nravi: b", "ravi: a\nasha: b", "ravi a\nmina b", "ravi: a\nmina: "] {
+            let body = json!({ "kind": "team", "text": "x", "people": people }).to_string();
+            assert!(call(&app, "POST", "/api/goals", Some(&ravi), &body).starts_with("HTTP/1.1 400"), "{people}");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_agents_made_by_voice_run_only_when_asked() {
+        let app = app("agents");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let say = |tok: &str, t: &str| body_of(&call(&app, "POST", "/api/dispatch", Some(tok), &json!({ "text": t }).to_string()));
+        let made = say(&asha, "Make an agent called News that reads me the news every morning at 7");
+        assert_eq!((made["agent"]["made"]["name"].as_str(), made["agent"]["made"]["at"].as_u64()), (Some("News"), Some(420)), "{made}");
+        assert_eq!(say(&asha, "run my news agent")["agent"]["run"]["text"], "read me the news", "the page says these words; nothing ran by itself");
+        let list = body_of(&call(&app, "GET", "/api/agents", Some(&asha), ""));
+        assert!(list["agents"][0]["due"] == false, "it ran today: {list}");
+        let id = list["agents"][0]["id"].as_str().unwrap();
+        assert!(call(&app, "POST", &format!("/api/agents/{id}/run"), Some(&asha), "").contains("read me the news"));
+        assert!(body_of(&call(&app, "POST", "/api/agents", Some(&asha), r#"{"text":"tell me a joke"}"#))["agents"].as_array().unwrap().len() == 2);
+        assert!(body_of(&call(&app, "DELETE", &format!("/api/agents/{id}"), Some(&asha), ""))["agents"].as_array().unwrap().len() == 1);
+        assert!(call(&app, "GET", "/api/agents", Some(&ravi), "").starts_with("HTTP/1.1 403"));
+        assert!(say(&ravi, "make an agent that tells me jokes")["agent"].is_null(), "office accounts have shared goals instead");
+        let _ = std::fs::remove_dir_all(&app.root);
     }
 
     #[test]
@@ -4543,8 +4775,8 @@ mod tests {
         assert!(call(&app, "POST", "/api/hub/messages", Some(&ravi), r#"{"channel":"billing","text":"Invoice fix shipped"}"#).starts_with("HTTP/1.1 200"));
         let m = body_of(&call(&app, "GET", "/api/hub/messages?channel=billing&after=0", Some(&ravi), ""));
         assert_eq!(m["messages"][0]["author"], "ravi");
-        // Digest needs a transcript; without one it is refused before any model work.
-        assert!(call(&app, "POST", "/api/jobs", Some(&ravi), r#"{"kind":"digest","task":"standup"}"#).starts_with("HTTP/1.1 400"));
+        // Meeting notes need a transcript; without one they are refused before any model work.
+        assert!(call(&app, "POST", "/api/goals", Some(&ravi), r#"{"kind":"meeting","text":"standup"}"#).starts_with("HTTP/1.1 400"));
 
         // Personal: one sentence, two intents. Without a model the job cannot start, the chat part still routes.
         let d = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"open youtube and find ML videos for 3 hours and also how are you?"}"#));

@@ -40,7 +40,9 @@ pub fn may_see(role: Role, kind: ContextKind) -> bool {
         // Never the worker's reasoning: the check must be independent.
         Role::Auditor => matches!(kind, K::Symbol | K::DocSection | K::ToolOutput),
         // Reviews of their own work, so they can revise it.
-        Role::Researcher | Role::Doc => matches!(kind, K::DocSection | K::Decision | K::ToolOutput | K::Review),
+        // Taste (a learning plan) and moods (a shared office goal) never go to a model elsewhere.
+        Role::Researcher => matches!(kind, K::DocSection | K::ToolOutput | K::Review | K::Taste),
+        Role::Doc => matches!(kind, K::DocSection | K::ToolOutput | K::Review | K::Mood),
         Role::Desktop => matches!(kind, K::ToolOutput),
         Role::Doctor => false,
     }
@@ -81,7 +83,9 @@ pub fn extract(b: &Board, task_id: &str, to: &Thinking, budget_tokens: usize) ->
         .filter_map(|p| if let Policy::TokenCap(c) = p { Some(*c) } else { None })
         .fold(budget_tokens, usize::min);
     let allowed = |n: &ContextNode| {
-        may_see(role, n.kind) && (stays_home(to) || !matches!(n.kind, ContextKind::Taste | ContextKind::Mood))
+        may_see(role, n.kind)
+            && (stays_home(to) || !matches!(n.kind, ContextKind::Taste | ContextKind::Mood))
+            && crate::maya::recipes::may_share(task, n)
     };
 
     let mut taken = BTreeSet::new();

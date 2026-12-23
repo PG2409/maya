@@ -119,6 +119,7 @@
             <nav id="prompt-nav" class="prompt-nav" aria-label="Your earlier messages" hidden></nav>
           </div>
           <div id="jobs" class="jobs" aria-live="polite" hidden></div>
+          <ul id="agents-due" class="row-list personal-only" aria-label="Agents ready to run"></ul>
           <form id="chat-form" class="composer">
             <div id="chat-pics" class="pics" aria-label="Pictures for this message" hidden></div>
             <div class="prompt-bar">
@@ -292,6 +293,7 @@
           </form>
           <p id="learn-profile" class="muted small"></p>
           <p id="learn-status" class="status" aria-live="polite"></p>
+          <p id="learn-trust" class="muted small"></p>
           <ol id="playlist" class="playlist"></ol>
           <p id="learn-note" class="muted small"></p>
         </section>
@@ -337,6 +339,7 @@
                 <option value="api_key">AI provider (API key)</option>
                 <option value="my_server">My own server</option>
                 <option value="local_server">Server on this computer (Ollama, LM Studio)</option>
+                <option value="videos">YouTube search (YouTube Data API key)</option>
               </select>
               <label for="key-label">Name</label>
               <input id="key-label" autocomplete="off" maxlength="40" required>
@@ -524,6 +527,7 @@
               <div id="canvas-visual" class="canvas-visual" hidden></div>
               <p id="canvas-status" class="status" aria-live="polite">Your chart, table, timeline or flow diagram appears here.</p>
               <div id="canvas-answer" class="answer quiet"></div>
+              <p id="canvas-trust" class="muted small"></p>
             </div>
           </div>
         </section>
@@ -545,8 +549,37 @@
             <button type="button" id="goal-suggest" class="ghost">Suggest tests</button>
             <span id="goal-status" class="muted small" role="status"></span>
           </form>
+          <details class="card office-only">
+            <summary>Share a goal with teammates</summary>
+            <form id="team-form">
+              <label for="team-text">The goal</label>
+              <input id="team-text" autocomplete="off" maxlength="4000" required placeholder="For example: the quarter report">
+              <label for="team-people">Who does what, one person on each line (2 or 3 people)</label>
+              <textarea id="team-people" rows="3" required placeholder="ravi: the sales numbers" aria-describedby="team-help"></textarea>
+              <p id="team-help" class="muted small">Each person adds their own notes. Only their own agents read them; teammates see the finished result.</p>
+              <button type="submit" class="primary">Plan it</button>
+              <span id="team-status" class="muted small" role="status"></span>
+            </form>
+          </details>
+          <section class="card personal-only" aria-labelledby="agents-title">
+            <h2 id="agents-title">My agents</h2>
+            <ul id="agent-list" class="plain"></ul>
+            <form id="agent-form">
+              <label for="agent-text">Make an agent (typing or saying this in chat works too)</label>
+              <input id="agent-text" autocomplete="off" maxlength="600" required placeholder="Make an agent that reads me the news every morning at 8" aria-describedby="agent-help">
+              <p id="agent-help" class="muted small">At its time Maya offers to run it, while Maya is open. Nothing runs until you press Run.</p>
+              <button type="submit" class="primary">Make it</button>
+              <span id="agent-made" class="muted small" role="status"></span>
+            </form>
+          </section>
           <section id="goal-open" class="card" hidden aria-labelledby="goal-title">
             <h2 id="goal-title"></h2>
+            <ul id="goal-people" class="plain" hidden></ul>
+            <form id="goal-notes-form" hidden>
+              <label for="goal-notes">Your notes for your part (only your agents read them)</label>
+              <textarea id="goal-notes" rows="5"></textarea>
+              <button type="submit" class="primary">Hand over my part</button>
+            </form>
             <ol id="goal-steps" class="plain"></ol>
             <p id="goal-note" class="muted small" role="status"></p>
             <p id="goal-cost" class="muted small" hidden></p>
@@ -554,6 +587,14 @@
             <button type="button" id="goal-stop" class="ghost" hidden>Stop</button>
             <p id="goal-weak" role="status" hidden></p>
             <div id="goal-answer" class="answer quiet" hidden></div>
+            <ol id="goal-plan" class="playlist" hidden></ol>
+            <p id="goal-plan-note" class="muted small" hidden></p>
+            <button type="button" id="goal-picture" class="ghost" hidden>Show the picture</button>
+            <div id="goal-post" class="row" hidden>
+              <label for="goal-channel">Channel</label>
+              <select id="goal-channel"></select>
+              <button type="button" id="goal-post-go" class="primary">Post</button>
+            </div>
             <div id="goal-change" hidden>
               <h3 id="goal-path"></h3>
               <p class="muted small">Before</p>
@@ -614,8 +655,11 @@
                   <input id="digest-title">
                   <label for="digest-text">Transcript</label>
                   <textarea id="digest-text" rows="6"></textarea>
-                  <button type="submit" class="primary">Summarise and post here</button>
+                  <button type="submit" class="primary">Write the notes</button>
                   <span id="digest-status" class="muted small" role="status"></span>
+                  <div id="digest-answer" class="answer quiet" hidden></div>
+                  <p id="digest-trust" class="muted small"></p>
+                  <button type="button" id="digest-post" class="primary" hidden></button>
                 </form>
               </details>
             </div>

@@ -6,7 +6,10 @@ use crate::maya::board::extract::{envelope, View};
 use crate::maya::board::store::BoardStore;
 use crate::maya::graph1::code_team::{CodeChecks, PythonChecks, TestOutcome};
 use crate::maya::board::{Board, ContextKind, ContextNode, Role, TaskStatus};
+use crate::maya::graph1::graph::TaskNode;
+use crate::maya::jobs::PlaylistItem;
 use crate::maya::project::{self, JsChecks};
+use crate::maya::recipes::{self, Recipe, Team};
 use crate::maya::swarm::{self, Block, Change, Limits, Outcome, Places, ThinkError, Thinker};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
@@ -108,6 +111,40 @@ impl AppThinker {
         }
     }
 
+    fn flag(&mut self, reason: &str) {
+        self.flagged = true;
+        if let Ok(mut sessions) = self.sessions.lock() {
+            if let Some(s) = sessions.get_mut(&self.token, Instant::now()) {
+                s.flagged.get_or_insert_with(|| reason.to_string());
+            }
+        }
+    }
+
+    /// Real videos for a plan's topics, and the searches that were sent.
+    fn find_videos(&mut self, key: &str, items: &[PlaylistItem]) -> Result<(Vec<Vec<recipes::Video>>, Vec<String>), String> {
+        // Someone's name or address in a topic is not part of the search.
+        let words: Vec<String> = items.iter().map(|i| scrub::scrub(&i.query, &self.terms).text).collect();
+        let search = |w: &String| format!("search?part=snippet&type=video&maxResults=8&safeSearch=moderate&q={}", jobs::url_encode(w));
+        let searches: Vec<String> = words.iter().map(search).collect();
+        let answers = self.videos(key, &searches, &words.join("\n"))?;
+        let ids: Vec<Vec<String>> = answers.iter().map(recipes::ids_in).collect();
+        let details: Vec<String> = ids.iter().filter(|l| !l.is_empty()).map(|l| format!("videos?part=snippet,contentDetails&id={}", l.join(","))).collect();
+        let mut answers = self.videos(key, &details, "")?.into_iter();
+        let found = ids.iter().map(|l| if l.is_empty() { Vec::new() } else { answers.next().map(|a| recipes::videos_in(&a, l)).unwrap_or_default() }).collect();
+        Ok((found, words))
+    }
+
+    fn videos(&mut self, key: &str, paths: &[String], words: &str) -> Result<Vec<Value>, String> {
+        online::videos(&self.space, &self.keys_dir, &self.settings, key, paths, words, self.flagged, &*self.transport).map_err(|e| match e {
+            SendError::NotAllowed(why) | SendError::Failed(why) => why,
+            SendError::Flagged(reason) => {
+                let reason = reason.to_string();
+                self.flag(&reason);
+                format!("Blocked, and this session is now flagged: {reason}")
+            }
+        })
+    }
+
     /// The system and user messages for a model on this computer.
     fn local_prompt(&self, view: &View, shape: &str) -> (String, String) {
         // The reply style is for answers people read, not for code or verdicts.
@@ -119,6 +156,22 @@ impl AppThinker {
 }
 
 impl Thinker for AppThinker {
+    /// Finds the videos of a learning plan. Without a key, or when offline, each topic keeps its
+    /// search link and the plan says why.
+    fn tool(&mut self, b: &Board, step: &str) -> Option<Result<String, String>> {
+        let (items, minutes) = (step == VIDEOS).then(|| recipes::topics(b)).flatten()?;
+        let (mut found, mut asked, mut note) = (Vec::new(), Vec::new(), String::new());
+        match videos_key(&self.keys_dir, &self.settings) {
+            Err(why) => note = why.into(),
+            Ok(key) => match self.find_videos(&key.id, &items) {
+                Ok(done) => (found, asked) = done,
+                Err(why) => note = format!("Couldn't pick videos: {why}."),
+            },
+        }
+        let plan = recipes::fit_videos(&items, &found, minutes);
+        Some(Ok(json!({ "items": plan, "note": note, "asked": asked }).to_string()))
+    }
+
     /// Asked once per model. Models elsewhere aren't examined: that would spend the user's money.
     fn can_check(&mut self, to: &Thinking) -> bool {
         if !matches!(to, Thinking::ThisComputer { .. } | Thinking::LocalServer { .. }) {
@@ -205,12 +258,7 @@ impl Thinker for AppThinker {
                 Err(ThinkError::Unreachable(why))
             }
             Err(SendError::Flagged(reason)) => {
-                self.flagged = true;
-                if let Ok(mut sessions) = self.sessions.lock() {
-                    if let Some(s) = sessions.get_mut(&self.token, Instant::now()) {
-                        s.flagged.get_or_insert_with(|| reason.to_string());
-                    }
-                }
+                self.flag(&reason.to_string());
                 Err(ThinkError::Refused(format!("Blocked, and this session is now flagged: {reason}")))
             }
         }
@@ -222,8 +270,19 @@ fn thinking_of(k: &KeyInfo) -> Thinking {
     match k.kind {
         ProviderKind::LocalServer => Thinking::LocalServer { id, model },
         ProviderKind::MyServer => Thinking::MyServer { id, model },
-        ProviderKind::ApiKey => Thinking::Online { provider: id, model },
+        ProviderKind::ApiKey | ProviderKind::Videos => Thinking::Online { provider: id, model },
     }
+}
+
+/// The step of a learning plan that needs no model.
+const VIDEOS: &str = "videos";
+
+/// The key for video searches, or why Maya can't search now.
+fn videos_key(dir: &std::path::Path, settings: &RunSettings) -> Result<KeyInfo, &'static str> {
+    let key = keys::list(dir).into_iter().find(|k| k.kind == ProviderKind::Videos);
+    let key = key.ok_or("Each link opens a YouTube search. To get chosen videos with real lengths, add a YouTube key in Settings and use Online or Hybrid mode.")?;
+    run_mode::allows(settings, &thinking_of(&key)).map_err(|_| "Each link opens a YouTube search, because Maya is set to work offline.")?;
+    Ok(key)
 }
 
 /// Every model this account could use, by the id the page chooses it with.
@@ -235,12 +294,12 @@ fn choices(app: &AppState, ctx: &Ctx, engine: Option<&Engine>) -> Vec<(String, S
         out.push(("here".to_string(), "this computer".to_string(), Thinking::ThisComputer { model }));
     }
     let no_internet = run_mode::load(&app.root, ctx.kind, &ctx.space).no_internet;
-    for k in keys::list(&keys_dir(app, ctx)) {
+    for k in keys::list(&keys_dir(app, ctx)).into_iter().filter(|k| k.kind != ProviderKind::Videos) {
         let to = thinking_of(&k);
         let name = match k.kind {
             ProviderKind::LocalServer => format!("local server: {}", k.label),
             ProviderKind::MyServer => format!("my server: {}", k.label),
-            ProviderKind::ApiKey => format!("online: {}", k.label),
+            ProviderKind::ApiKey | ProviderKind::Videos => format!("online: {}", k.label),
         };
         if !no_internet || k.kind == ProviderKind::LocalServer {
             out.push((k.id, name, to));
@@ -319,8 +378,73 @@ fn internal(e: String) -> Refusal {
     refuse("500 Internal Server Error", &e)
 }
 
-#[derive(Deserialize)]
+/// Where this goal is kept: the user's own space, or the office's when they share it.
+fn find(app: &AppState, ctx: &Ctx, id: &str) -> Result<(PathBuf, Board), Refusal> {
+    if let Ok(b) = BoardStore::read(&ctx.space, id) {
+        return Ok((ctx.space.clone(), b));
+    }
+    if ctx.kind == AccountKind::Office {
+        let org = app.org_dir();
+        if let Some(b) = BoardStore::read(&org, id).ok().filter(|b| takes_part(b, &ctx.user_id)) {
+            return Ok((org, b));
+        }
+    }
+    Err(not_found())
+}
+
+fn is_mine(b: &Board, user_id: &str) -> bool {
+    b.goal.as_ref().is_some_and(|g| g.user_id == user_id)
+}
+
+fn takes_part(b: &Board, user_id: &str) -> bool {
+    is_mine(b, user_id) || recipes::teams(b).iter().any(|t| t.user_id == user_id)
+}
+
+/// Nobody's agents start before everyone has handed over their part.
+fn waits_for(b: &Board) -> Vec<String> {
+    recipes::teams(b).into_iter().filter(|t| !recipes::is_ready(b, &t.user_id)).map(|t| t.name).collect()
+}
+
+/// "name: their part", one line each.
+fn people(app: &AppState, lines: &str) -> Result<Vec<Team>, Refusal> {
+    let accounts = locked(&app.accounts)?;
+    let bad = |e: String| refuse("400 Bad Request", &e);
+    lines
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let (name, task) = l.split_once(':').ok_or_else(|| bad("Write one line for each person, like: ravi: the sales numbers".into()))?;
+            let account = accounts.find(name.trim()).filter(|a| a.kind == AccountKind::Office);
+            let account = account.ok_or_else(|| bad(format!("Nobody in the office is called {}", name.trim())))?;
+            Ok(Team { user_id: account.id.clone(), name: account.name.clone(), task: task.trim().into() })
+        })
+        .collect()
+}
+
+/// The company's rules for a new goal or anything added to it.
+fn company_ok(app: &AppState, ctx: &Ctx, text: &str) -> Result<(), Refusal> {
+    if ctx.kind != AccountKind::Office {
+        return Ok(());
+    }
+    let verdict = company_verdict(app, "goal", text)?;
+    match verdict.action {
+        vak::Action::Deny => Err(refuse("403 Forbidden", &format!("Blocked by company rule: {}", verdict.title.unwrap_or_default()))),
+        vak::Action::RequireApproval if !is_admin(app, ctx) => Err(refuse("409 Conflict", "A company rule says an administrator has to do this one")),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Default, Deserialize)]
 struct NewGoal {
+    /// "" for an ordinary goal, or learn, picture, meeting or team.
+    #[serde(default)]
+    kind: String,
+    /// The picture's kind: chart, table, timeline or flow.
+    #[serde(default)]
+    mode: String,
+    /// Who shares the goal: one "name: their part" on each line.
+    #[serde(default)]
+    people: String,
     text: String,
     #[serde(default)]
     material: String,
@@ -414,14 +538,11 @@ pub(super) fn create(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, body: &
         return Err(refuse("400 Bad Request", "The attached text is too long"));
     }
     let blocks = if req.root.is_empty() { Vec::new() } else { gather(app, ctx, text, &req.root)? };
-    if ctx.kind == AccountKind::Office {
-        let code: String = blocks.iter().map(|b| b.text.as_str()).collect();
-        let verdict = company_verdict(app, "goal", &format!("{text}\n{}\n{}\n{code}", req.material, req.tests))?;
-        match verdict.action {
-            vak::Action::Deny => return Err(refuse("403 Forbidden", &format!("Blocked by company rule: {}", verdict.title.unwrap_or_default()))),
-            vak::Action::RequireApproval if !is_admin(app, ctx) => return Err(refuse("409 Conflict", "A company rule says an administrator has to do this one")),
-            _ => {}
-        }
+    let code: String = blocks.iter().map(|b| b.text.as_str()).collect();
+    company_ok(app, ctx, &format!("{text}\n{}\n{}\n{}\n{code}", req.material, req.tests, req.people))?;
+    if !req.kind.is_empty() {
+        let store = create_special(app, ctx, text, &req)?;
+        return Ok(view(app, ctx, engine, store.id(), store.board()));
     }
     if req.tests.chars().count() > MAX_TASK_CHARS {
         return Err(refuse("400 Bad Request", "The tests are too long"));
@@ -446,6 +567,82 @@ pub(super) fn create(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, body: &
     Ok(view(app, ctx, engine, store.id(), store.board()))
 }
 
+/// Goals that follow a recipe of their own.
+fn create_special(app: &AppState, ctx: &Ctx, text: &str, req: &NewGoal) -> Result<BoardStore, Refusal> {
+    let (space, kind, user) = (&ctx.space, ctx.kind.as_str(), &ctx.user_id);
+    match (req.kind.as_str(), ctx.kind) {
+        ("learn", AccountKind::Personal) => {
+            let learning = style::load(space).learning;
+            let minutes = jobs::time_budget(text).unwrap_or(learning.max_session_minutes);
+            recipes::learn(space, text, minutes, &learning.describe(), kind, user)
+        }
+        ("picture", AccountKind::Office) => recipes::picture(space, text, &req.mode, &req.material, kind, user),
+        ("meeting", AccountKind::Office) => recipes::meeting(space, text, &req.material, kind, user),
+        ("team", AccountKind::Office) => recipes::shared(&app.org_dir(), text, people(app, &req.people)?, user),
+        ("learn", _) => return Err(refuse("403 Forbidden", "Learning plans are part of the personal space")),
+        ("picture" | "meeting" | "team", _) => return Err(refuse("403 Forbidden", "This is part of the office space")),
+        _ => return Err(refuse("400 Bad Request", "Unknown kind of goal")),
+    }
+    .map_err(|e| refuse("400 Bad Request", &e))
+}
+
+/// A learning plan asked for in chat or by voice: planned and started at once.
+pub(super) fn learn_now(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, text: &str) -> Result<Value, Refusal> {
+    if choices(app, ctx, engine).is_empty() {
+        return Err(refuse("503 Service Unavailable", "No model is loaded"));
+    }
+    let store = create_special(app, ctx, text, &NewGoal { kind: "learn".into(), ..NewGoal::default() })?;
+    start(app, ctx, engine, store.id(), &[])?;
+    Ok(json!({ "id": store.id(), "title": text }))
+}
+
+#[derive(Deserialize)]
+struct Ready {
+    #[serde(default)]
+    notes: String,
+}
+
+/// One person's part of a shared goal: their notes go to their own agents only.
+pub(super) fn ready(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, body: &[u8]) -> Result<Value, Refusal> {
+    let req: Ready = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    company_ok(app, ctx, &req.notes)?;
+    // Held while writing, so two people can't write the file at once.
+    let runs = locked(&app.goals)?;
+    let (space, _) = find(app, ctx, id)?;
+    let mut store = BoardStore::open(&space, id).map_err(|_| not_found())?;
+    recipes::give(&mut store, &ctx.user_id, &req.notes).map_err(|e| refuse("409 Conflict", &e))?;
+    drop(runs);
+    Ok(view(app, ctx, engine, id, store.board()))
+}
+
+#[derive(Deserialize)]
+struct PostTo {
+    channel: String,
+}
+
+/// Posts finished meeting notes to a channel, once. Only the user does this.
+pub(super) fn post(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, body: &[u8]) -> Result<Value, Refusal> {
+    let req: PostTo = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let runs = locked(&app.goals)?;
+    let mut store = BoardStore::open(&ctx.space, id).map_err(|_| not_found())?;
+    let b = store.board();
+    let (Some(Recipe::Meeting), Some(notes), Some(goal)) = (recipes::of(b), swarm::answer(b), b.goal.as_ref()) else {
+        return Err(refuse("409 Conflict", "There are no finished meeting notes to post"));
+    };
+    if let Some(channel) = recipes::posted(b) {
+        return Err(refuse("409 Conflict", &format!("Already posted to #{channel}")));
+    }
+    let text = format_meeting_summary(&goal.text, &notes, &req.channel);
+    company_ok(app, ctx, &text)?;
+    {
+        let _g = app.hub_lock.lock().map_err(|_| internal("hub lock poisoned".into()))?;
+        hub::post(&app.org_dir(), &req.channel, "maya", &text).map_err(|e| refuse("400 Bad Request", &e))?;
+    }
+    recipes::mark_posted(&mut store, &req.channel).map_err(internal)?;
+    drop(runs);
+    Ok(view(app, ctx, engine, id, store.board()))
+}
+
 #[derive(Default, Deserialize)]
 struct StartGoal {
     /// Step id → the model chosen for it in the plan.
@@ -464,7 +661,15 @@ pub(super) fn start(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str
         return Err(refuse("409 Conflict", "One of your goals is already running"));
     }
     // Opened while holding the lock: nobody else is writing this file.
-    let mut store = BoardStore::open(&ctx.space, id).map_err(|_| not_found())?;
+    let (space, b) = find(app, ctx, id)?;
+    if !is_mine(&b, &ctx.user_id) {
+        return Err(refuse("403 Forbidden", "The person who made this goal starts it"));
+    }
+    let waiting = waits_for(&b);
+    if !waiting.is_empty() {
+        return Err(refuse("409 Conflict", &format!("Still waiting for {}", waiting.join(" and "))));
+    }
+    let mut store = BoardStore::open(&space, id).map_err(|_| not_found())?;
     let base = swarm::project_root(store.board()).map(|root| project_base(app, ctx, root)).transpose()?;
     let places = places(app, ctx, engine, store.board(), &req.placements);
     let stop = Arc::new(AtomicBool::new(false));
@@ -514,6 +719,8 @@ fn state(running: bool, b: &Board) -> &'static str {
         if swarm::unchecked(b) { "not checked" } else { "done" }
     } else if b.tasks.values().any(|t| t.status == TaskStatus::Failed) {
         "needs you"
+    } else if !waits_for(b).is_empty() {
+        "waiting"
     } else if b.tasks.values().all(|t| t.status == TaskStatus::Pending) {
         "planned"
     } else {
@@ -521,16 +728,37 @@ fn state(running: bool, b: &Board) -> &'static str {
     }
 }
 
-fn place_name(app: &AppState, ctx: &Ctx, t: &Thinking) -> (String, bool) {
+/// `tests`: whether the user's own tests decided.
+fn place_name(app: &AppState, ctx: &Ctx, t: &Thinking, tests: bool) -> (String, bool) {
     let label = |id: &str| keys::find(&keys_dir(app, ctx), id).map_or_else(|| "a removed key".into(), |k| k.label);
     match t {
-        // Only a check that runs the user's tests uses no model.
-        Thinking::None => ("your tests, on this computer".into(), false),
+        Thinking::None if tests => ("your tests, on this computer".into(), false),
+        Thinking::None => ("fixed rules, on this computer".into(), false),
         Thinking::ThisComputer { .. } => ("this computer".into(), false),
         Thinking::LocalServer { id, .. } => (format!("local server: {}", label(id)), false),
         Thinking::MyServer { id, .. } => (format!("my server: {}", label(id)), true),
         Thinking::Online { provider, .. } => (format!("online: {}", label(provider)), true),
     }
+}
+
+/// The searches a learning plan sent to YouTube.
+fn asked_youtube(b: &Board) -> Vec<String> {
+    let found = swarm::output(b, VIDEOS).and_then(|n| serde_json::from_str::<Value>(&n.text).ok());
+    found.and_then(|v| serde_json::from_value(v["asked"].clone()).ok()).unwrap_or_default()
+}
+
+/// A finished learning plan: with videos once they are found, with search links until then.
+fn learning_plan(b: &Board) -> Option<Value> {
+    swarm::answer(b)?;
+    let (items, minutes) = recipes::topics(b)?;
+    let made = swarm::output(b, VIDEOS).and_then(|n| serde_json::from_str::<Value>(&n.text).ok());
+    let made = made.unwrap_or_else(|| json!({ "items": recipes::fit_videos(&items, &[], minutes), "note": "" }));
+    let total: u64 = made["items"].as_array().into_iter().flatten().filter_map(|i| i["minutes"].as_u64()).sum();
+    Some(json!({ "items": made["items"], "note": made["note"], "minutes": total, "budget": minutes }))
+}
+
+fn may_see_sent(ctx: &Ctx, b: &Board, t: &TaskNode) -> bool {
+    is_mine(b, &ctx.user_id) && (t.owner.is_empty() || t.owner == ctx.user_id)
 }
 
 fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board) -> Value {
@@ -541,6 +769,8 @@ fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board)
     // The most the steps still to run could cost, without retries.
     let mut estimate = 0.0f32;
     let tests = swarm::tests_of(b).len();
+    let recipe = recipes::of(b);
+    let asked = asked_youtube(b);
     // Steps in the order they run.
     let order: Vec<String> = b
         .task_graph(usize::MAX)
@@ -552,10 +782,16 @@ fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board)
         .map(|t| {
             let role = t.role.unwrap_or(Role::Coder);
             // Where it did run, or where it would.
-            let planned = || if role == Role::Auditor && tests > 0 { Ok(Thinking::None) } else { places.choose(&t.id, role, 0, &[]) };
+            let no_model = t.id == VIDEOS || (role == Role::Auditor && (tests > 0 || matches!(recipe, Some(Recipe::Learn { .. }))));
+            let planned = || if no_model { Ok(Thinking::None) } else { places.choose(&t.id, role, 0, &[]) };
             let (place, left, problem) = match t.actual.clone().map_or_else(planned, Ok) {
+                Ok(_) if t.id == VIDEOS => {
+                    let settings = run_mode::load(&app.root, ctx.kind, &ctx.space);
+                    let searches = if t.actual.is_some() { !asked.is_empty() } else { videos_key(&keys_dir(app, ctx), &settings).is_ok() };
+                    (if searches { "YouTube, with your key" } else { "search links, made on this computer" }.into(), !asked.is_empty(), String::new())
+                }
                 Ok(p) => {
-                    let (name, away) = place_name(app, ctx, &p);
+                    let (name, away) = place_name(app, ctx, &p, tests > 0);
                     if let (true, TaskStatus::Pending, Thinking::MyServer { id, .. } | Thinking::Online { provider: id, .. }) = (away, t.status, &p) {
                         let price = keys::find(&keys_dir(app, ctx), id).and_then(|k| k.price).unwrap_or(0.0);
                         estimate += spend::cost(price, attached.min(6_000) + ONLINE_MAX_TOKENS as usize);
@@ -571,19 +807,48 @@ fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board)
                 "place": place,
                 "problem": problem,
                 "read": t.read.len(),
-                "left_computer": left,
+                // Only the person who ran a shared goal, and never a teammate's notes.
+                "left_computer": left && may_see_sent(ctx, b, t),
+                "no_model": no_model,
             })
         })
         .collect();
+    let answer = swarm::answer(b);
+    let draft = recipes::refused_draft(b).filter(|_| !running);
+    let shown = answer.is_some() || draft.is_some();
+    let picture = recipe.as_ref().filter(|r| shown && matches!(r, Recipe::Picture { .. })).and_then(|_| recipes::visual(b).ok());
+    let words = |a: &str| if picture.is_some() { recipes::summary(a) } else { a.to_string() };
+    let pages = |n: &&ContextNode| n.source == swarm::ATTACHED && n.kind == ContextKind::DocSection;
+    let read_by_check = b.tasks.get("check").map_or(0, |t| t.read.iter().filter_map(|n| b.contexts.get(n)).filter(pages).count());
+    let teams: Vec<Value> = recipes::teams(b)
+        .iter()
+        .map(|t| json!({ "name": t.name, "task": t.task, "ready": recipes::is_ready(b, &t.user_id), "you": t.user_id == ctx.user_id }))
+        .collect();
     json!({
         "id": id,
+        "kind": match &recipe {
+            None => "",
+            Some(Recipe::Learn { .. }) => "learn",
+            Some(Recipe::Picture { .. }) => "picture",
+            Some(Recipe::Meeting) => "meeting",
+            Some(Recipe::Shared { .. }) => "team",
+        },
+        "mine": is_mine(b, &ctx.user_id),
+        "teams": teams,
+        "manner": if teams.is_empty() { "" } else { recipes::manner(b) },
+        "plan": learning_plan(b),
+        "picture": picture,
+        "posted_to": recipes::posted(b),
+        // A checker that saw only some of the original can't vouch for the rest.
+        "partly_read": answer.is_some() && read_by_check < b.contexts.values().filter(pages).count(),
         "text": b.goal.as_ref().map(|g| g.text.as_str()),
         "state": state(running, b),
         "note": note,
         "notes": b.contexts.values().filter(input).count(),
         "change": swarm::answer(b).and_then(|_| swarm::change(b)).map(|c| json!({ "path": c.path, "old": c.old, "new": c.new, "applied": swarm::is_applied(b) })),
         "steps": steps,
-        "answer": swarm::answer(b),
+        "answer": answer.as_deref().map(words),
+        "draft": draft.map(words),
         "places": choices(app, ctx, engine).into_iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
         "estimate_cents": estimate,
         "tests_passed": if swarm::answer(b).is_some() { tests } else { 0 },
@@ -594,18 +859,22 @@ fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board)
 }
 
 pub(super) fn show(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str) -> Result<Value, Refusal> {
-    let board = BoardStore::read(&ctx.space, id).map_err(|_| not_found())?;
+    let (_, board) = find(app, ctx, id)?;
     Ok(view(app, ctx, engine, id, &board))
 }
 
 pub(super) fn list(app: &AppState, ctx: &Ctx) -> Value {
-    let mut goals: Vec<(u64, Value)> = std::fs::read_dir(ctx.space.join("goals"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
+    let mut spaces = vec![ctx.space.clone()];
+    if ctx.kind == AccountKind::Office {
+        spaces.push(app.org_dir());
+    }
+    let mut goals: Vec<(u64, Value)> = spaces
+        .iter()
+        .filter_map(|space| Some((space, std::fs::read_dir(space.join("goals")).ok()?)))
+        .flat_map(|(space, files)| files.flatten().map(move |e| (space, e)))
+        .filter_map(|(space, e)| {
             let id = e.path().file_stem()?.to_str()?.to_string();
-            let b = BoardStore::read(&ctx.space, &id).ok()?;
+            let b = BoardStore::read(space, &id).ok().filter(|b| *space == ctx.space || takes_part(b, &ctx.user_id))?;
             let g = b.goal.as_ref()?;
             let text: String = g.text.chars().take(100).collect();
             Some((g.unix_time, json!({ "id": id, "text": text, "state": state(running_and_note(app, &id).0, &b) })))
@@ -617,8 +886,15 @@ pub(super) fn list(app: &AppState, ctx: &Ctx) -> Value {
 
 /// "What was sent": rebuilt from the notes the step read, and shown only if it matches the egress log.
 pub(super) fn sent(app: &AppState, ctx: &Ctx, id: &str, step: &str) -> Result<Value, Refusal> {
-    let b = BoardStore::read(&ctx.space, id).map_err(|_| not_found())?;
+    let (_, b) = find(app, ctx, id)?;
     let task = b.tasks.get(step).ok_or_else(not_found)?;
+    if !may_see_sent(ctx, &b, task) {
+        return Err(refuse("403 Forbidden", "This part belongs to someone else"));
+    }
+    let asked = asked_youtube(&b);
+    if step == VIDEOS && !asked.is_empty() {
+        return Ok(json!({ "text": format!("Searches sent to YouTube:\n{}", asked.join("\n")) }));
+    }
     let (Some(Thinking::MyServer { model, .. }) | Some(Thinking::Online { model, .. })) = &task.actual else {
         return Err(refuse("404 Not Found", "This step stayed on this computer"));
     };

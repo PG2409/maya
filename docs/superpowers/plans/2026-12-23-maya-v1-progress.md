@@ -38,3 +38,12 @@ Ruling: the writer rewrites one whole block instead of a diff - a small model's 
 Ruling: JavaScript tests use the user's own Node.js with --permission, and only when the user wrote tests. Cost if wrong: one module.
 Ruling: suggested tests are never used by themselves - a wrong test blocks a right fix. Cost if wrong: one extra click.
 Ruling: Drive files follow the Drive's confidential mark, so they don't go online until unmarked; folders on this computer have no mark. Cost if wrong: a goal pauses instead of sending.
+
+## Week 3, remaining flows
+Learning plan, picture, meeting notes, shared office goal, personal agents: complete (recipes.rs, agents.rs, goals routes, page). The old Learn and Digest jobs were removed; goals replace them.
+Ruling: real videos only through the official YouTube Data API with the user's key, and only when the run mode allows going online - no page scraping. Cost if wrong: search links until a key is added.
+Ruling: a chart's numbers and every row link are found by code - OLMoE copied row numbers from the example. Cost if wrong: a chart shows more rows than asked for.
+Ruling: the strict checker wording stays. Measured on Qwen3-Coder-30B, 10 samples: strict passed 1 of 3 right and refused 7 of 7 wrong; softer passed 3 of 3 and refused 6 of 7. Refused drafts are shown with the reason and can't be posted. Cost if wrong: more reading for the user.
+Ruling: a shared goal has 2 or 3 people, so all parts fit one local prompt whole. Cost if wrong: larger teams need two goals.
+Ruling: goals under an approval rule must be made by an administrator; the old digest job could be queued for approval. Cost if wrong: one extra step in the office.
+Ruling: personal agents never run unattended. Cost if wrong: one click a day.

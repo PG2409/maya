@@ -14,6 +14,10 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 pub trait Transport {
     /// POSTs JSON with the key as a bearer token; returns the status and body.
     fn post(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String>;
+    /// GETs JSON from a Google API with the key in its header, never in the address.
+    fn lookup(&self, _url: &str, _key: &str) -> Result<(u16, String), String> {
+        Err("This connection can't search for videos".into())
+    }
 }
 
 #[derive(Debug)]
@@ -71,6 +75,47 @@ pub fn send(
     let mut reply = read_reply(status, &text).map_err(SendError::Failed)?;
     reply.text = Scrubbed { text: String::new(), map: env.map.clone() }.restore(&reply.text);
     Ok(reply)
+}
+
+/// Video searches with the user's own key: run mode, gateway and egress log as for a prompt.
+/// `paths` are fetched side by side; `words` is everything in them that came from the user.
+#[allow(clippy::too_many_arguments)]
+pub fn videos(
+    space: &Path,
+    keys_dir: &Path,
+    settings: &RunSettings,
+    key_id: &str,
+    paths: &[String],
+    words: &str,
+    already_flagged: bool,
+    transport: &(dyn Transport + Send + Sync),
+) -> Result<Vec<serde_json::Value>, SendError> {
+    let info = keys::find(keys_dir, key_id)
+        .filter(|k| k.kind == keys::ProviderKind::Videos)
+        .ok_or_else(|| SendError::NotAllowed("That key has been removed".into()))?;
+    run_mode::allows(settings, &Thinking::Online { provider: info.id.clone(), model: info.model.clone() }).map_err(|e| SendError::NotAllowed(e.into()))?;
+    let out = Outbound { task: words.to_string(), context: Vec::new(), tools: Vec::new() };
+    if let Err(reason) = gateway::check(&out, already_flagged) {
+        let entry = EgressEntry::new(&info.label, words, Some(&reason)).map_err(SendError::Failed)?;
+        gateway::log_egress(space, &entry).map_err(SendError::Failed)?;
+        return Err(SendError::Flagged(reason));
+    }
+    let key = keys::secret(keys_dir, key_id).map_err(SendError::NotAllowed)?;
+    let urls: Vec<String> = paths.iter().map(|p| format!("{}/{p}", info.base_url)).collect();
+    for url in &urls {
+        let entry = EgressEntry::new(&info.label, url, None).map_err(SendError::Failed)?;
+        gateway::log_egress(space, &entry).map_err(SendError::Failed)?;
+    }
+    let answers: Vec<Result<(u16, String), String>> = std::thread::scope(|s| {
+        let running: Vec<_> = urls.iter().map(|url| s.spawn(|| transport.lookup(url, &key))).collect();
+        running.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("The search stopped unexpectedly".into()))).collect()
+    });
+    let read = |a: Result<(u16, String), String>| match a? {
+        (200, body) => serde_json::from_str(&body).map_err(|_| "YouTube's answer was unreadable".to_string()),
+        (400 | 401 | 403, _) => Err("YouTube refused the key, or its free searches for today are used up".to_string()),
+        (s, _) => Err(format!("YouTube answered with error {s}")),
+    };
+    answers.into_iter().map(read).collect::<Result<_, String>>().map_err(SendError::Failed)
 }
 
 /// A model served on this computer. Nothing leaves, so there is no scrubbing and no egress entry.
@@ -252,21 +297,29 @@ mod http {
 }
 
 #[cfg(windows)]
+fn read_text(response: &http::Response) -> Result<(u16, String), String> {
+    let status = response.status()?;
+    let mut out = Vec::new();
+    response.read(&mut |chunk| {
+        out.extend_from_slice(chunk);
+        if out.len() > MAX_REPLY_BYTES {
+            return Err("The provider's answer was too large.".into());
+        }
+        Ok(())
+    })?;
+    Ok((status, String::from_utf8_lossy(&out).into_owned()))
+}
+
+#[cfg(windows)]
 impl Transport for WinHttp {
     fn post(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String> {
         let auth = if key.is_empty() { String::new() } else { format!("\r\nAuthorization: Bearer {key}") };
         let headers = format!("Content-Type: application/json{auth}");
-        let response = http::request("POST", url, &headers, body.as_bytes(), false)?;
-        let status = response.status()?;
-        let mut out = Vec::new();
-        response.read(&mut |chunk| {
-            out.extend_from_slice(chunk);
-            if out.len() > MAX_REPLY_BYTES {
-                return Err("The provider's answer was too large.".into());
-            }
-            Ok(())
-        })?;
-        Ok((status, String::from_utf8_lossy(&out).into_owned()))
+        read_text(&http::request("POST", url, &headers, body.as_bytes(), false)?)
+    }
+
+    fn lookup(&self, url: &str, key: &str) -> Result<(u16, String), String> {
+        read_text(&http::request("GET", url, &format!("X-Goog-Api-Key: {key}"), &[], false)?)
     }
 }
 

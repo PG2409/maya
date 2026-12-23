@@ -2,6 +2,7 @@
 //! Maya App (accounts, privacy gateway, model plan, jobs, office hub, Neel + Vak, voice, web UI).
 
 pub mod accounts;
+pub mod agents;
 pub mod board;
 pub mod app;
 pub mod computer;
@@ -29,6 +30,7 @@ pub mod otp;
 pub mod passkey;
 pub mod taste;
 pub mod project;
+pub mod recipes;
 pub mod provider_router;
 pub mod run_mode;
 pub mod scrub;

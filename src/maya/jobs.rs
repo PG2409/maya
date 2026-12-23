@@ -12,10 +12,6 @@ pub enum JobKind {
     Agents,
     /// Code team (both spaces).
     CodeFix,
-    /// Personal: learning playlist (YouTube).
-    Learn,
-    /// Office: meeting transcript -> decisions + action items, posted to a channel.
-    Digest,
     /// Office canvas: document summary for non-coders.
     Doc,
 }
@@ -25,8 +21,6 @@ impl JobKind {
         Some(match s {
             "agents" => Self::Agents,
             "code_fix" => Self::CodeFix,
-            "learn" => Self::Learn,
-            "digest" => Self::Digest,
             "doc" => Self::Doc,
             _ => return None,
         })
@@ -36,8 +30,6 @@ impl JobKind {
         match self {
             Self::Agents => "agents",
             Self::CodeFix => "code_fix",
-            Self::Learn => "learn",
-            Self::Digest => "digest",
             Self::Doc => "doc",
         }
     }
@@ -170,6 +162,8 @@ impl Jobs {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Intent {
     Job(JobKind, String),
+    /// A learning plan, which runs as a goal.
+    Learn(String),
     Chat(String),
 }
 
@@ -201,11 +195,9 @@ pub fn classify(text: &str) -> Vec<Intent> {
         // A bare "youtube" or "video" is a search or a chat; a playlist needs a learning word or a time budget.
         let learn = has(&["playlist", "course", "teach me", "learn", "tutorial"]) || (has(&["youtube", "video", "videos"]) && time_budget(p).is_some());
         out.push(if learn {
-            Intent::Job(JobKind::Learn, original)
+            Intent::Learn(original)
         } else if has(&["bug", "bugs", "fix", "error", "errors", "crash", "crashes", "broken", "failing test", "traceback"]) {
             Intent::Job(JobKind::CodeFix, original)
-        } else if has(&["meeting", "transcript", "standup notes"]) {
-            Intent::Job(JobKind::Digest, original)
         } else if has(&["agent team", "team plan", "plan the", "break down"]) {
             Intent::Job(JobKind::Agents, original)
         } else {
@@ -277,6 +269,10 @@ pub fn parse_playlist(reply: &str, max_minutes: u32) -> Vec<PlaylistItem> {
         total += minutes;
         let topic: String = cols[0].chars().take(100).collect();
         let query: String = cols.get(2).filter(|q| !q.is_empty()).map_or(topic.as_str(), |q| q).chars().take(120).collect();
+        // A search like "step by step explanation" would find anything.
+        let names = |w: &str| w.chars().count() > 4 && query.to_lowercase().contains(&w.to_lowercase());
+        let long = topic.split_whitespace().any(|w| w.chars().count() > 4);
+        let query: String = if long && !topic.split_whitespace().any(names) { format!("{topic} {query}").chars().take(120).collect() } else { query };
         let url = format!("https://www.youtube.com/results?search_query={}", url_encode(&query));
         items.push(PlaylistItem { topic, minutes, query, url });
         if items.len() == 12 {
@@ -298,15 +294,14 @@ mod tests {
         for (r, kind) in [
             ("fix the bug in my cart page", JobKind::CodeFix),
             ("My page shows an error, can you fix it?", JobKind::CodeFix),
-            ("I want to learn Rust in 3 hours", JobKind::Learn),
-            ("teach me piano", JobKind::Learn),
             ("do a bug fix on the cart page", JobKind::CodeFix),
             ("When I click login it crashes, can you fix it?", JobKind::CodeFix),
-            ("make a playlist about statistics", JobKind::Learn),
             ("the login button is broken", JobKind::CodeFix),
-            ("summarize this meeting", JobKind::Digest),
         ] {
             assert_eq!(classify(r), [Intent::Job(kind, r.into())], "{r}");
+        }
+        for r in ["I want to learn Rust in 3 hours", "teach me piano", "make a playlist about statistics"] {
+            assert_eq!(classify(r), [Intent::Learn(r.into())], "{r}");
         }
     }
 
@@ -314,13 +309,12 @@ mod tests {
     fn test_classify_splits_and_routes() {
         let v = classify("Open YouTube and find me short videos that explain ML in 3 hours and also fix the login bug on my site");
         assert_eq!(v.len(), 2);
-        assert!(matches!(&v[0], Intent::Job(JobKind::Learn, t) if t.starts_with("Open YouTube")));
+        assert!(matches!(&v[0], Intent::Learn(t) if t.starts_with("Open YouTube")));
         assert!(matches!(&v[1], Intent::Job(JobKind::CodeFix, t) if t == "fix the login bug on my site"));
         assert_eq!(classify("How are you today?"), vec![Intent::Chat("How are you today?".into())]);
-        assert!(matches!(&classify("Summarise this meeting transcript")[0], Intent::Job(JobKind::Digest, _)));
         // The user's report: a YouTube search started an unrelated ML playlist.
         assert!(matches!(&classify("open chrome and search youtube for vyuk")[0], Intent::Chat(_)));
-        assert!(matches!(&classify("teach me rust")[0], Intent::Job(JobKind::Learn, _)));
+        assert!(matches!(&classify("teach me rust")[0], Intent::Learn(_)));
     }
 
     #[test]
@@ -333,6 +327,7 @@ mod tests {
         assert!(p.iter().map(|i| i.minutes).sum::<u32>() <= 100);
         assert!(parse_playlist(reply, 20).len() == 1);
         assert_eq!(parse_playlist("N. Basics | 15 | ml basics", 60)[0].topic, "Basics");
+        assert_eq!(parse_playlist("Linear regression | 15 | step-by-step explanation", 60)[0].query, "Linear regression step-by-step explanation");
         assert_eq!(time_budget("explain all of ML in under 3 hours"), Some(180));
         assert_eq!(time_budget("a 2hr course"), Some(120));
         assert_eq!(time_budget("in 45 minutes"), Some(45));
@@ -342,7 +337,7 @@ mod tests {
     #[test]
     fn test_jobs_are_private_and_cancellable() {
         let mut j = Jobs::default();
-        j.create("a", "u1", JobKind::Learn, "learn ml", 1, 7);
+        j.create("a", "u1", JobKind::Doc, "learn ml", 1, 7);
         assert_eq!(j.active_with_key("u1", 7).as_deref(), Some("a"), "a repeat joins the running job");
         assert!(j.active_with_key("u2", 7).is_none() && j.active_with_key("u1", 8).is_none());
         assert!(j.push("a", serde_json::json!({"x": 1})));

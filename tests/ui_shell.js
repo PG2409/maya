@@ -52,6 +52,9 @@ function world(meExtra = {}) {
       if (url === "/api/jobs") return json({ jobs: [] });
       if (url === "/api/chats") return json({ chats: [] });
       if (url === "/api/setup") return json({});
+      if (url === "/api/hub/channels") return json({ channels: ["general"], latest: {} });
+      if (url.startsWith("/api/hub/messages")) return json({ messages: [] });
+      if (url === "/api/profile") return json({ learning: { pace: "fast", depth: "intuition", max_session_minutes: 60, avoid: [], formats: [] }, coding: null });
       if (url === "/api/login") return json({ token: "t2" });
       if (url === "/api/dispatch") return json({ jobs: [], chat: [JSON.parse(o.body).text], problems: [] });
       if (url === "/api/chat") { const c = { ...JSON.parse(o.body), signal: o.signal }; log.chats.push(c); return chatReply(c); }
@@ -316,6 +319,66 @@ const tests = {
     w.get("goal-start").L.click[0]();
     await sleep(30);
     assert.deepEqual(JSON.parse(JSON.stringify(body)), { placements: { write: "k1" } });
+  },
+  async "a learning plan asked for in chat shows real videos and links only to YouTube"() {
+    const w = await open();
+    const plan = { minutes: 33, budget: 60, note: "", items: [
+      { topic: "Basics", minutes: 18, title: "Real video", channel: "Teacher", url: "https://www.youtube.com/watch?v=aaaaaaaaaaa" },
+      { topic: "Bad", minutes: 15, url: "javascript:alert(1)" }] };
+    const plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/dispatch") return w.json({ jobs: [], chat: [], problems: [], goals: [{ id: "g7", title: "rust" }] });
+      if (url === "/api/goals/g7") return w.json({ id: "g7", kind: "learn", state: "done", answer: "x", plan, steps: [] });
+      return plain(url, o);
+    };
+    w.get("chat-input").value = "teach me rust in 1 hour";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} });
+    await sleep(50);
+    const button = w.get("chat-log").children.flatMap(all).find((e) => e.textContent === "Open the plan");
+    button.L.click[0]();
+    const links = w.get("playlist").children.map((li) => li.children[2]);
+    assert.deepEqual(links.map((a) => [a.textContent, a.href]), [["Watch", "https://www.youtube.com/watch?v=aaaaaaaaaaa"], ["Search YouTube", ""]]);
+    assert.match(w.get("learn-status").textContent, /33 of 60 minutes/);
+  },
+  async "meeting notes are posted only when the user presses Post"() {
+    const w = await open({ kind: "office", features: ["hub"] });
+    const sent = [], plain = w.ctx.fetch;
+    const g = { id: "g8", kind: "meeting", state: "not checked", answer: "Actions: none", steps: [], posted_to: null };
+    w.ctx.fetch = async (url, o) => {
+      if (url.startsWith("/api/goals")) sent.push(url);
+      if (url === "/api/goals" || url === "/api/goals/g8") return w.json(g);
+      if (url === "/api/goals/g8/post") return w.json({ ...g, posted_to: JSON.parse(o.body).channel });
+      return plain(url, o);
+    };
+    w.get("digest-form").L.submit[0]({ preventDefault() {} });
+    await sleep(50);
+    assert.equal(w.get("digest-answer").textContent, "Actions: none");
+    assert.match(w.get("digest-trust").textContent, /found in the transcript.*rest is not checked/);
+    assert.ok(!sent.some((u) => u.endsWith("/post")));
+    await w.get("digest-post").onclick();
+    assert.equal(w.get("digest-status").textContent, "Posted to #general.");
+    assert.equal(w.get("digest-post").hidden, true);
+    w.get("logout").L.click[0]();
+  },
+  async "an agent runs by saying its words to Maya, so actions still ask first"() {
+    const w = await open();
+    const said = [], plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/agents") return w.json({ agents: [{ id: "a1", name: "News", text: "read me the news", at: 480, due: true }] });
+      if (url === "/api/dispatch") {
+        const text = JSON.parse(o.body).text;
+        said.push(text);
+        if (text === "run my news agent") return w.json({ jobs: [], goals: [], chat: [], problems: [], agent: { run: { name: "News", text: "read me the news" } } });
+        return w.json({ jobs: [], goals: [], chat: [], problems: ["x"].map(() => ({ status: "stop" })) });
+      }
+      return plain(url, o);
+    };
+    w.get("chat-input").value = "run my news agent";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} });
+    await sleep(80);
+    assert.deepEqual(said, ["run my news agent", "read me the news"]);
+    assert.equal(w.get("agents-due").children[0].children[0].textContent, "Run “News” now");
+    w.get("logout").L.click[0]();
   },
   async "the page follows its own security policy, and Ask Maya is black"() {
     assert.ok(!/\sstyle="/.test(ui("index.html")), "inline styles are blocked by the page's policy");
