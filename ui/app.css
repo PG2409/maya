@@ -428,6 +428,8 @@ main:has(.ide-view:not([hidden])) { padding: 12px 14px; }
   .drive-preview:not([hidden]) { position: fixed; inset: 52px 0 0 0; width: 100%; z-index: 30; background: var(--bg); border: 0; border-radius: 0; padding: 16px; overflow: auto; }
 }
 .conn-banner { margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--warn); border-radius: 6px; background: var(--surface-2); color: var(--warn); font-size: var(--fs-14); }
+.gpu-banner { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.gpu-banner[hidden] { display: none; }
 .send.stop { background: var(--bad); color: var(--ink); }
 .retry-btn { margin-top: 8px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--ink); cursor: pointer; font-size: var(--fs-12); }
 .retry-btn:hover { background: var(--surface-3); }
@@ -456,6 +458,31 @@ html.quick .voice-caption { max-width: 100%; }
 html.quick .greet { font-size: var(--fs-20); text-align: center; padding: 0 16px; }
 .control-steps { margin: 6px 0 2px; padding-left: 22px; font-size: var(--fs-12); color: var(--muted); }
 .control-steps li { margin: 2px 0; }
+.control-steps .step-thought { display: block; color: var(--ink); opacity: .7; font-style: italic; }
 .pic-tag { position: absolute; left: 4px; bottom: 3px; font-size: var(--fs-12); color: #fff; text-shadow: 0 0 3px #000; }
 .pic-clip { display: inline-flex; align-items: center; height: 56px; padding: 0 26px 0 12px; border: 1px solid var(--line-strong); border-radius: 10px; font-size: var(--fs-12); color: var(--muted); }
 .msg-clip { display: block; font-size: var(--fs-12); color: var(--muted); margin-bottom: 4px; }
+
+#open-agents-btn { margin-top: 12px; }
+
+/* ---------- Ask Maya: the small always-on-top window, a compact floating assistant ---------- */
+html.quick body { background: #000000; }
+html.quick .stage, html.quick main, html.quick .composer { background: transparent; }
+html.quick .top { min-height: 40px; padding: 8px 14px; border-bottom: 1px solid rgba(255, 255, 255, .06); }
+html.quick .top-left::before { content: "\25C6"; color: var(--accent); font-size: var(--fs-12); }
+html.quick .top-left::after { content: "Maya"; color: var(--ink); font-weight: 600; font-size: var(--fs-14); }
+html.quick .who { flex-direction: row; align-items: center; gap: 8px; }
+html.quick .voice-state { display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 2px 10px; border-radius: 999px; background: rgba(255, 255, 255, .06); color: var(--ink); }
+html.quick .voice-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+html.quick .voice-state:empty::after { content: "Ready"; }
+html.quick body[data-voice=listening] .voice-state::before { background: var(--bad); }
+html.quick body[data-voice=thinking] .voice-state::before, html.quick body[data-voice=transcribing] .voice-state::before { background: var(--warn); }
+html.quick .voice-caption { display: none; }
+html.quick main { padding: 0 12px 10px; }
+html.quick .chat-log { padding: 10px 4px 12px; gap: 10px; }
+html.quick .msg { max-width: 92%; font-size: 13.5px; line-height: 1.5; }
+html.quick .msg.user { background: var(--surface-3); border-radius: 16px 16px 4px 16px; padding: 7px 12px; }
+html.quick .msg.bot { background: rgba(22, 27, 34, .72); border: 1px solid rgba(255, 255, 255, .07); border-radius: 16px 16px 16px 4px; padding: 9px 13px; }
+html.quick .prompt-bar { border-radius: 999px; background: rgba(13, 17, 23, .92); border-color: rgba(255, 255, 255, .12); box-shadow: 0 10px 30px rgba(0, 0, 0, .55), 0 0 0 1px rgba(88, 166, 255, .08); }
+html.quick .prompt-bar:focus-within { border-color: rgba(88, 166, 255, .55); }
+html.quick .greet { font-size: var(--fs-16); font-weight: 500; color: var(--muted); line-height: 1.6; padding: 0 22px; }

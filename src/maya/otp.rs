@@ -156,7 +156,6 @@ impl Otp {
         }
         c.code = new_code()?;
         c.sends.push(now);
-        c.attempts = 0;
         c.expires = now + CODE_TTL;
         Ok((c.email.clone(), c.code.clone()))
     }
@@ -216,6 +215,19 @@ mod tests {
         }
         assert_eq!(o.verify(&ticket, wrong, t0), Err(OtpError::Expired), "five misses end the ticket");
         assert_eq!(o.verify(&ticket, &code, t0), Err(OtpError::Expired));
+    }
+
+    #[test]
+    fn test_a_new_code_does_not_give_new_tries() {
+        let mut o = Otp::default();
+        let t0 = Instant::now();
+        let (ticket, _) = o.begin("acc1", "pa@gmail.com", t0).unwrap();
+        for _ in 0..4 {
+            assert!(o.verify(&ticket, "wrong", t0).is_err());
+        }
+        let t1 = t0 + RESEND_AFTER;
+        o.resend(&ticket, t1).unwrap();
+        assert_eq!(o.verify(&ticket, "wrong", t1), Err(OtpError::Expired), "five misses in all");
     }
 
     #[test]

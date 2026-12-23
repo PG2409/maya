@@ -19,9 +19,36 @@ pub enum Action {
     Screen,
     /// Use the mouse and keyboard, step by step, to finish this task (see `control`).
     Control(String),
+    /// An app from the Start menu: (name, AppUserModelID). `parse` leaves the id empty;
+    /// `find_app` fills it from Windows' own list, and only then is it offered.
+    Installed(String, String),
+    /// Top news (None) or news about a topic: opened in the browser, then read off the screen.
+    News(Option<String>),
+    /// A YouTube search, opened in the default browser.
+    YouTube(String),
 }
 
-pub const HELP: &str = "I can open a folder (Downloads, Documents, Desktop, Pictures, Music, Videos), an app (Notepad, Calculator, Paint, File Explorer, Settings), a website (open example.com), a web search (search the web for ...) look at your screen (what's on my screen?) or do a task with your mouse and keyboard (use my computer to ...).";
+pub const HELP: &str = "I can open a folder (open downloads), any app on your Start menu (open WhatsApp), a website (open example.com), search the web and read you the results (search the web for ...), read today's news (give me today's news), look at your screen (what's on my screen?) or do a task with your mouse and keyboard (use my computer to ...).";
+
+/// Polite openers removed before matching ("hi maya, can you please open ...").
+const POLITE: [&str; 26] = [
+    "hi ", "hey ", "hello ", "ok ", "okay ", "please ", "pls ", "maya, ", "maya ", "can you ", "could you ", "would you ", "will you ", "can u ",
+    "do you ", "i want you to ", "i need you to ", "help me ", "go ahead and ", "now ", "just ", "kindly ", "your task is to ", "your job is to ",
+    "you need to ", "i want to ",
+];
+/// Common misspellings, fixed word by word before matching ("serch youtube").
+const TYPOS: [(&str, &str); 10] = [
+    ("serch", "search"), ("seach", "search"), ("searh", "search"), ("sarch", "search"), ("youtub", "youtube"),
+    ("whatsap", "whatsapp"), ("whatsapps", "whatsapp"), ("watsapp", "whatsapp"), ("watsap", "whatsapp"), ("whatapp", "whatsapp"),
+];
+/// The same, only in a request about WhatsApp: "massage" is a word of its own elsewhere.
+const MESSAGE_TYPOS: [&str; 5] = ["massage", "mesage", "messege", "massege", "messgae"];
+/// "open whatsapp and message me hi": opening is only the first step, so the whole task goes to computer control.
+const FOLLOW_UPS: [&str; 9] = ["message ", "send ", "text ", "type ", "write ", "reply ", "msg ", "call ", "chat with "];
+/// "open my browser and search for ...": the browser part is how the search happens anyway.
+const VIA_BROWSER: [&str; 10] = [
+    "open my browser and ", "open the browser and ", "open browser and ", "open chrome and ", "open google chrome and ", "open edge and ", "open google and ", "go online and ", "use the internet to ", "use google to ",
+];
 
 const CONTROL_PREFIXES: [&str; 13] = [
     "use my computer to ", "use the computer to ", "use my pc to ", "use my laptop to ", "take control and ", "take control to ",
@@ -30,7 +57,10 @@ const CONTROL_PREFIXES: [&str; 13] = [
 ];
 
 const SCREEN_VERBS: [&str; 9] = ["see ", "look at ", "read ", "check ", "what's on ", "whats on ", "what is on ", "describe ", "what do you see on "];
-const SCREEN_NOUNS: [&str; 6] = ["my screen", "my desktop", "the screen", "my display", "my computer screen", "this screen"];
+const SCREEN_NOUNS: [&str; 12] = [
+    "my screen", "my desktop", "the screen", "my display", "my computer screen", "this screen", "my laptop screen", "my laptop", "my pc screen", "my pc", "my monitor",
+    "my computer",
+];
 /// Longest screen text handed to the model.
 pub const SCREEN_CHARS: usize = 3000;
 
@@ -62,12 +92,29 @@ const MAX_QUERY: usize = 200;
 
 /// The action this whole request asks for, or None (then it is an ordinary chat message).
 pub fn parse(text: &str) -> Option<Action> {
-    let mut t = text.trim().trim_end_matches(['.', '!', '?']).trim();
-    for p in ["hi ", "hey ", "hello ", "please ", "maya, ", "maya ", "can you ", "could you ", "do you ", "please "] {
-        t = strip_prefix_ci(t, p).unwrap_or(t).trim_start();
-    }
-    for s in [" please", " for me"] {
-        t = strip_suffix_ci(t, s).unwrap_or(t).trim_end();
+    let fixed: String = text
+        .split_whitespace()
+        .map(|w| TYPOS.iter().find(|(bad, _)| w.eq_ignore_ascii_case(bad)).map_or(w, |(_, good)| good))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("whats app", "whatsapp");
+    let fixed = if fixed.to_ascii_lowercase().contains("whatsapp") {
+        fixed.split(' ').map(|w| if MESSAGE_TYPOS.iter().any(|m| w.eq_ignore_ascii_case(m)) { "message" } else { w }).collect::<Vec<_>>().join(" ")
+    } else {
+        fixed
+    };
+    let mut t = fixed.trim().trim_end_matches(['.', '!', '?']).trim();
+    loop {
+        let before = t;
+        for p in POLITE.iter().chain(&VIA_BROWSER) {
+            t = strip_prefix_ci(t, p).unwrap_or(t).trim_start();
+        }
+        for s in [" please", " for me", " right now", " now"] {
+            t = strip_suffix_ci(t, s).unwrap_or(t).trim_end();
+        }
+        if t == before {
+            break;
+        }
     }
     if let Some(task) = CONTROL_PREFIXES.iter().find_map(|p| strip_prefix_ci(t, p)) {
         let task = task.trim();
@@ -76,14 +123,33 @@ pub fn parse(text: &str) -> Option<Action> {
     if let Some(rest) = SCREEN_VERBS.iter().find_map(|v| strip_prefix_ci(t, v)) {
         return SCREEN_NOUNS.iter().any(|n| rest.trim().eq_ignore_ascii_case(n)).then_some(Action::Screen);
     }
-    for p in ["search the web for ", "search online for ", "search google for ", "web search ", "google "] {
+    if let Some(q) = youtube(t) {
+        return Some(Action::YouTube(q));
+    }
+    if let Some(n) = news(t) {
+        return Some(n);
+    }
+    for p in ["search the web for ", "search online for ", "search google for ", "search the internet for ", "search for ", "web search ", "google ", "look up "] {
         if let Some(q) = strip_prefix_ci(t, p) {
             let q = q.trim();
+            if q.eq_ignore_ascii_case("news") {
+                return Some(Action::News(None));
+            }
             return (!q.is_empty() && q.chars().count() <= MAX_QUERY).then(|| Action::Search(q.to_string()));
         }
     }
-    let rest = ["open up ", "open ", "launch ", "start ", "go to "].iter().find_map(|v| strip_prefix_ci(t, v))?.trim();
-    let mut target = rest;
+    // Plain "search ai ml"; "search my drive" and "search the code" are about the user's own things.
+    if let Some(q) = strip_prefix_ci(t, "search ").map(str::trim) {
+        let own = ["my ", "the ", "in ", "this "].iter().any(|p| strip_prefix_ci(q, p).is_some()) || q.eq_ignore_ascii_case("youtube");
+        return (!own && !q.is_empty() && q.chars().count() <= MAX_QUERY).then(|| Action::Search(q.to_string()));
+    }
+    let messaging = FOLLOW_UPS.iter().any(|v| strip_prefix_ci(t, v).is_some()) && t.to_ascii_lowercase().contains("whatsapp");
+    let rest = ["open up ", "open ", "launch ", "start ", "go to ", "run "].iter().find_map(|v| strip_prefix_ci(t, v));
+    let then = rest.and_then(|r| r.to_ascii_lowercase().find(" and ").map(|i| r[i + 5..].trim_start().to_string()));
+    if messaging || then.is_some_and(|after| FOLLOW_UPS.iter().any(|v| strip_prefix_ci(&after, v).is_some())) {
+        return (t.chars().count() <= crate::maya::control::MAX_TASK_CHARS).then(|| Action::Control(t.to_string()));
+    }
+    let mut target = rest?.trim();
     for p in ["my ", "the "] {
         target = strip_prefix_ci(target, p).unwrap_or(target);
     }
@@ -97,7 +163,121 @@ pub fn parse(text: &str) -> Option<Action> {
     if let Some((_, label, prog, arg)) = APPS.iter().find(|a| a.0 == key) {
         return Some(Action::App(label, prog, arg));
     }
-    web_address(target.trim()).map(Action::Url)
+    if let Some(url) = web_address(target.trim()) {
+        return Some(Action::Url(url));
+    }
+    app_name_ok(target.trim()).then(|| Action::Installed(target.trim().to_string(), String::new()))
+}
+
+/// "search youtube for vyuk", "open youtube and search vyuk", "play lofi on youtube", "youtube search cats".
+fn youtube(t: &str) -> Option<String> {
+    // A time budget ("ML videos for 3 hours") or a second request is a Learn playlist, not one search.
+    if crate::maya::jobs::time_budget(t).is_some() || t.to_ascii_lowercase().contains(" also ") {
+        return None;
+    }
+    const LEADS: [&str; 10] = [
+        "open youtube and ", "go to youtube and ", "on youtube ", "in youtube ", "youtube ", "search youtube for ", "search on youtube for ", "search in youtube for ",
+        "search youtube ", "search on youtube ",
+    ];
+    let mut q = LEADS.iter().find_map(|p| strip_prefix_ci(t, p)).map(str::trim);
+    if q.is_none() {
+        // "search vyuk on youtube", "play lofi on youtube"
+        let inner = [" on youtube", " in youtube", " from youtube"].iter().find_map(|s| strip_suffix_ci(t, s))?;
+        q = ["search for ", "search ", "play ", "find ", "look up ", "watch ", "show me "].iter().find_map(|p| strip_prefix_ci(inner, p)).map(str::trim);
+    }
+    let mut q = q?;
+    loop {
+        let before = q;
+        for p in ["search for ", "search ", "for ", "play ", "find ", "watch ", "look up ", "and "] {
+            q = strip_prefix_ci(q, p).unwrap_or(q).trim_start();
+        }
+        if q == before {
+            break;
+        }
+    }
+    let q = q.trim();
+    (!q.is_empty() && !q.eq_ignore_ascii_case("search") && q.chars().count() <= MAX_QUERY).then(|| q.to_string())
+}
+
+/// "give me today's news", "what's the latest news", "news about cricket", "tell me tech news".
+fn news(t: &str) -> Option<Action> {
+    let mut r = t.trim().to_ascii_lowercase();
+    let mut asked = false;
+    loop {
+        let before = r.clone();
+        for p in ["give me ", "tell me ", "show me ", "get me ", "read me ", "read ", "what's ", "whats ", "what is ", "what are ", "any ", "find ", "check "] {
+            if let Some(x) = r.strip_prefix(p) {
+                r = x.trim_start().to_string();
+                asked = true;
+            }
+        }
+        for p in ["the ", "today's ", "todays ", "today ", "latest ", "top ", "current ", "some ", "recent ", "breaking "] {
+            if let Some(x) = r.strip_prefix(p) {
+                r = x.trim_start().to_string();
+            }
+        }
+        for s in [" for today", " of today", " today", " updates", " update"] {
+            if let Some(x) = r.strip_suffix(s) {
+                r = x.trim_end().to_string();
+            }
+        }
+        if r == before {
+            break;
+        }
+    }
+    if matches!(r.as_str(), "news" | "headlines" | "headline" | "news headlines") {
+        return Some(Action::News(None));
+    }
+    let topic = ["news about ", "news on ", "news in ", "news from ", "news for ", "news of ", "headlines about ", "headlines from "]
+        .iter()
+        .find_map(|p| r.strip_prefix(p))
+        // "tech news" only after an ask ("tell me tech news"), so "is this good news" stays chat.
+        .or_else(|| r.strip_suffix(" news").filter(|x| asked && x.split_whitespace().count() <= 3))?
+        .trim();
+    (!topic.is_empty() && topic.chars().count() <= MAX_QUERY).then(|| Action::News(Some(topic.to_string())))
+}
+
+/// Could this be the name of an app on the Start menu? (Never a path, a file or an off-limits tool.)
+fn app_name_ok(name: &str) -> bool {
+    let n = name.chars().count();
+    (1..=40).contains(&n)
+        && name.split_whitespace().count() <= 5
+        && name.chars().all(|c| c.is_alphanumeric() || " +&-'".contains(c))
+        && !crate::maya::control::off_limits(name, name)
+}
+
+fn app_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 300 && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-!{}\\:~ ".contains(c))
+}
+
+const START_APPS_PS: &str = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { $_.Name + \"`t\" + $_.AppID }";
+
+/// The Start-menu app this name means, from Windows' own list; None if there is none.
+pub fn find_app(name: &str) -> Option<Action> {
+    let listing = powershell(START_APPS_PS, 15).ok()?;
+    pick_app(name, &listing).map(|(n, id)| Action::Installed(n, id))
+}
+
+/// Exact name first, then a name starting with it, then one containing it as whole words;
+/// the shortest wins ("chrome" -> "Google Chrome", "word" -> "Word", never "WordPad").
+fn pick_app(want: &str, listing: &str) -> Option<(String, String)> {
+    let want = want.trim().to_lowercase();
+    let apps: Vec<(&str, &str)> = listing
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(n, id)| (n.trim(), id.trim()))
+        .filter(|(n, id)| !n.is_empty() && app_id_ok(id) && !crate::maya::control::off_limits(n, ""))
+        .collect();
+    let best = |f: &dyn Fn(&str) -> bool| apps.iter().filter(|(n, _)| f(&n.to_lowercase())).min_by_key(|(n, _)| n.len()).copied();
+    best(&|n| n == want)
+        .or_else(|| best(&|n| n.starts_with(&format!("{want} "))))
+        .or_else(|| best(&|n| format!(" {n} ").contains(&format!(" {want} "))))
+        .map(|(n, id)| (n.to_string(), id.to_string()))
+}
+
+/// Actions whose result Maya reads back off the screen to answer the question.
+pub fn reads_back(a: &Action) -> bool {
+    matches!(a, Action::Search(_) | Action::News(_))
 }
 
 /// What the user is asked to allow.
@@ -106,7 +286,11 @@ pub fn describe(a: &Action) -> String {
         Action::Folder(label, _) => format!("Open your {label} folder"),
         Action::App(label, ..) => format!("Open {label}"),
         Action::Url(u) => format!("Open {u} in your browser"),
-        Action::Search(q) => format!("Search the web for \u{201c}{q}\u{201d} in your browser"),
+        Action::Search(q) => format!("Search the web for \u{201c}{q}\u{201d} in your browser, then read the results off your screen to answer"),
+        Action::News(None) => "Open today's top news in your browser, then read the headlines off your screen to answer".into(),
+        Action::News(Some(t)) => format!("Open news about \u{201c}{t}\u{201d} in your browser, then read the headlines off your screen to answer"),
+        Action::Installed(name, _) => format!("Open {name}"),
+        Action::YouTube(q) => format!("Search YouTube for \u{201c}{q}\u{201d} in your browser"),
         Action::Screen => "Look at your screen: read its words and the names of open windows, on this laptop only, for one answer".into(),
         Action::Control(t) => format!("Use your mouse and keyboard to: {t} (up to {} steps; press Esc to stop)", crate::maya::control::MAX_STEPS),
     }
@@ -117,6 +301,9 @@ pub fn address(a: &Action) -> Option<String> {
     match a {
         Action::Url(u) => Some(u.clone()),
         Action::Search(q) => Some(format!("https://duckduckgo.com/?q={}", url_encode(q))),
+        Action::News(None) => Some("https://news.google.com/?hl=en".into()),
+        Action::News(Some(t)) => Some(format!("https://news.google.com/search?q={}&hl=en", url_encode(t))),
+        Action::YouTube(q) => Some(format!("https://www.youtube.com/results?search_query={}", url_encode(q))),
         _ => None,
     }
 }
@@ -129,7 +316,9 @@ pub fn run(a: &Action) -> Result<(), String> {
     let (program, arg) = match a {
         Action::Folder(_, shell) => ("explorer.exe", format!("shell:{shell}")),
         Action::App(_, prog, arg) => (*prog, arg.to_string()),
-        Action::Url(_) | Action::Search(_) => ("explorer.exe", address(a).unwrap_or_default()),
+        Action::Url(_) | Action::Search(_) | Action::News(_) | Action::YouTube(_) => ("explorer.exe", address(a).unwrap_or_default()),
+        Action::Installed(_, id) if app_id_ok(id) => ("explorer.exe", format!("shell:AppsFolder\\{id}")),
+        Action::Installed(name, _) => return Err(format!("{name} was not found on this computer")),
         Action::Screen => return Err("Use read_screen for this".into()),
         Action::Control(_) => return Err("Use control::run_task for this".into()),
     };
@@ -298,9 +487,95 @@ mod tests {
             "open report.pdf",
             "open notes.md",
         ] {
-            assert_eq!(parse(chat), None, "{chat}");
+            // A plain name may still be a Start-menu app; it is offered only if Windows has one.
+            let unresolved = match parse(chat) {
+                None => true,
+                Some(Action::Installed(_, id)) => id.is_empty(),
+                Some(_) => false,
+            };
+            assert!(unresolved, "{chat}: {:?}", parse(chat));
+        }
+        for tool in ["open cmd", "open powershell", "open windows terminal", "launch registry editor", "open task manager", "open C:\\x", "open notes.md"] {
+            assert!(!matches!(parse(tool), Some(Action::Installed(..))), "{tool}");
         }
         assert!(describe(&parse("open notepad").unwrap_or(Action::Url(String::new()))).contains("Notepad"));
+    }
+
+    #[test]
+    fn test_any_start_menu_app_news_and_friendly_asks() {
+        assert_eq!(parse("can you open my whatsapp"), Some(Action::Installed("whatsapp".into(), String::new())));
+        assert_eq!(parse("hey maya, could you please launch Google Chrome now"), Some(Action::Installed("Google Chrome".into(), String::new())));
+        let list = "WhatsApp\t5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App\nGoogle Chrome\tChrome\nWord\tMicrosoft.Office.WINWORD.EXE.15\nWordPad\t{6D809377}\\wordpad.exe\n\
+Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand Prompt\t{1AC14E77}\\cmd.exe\nBad\tx\"; calc\n";
+        assert_eq!(pick_app("whatsapp", list).map(|a| a.0).as_deref(), Some("WhatsApp"));
+        assert_eq!(pick_app("chrome", list).map(|a| a.0).as_deref(), Some("Google Chrome"));
+        assert_eq!(pick_app("word", list).map(|a| a.0).as_deref(), Some("Word"));
+        for no in ["powershell", "windows powershell", "command prompt", "bad", "meeting notes"] {
+            assert_eq!(pick_app(no, list), None, "{no}");
+        }
+        assert!(run(&Action::Installed("Evil".into(), "x\" & calc".into())).is_err(), "odd ids never run");
+
+        for ask in ["can you give me today news", "give me today's news", "what's the latest news", "news", "open my browser and search for news", "Tell me the headlines today"] {
+            assert_eq!(parse(ask), Some(Action::News(None)), "{ask}");
+        }
+        assert_eq!(parse("news about the cricket world cup"), Some(Action::News(Some("the cricket world cup".into()))));
+        assert_eq!(parse("tell me tech news"), Some(Action::News(Some("tech".into()))));
+        // The user's own wording, typo included; Google News copes with the spelling.
+        assert_eq!(parse("what is today financeal news"), Some(Action::News(Some("financeal".into()))));
+        assert_eq!(parse("can you open my whatsapp"), Some(Action::Installed("whatsapp".into(), String::new())));
+        for chat in ["is this good news", "the news made me sad today, what should I do"] {
+            assert!(!matches!(parse(chat), Some(Action::News(_))), "{chat}");
+        }
+        assert_eq!(parse("open the browser and search for rust traits"), Some(Action::Search("rust traits".into())));
+        assert!(reads_back(&Action::News(None)) && reads_back(&Action::Search("x".into())) && !reads_back(&Action::Screen));
+        assert_eq!(address(&Action::News(Some("a&b".into()))).as_deref(), Some("https://news.google.com/search?q=a%26b&hl=en"));
+        for ask in ["can you see my laptop screen", "can you see my pc", "look at my monitor please"] {
+            assert_eq!(parse(ask), Some(Action::Screen), "{ask}");
+        }
+    }
+
+    /// The user's own messages: YouTube searches with typos, and "open X and message ..." tasks.
+    #[test]
+    fn test_youtube_typos_and_open_then_message() {
+        let vyuk = Some(Action::YouTube("vyuk".into()));
+        for ask in [
+            "your task is to open chrome and serch youtube serch vyuk",
+            "search youtube for vyuk",
+            "open youtube and search vyuk",
+            "search vyuk on youtube",
+            "can you play vyuk on youtube",
+            "youtube search vyuk",
+        ] {
+            assert_eq!(parse(ask), vyuk, "{ask}");
+        }
+        assert_eq!(address(&Action::YouTube("a b".into())).as_deref(), Some("https://www.youtube.com/results?search_query=a+b"));
+        // A learning request with a time budget stays a playlist job.
+        assert_eq!(parse("open youtube and find ML videos for 3 hours and also how are you?"), None);
+        assert_eq!(parse("search youtube"), None);
+
+        assert_eq!(parse("hi can you open my whatsapp and message me hi"), Some(Action::Control("open my whatsapp and message me hi".into())));
+        assert_eq!(parse("open notepad and type hello"), Some(Action::Control("open notepad and type hello".into())));
+        assert_eq!(parse("send hi to mom on whatsapp"), Some(Action::Control("send hi to mom on whatsapp".into())));
+        // Without a follow-up verb, "and" is still an ordinary open (or nothing).
+        assert!(!matches!(parse("open notepad and how are you"), Some(Action::Control(_))));
+        assert_eq!(parse("serch for rust traits"), Some(Action::Search("rust traits".into())));
+    }
+
+    /// More of the user's own messages, which used to get a "please follow these steps" answer.
+    #[test]
+    fn test_plain_search_and_misspelled_whatsapp_requests() {
+        for ask in ["open chrome and serch ai ml", "search ai ml", "open google chrome and search for ai ml", "open edge and search ai ml"] {
+            assert_eq!(parse(ask), Some(Action::Search("ai ml".into())), "{ask}");
+        }
+        for ask in ["open whatsapp and massage mom hi", "open whatsapps and message mom hi", "open watsapp and mesage mom hi", "open whats app and message mom hi", "massage mom hi on whatsapp"] {
+            let Some(Action::Control(task)) = parse(ask) else { panic!("{ask}: {:?}", parse(ask)) };
+            assert_eq!(crate::maya::control::whatsapp_message(&task), Some(("mom".into(), "hi".into())), "{ask}");
+        }
+        // The words of a search stay as typed, and searches in the user's own things are not web searches.
+        assert_eq!(parse("search massage near me"), Some(Action::Search("massage near me".into())));
+        for chat in ["search my drive for the invoice", "search youtube", "search the web", "search in my notes"] {
+            assert_eq!(parse(chat), None, "{chat}");
+        }
     }
 
     #[test]

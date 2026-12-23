@@ -1,0 +1,112 @@
+//! What online models cost, and where it stops. Prices are what the user typed in, so the totals
+//! are estimates, not a bill.
+
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::Path;
+
+const MONTH_SECS: u64 = 30 * 86_400;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Caps {
+    pub per_goal_cents: Option<f32>,
+    /// Counted over the last 30 days.
+    pub per_month_cents: Option<f32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Line {
+    unix: u64,
+    /// Empty for chat.
+    #[serde(default)]
+    goal: String,
+    cents: f32,
+}
+
+/// No file means no caps. A file that can't be read blocks spending rather than lifting the cap.
+pub fn load_caps(dir: &Path) -> Result<Caps, String> {
+    let bad = || "The spending limits can't be read. Save them again in Settings".to_string();
+    match std::fs::read_to_string(dir.join("caps.json")) {
+        Ok(text) => serde_json::from_str(&text).map_err(|_| bad()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Caps::default()),
+        Err(_) => Err(bad()),
+    }
+}
+
+pub fn save_caps(dir: &Path, caps: &Caps) -> Result<(), String> {
+    let ok = |c: Option<f32>| c.is_none_or(|c| c.is_finite() && c >= 0.0);
+    if !ok(caps.per_goal_cents) || !ok(caps.per_month_cents) {
+        return Err("A limit is a number of cents, 0 or more".into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the limits: {e}"))?;
+    let text = serde_json::to_string(caps).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("caps.json"), text).map_err(|e| format!("Couldn't save the limits: {e}"))
+}
+
+pub fn cost(price_per_1k: f32, tokens: usize) -> f32 {
+    price_per_1k * tokens as f32 / 1000.0
+}
+
+fn lines(dir: &Path) -> impl Iterator<Item = Line> {
+    let text = std::fs::read_to_string(dir.join("spend.jsonl")).unwrap_or_default();
+    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect::<Vec<Line>>().into_iter()
+}
+
+pub fn month_total(dir: &Path, now: u64) -> f32 {
+    lines(dir).filter(|l| now.saturating_sub(l.unix) < MONTH_SECS).map(|l| l.cents).sum()
+}
+
+pub fn goal_total(dir: &Path, goal: &str) -> f32 {
+    lines(dir).filter(|l| l.goal == goal).map(|l| l.cents).sum()
+}
+
+/// Asked before a call leaves, with the most it could cost.
+pub fn allow(dir: &Path, now: u64, goal_spent: f32, price: Option<f32>, tokens: usize) -> Result<(), String> {
+    let caps = load_caps(dir)?;
+    if caps.per_goal_cents.is_none() && caps.per_month_cents.is_none() {
+        return Ok(());
+    }
+    let price = price.ok_or("A spending limit is set, but this model has no price. Enter it in Settings")?;
+    let next = cost(price, tokens);
+    if caps.per_goal_cents.is_some_and(|cap| goal_spent + next > cap) {
+        return Err("This would pass your spending limit for one goal. Raise it in Settings to carry on".into());
+    }
+    // shortcut: two goals at once can each pass this before either is recorded; reserve when teams share goals.
+    if caps.per_month_cents.is_some_and(|cap| month_total(dir, now) + next > cap) {
+        return Err("This would pass your spending limit for the month. Raise it in Settings to carry on".into());
+    }
+    Ok(())
+}
+
+pub fn record(dir: &Path, now: u64, goal: &str, cents: f32) -> Result<(), String> {
+    let line = serde_json::to_string(&Line { unix: now, goal: goal.to_string(), cents }).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("spend.jsonl")).map_err(|e| e.to_string())?;
+    writeln!(file, "{line}").map_err(|e| format!("Couldn't record the cost: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_the_caps_stop_spending_and_old_costs_drop_off() {
+        let dir = std::env::temp_dir().join(format!("maya_spend_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = 100 * 86_400;
+        assert!(allow(&dir, now, 0.0, None, 1_000_000).is_ok(), "no cap, no price needed");
+        save_caps(&dir, &Caps { per_goal_cents: Some(5.0), per_month_cents: Some(8.0) }).unwrap();
+        assert!(allow(&dir, now, 0.0, None, 1).unwrap_err().contains("price"));
+        assert!(allow(&dir, now, 0.0, Some(1.0), 4_000).is_ok());
+        assert!(allow(&dir, now, 2.0, Some(1.0), 4_000).unwrap_err().contains("one goal"));
+        record(&dir, now - 31 * 86_400, "old", 100.0).unwrap();
+        record(&dir, now - 86_400, "g", 6.0).unwrap();
+        assert!((goal_total(&dir, "g") - 6.0).abs() < 1e-3);
+        assert!((month_total(&dir, now) - 6.0).abs() < 1e-3);
+        assert!(allow(&dir, now, 0.0, Some(1.0), 4_000).unwrap_err().contains("month"));
+        assert!(save_caps(&dir, &Caps { per_goal_cents: Some(-1.0), per_month_cents: None }).is_err());
+        std::fs::write(dir.join("caps.json"), "{broken").unwrap();
+        assert!(allow(&dir, now, 0.0, Some(1.0), 1).is_err(), "a damaged file never lifts the cap");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

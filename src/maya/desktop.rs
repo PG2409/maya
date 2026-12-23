@@ -59,7 +59,7 @@ mod tray {
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextW, IsIconic, IsWindowVisible, LoadIconW, PostQuitMessage, RegisterClassW,
+        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextW, IsIconic, IsWindowVisible, LoadIconW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
         SetForegroundWindow, SetProcessDPIAware, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG,
         SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
         WM_RBUTTONUP, WNDCLASSW,
@@ -70,6 +70,8 @@ mod tray {
     const ID_QUIT: usize = 2;
     const ID_ASK: usize = 3;
     const HOTKEY: i32 = 1;
+    /// Windows sends this message when the taskbar starts again (after Explorer crashed); every tray icon is gone then.
+    static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
     static TARGET: OnceLock<(String, PathBuf)> = OnceLock::new();
 
     fn wide(s: &str) -> Vec<u16> {
@@ -177,6 +179,11 @@ mod tray {
             ask();
             return 0;
         }
+        if TASKBAR_CREATED.get() == Some(&msg) {
+            // SAFETY: a valid icon description for this thread's own window.
+            unsafe { Shell_NotifyIconW(NIM_ADD, &icon(hwnd)) };
+            return 0;
+        }
         if msg != WM_TRAY {
             // SAFETY: forwarding the window's own message unchanged.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -212,6 +219,23 @@ mod tray {
         0
     }
 
+    fn icon(hwnd: HWND) -> NOTIFYICONDATAW {
+        // SAFETY: an all-zero NOTIFYICONDATAW is valid, and LoadIconW reads a built-in icon.
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY;
+            nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            for (dst, src) in nid.szTip.iter_mut().zip("Maya: click to open; Ctrl+Shift+Space to ask".encode_utf16()) {
+                *dst = src;
+            }
+            nid
+        }
+    }
+
     /// Shows the tray icon and runs its message loop until the user picks "Quit Maya".
     pub fn run(url: String, root: PathBuf) -> Result<(), String> {
         let _ = TARGET.set((url, root));
@@ -235,16 +259,8 @@ mod tray {
             if hwnd.is_null() {
                 return Err("Could not create the tray window".into());
             }
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = 1;
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-            nid.uCallbackMessage = WM_TRAY;
-            nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-            for (dst, src) in nid.szTip.iter_mut().zip("Maya: click to open; Ctrl+Shift+Space to ask".encode_utf16()) {
-                *dst = src;
-            }
+            let _ = TASKBAR_CREATED.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+            let nid = icon(hwnd);
             if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
                 DestroyWindow(hwnd);
                 return Err("Could not add the tray icon".into());

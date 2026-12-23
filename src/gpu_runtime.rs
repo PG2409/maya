@@ -45,6 +45,9 @@ pub struct TefqGpuRuntime {
     fn_attn_decode_gqa_f32: CudaFunction,
     fn_silu_mul_f32_inplace: CudaFunction,
     fn_copy_f32_at_row: CudaFunction,
+    /// Tests only: allocations left before one fails as if the card were full.
+    #[cfg(test)]
+    fail_alloc: std::sync::atomic::AtomicUsize,
 }
 
 impl TefqGpuRuntime {
@@ -54,6 +57,7 @@ impl TefqGpuRuntime {
         let transfer = context.new_stream().map_err(|e| e.to_string())?;
         let mut h2d_slots = Vec::with_capacity(H2D_BOUNCE_SLOTS);
         for _ in 0..H2D_BOUNCE_SLOTS {
+            // SAFETY: plain bytes, always written by the CPU before the card reads them.
             let slot = unsafe {
                 context
                     .alloc_pinned::<u8>(ASYNC_D2H_BOUNCE_BYTES)
@@ -89,11 +93,18 @@ impl TefqGpuRuntime {
             fn_attn_decode_gqa_f32: load("attn_decode_gqa_f32")?,
             fn_silu_mul_f32_inplace: load("silu_mul_f32_inplace")?,
             fn_copy_f32_at_row: load("copy_f32_at_row")?,
+            #[cfg(test)]
+            fail_alloc: std::sync::atomic::AtomicUsize::new(usize::MAX),
         })
     }
 
     pub fn context(&self) -> &Arc<CudaContext> {
         &self.context
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_alloc_after(&self, n: usize) {
+        self.fail_alloc.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn compute_stream(&self) -> &Arc<CudaStream> {
@@ -106,6 +117,9 @@ impl TefqGpuRuntime {
 
     /// Single contiguous H2D upload on the `transfer` stream.
     pub fn upload_u8(&self, data: &[u8]) -> Result<CudaSlice<u8>, String> {
+        #[cfg(test)]
+        self.fail_if_asked()?;
+        // SAFETY: the uninitialised buffer is filled by `upload_u8_into` before anyone reads it.
         let mut dst = unsafe { self.transfer.alloc::<u8>(data.len()) }.map_err(|e| e.to_string())?;
         self.upload_u8_into(data, &mut dst)?;
         Ok(dst)
@@ -197,11 +211,27 @@ impl TefqGpuRuntime {
             .map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
+    fn fail_if_asked(&self) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.fail_alloc.load(SeqCst);
+        if n != usize::MAX {
+            self.fail_alloc.store(n.wrapping_sub(1), SeqCst); // 0 wraps to "never again"
+        }
+        if n == 0 {
+            return Err(cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY).to_string());
+        }
+        Ok(())
+    }
+
     pub fn alloc_f32(&self, len: usize) -> Result<CudaSlice<f32>, String> {
+        #[cfg(test)]
+        self.fail_if_asked()?;
         self.compute.alloc_zeros::<f32>(len).map_err(|e| e.to_string())
     }
 
     pub fn alloc_u8(&self, len: usize) -> Result<CudaSlice<u8>, String> {
+        // SAFETY: plain bytes; callers upload into the buffer before any kernel reads it.
         unsafe { self.transfer.alloc::<u8>(len.max(1)) }.map_err(|e| e.to_string())
     }
 
@@ -271,6 +301,7 @@ impl TefqGpuRuntime {
     ) -> Result<(), String> {
         let len_u32 = len as u32;
         let config = LaunchConfig::for_num_elems(len_u32);
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_axpy_f32_inplace)
@@ -299,6 +330,7 @@ impl TefqGpuRuntime {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_matvec_f32)
@@ -380,6 +412,7 @@ impl TefqGpuRuntime {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(func)
@@ -407,6 +440,7 @@ impl TefqGpuRuntime {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_fused_swiglu_olmoe_p1_warp)
@@ -442,6 +476,7 @@ impl TefqGpuRuntime {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_fused_swiglu_olmoe_p1_warp)
@@ -467,6 +502,7 @@ impl TefqGpuRuntime {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(func)
@@ -498,6 +534,7 @@ impl TefqGpuRuntime {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_rms_norm_f32_warp)
@@ -531,6 +568,7 @@ impl TefqGpuRuntime {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: reading and writing the same buffer is fine here: the kernel finishes the sum before it writes. Argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_rms_norm_f32_warp)
@@ -559,6 +597,7 @@ impl TefqGpuRuntime {
         let pos_u32 = pos as u32;
         let total_pairs = (num_heads * (head_dim / 2)) as u32;
         let config = LaunchConfig::for_num_elems(total_pairs.max(1));
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_rope_neox_f32)
@@ -597,6 +636,7 @@ impl TefqGpuRuntime {
             block_dim: (32, 1, 1),
             shared_mem_bytes: (head_dim * 4) as u32,
         };
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_attn_decode_gqa_f32)
@@ -624,6 +664,7 @@ impl TefqGpuRuntime {
     ) -> Result<(), String> {
         let len_u32 = len as u32;
         let config = LaunchConfig::for_num_elems(len_u32.max(1));
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_silu_mul_f32_inplace)
@@ -646,6 +687,7 @@ impl TefqGpuRuntime {
         let row_idx_u32 = row_idx as u32;
         let row_elems_u32 = row_elems as u32;
         let config = LaunchConfig::for_num_elems(row_elems_u32.max(1));
+        // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
                 .launch_builder(&self.fn_copy_f32_at_row)

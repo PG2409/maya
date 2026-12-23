@@ -87,6 +87,11 @@ pub fn press_stop() {
     }
 }
 
+/// How many times Stop was pressed so far.
+pub fn stops() -> u64 {
+    HUD.lock().map_or(0, |h| h.stop_seq)
+}
+
 pub fn press_decide(proposal: &str, allow: bool) {
     if let Ok(mut h) = HUD.lock() {
         h.decisions.push((proposal.to_string(), allow));

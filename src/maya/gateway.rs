@@ -1,7 +1,7 @@
 //! Privacy gateway (user rule 1): the only path for data leaving this machine.
 //!
 //! An `Outbound` holds plain task text and user-selected context only. Tool schemas, routing
-//! weights, Shree vectors and Bhav state have no field here, so they cannot be sent. Every check
+//! weights, and Shree vectors have no field here, so they cannot be sent. Every check
 //! that fails flags the session; a flagged session sends nothing more.
 
 use crate::maya::crypto::{hex, sha256};
@@ -102,6 +102,9 @@ pub struct EgressEntry {
     pub sha256: String,
     pub allowed: bool,
     pub flag: Option<String>,
+    /// Which context nodes were in the payload (ids only).
+    #[serde(default)]
+    pub nodes: Vec<String>,
 }
 
 impl EgressEntry {
@@ -116,6 +119,7 @@ impl EgressEntry {
             sha256: hex(&sha256(payload.as_bytes())?),
             allowed: flag.is_none(),
             flag: flag.map(ToString::to_string),
+            nodes: Vec::new(),
         })
     }
 }

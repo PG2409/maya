@@ -60,6 +60,27 @@ mod ffi {
         pub fn BCryptDestroyKey(key: Handle) -> i32;
     }
 
+    /// `DATA_BLOB` for DPAPI.
+    #[repr(C)]
+    pub struct Blob {
+        pub len: u32,
+        pub data: *mut u8,
+    }
+
+    /// Never show a Windows prompt.
+    pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        pub fn CryptProtectData(input: *const Blob, description: *const u16, entropy: *const Blob, reserved: *const u8, prompt: *const u8, flags: u32, out: *mut Blob) -> i32;
+        pub fn CryptUnprotectData(input: *const Blob, description: *mut *mut u16, entropy: *const Blob, reserved: *const u8, prompt: *const u8, flags: u32, out: *mut Blob) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn LocalFree(mem: *mut u8) -> *mut u8;
+    }
+
     pub const ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345; // "ECS1"
     pub const STATUS_INVALID_SIGNATURE: i32 = 0xC000_A000_u32 as i32;
 
@@ -193,6 +214,51 @@ pub fn pbkdf2_sha256(_p: &[u8], _s: &[u8], _i: u32) -> Result<[u8; 32], String> 
 #[cfg(not(windows))]
 pub fn sha256(_d: &[u8]) -> Result<[u8; 32], String> {
     Err("Maya app accounts need Windows CNG".into())
+}
+
+/// Encrypts with Windows DPAPI: only this Windows user on this computer can open it again.
+#[cfg(windows)]
+pub fn seal(plain: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(plain, true)
+}
+
+#[cfg(windows)]
+pub fn unseal(sealed: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(sealed, false)
+}
+
+#[cfg(windows)]
+fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+    // Windows only reads the input, though the struct is not declared const.
+    let inp = ffi::Blob { len: len_u32(input.len())?, data: input.as_ptr().cast_mut() };
+    let mut out = ffi::Blob { len: 0, data: std::ptr::null_mut() };
+    let none = std::ptr::null();
+    // SAFETY: `inp` describes `input` for the length of the call; `out` is written by Windows.
+    let ok = unsafe {
+        if protect {
+            ffi::CryptProtectData(&inp, std::ptr::null(), std::ptr::null(), none, none, ffi::CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            ffi::CryptUnprotectData(&inp, std::ptr::null_mut(), std::ptr::null(), none, none, ffi::CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        }
+    };
+    if ok == 0 || out.data.is_null() {
+        return Err("Windows couldn't encrypt or decrypt this".into());
+    }
+    // SAFETY: on success Windows returns `len` bytes at `data`, which we copy and then free once.
+    unsafe {
+        let copy = std::slice::from_raw_parts(out.data, out.len as usize).to_vec();
+        ffi::LocalFree(out.data);
+        Ok(copy)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn seal(_p: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Saving API keys needs Windows".into())
+}
+#[cfg(not(windows))]
+pub fn unseal(_s: &[u8]) -> Result<Vec<u8>, String> {
+    Err("Saving API keys needs Windows".into())
 }
 
 pub fn hex(bytes: &[u8]) -> String {

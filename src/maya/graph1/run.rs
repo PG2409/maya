@@ -1,6 +1,5 @@
 //! Graph1 execution runner, trace printer, and JSONL contribution logger.
 
-use crate::maya::bhav::BhavState;
 use crate::maya::graph1::graph::{decompose_task, Claim, IrreversibleGate, TaskGraph};
 use crate::maya::graph1::ledger::{EvidenceBox, EvidenceReport, RuleLedger};
 use crate::maya::graph1::mood::{Mood, MoodEvent};
@@ -188,7 +187,6 @@ fn append_contribution_logs(entries: &[ContributionLogEntry]) -> Result<PathBuf,
 pub fn run_graph1(
     agent: &mut dyn Agent,
     task: &str,
-    bhav: &BhavState,
     opts: &Graph1RunOptions,
     board: &mut Leaderboard,
 ) -> Result<Graph1RunResult, String> {
@@ -200,7 +198,7 @@ pub fn run_graph1(
         }
     };
     agent.set_persona(&persona(&leader_card()))?;
-    let decomposed = decompose_task(agent, task, bhav, opts.emotion_on);
+    let decomposed = decompose_task(agent, task, opts.emotion_on);
     let result = decomposed.and_then(|graph| run_graph(agent, graph, task, opts, &persona, board));
     // Never leave steering on after a run, even when it failed.
     agent.set_persona(&[])?;
@@ -466,6 +464,7 @@ mod tests {
                 owner: "follower-1".into(),
                 irreversible: false,
                 idempotency_key: None,
+                ..Default::default()
             }],
             Claim {
                 node: "root".into(),

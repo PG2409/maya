@@ -2,10 +2,18 @@
 //! checked on the server against the session, the model plan in `provider_router` and, in the
 //! office, the Vak rules; the UI only shows what the server allows.
 
+use crate::maya::board::extract::RoutingEnvelope;
+use crate::maya::board::Thinking;
+use crate::maya::keys::{self, KeyInfo, ProviderKind};
+use crate::maya::models;
+use crate::maya::online::{self, SendError};
+use crate::maya::run_mode::{self, RunMode, RunSettings};
+mod goals;
+
 use crate::maya::accounts::{space_dir, Account, AccountKind, AccountStore, Sessions};
-use crate::maya::bhav::{AffectVector, BhavMode, BhavState};
 use crate::maya::crypto::{hex, random_bytes};
-use crate::maya::gateway::{self, EgressEntry, Outbound};
+use crate::maya::download::{self, Downloads, Offer};
+use crate::maya::gateway::{self, EgressEntry};
 use crate::maya::graph1::code_team::{run_code_team, CodeChecks, CodeTeamOptions, NoChecks, PythonChecks};
 use crate::maya::graph1::reputation::Leaderboard;
 use crate::maya::graph1::run::{run_graph1, Graph1RunOptions};
@@ -13,13 +21,13 @@ use crate::maya::graph1::{Agent, EngineAgent};
 use crate::maya::harness::hooks::{HookSpec, HookedAgent};
 use crate::maya::harness::{library::Selection, subagent, Runtime};
 use crate::maya::jobs::{self, Intent, JobKind, JobStatus, Jobs};
-use crate::maya::profile::{runtime_profile, runtime_steer, Router};
+use crate::maya::taste::{Length, Taste};
 use crate::maya::provider_router::{self, Plan, Provider, Task};
 use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
 use crate::maya::otp::{self, Mail, Otp, OtpError};
-use crate::maya::{computer, control, drive, hub, neel, omni, scrub, vak};
+use crate::maya::{advice, computer, control, drive, hub, neel, omni, scrub, spend, vak};
 use crate::server::{format_chat_prompt, OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
@@ -48,6 +56,7 @@ const MAX_DOC_CHARS: usize = 12_000;
 const CONTEXT_TOKENS: usize = 4096;
 const CHARS_PER_TOKEN: usize = 3;
 const CHAT_MAX_TOKENS: usize = 1200;
+const ONLINE_MAX_TOKENS: u32 = 2048;
 const VOICE_MAX_TOKENS: usize = 160;
 const DOC_CHARS_IN_CHAT: usize = 4_500;
 /// Most characters of a PDF/Word/Excel file read for chat; a promoted reader sub-agent can use them all.
@@ -58,6 +67,7 @@ const DIGEST_SLOT: &str = "\u{1}reader-notes\u{1}";
 /// contents and expands "LLM" as a law degree.
 const IDENTITY: &str = "You are Maya, a private assistant running as a local language model (an LLM, a large language model) on the user's own laptop. \
 You cannot browse the web or open files, links or apps yourself; you only see the text in this conversation. \
+The Maya app can do those things for the user when they ask plainly, for example \"open WhatsApp\", \"give me today's news\", \"search the web for ...\", \"what's on my screen?\" or \"use my computer to ...\"; if they ask for something like that, tell them to ask that way instead of saying it is impossible. \
 If you are asked about a file, page or fact you were not given, or you are not sure, say so in one sentence instead of guessing. \
 Never invent what a document says. Finish every answer: a short complete answer is better than a long unfinished one.";
 const CONFIDENTIAL_DOWNLOAD: &str = "This file is confidential: you can view it in Maya, but it cannot be downloaded";
@@ -66,23 +76,33 @@ const CONFIDENTIAL_EDIT: &str = "This file is confidential: you can view it, but
 const AGENT_CONCEPTS: [&str; 3] = ["calm", "care", "vigilance"];
 const IRREVERSIBLE_WORDS: [&str; 6] = ["delete", "drop table", "rm -rf", "wipe", "force push", "migrate"];
 
-type Engine = Arc<Mutex<TefqServerState>>;
+pub(crate) type Engine = Arc<Mutex<TefqServerState>>;
 
 pub struct AppState {
     root: PathBuf,
     accounts: Mutex<AccountStore>,
     accounts_mtime: Mutex<Option<std::time::SystemTime>>,
-    sessions: Mutex<Sessions>,
+    sessions: Arc<Mutex<Sessions>>,
+    goals: goals::GoalRuns,
+    /// How each key or server has been answering.
+    health: goals::Health,
+    checkers: goals::Checkers,
     waiting: AtomicUsize,
     jobs: Arc<Mutex<Jobs>>,
     hub_lock: Arc<Mutex<()>>,
     voice: Mutex<Option<Voice>>,
     /// Qwen3-Omni image encoder, set only when the loaded model is Qwen3-Omni.
     omni: Mutex<Option<omni::Omni>>,
+    /// Whether voice and pictures are set up, readable while a helper is busy.
+    voice_on: bool,
+    pictures_on: bool,
     /// Python for code-team checks and the speech sidecar (`SRI_PYTHON`).
     pub python: Option<PathBuf>,
-    /// Cloud provider name if one is configured. Every cloud call goes through `gateway`.
-    pub cloud: Option<String>,
+    /// How envelopes reach online providers. Every one goes through `online::send`.
+    transport: Arc<dyn online::Transport + Send + Sync>,
+    /// How model files are fetched, and the one download or conversion under way.
+    fetch: Arc<dyn download::Fetch + Send + Sync>,
+    downloads: Arc<Mutex<Downloads>>,
     /// Shree concepts that passed every gate on the loaded model (names only, for the UI).
     pub verified_emotions: Vec<String>,
     /// Folder scans read local files, so they are allowed only when bound to this machine.
@@ -96,8 +116,13 @@ pub struct AppState {
     proposals: Mutex<std::collections::HashMap<String, Proposal>>,
     /// Harness² runtime: base hooks plus promoted artifacts for the loaded model (`--harness`).
     pub harness: Option<Runtime>,
-    engine_queue: Arc<EngineQueue>,
+    pub(crate) engine_queue: Arc<EngineQueue>,
     pending_approvals: Mutex<Vec<PendingApproval>>,
+    /// Why answers come from the processor (`None` = graphics card in use); readable while the model is busy.
+    gpu_error: Mutex<Option<String>>,
+    /// The folder of the model Maya started with, and of the one answering now.
+    start_model: Option<PathBuf>,
+    current_model: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -159,14 +184,21 @@ impl AppState {
             root,
             accounts: Mutex::new(accounts),
             accounts_mtime: Mutex::new(mtime),
-            sessions: Mutex::new(Sessions::default()),
+            sessions: Arc::default(),
+            goals: Arc::default(),
+            health: Arc::default(),
+            checkers: Arc::default(),
             waiting: AtomicUsize::new(0),
             jobs: Arc::new(Mutex::new(Jobs::default())),
             hub_lock: Arc::new(Mutex::new(())),
             voice: Mutex::new(None),
             omni: Mutex::new(None),
+            voice_on: false,
+            pictures_on: false,
             python: None,
-            cloud: None,
+            transport: Arc::new(online::WinHttp),
+            fetch: Arc::new(online::WinHttp),
+            downloads: Arc::default(),
             verified_emotions: Vec::new(),
             local_files: false,
             origin: None,
@@ -177,16 +209,47 @@ impl AppState {
             harness: None,
             engine_queue: Arc::new(EngineQueue::default()),
             pending_approvals: Mutex::new(pending),
+            gpu_error: Mutex::new(None),
+            start_model: None,
+            current_model: Mutex::new(None),
         })
+    }
+
+    /// Records whether the loaded model uses the graphics card, for the page's banner.
+    pub fn set_gpu_error(&self, reason: Option<String>) {
+        if let Ok(mut g) = self.gpu_error.lock() {
+            *g = reason;
+        }
+    }
+
+    /// Records the model Maya started with; other packs beside it are offered in the model list.
+    pub fn set_model_dir(&mut self, dir: &Path) {
+        self.start_model = Some(dir.to_path_buf());
+        self.current_model = Mutex::new(Some(dir.to_path_buf()));
+    }
+
+    fn models_dir(&self) -> Option<&Path> {
+        self.start_model.as_deref().and_then(Path::parent)
+    }
+
+    fn model_changed(&self) -> bool {
+        self.current_model.lock().is_ok_and(|c| *c != self.start_model)
+    }
+
+    /// Picture encoders belong to the model they were trained with, the one Maya started with.
+    fn pictures(&self) -> bool {
+        self.pictures_on && !self.model_changed()
     }
 
     /// Turns on speech-to-text with a local Whisper model (loaded on first use).
     pub fn enable_voice(&mut self, python: PathBuf, model: PathBuf) {
+        self.voice_on = true;
         self.voice = Mutex::new(Some(Voice { python, model, sidecar: None }));
     }
 
     /// Turns on pictures in chat with the Qwen3-Omni encoders in `model` (loaded on first use).
     pub fn enable_omni(&mut self, python: PathBuf, model: PathBuf) {
+        self.pictures_on = true;
         self.omni = Mutex::new(Some(omni::Omni::new(python, model)));
     }
 
@@ -320,9 +383,33 @@ fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// UTC weekday name (1970-01-01 was a Thursday).
-fn weekday(unix: u64) -> &'static str {
-    ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][((unix / 86_400 + 4) % 7) as usize]
+/// Weekday name at `offset` seconds east of UTC (1970-01-01 was a Thursday).
+fn weekday(unix: u64, offset: i64) -> &'static str {
+    ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"][((unix as i64 + offset).div_euclid(86_400) + 4).rem_euclid(7) as usize]
+}
+
+/// This computer's time zone, in seconds east of UTC (summer time included).
+#[cfg(windows)]
+fn utc_offset() -> i64 {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    // SAFETY: an all-zero struct is valid, and the call only writes into it.
+    let (tz, season) = unsafe {
+        let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        let season = GetTimeZoneInformation(&mut tz);
+        (tz, season)
+    };
+    let extra = match season {
+        1 => tz.StandardBias,
+        2 => tz.DaylightBias,
+        _ => 0,
+    };
+    -i64::from(tz.Bias + extra) * 60
+}
+
+/// shortcut: UTC outside Windows, read the system zone when Maya runs there.
+#[cfg(not(windows))]
+fn utc_offset() -> i64 {
+    0
 }
 
 // ---------- HTTP helpers ----------
@@ -423,19 +510,19 @@ fn flag_session(app: &AppState, token: &str, reason: &str) {
 }
 
 #[derive(Default)]
-struct EngineQueue {
+pub(crate) struct EngineQueue {
     inner: Mutex<VecDeque<u64>>,
     cv: Condvar,
     next_id: AtomicU64,
 }
 
-struct QueueGuard<'a, T> {
+pub(crate) struct QueueGuard<'a, T> {
     guard: Option<T>,
     queue: &'a EngineQueue,
     ticket: u64,
 }
 
-type EngineGuard<'a> = QueueGuard<'a, MutexGuard<'a, TefqServerState>>;
+pub(crate) type EngineGuard<'a> = QueueGuard<'a, MutexGuard<'a, TefqServerState>>;
 
 impl<T> std::ops::Deref for QueueGuard<'_, T> {
     type Target = T;
@@ -523,13 +610,13 @@ fn acquire_engine_with<'a, T>(
     }
 }
 
-fn acquire_engine<'a>(
+pub(crate) fn acquire_engine<'a>(
     queue: &'a EngineQueue,
     waiting: Option<&AtomicUsize>,
     engine: &'a Engine,
     tick: impl FnMut(Option<usize>) -> bool,
 ) -> Result<EngineGuard<'a>, String> {
-    acquire_engine_with(queue, waiting, || engine.lock().map_err(|_| "engine lock poisoned".to_string()), tick)
+    acquire_engine_with(queue, waiting, || Ok(crate::server::lock_model(engine)), tick)
 }
 
 /// Waits for the one model on the GPU, telling the client its place in line.
@@ -588,6 +675,10 @@ pub fn handle<W: Write>(
         Ok(c) => c,
         Err((status, msg)) => return json_err(w, status, msg),
     };
+    // The page reports its status pill on a timer; that alone is not somebody using Maya.
+    if p != "/api/hud" {
+        lock(&app.sessions)?.touch(&ctx.token, Instant::now());
+    }
     let office_only = matches!(p, "/api/team-status" | "/api/rules" | "/api/org/terms") || p.starts_with("/api/hub/");
     if office_only && ctx.kind != AccountKind::Office {
         return json_err(w, "403 Forbidden", "This is part of the office space");
@@ -601,6 +692,38 @@ pub fn handle<W: Write>(
         ("GET", "/api/accounts") => accounts_list(app, &ctx),
         ("POST", "/api/accounts") => accounts_add(app, &ctx, body),
         ("GET", "/api/me") => Ok(me(app, &ctx)),
+        ("POST", "/api/engine/retry-gpu") => retry_gpu(app, engine, &ctx),
+        ("GET", "/api/hardware") => Ok(hardware(app)),
+        ("GET", "/api/run-mode") => Ok(run_mode_view(app, &ctx)),
+        ("POST", "/api/run-mode") => set_run_mode(app, &ctx, body),
+        ("POST", "/api/keys") => add_key(app, &ctx, body),
+        ("GET", "/api/placement") => Ok(goals::placement_view(app, &ctx, engine)),
+        ("POST", "/api/placement") => goals::set_placement(app, &ctx, engine, body),
+        ("GET", "/api/spend") => spend_view(app, &ctx),
+        ("POST", "/api/spend") => set_spend(app, &ctx, body),
+        ("GET", "/api/doctor") => Ok(doctor_advice(app, &ctx)),
+        ("DELETE", _) if p.starts_with("/api/keys/") => remove_key(app, &ctx, &p["/api/keys/".len()..]),
+        ("GET", "/api/goals") => Ok(goals::list(app, &ctx)),
+        ("POST", "/api/goals") => goals::create(app, &ctx, engine, body),
+        ("GET", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
+            [id] => goals::show(app, &ctx, engine, id),
+            [id, "steps", step, "sent"] => goals::sent(app, &ctx, id, step),
+            _ => Err(refuse("404 Not Found", "No such page")),
+        },
+        ("POST", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
+            [id, "start"] => goals::start(app, &ctx, engine, id, body),
+            [id, "cancel"] => goals::cancel(app, &ctx, id),
+            _ => Err(refuse("404 Not Found", "No such page")),
+        },
+        ("GET", "/api/models") => Ok(model_list(app, &ctx)),
+        ("POST", "/api/models/use") => use_model(app, engine, &ctx, body),
+        ("POST", "/api/models/add") => add_model(app, &ctx, body),
+        ("POST", "/api/models/remove") => remove_model(app, &ctx, body),
+        ("GET", "/api/models/download") => download_status(app, &ctx),
+        ("POST", "/api/models/download/check") => download_check(app, &ctx, body),
+        ("POST", "/api/models/download/start") => download_start(app, &ctx, body),
+        ("POST", "/api/models/download/stop") => download_stop(app, &ctx),
+        ("POST", "/api/models/convert") => convert_model(app, &ctx, body),
         ("GET", "/api/egress") => Ok(json!({ "entries": gateway::read_egress(&ctx.space, 50) })),
         ("POST", "/api/chat") => return chat(app, engine, &ctx, body, w),
         ("POST", "/api/chat/reset") => chat_reset(app, &ctx),
@@ -647,6 +770,12 @@ pub fn handle<W: Write>(
                 Err(refuse("404 Not Found", "No such job"))
             }
         }
+        ("GET", "/api/taste") => Ok(taste_view(&Taste::load(&ctx.space))),
+        ("POST", "/api/taste") => save_taste(&ctx, body),
+        ("DELETE", "/api/taste") => change_taste(&ctx, |t| t.topics.clear()),
+        ("DELETE", _) if p.starts_with("/api/taste/") => change_taste(&ctx, |t| {
+            t.topics.remove(&p["/api/taste/".len()..]);
+        }),
         ("GET", "/api/profile") => Ok(json!(style::load(&ctx.space))),
         ("POST", "/api/profile") => save_learning(&ctx, body),
         ("POST", "/api/profile/scan") => scan_style(app, &ctx, body),
@@ -852,16 +981,17 @@ fn login<W: Write>(app: &AppState, body: &[u8], w: &mut W) -> Result<(), String>
     let now = Instant::now();
     app.sync_accounts_from_disk();
     let checked = (|| {
-        let accounts = locked(&app.accounts)?;
-        let mut sessions = locked(&app.sessions)?;
-        sessions.check_rate(&req.name, now).map_err(|_| refuse("429 Too Many Requests", "Too many attempts. Wait a minute and try again"))?;
-        match accounts.verify(&req.name, &req.password) {
-            Some(acc) => Ok(acc.clone()),
-            None => {
-                sessions.fail(&req.name, now);
-                Err(refuse("401 Unauthorized", "Wrong name or password"))
-            }
+        {
+            let mut sessions = locked(&app.sessions)?;
+            sessions.check_rate(&req.name, now).map_err(|_| refuse("429 Too Many Requests", "Too many attempts. Wait a minute and try again"))?;
+            // Counted before the check, so guesses sent at the same time can't all slip past the limit.
+            sessions.fail(&req.name, now);
         }
+        // The password check is slow on purpose: nobody else waits for it.
+        let accounts = locked(&app.accounts)?.clone();
+        let acc = accounts.verify(&req.name, &req.password).ok_or_else(|| refuse("401 Unauthorized", "Wrong name or password"))?;
+        locked(&app.sessions)?.unfail(&req.name);
+        Ok(acc.clone())
     })();
     let res = checked.and_then(|acc| finish_sign_in(app, &acc));
     respond(w, res)
@@ -1003,7 +1133,7 @@ fn record_confidential_download(app: &AppState, ctx: &Ctx, rel: &str) -> Result<
 
 fn start_session(app: &AppState, acc: &Account) -> Result<Value, Refusal> {
     let token = locked(&app.sessions)?.start(acc, Instant::now()).map_err(|e| {
-        eprintln!("session start failed: {e:?}");
+        crate::maya::log::error(&format!("session start failed: {e:?}"));
         refuse("500 Internal Server Error", "Sign-in failed; see server log")
     })?;
     Ok(json!({ "token": token, "name": acc.name, "kind": acc.kind.as_str() }))
@@ -1062,8 +1192,8 @@ fn is_team(uri: &str) -> bool {
 
 fn me(app: &AppState, ctx: &Ctx) -> Value {
     let features: &[&str] = match ctx.kind {
-        AccountKind::Office => &["drive", "chat", "ide", "canvas", "hub"],
-        AccountKind::Personal => &["chat", "code", "learn", "drive"],
+        AccountKind::Office => &["drive", "chat", "goals", "ide", "canvas", "hub"],
+        AccountKind::Personal => &["chat", "goals", "code", "learn", "drive"],
     };
     json!({
         "name": ctx.name,
@@ -1072,14 +1202,319 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
         "features": features,
         "models": provider_router::describe(ctx.kind),
         "python": app.python.is_some(),
-        "voice": app.voice.lock().map(|v| v.is_some()).unwrap_or(false),
-        "pictures": app.omni.lock().map(|o| o.is_some()).unwrap_or(false),
+        "voice": app.voice_on,
+        "pictures": app.pictures(),
         "local_files": app.local_files,
         "admin": is_admin(app, ctx),
-        "cloud": app.cloud,
+        "cloud": online_key(app, ctx).map(|k| k.label),
+        "run_mode": run_mode::load(&app.root, ctx.kind, &ctx.space).mode,
+        "gpu_error": app.gpu_error.lock().ok().and_then(|g| g.clone()),
         "passkey_origin": app.origin,
         "passkeys": app.accounts.lock().ok().and_then(|a| a.find(&ctx.name).map(|acc| acc.passkeys.len())).unwrap_or(0),
     })
+}
+
+/// "Try the graphics card again": reloads the model once the card is back, without restarting Maya.
+fn retry_gpu(app: &AppState, engine: Option<&Engine>, ctx: &Ctx) -> Result<Value, Refusal> {
+    // A reload pauses everyone's answers, so in the office only an administrator may start one.
+    if ctx.kind == AccountKind::Office && !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an administrator can reload the model"));
+    }
+    let e = engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?;
+    // Waits its turn: answers already running finish first.
+    let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse("503 Service Unavailable", &e))?;
+    let res = st.retry_gpu();
+    if let Ok(engine) = st.engine() {
+        app.set_gpu_error(engine.gpu_error.clone());
+    }
+    drop(st);
+    res.map(|()| json!({ "ok": true })).map_err(|e| refuse("409 Conflict", &e))
+}
+
+// ---------- models ----------
+
+#[derive(Deserialize)]
+struct ModelId {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ModelFolder {
+    path: String,
+}
+
+/// The model is shared by everyone, so in the office only an administrator changes it.
+fn may_change_models(app: &AppState, ctx: &Ctx) -> Result<(), Refusal> {
+    if ctx.kind == AccountKind::Office && !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an administrator can change the model"));
+    }
+    Ok(())
+}
+
+fn model_list(app: &AppState, ctx: &Ctx) -> Value {
+    let mut list = models::discover(&app.root, app.models_dir());
+    models::add_fit(&mut list);
+    let current = app.current_model.lock().ok().and_then(|c| c.clone());
+    let rows: Vec<Value> = list
+        .iter()
+        .map(|(e, dir)| {
+            let mut row = json!(e);
+            row["in_use"] = json!(current.as_deref() == Some(dir.as_path()));
+            row
+        })
+        .collect();
+    json!({ "models": rows, "can_change": may_change_models(app, ctx).is_ok() })
+}
+
+fn use_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    let req: ModelId = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let (_, dir) = models::discover(&app.root, app.models_dir())
+        .into_iter()
+        .find(|(e, _)| e.id == req.id)
+        .ok_or_else(|| refuse("404 Not Found", "No such model"))?;
+    let e = engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?;
+    // Waits its turn: answers already running finish first.
+    let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse("503 Service Unavailable", &e))?;
+    let res = st.switch_model(&dir, |engine| models::health(engine).map(drop));
+    if let Ok(engine) = st.engine() {
+        app.set_gpu_error(engine.gpu_error.clone());
+    }
+    if let Ok(mut current) = app.current_model.lock() {
+        *current = st.engine().is_ok().then(|| st.model_dir().to_path_buf());
+    }
+    if let Some(h) = &app.harness {
+        h.set_promoted_off(app.model_changed());
+    }
+    drop(st);
+    res.map(|()| json!({ "ok": true })).map_err(|e| {
+        crate::maya::log::error(&format!("model switch failed: {e}"));
+        refuse("409 Conflict", "That model couldn't be used, so the earlier one is still in place. See the log for details.")
+    })
+}
+
+fn add_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    // A folder path means this computer, so it is accepted only when Maya serves this computer.
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "Models can be added only on the computer Maya runs on"));
+    }
+    let req: ModelFolder = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    models::add(&app.root, app.models_dir(), &req.path)
+        .map(|id| json!({ "id": id }))
+        .map_err(|e| refuse("400 Bad Request", &e))
+}
+
+fn remove_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    let req: ModelId = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    models::forget(&app.root, app.models_dir(), &req.id)
+        .map(|()| json!({ "ok": true }))
+        .map_err(|e| refuse("400 Bad Request", &e))
+}
+
+fn hardware(app: &AppState) -> Value {
+    let d = crate::doctor::DoctorEngine::probe();
+    let mb = |b: usize| b / (1024 * 1024);
+    let on_cpu = app.gpu_error.lock().ok().and_then(|g| g.clone());
+    json!({
+        "gpu": d.memory.total_vram_bytes > 0,
+        "vram_mb": mb(d.memory.total_vram_bytes),
+        "vram_free_mb": mb(d.memory.free_vram_bytes),
+        "ram_mb": mb(d.memory.total_ram_bytes),
+        "ram_free_mb": mb(d.memory.free_ram_bytes),
+        "cpu_threads": d.cpu.logical_cores,
+        "device": if on_cpu.is_some() { "processor" } else { "graphics card" },
+        "warnings": d.warnings,
+    })
+}
+
+// ---------- model downloads ----------
+
+/// Downloading writes to this computer, so it needs the same rights as adding a folder.
+fn may_download(app: &AppState, ctx: &Ctx) -> Result<(), Refusal> {
+    may_change_models(app, ctx)?;
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "Models can be downloaded only on the computer Maya runs on"));
+    }
+    if run_mode::load(&app.root, ctx.kind, &ctx.space).no_internet {
+        return Err(refuse("409 Conflict", "\"No internet at all\" is on, so nothing can be downloaded"));
+    }
+    Ok(())
+}
+
+/// Where downloads and converted models go: beside the model in use, so they are listed.
+fn model_home(app: &AppState) -> PathBuf {
+    app.models_dir().map_or_else(|| app.root.join("models"), Path::to_path_buf)
+}
+
+fn busy() -> Refusal {
+    refuse("409 Conflict", "A download or conversion is already running")
+}
+
+#[derive(Deserialize)]
+struct WantedFile {
+    repo: String,
+    file: String,
+}
+
+/// Asks the site how large the file is. Nothing is downloaded until the user agrees to that.
+fn download_check(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_download(app, ctx)?;
+    let req: WantedFile = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let url = download::hf_url(&req.repo, &req.file).map_err(|e| refuse("400 Bad Request", &e))?;
+    let info = app.fetch.head(&url).map_err(|e| refuse("502 Bad Gateway", &e))?;
+    let home = model_home(app);
+    std::fs::create_dir_all(&home).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    let free = download::free_bytes(&home);
+    download::check_room(free, info.bytes).map_err(|e| refuse("409 Conflict", &e))?;
+    let token = hex(&random_bytes(16).map_err(|e| refuse("500 Internal Server Error", &e))?);
+    let answer = json!({ "bytes": info.bytes, "free_bytes": free, "checkable": info.sha256.is_some(), "token": token });
+    let mut d = lock(&app.downloads).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    d.offer = Some(Offer { token, url, file: req.file, info });
+    Ok(answer)
+}
+
+#[derive(Deserialize)]
+struct DownloadYes {
+    token: String,
+    /// The user accepted a file the site gives no check value for.
+    #[serde(default)]
+    unchecked_ok: bool,
+}
+
+fn download_start(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_download(app, ctx)?;
+    let yes: DownloadYes = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let mut d = lock(&app.downloads).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    if d.running {
+        return Err(busy());
+    }
+    let offer = match d.offer.take() {
+        Some(o) if o.token == yes.token => o,
+        other => {
+            d.offer = other;
+            return Err(refuse("409 Conflict", "Check the size first, then start the download"));
+        }
+    };
+    if offer.info.sha256.is_none() && !yes.unchecked_ok {
+        d.offer = Some(offer);
+        return Err(refuse("409 Conflict", "This file can't be checked after downloading. Confirm to take it anyway."));
+    }
+    let dest = model_home(app).join("downloads").join(&offer.file);
+    d.running = true;
+    d.ready = None;
+    d.total = offer.info.bytes;
+    d.done.store(0, Ordering::Relaxed);
+    d.stop.store(false, Ordering::Relaxed);
+    d.message = format!("Downloading {}", offer.file);
+    let (stop, done) = (d.stop.clone(), d.done.clone());
+    drop(d);
+    let (fetch, state) = (app.fetch.clone(), app.downloads.clone());
+    std::thread::spawn(move || {
+        let res = download::download(&*fetch, &offer.url, &dest, &offer.info, &stop, &done);
+        let Ok(mut d) = state.lock() else { return };
+        d.running = false;
+        d.message = match res {
+            Ok(()) => {
+                let gguf = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                d.ready = gguf.then_some(dest);
+                if gguf { "Downloaded. Convert it to use it.".into() } else { "Downloaded.".into() }
+            }
+            Err(e) => {
+                crate::maya::log::error(&format!("model download failed: {e}"));
+                e
+            }
+        };
+    });
+    Ok(json!({ "ok": true }))
+}
+
+fn download_stop(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    let d = lock(&app.downloads).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    d.stop.store(true, Ordering::Relaxed);
+    Ok(json!({ "ok": true }))
+}
+
+fn download_status(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    let d = lock(&app.downloads).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    Ok(json!({
+        "running": d.running,
+        "done": d.done.load(Ordering::Relaxed),
+        "total": d.total,
+        "message": d.message,
+        "can_convert": !d.running && d.ready.is_some(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct Convert {
+    /// The user's own GGUF file; empty means the one just downloaded.
+    #[serde(default)]
+    path: String,
+}
+
+/// Turns a GGUF file into a model folder Maya can load. Runs on the processor, in the background.
+fn convert_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "Models can be converted only on the computer Maya runs on"));
+    }
+    let req: Convert = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let mut d = lock(&app.downloads).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    if d.running {
+        return Err(busy());
+    }
+    let typed = req.path.trim().trim_matches('"').trim();
+    let source = if typed.is_empty() { d.ready.clone() } else { Some(PathBuf::from(typed)) };
+    let source = source
+        .filter(|p| p.is_absolute() && p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+        .ok_or_else(|| refuse("400 Bad Request", "Choose a .gguf file by its full path"))?;
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+    let home = model_home(app);
+    let out = home.join(format!("{stem}_tefq"));
+    if out.exists() {
+        return Err(refuse("409 Conflict", "A model folder with that name already exists"));
+    }
+    let bytes = std::fs::metadata(&source).map(|m| m.len()).unwrap_or(0);
+    let _ = std::fs::create_dir_all(&home);
+    if download::free_bytes(&home) < bytes.saturating_add(1 << 30) {
+        return Err(refuse("409 Conflict", "Not enough disk space to convert this model"));
+    }
+    d.running = true;
+    d.total = 0;
+    d.message = format!("Converting {stem}. This can take several minutes.");
+    drop(d);
+    let (state, root, listed_by_itself) = (app.downloads.clone(), app.root.clone(), app.models_dir().is_some());
+    std::thread::spawn(move || {
+        // A conversion that panics on a damaged file must not leave the state "running".
+        let res = std::panic::catch_unwind(|| crate::convert::convert_model_to_tefq_shards(&source, &out, &[]))
+            .unwrap_or_else(|_| Err("the converter stopped on this file".into()))
+            .and_then(|_| {
+                if listed_by_itself {
+                    Ok(())
+                } else {
+                    models::add(&root, None, &out.display().to_string()).map(drop)
+                }
+            });
+        let Ok(mut d) = state.lock() else { return };
+        d.running = false;
+        d.message = match res {
+            Ok(()) => {
+                d.ready = None;
+                "Converted. It is in the list; press Use to check it.".into()
+            }
+            Err(e) => {
+                crate::maya::log::error(&format!("model conversion failed: {e}"));
+                // `out` did not exist before, so only this conversion's files are removed.
+                let _ = std::fs::remove_dir_all(&out);
+                "This file couldn't be converted. See the log for details.".into()
+            }
+        };
+    });
+    Ok(json!({ "ok": true }))
 }
 
 // ---------- chat ----------
@@ -1087,12 +1522,6 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
 #[derive(Deserialize)]
 struct ChatReq {
     message: String,
-    /// Read the user's tone on this laptop for this message (personal only; never stored).
-    #[serde(default)]
-    read_mood: bool,
-    /// "balance" (default) or "match": how the reply answers the tone.
-    #[serde(default)]
-    style: String,
     #[serde(default)]
     cloud: bool,
     /// Spoken conversation: the reply is read aloud, so it must be short.
@@ -1178,22 +1607,28 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         Err(e) => return json_err(w, "400 Bad Request", e),
     };
     let has_media = !images.is_empty() || !audio.is_empty();
-    if has_media && !app.omni.lock().is_ok_and(|o| o.is_some()) {
+    if has_media && !app.pictures() {
         return json_err(w, "400 Bad Request", "The model running now can't see pictures or hear sound clips. Start Maya with Qwen3-Omni (--omni) to use them.");
     }
-    let plan = match provider_router::plan(ctx.kind, Task::Chat, req.read_mood, app.cloud.as_deref(), req.cloud) {
+    let settings = run_mode::load(&app.root, ctx.kind, &ctx.space);
+    let key = online_key(app, ctx);
+    // Online mode has no other choice to make; hybrid goes online only when asked.
+    let prefer_online = settings.mode == RunMode::Online || (settings.mode == RunMode::Hybrid && req.cloud);
+    if settings.mode == RunMode::Online && key.is_none() {
+        return json_err(w, "409 Conflict", "Maya is set to work online but has no key yet. Add one in Settings, or choose another mode.");
+    }
+    let plan = match provider_router::plan(ctx.kind, Task::Chat, key.as_ref().map(|k| k.label.as_str()), prefer_online) {
         Ok(p) => p,
         Err(e) => return json_err(w, "403 Forbidden", e),
     };
     // Taken before the cloud branch: what was read on the screen is used only by the local model.
     let screen = take_screen(app, ctx);
-    if let Provider::Cloud(provider) = &plan.provider {
+    if let (Provider::Cloud(_), Some(key)) = (&plan.provider, &key) {
         if has_media {
-            return json_err(w, "400 Bad Request", "Pictures, videos and sound clips stay on this laptop. Turn off the cloud model to ask about them.");
+            return json_err(w, "400 Bad Request", "Pictures, videos and sound clips stay on this laptop. Switch to the model on this computer to ask about them.");
         }
-        return cloud_chat(app, ctx, provider, &message, w);
+        return online_chat(app, ctx, &settings, key, &message, w);
     }
-    let router = Router::parse(&req.style);
     let max_tokens = if req.voice { VOICE_MAX_TOKENS } else { CHAT_MAX_TOKENS };
     let doc = mentioned_file(app, ctx, &message);
     // A promoted reader sub-agent reads a long file in parts; only its short notes reach the prompt.
@@ -1211,7 +1646,11 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     }
     // "open downloads": a desktop action the user must allow; the model is not involved.
     supersede(app, ctx);
-    let offer = if screen.is_some() { None } else { desktop_offer(app, ctx, doc.is_none(), &message) };
+    let offer = if screen.is_some() { Ok(None) } else { desktop_offer(app, ctx, doc.is_none(), &message) };
+    let offer = match offer {
+        Ok(o) => o,
+        Err((status, v)) => return json_err(w, status, v["error"].as_str().unwrap_or("Not allowed")),
+    };
     if let Some(offer) = offer {
         sse_start(w)?;
         let text = format!("{}?", offer["summary"].as_str().unwrap_or_default());
@@ -1220,23 +1659,19 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         return Ok(());
     }
 
-    // Bhav and history live in the session (memory only, B-5).
-    let (mut msgs, steer, temperature, conv_id) = {
+    // History lives in the session (memory only).
+    let mut taste = Taste::load(&ctx.space);
+    let profile = taste.profile();
+    taste.observe(&message, now_unix() / 86_400);
+    if let Err(e) = taste.save(&ctx.space) {
+        crate::maya::log::error(&format!("taste not saved: {e}"));
+    }
+    let (mut msgs, conv_id) = {
         let mut sessions = lock(&app.sessions)?;
         let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) else {
             return json_err(w, "401 Unauthorized", "Your session has ended. Please sign in again");
         };
         let conv_id = s.conv_id;
-        if plan.bhav {
-            if s.bhav.mode == BhavMode::Neutral {
-                s.bhav = BhavState::active(AffectVector::neutral(), 0.5, 1.0);
-            }
-            s.bhav.observe_text(&message);
-        } else {
-            s.bhav.pause();
-        }
-        let profile = runtime_profile(&s.bhav, router);
-        let steer = if plan.reply_steering { runtime_steer(&s.bhav, router) } else { Vec::new() };
         s.history.push(OpenAiChatMessage { role: "user".into(), content: message.clone() });
         let model_floor = s.history.len().saturating_sub(HISTORY_MESSAGES);
         let mut system = format!("{IDENTITY}\n{}", profile.system_preamble);
@@ -1280,7 +1715,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         }
         let mut msgs = vec![OpenAiChatMessage { role: "system".into(), content: system }];
         msgs.extend(s.history[first..].iter().cloned());
-        (msgs, steer, profile.temperature, conv_id)
+        (msgs, conv_id)
     };
 
     sse_start(w)?;
@@ -1297,7 +1732,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     let st = &mut *guard;
     if let (Some(spec), Some((name, Ok(text)))) = (&reader, &doc) {
         sse(w, &json!({ "reading": name }));
-        let mut agent = EngineAgent::new(&mut st.engine, 0.0);
+        let mut agent = EngineAgent::new(st.engine_mut()?, 0.0);
         let mut keep = || sse_keepalive(w);
         let notes = match subagent::digest_cancellable(&mut agent, spec, name, text, &message, &mut keep) {
             Ok(d) => d.text,
@@ -1309,15 +1744,17 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         };
         msgs[0].content = msgs[0].content.replace(DIGEST_SLOT, &notes);
     }
-    // Show which emotion shapes this reply; only verified vectors are applied.
-    let steering = st.shree.as_ref().map(|p| p.steering_for(&steer)).unwrap_or_default();
-    if !steering.is_empty() {
-        let names: Vec<&str> = steer.iter().map(|(c, _)| c.as_str()).collect();
-        sse(w, &json!({ "steer": names }));
-    }
     let prompt = format_chat_prompt(&msgs, &st.model_type);
-    let cfg = TefqGenerateConfig { max_tokens, greedy: temperature <= 1e-6, temperature: temperature.max(0.0), seed: 42 };
-    let res = st.engine.set_steering(steering).and_then(|()| {
+    let cfg = TefqGenerateConfig { max_tokens, greedy: profile.temperature <= 1e-6, temperature: profile.temperature, seed: 42 };
+    let engine = match st.engine_mut() {
+        Ok(e) => e,
+        Err(msg) => {
+            sse(w, &json!({ "error": msg }));
+            return Ok(());
+        }
+    };
+    // Replies to people are never steered; emotion vectors are for the office agents only.
+    let res = engine.set_steering(Vec::new()).and_then(|()| {
         let mm = if !has_media {
             None
         } else {
@@ -1338,12 +1775,12 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             }
         };
         match &mm {
-            None => st.engine.generate_streaming(&prompt, &cfg, Some(&mut on_text)),
-            Some(mm) => st.engine.generate_multimodal(mm, &cfg, Some(&mut on_text)),
+            None => engine.generate_streaming(&prompt, &cfg, Some(&mut on_text)),
+            Some(mm) => engine.generate_multimodal(mm, &cfg, Some(&mut on_text)),
         }
     });
     // Steering is per request: never let one user's state leak into the next request.
-    let _ = st.engine.set_steering(Vec::new());
+    let _ = engine.set_steering(Vec::new());
     drop(guard);
     match res {
         Ok(r) => {
@@ -1353,7 +1790,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             sse(w, &json!({ "done": true, "text": r.text, "truncated": truncated, "tok_per_sec": r.telemetry.decode_tok_per_sec }));
         }
         Err(e) => {
-            eprintln!("generation failed: {e}");
+            crate::maya::log::error(&format!("generation failed: {e}"));
             sse(w, &json!({ "error": "Generation failed; see server log" }));
         }
     }
@@ -1485,7 +1922,6 @@ fn open_chat(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
         return Err(refuse("401 Unauthorized", "Your session ended. Sign in again."));
     };
     s.history = c.messages.clone();
-    s.bhav = BhavState::neutral();
     s.conv_id = s.conv_id.wrapping_add(1);
     s.active_chat_id = Some(c.id.clone());
     serde_json::to_value(c).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))
@@ -1529,7 +1965,6 @@ fn delete_chat(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
             if s.active_chat_id.as_deref() == Some(id) {
                 s.active_chat_id = None;
                 s.history.clear();
-                s.bhav = BhavState::neutral();
                 s.conv_id = s.conv_id.wrapping_add(1);
             }
         }
@@ -1543,7 +1978,6 @@ fn chat_reset(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
         return Err(refuse("401 Unauthorized", "Your session ended. Sign in again."));
     };
     s.history.clear();
-    s.bhav = BhavState::neutral();
     s.conv_id = s.conv_id.wrapping_add(1);
     s.active_chat_id = None;
     Ok(json!({ "ok": true }))
@@ -1608,25 +2042,203 @@ fn org_terms(app: &AppState) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Office chat routed to a cloud model: scrubbed, then checked by the gateway, which flags the
-/// session on any violation. Sending itself is not enabled yet, so nothing leaves the machine.
-fn cloud_chat<W: Write>(app: &AppState, ctx: &Ctx, provider: &str, message: &str, w: &mut W) -> Result<(), String> {
-    let scrubbed = scrub::scrub(message, &org_terms(app));
-    let out = Outbound { task: scrubbed.text.clone(), context: Vec::new(), tools: Vec::new() };
-    match gateway::check(&out, ctx.flagged.is_some()) {
-        Err(reason) => {
+/// A chat message answered online: scrubbed, checked and logged by `online::send`.
+fn online_chat<W: Write>(app: &AppState, ctx: &Ctx, settings: &RunSettings, key: &KeyInfo, message: &str, w: &mut W) -> Result<(), String> {
+    let terms = if ctx.kind == AccountKind::Office { org_terms(app) } else { Vec::new() };
+    let scrubbed = scrub::scrub(message, &terms);
+    let env = RoutingEnvelope { payload: scrubbed.text, node_ids: Vec::new(), map: scrubbed.map };
+    let to = match key.kind {
+        ProviderKind::MyServer => Thinking::MyServer { id: key.id.clone(), model: key.model.clone() },
+        // `online_key` never returns a local server.
+        ProviderKind::ApiKey | ProviderKind::LocalServer => Thinking::Online { provider: key.id.clone(), model: key.model.clone() },
+    };
+    let most = env.payload.len() / 4 + ONLINE_MAX_TOKENS as usize;
+    if let Err(why) = spend::allow(&keys_dir(app, ctx), now_unix(), 0.0, key.price, most) {
+        return json_err(w, "409 Conflict", &why);
+    }
+    // Only history that stays on this computer is used; the provider gets this message alone.
+    let conv_id = {
+        let mut sessions = lock(&app.sessions)?;
+        let Some(s) = sessions.get_mut(&ctx.token, Instant::now()) else {
+            return json_err(w, "401 Unauthorized", "Your session has ended. Please sign in again");
+        };
+        s.history.push(OpenAiChatMessage { role: "user".into(), content: message.to_string() });
+        s.conv_id
+    };
+    let sent = online::send(&ctx.space, &keys_dir(app, ctx), settings, &to, &env, ONLINE_MAX_TOKENS, ctx.flagged.is_some(), &*app.transport);
+    match sent {
+        Ok(reply) => {
+            if let Some(price) = key.price {
+                let tokens = if reply.tokens > 0 { reply.tokens as usize } else { most };
+                if let Err(e) = spend::record(&keys_dir(app, ctx), now_unix(), "", spend::cost(price, tokens)) {
+                    crate::maya::log::error(&e);
+                }
+            }
+            save_assistant_reply(app, ctx, conv_id, &reply.text);
+            sse_start(w)?;
+            sse(w, &json!({ "delta": reply.text }));
+            sse(w, &json!({ "done": true, "text": reply.text, "truncated": false, "tok_per_sec": 0.0 }));
+            Ok(())
+        }
+        Err(SendError::Flagged(reason)) => {
             flag_session(app, &ctx.token, &reason.to_string());
-            gateway::log_egress(&ctx.space, &EgressEntry::new(provider, &scrubbed.text, Some(&reason))?)?;
             json_err(w, "403 Forbidden", &format!("Blocked, and this session is now flagged: {reason}"))
         }
-        // shortcut: no HTTPS client crate is approved yet, so cloud sending stops here. Add one
-        // (with the user's OK), send the checked payload, then restore it with `scrubbed.restore`.
-        Ok(_payload) => json_err(
-            w,
-            "501 Not Implemented",
-            "Cloud sending is not enabled yet (needs an approved HTTPS client). Nothing was sent.",
-        ),
+        Err(SendError::NotAllowed(why)) => json_err(w, "409 Conflict", &why),
+        Err(SendError::Failed(why)) => {
+            crate::maya::log::error(&format!("online chat failed: {why}"));
+            json_err(w, "502 Bad Gateway", &why)
+        }
     }
+}
+
+// ---------- what Maya has learned (each account sees only its own) ----------
+
+fn taste_view(t: &Taste) -> Value {
+    json!({ "length": t.length, "avoid": t.avoid, "paused": t.paused, "topics": t.top() })
+}
+
+fn change_taste(ctx: &Ctx, change: impl FnOnce(&mut Taste)) -> Result<Value, Refusal> {
+    let mut t = Taste::load(&ctx.space);
+    change(&mut t);
+    t.save(&ctx.space).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    Ok(taste_view(&t))
+}
+
+#[derive(Deserialize)]
+struct StatedTaste {
+    length: Length,
+    #[serde(default)]
+    avoid: String,
+    #[serde(default)]
+    paused: bool,
+}
+
+fn save_taste(ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let s: StatedTaste = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if s.avoid.chars().count() > 200 {
+        return Err(refuse("400 Bad Request", "Keep \"avoid\" under 200 characters"));
+    }
+    change_taste(ctx, |t| {
+        t.length = s.length;
+        t.avoid = s.avoid.trim().to_string();
+        t.paused = s.paused;
+    })
+}
+
+// ---------- where AI runs ----------
+
+/// Keys are personal, or shared by the whole office and managed by its administrator.
+fn keys_dir(app: &AppState, ctx: &Ctx) -> PathBuf {
+    match ctx.kind {
+        AccountKind::Office => app.org_dir(),
+        AccountKind::Personal => ctx.space.clone(),
+    }
+}
+
+/// The key online requests use, if the run mode allows going online at all.
+fn online_key(app: &AppState, ctx: &Ctx) -> Option<KeyInfo> {
+    let s = run_mode::load(&app.root, ctx.kind, &ctx.space);
+    if s.mode == RunMode::Offline || s.no_internet {
+        return None;
+    }
+    // shortcut: chat uses the first key; goals choose per agent.
+    keys::list(&keys_dir(app, ctx)).into_iter().find(|k| k.kind != ProviderKind::LocalServer)
+}
+
+fn spend_view(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
+    let dir = keys_dir(app, ctx);
+    let caps = spend::load_caps(&dir).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    Ok(json!({
+        "per_goal_cents": caps.per_goal_cents,
+        "per_month_cents": caps.per_month_cents,
+        "spent_cents": spend::month_total(&dir, now_unix()),
+        "can_change": may_change_online(app, ctx).is_ok(),
+    }))
+}
+
+fn set_spend(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_online(app, ctx)?;
+    let caps: spend::Caps = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    spend::save_caps(&keys_dir(app, ctx), &caps)
+        .map(|()| json!({ "ok": true }))
+        .map_err(|e| refuse("400 Bad Request", &e))
+}
+
+/// The Doctor: hardware numbers and plain rules. It never sees what anyone is working on.
+fn doctor_advice(app: &AppState, ctx: &Ctx) -> Value {
+    let mut list = models::discover(&app.root, app.models_dir());
+    models::add_fit(&mut list);
+    let fits: Vec<models::Fit> = list.iter().filter_map(|(e, _)| e.fit).collect();
+    let best = [models::Fit::Fits, models::Fit::Slow, models::Fit::WontFit].into_iter().find(|f| fits.contains(f));
+    let has_key = keys::list(&keys_dir(app, ctx)).iter().any(|k| k.kind != ProviderKind::LocalServer);
+    let free_ram = crate::doctor::DoctorEngine::probe().memory.free_ram_bytes / (1024 * 1024);
+    let (mode, lines) = advice::recommend(best, has_key, free_ram);
+    json!({ "mode": mode, "advice": lines })
+}
+
+fn may_change_online(app: &AppState, ctx: &Ctx) -> Result<(), Refusal> {
+    if ctx.kind == AccountKind::Office && !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Only an administrator can change where AI runs"));
+    }
+    Ok(())
+}
+
+fn run_mode_view(app: &AppState, ctx: &Ctx) -> Value {
+    let s = run_mode::load(&app.root, ctx.kind, &ctx.space);
+    json!({
+        "mode": s.mode,
+        "no_internet": s.no_internet,
+        "keys": keys::list(&keys_dir(app, ctx)),
+        "can_change": may_change_online(app, ctx).is_ok(),
+    })
+}
+
+fn set_run_mode(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_online(app, ctx)?;
+    let s: RunSettings = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    run_mode::save(&app.root, ctx.kind, &ctx.space, &s)
+        .map(|()| json!({ "ok": true }))
+        .map_err(|e| refuse("500 Internal Server Error", &e))
+}
+
+#[derive(Deserialize)]
+struct NewKey {
+    kind: ProviderKind,
+    label: String,
+    base_url: String,
+    model: String,
+    /// A local server may need none.
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    price: Option<f32>,
+}
+
+fn add_key(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_online(app, ctx)?;
+    // The parse error could quote the body, which holds the key.
+    let k: NewKey = serde_json::from_slice(body).map_err(|_| refuse("400 Bad Request", "Fill in every field"))?;
+    // It makes this computer call one of its own ports, so only someone at this computer may add it.
+    if k.kind == ProviderKind::LocalServer && !app.local_files {
+        return Err(refuse("403 Forbidden", "A local server can be added only on the computer Maya runs on"));
+    }
+    let dir = keys_dir(app, ctx);
+    keys::add(&dir, k.kind, &k.label, &k.base_url, &k.model, &k.key)
+        .and_then(|info| {
+            keys::set_price(&dir, &info.id, k.price).inspect_err(|_| {
+                let _ = keys::remove(&dir, &info.id);
+            })?;
+            Ok(json!(keys::find(&dir, &info.id)))
+        })
+        .map_err(|e| refuse("400 Bad Request", &e))
+}
+
+fn remove_key(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
+    may_change_online(app, ctx)?;
+    keys::remove(&keys_dir(app, ctx), id)
+        .map(|()| json!({ "ok": true }))
+        .map_err(|e| refuse("404 Not Found", &e))
 }
 
 // ---------- voice ----------
@@ -1646,7 +2258,7 @@ impl AppState {
             .as_mut()
             .ok_or(("503 Service Unavailable", "Voice is not set up. Start Maya with --whisper <model dir>".to_string()))?;
         v.transcribe(body).map_err(|e| {
-            eprintln!("voice failed: {e}");
+            crate::maya::log::error(&format!("voice failed: {e}"));
             ("500 Internal Server Error", "Speech recognition failed; see server log".to_string())
         })
     }
@@ -1757,6 +2369,21 @@ fn start_job(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, req: JobReq) ->
     start_job_as(app, engine, ctx, req, None)
 }
 
+/// What the company's rules say about a request.
+fn company_verdict(app: &AppState, task_kind: &str, text: &str) -> Result<vak::Verdict, Refusal> {
+    let rules = vak::load(&app.org_dir()).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    let lower = text.to_ascii_lowercase();
+    Ok(vak::evaluate(
+        &rules,
+        &vak::Facts {
+            task_kind,
+            day_of_week: weekday(now_unix(), utc_offset()),
+            text,
+            irreversible: IRREVERSIBLE_WORDS.iter().any(|w| lower.contains(w)),
+        },
+    ))
+}
+
 fn create_job_entry(
     app: &AppState,
     ctx: &Ctx,
@@ -1808,7 +2435,7 @@ fn start_job_as(
     if let Some(id) = lock(&app.jobs).map_err(|e| refuse("500 Internal Server Error", &e))?.active_with_key(&ctx.user_id, key) {
         return Ok(id);
     }
-    let plan = provider_router::plan(ctx.kind, task_for(kind), false, None, false).map_err(|e| refuse("403 Forbidden", e))?;
+    let plan = provider_router::plan(ctx.kind, task_for(kind), None, false).map_err(|e| refuse("403 Forbidden", e))?;
     let org = app.org_dir();
     if kind == JobKind::Digest {
         if req.channel.is_empty() {
@@ -1821,16 +2448,7 @@ fn start_job_as(
 
     // Vak: the company's rules are checked before any agent acts.
     if ctx.kind == AccountKind::Office {
-        let rules = vak::load(&org).map_err(|e| refuse("500 Internal Server Error", &e))?;
-        let text = format!("{task}\n{}\n{}", req.text, req.code);
-        let lower = text.to_ascii_lowercase();
-        let facts = vak::Facts {
-            task_kind: kind.as_str(),
-            day_of_week: weekday(now_unix()),
-            text: &text,
-            irreversible: IRREVERSIBLE_WORDS.iter().any(|w| lower.contains(w)),
-        };
-        let verdict = vak::evaluate(&rules, &facts);
+        let verdict = company_verdict(app, kind.as_str(), &format!("{task}\n{}\n{}", req.text, req.code))?;
         let acting_as_admin = approved_by.is_some() || is_admin(app, ctx);
         match verdict.action {
             vak::Action::Deny => {
@@ -1888,22 +2506,25 @@ fn start_job_as(
         engine_queue: Arc::clone(&app.engine_queue),
     };
     req.task = task;
-    std::thread::spawn(move || {
-        let res = run_job(&jc, &engine, &req);
-        let status = match &res {
-            Ok(()) => JobStatus::Done,
-            Err(e) => {
-                if let Ok(mut j) = jc.jobs.lock() {
-                    j.push(&jc.id, json!({ "error": e }));
-                }
-                JobStatus::Failed
-            }
-        };
-        if let Ok(mut j) = jc.jobs.lock() {
-            j.set_status(&jc.id, status);
-        }
-    });
+    std::thread::spawn(move || finish_job(&jc.jobs, &jc.id, || run_job(&jc, &engine, &req)));
     Ok(id)
+}
+
+/// Runs a job and records how it ended.
+fn finish_job(jobs: &Mutex<Jobs>, id: &str, run: impl FnOnce() -> Result<(), String>) {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("The task stopped unexpectedly. Try again".into()));
+    let status = match &res {
+        Ok(()) => JobStatus::Done,
+        Err(e) => {
+            if let Ok(mut j) = jobs.lock() {
+                j.push(id, json!({ "error": e }));
+            }
+            JobStatus::Failed
+        }
+    };
+    if let Ok(mut j) = jobs.lock() {
+        j.set_status(id, status);
+    }
 }
 
 fn list_approvals(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
@@ -2077,7 +2698,7 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
     }
     let st = &mut *guard;
     let profile = st.shree.clone();
-    let base = EngineAgent::new(&mut st.engine, 0.0);
+    let base = EngineAgent::new(st.engine_mut()?, 0.0);
     let mut agent = match profile {
         Some(p) => base.with_profile(p)?,
         None => base,
@@ -2123,7 +2744,7 @@ fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
                     approve_irreversible: req.approved,
                     simulate_lease_expiry_first_node: false,
                 };
-                let r = run_graph1(&mut tap, &req.task, &BhavState::neutral(), &opts, &mut board)?;
+                let r = run_graph1(&mut tap, &req.task, &opts, &mut board)?;
                 (r.trace_lines, json!({ "answer": r.final_answer }))
             } else {
                 let language = language_of(&req.path);
@@ -2246,13 +2867,13 @@ fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> 
         return Err(refuse("400 Bad Request", "Say or type 1-4000 characters"));
     }
     supersede(app, ctx);
-    if let Some(offer) = desktop_offer(app, ctx, true, &req.text) {
+    if let Some(offer) = desktop_offer(app, ctx, true, &req.text)? {
         return Ok(json!({ "jobs": [], "chat": [], "problems": [], "desktop": offer }));
     }
     let (mut started, mut chat, mut problems) = (Vec::new(), Vec::new(), Vec::new());
     for intent in jobs::classify(&req.text) {
         match intent {
-            Intent::Job(kind, task) if provider_router::plan(ctx.kind, task_for(kind), false, None, false).is_ok() && kind != JobKind::Digest => {
+            Intent::Job(kind, task) if provider_router::plan(ctx.kind, task_for(kind), None, false).is_ok() && kind != JobKind::Digest => {
                 let jr = JobReq { kind: kind.as_str().into(), task: task.clone(), code: req.code.clone(), approved: req.approved, ..JobReq::default() };
                 match start_job(app, engine, ctx, jr) {
                     Ok(id) => started.push(json!({ "id": id, "kind": kind, "title": task })),
@@ -2297,11 +2918,33 @@ fn take_screen(app: &AppState, ctx: &Ctx) -> Option<String> {
 }
 
 /// Offers the desktop action this whole text asks for (when Maya runs on this laptop), as a new proposal.
-fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> Option<Value> {
+/// Office accounts are held to the company rules here too.
+fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> Result<Option<Value>, Refusal> {
     if !app.local_files || !no_file_named {
-        return None;
+        return Ok(None);
     }
-    let action = computer::parse(text)?;
+    let action = match computer::parse(text) {
+        // Offered only if Windows has an app by that name; otherwise the text is ordinary chat.
+        Some(computer::Action::Installed(name, id)) if id.is_empty() => computer::find_app(&name),
+        a => a,
+    };
+    let Some(action) = action else { return Ok(None) };
+    if ctx.kind == AccountKind::Office {
+        let verdict = company_verdict(app, "desktop", text)?;
+        let title = verdict.title.unwrap_or_default();
+        match verdict.action {
+            vak::Action::Deny => return Err(refuse("403 Forbidden", &format!("Blocked by company rule: {title}"))),
+            // An administrator's own "Allow once" is the approval.
+            vak::Action::RequireApproval if !is_admin(app, ctx) => {
+                return Err(refuse("403 Forbidden", &format!("Only an administrator can do this (company rule: {title})")))
+            }
+            _ => {}
+        }
+    }
+    Ok(new_proposal(app, ctx, action))
+}
+
+fn new_proposal(app: &AppState, ctx: &Ctx, action: computer::Action) -> Option<Value> {
     let summary = computer::describe(&action);
     let id = match random_bytes(8) {
         Ok(b) => hex(&b),
@@ -2355,7 +2998,7 @@ fn desktop_action(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
         return Err(refuse("400 Bad Request", "Request is too long"));
     }
     supersede(app, ctx);
-    desktop_offer(app, ctx, true, &req.text).ok_or_else(|| refuse("400 Bad Request", computer::HELP))
+    desktop_offer(app, ctx, true, &req.text)?.ok_or_else(|| refuse("400 Bad Request", computer::HELP))
 }
 
 #[derive(Deserialize)]
@@ -2391,6 +3034,24 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
     } else if matches!(p.action, computer::Action::Control(_)) {
         // The task itself runs in /api/control, streamed to the window that allowed it.
         json!({ "status": "allowed", "control": true, "message": "Maya is using your computer. Press Esc to stop." })
+    } else if computer::reads_back(&p.action) {
+        // News and web searches: the user's browser fetches the page, then Maya reads it off the
+        // screen like "what's on my screen?". No network code in Maya; the address is logged.
+        // shortcut: waits ~7 s holding the proposals lock; fine for one person per Maya, move it out if shared.
+        let logged = computer::address(&p.action).map_or(Ok(()), |url| EgressEntry::new("browser (you allowed)", &url, None).and_then(|e| gateway::log_egress(&ctx.space, &e)));
+        match logged.and_then(|()| computer::run(&p.action)) {
+            Ok(()) => {
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                match computer::read_screen() {
+                    Ok(text) => {
+                        p.seen = Some(text);
+                        json!({ "status": "done", "message": "Opened in your browser and read the page.", "answer": true })
+                    }
+                    Err(e) => json!({ "status": "done", "message": format!("Opened in your browser, but Maya couldn't read the page: {e}") }),
+                }
+            }
+            Err(e) => json!({ "status": "failed", "message": e }),
+        }
     } else if p.action == computer::Action::Screen {
         // shortcut: reads (about 1 s) while holding the proposals lock; move outside it if several people share one Maya.
         match computer::read_screen() {
@@ -2473,9 +3134,9 @@ fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, bod
 
 #[cfg(windows)]
 fn run_on_desk<W: Write>(app: &AppState, engine: &Engine, task: &str, w: &mut W) -> control::End {
-    let picture = app.omni.lock().map(|o| o.is_some()).unwrap_or(false);
+    let picture = app.pictures();
     let hud_stop = crate::maya::hud::report("thinking", "Using your computer \u{b7} Esc to stop", None).map_or(0, |r| r.0);
-    let mut host = DeskHost { app, engine, w, desk: control::Desk::start(), picture, hud_stop, caption: String::new(), gone: false };
+    let mut host = DeskHost { app, engine, w, desk: control::Desk::start(move || crate::maya::hud::stops() > hud_stop), picture, hud_stop, caption: String::new(), gone: false };
     control::run_task(task, &mut host)
 }
 
@@ -2516,7 +3177,7 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
         let st = &mut *guard;
         let msgs = [OpenAiChatMessage { role: "system".into(), content: system.into() }, OpenAiChatMessage { role: "user".into(), content: user.into() }];
         let cfg = TefqGenerateConfig { max_tokens: 160, greedy: true, temperature: 0.0, seed: 42 };
-        st.engine.set_steering(Vec::new())?;
+        st.engine_mut()?.set_steering(Vec::new())?;
         let mm = match picture {
             Some(png) => {
                 let turns: Vec<(String, String)> = msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
@@ -2533,8 +3194,8 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
             sse_keepalive(w) && !esc.esc_pressed() && pill_ok
         };
         let r = match &mm {
-            Some(mm) => st.engine.generate_multimodal(mm, &cfg, Some(&mut on_text)),
-            None => st.engine.generate_streaming(&prompt, &cfg, Some(&mut on_text)),
+            Some(mm) => st.engine_mut()?.generate_multimodal(mm, &cfg, Some(&mut on_text)),
+            None => st.engine_mut()?.generate_streaming(&prompt, &cfg, Some(&mut on_text)),
         };
         r.map(|r| r.text)
     }
@@ -3059,6 +3720,136 @@ mod tests {
     }
 
     #[test]
+    fn test_the_model_list_takes_the_users_folder_and_never_shows_paths() {
+        let mut app = app("model_list");
+        app.local_files = true;
+        let packs = app.root.join("packs");
+        crate::tefq_engine::tests::write_synthetic_pack(&packs.join("first"), 128);
+        let own = app.root.join("elsewhere").join("mine");
+        crate::tefq_engine::tests::write_synthetic_pack(&own, 128);
+        app.set_model_dir(&packs.join("first"));
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let body = json!({ "path": own.display().to_string() }).to_string();
+        let r = call(&app, "POST", "/api/models/add", Some(&ravi), &body);
+        assert!(r.starts_with("HTTP/1.1 403"), "office staff can't change the shared model: {r}");
+        let r = call(&app, "POST", "/api/models/add", Some(&asha), &body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let r = call(&app, "GET", "/api/models", Some(&asha), "");
+        let v = body_of(&r);
+        assert_eq!(v["models"][0]["id"], "first");
+        assert_eq!(v["models"][0]["in_use"], true);
+        assert_eq!(v["models"][1]["id"], "mine");
+        assert!(!r.contains("elsewhere") && !r.contains("packs"), "folder paths stay on the server: {r}");
+        let r = call(&app, "POST", "/api/models/use", Some(&asha), r#"{"id":"../mine"}"#);
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        app.local_files = false;
+        let r = call(&app, "POST", "/api/models/add", Some(&asha), &body);
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_the_page_learns_why_the_graphics_card_is_unused_and_who_may_retry() {
+        let app = app("gpu_retry");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let reason = "Windows doesn't see the graphics card right now.";
+        app.set_gpu_error(Some(reason.into()));
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let boss = sign_in(&app, "boss", "battery staple");
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["gpu_error"], reason);
+        let r = call(&app, "POST", "/api/engine/retry-gpu", Some(&ravi), "");
+        assert!(r.starts_with("HTTP/1.1 403"), "a reload pauses everyone, so office staff can't start one: {r}");
+        // Allowed for these two; this test has no model, so there is nothing to reload.
+        for tok in [&asha, &boss] {
+            let r = call(&app, "POST", "/api/engine/retry-gpu", Some(tok), "");
+            assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+        }
+        app.set_gpu_error(None);
+        assert!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["gpu_error"].is_null());
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_company_rules_cover_computer_actions() {
+        let mut app = app("desktop_rules");
+        app.local_files = true;
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let say = |tok: &str, text: &str| call(&app, "POST", "/api/dispatch", Some(tok), &json!({ "text": text }).to_string());
+        let text = "use my computer to delete the production database";
+        let r = say(&ravi, text);
+        assert!(r.starts_with("HTTP/1.1 403") && r.contains("company rule"), "{r}");
+        let r = call(&app, "POST", "/api/desktop", Some(&ravi), &json!({ "text": text }).to_string());
+        assert!(r.starts_with("HTTP/1.1 403") && r.contains("company rule"), "{r}");
+        assert!(body_of(&say(&ravi, "use my computer to write a note"))["desktop"].is_object(), "other tasks are still offered");
+        assert!(body_of(&say(&asha, text))["desktop"].is_object(), "personal accounts have no company rules");
+    }
+
+    #[test]
+    fn test_a_slow_sign_in_does_not_hold_up_others() {
+        let app = Arc::new(app("slow_login"));
+        let tok = sign_in(&app, "asha", "correct horse");
+        AccountStore::update_locked(&AppState::accounts_path(&app.root), &app.accounts, |s| s.add("slow", AccountKind::Personal, "battery staple", 6_000_000).map(|_| ())).unwrap();
+        let start = Instant::now();
+        let a = Arc::clone(&app);
+        let h = std::thread::spawn(move || sign_in(&a, "slow", "battery staple"));
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        assert!(call(&app, "GET", "/api/chats", Some(&tok), "").starts_with("HTTP/1.1 200"));
+        let waited = t.elapsed();
+        h.join().unwrap();
+        assert!(waited * 4 < start.elapsed(), "waited {waited:?} for another person's password check");
+
+        // Guesses sent at the same time still count one by one.
+        let hs: Vec<_> = (0..12).map(|_| { let a = Arc::clone(&app); std::thread::spawn(move || call(&a, "POST", "/api/login", None, r#"{"name":"ravi","password":"nope"}"#)) }).collect();
+        let tried = hs.into_iter().map(|h| h.join().unwrap()).filter(|r| r.starts_with("HTTP/1.1 401")).count();
+        assert_eq!(tried, 5);
+    }
+
+    #[test]
+    fn test_sessions_last_while_in_use_but_the_status_pill_is_not_use() {
+        let app = app("sliding");
+        let tok = sign_in(&app, "asha", "correct horse");
+        let left = || app.sessions.lock().unwrap().get_mut(&tok, Instant::now()).unwrap().expires - Instant::now();
+        let age = || app.sessions.lock().unwrap().get_mut(&tok, Instant::now()).unwrap().expires = Instant::now() + Duration::from_secs(60);
+        age();
+        call(&app, "POST", "/api/hud", Some(&tok), r#"{"phase":"ready"}"#);
+        assert!(left() < Duration::from_secs(61), "the page's own timer must not keep a session alive");
+        call(&app, "GET", "/api/me", Some(&tok), "");
+        assert!(left() > Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn test_a_job_that_panics_is_marked_failed() {
+        let jobs = Arc::new(Mutex::new(Jobs::default()));
+        jobs.lock().unwrap().create("j1", "u", JobKind::Learn, "t", 0, 7);
+        finish_job(&jobs, "j1", || panic!("test panic"));
+        let j = jobs.lock().unwrap();
+        assert_eq!(j.list("u")[0]["status"], "failed");
+        assert_eq!(j.active_with_key("u", 7), None, "the same request can be started again");
+    }
+
+    #[test]
+    fn test_me_answers_while_a_helper_is_busy() {
+        let mut app = app("busy_helper");
+        app.enable_voice("python".into(), "whisper".into());
+        let tok = sign_in(&app, "asha", "correct horse");
+        let app = Arc::new(app);
+        let _busy = (app.voice.lock().unwrap(), app.omni.lock().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let a = Arc::clone(&app);
+        std::thread::spawn(move || tx.send(body_of(&call(&a, "GET", "/api/me", Some(&tok), ""))));
+        let me = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("/api/me waited for the voice helper");
+        assert_eq!((me["voice"].as_bool(), me["pictures"].as_bool()), (Some(true), Some(false)));
+    }
+
+    #[test]
     fn test_desktop_proposals_run_once_expire_and_stay_in_their_session() {
         // No proposal here is ever allowed while fresh, so nothing opens on the test machine.
         let mut app = app("desktop");
@@ -3376,11 +4167,277 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
+    /// Waits for a goal to stop running and returns its page data.
+    fn finished_goal(app: &AppState, token: &str, id: &str) -> Value {
+        for _ in 0..300 {
+            let v = body_of(&call(app, "GET", &format!("/api/goals/{id}"), Some(token), ""));
+            if v["state"] != "running" {
+                return v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the goal never finished");
+    }
+
+    /// Passes every check, so a goal runs through online.
+    struct Agreeable;
+
+    impl online::Transport for Agreeable {
+        fn post(&self, _url: &str, _key: &str, body: &str) -> Result<(u16, String), String> {
+            let text = if body.contains("Check the result") { r#"{"pass":true}"# } else { "The launch is on 3 May." };
+            Ok((200, json!({ "choices": [{ "message": { "content": text } }] }).to_string()))
+        }
+    }
+
+    #[test]
+    fn test_a_goal_with_tests_needs_python_and_says_the_tests_will_check_it() {
+        let mut app = app("goaltests");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let new = |tests: &str| json!({ "text": "fix f", "material": "def f():\n    return 0", "tests": tests }).to_string();
+        assert!(call(&app, "POST", "/api/goals", Some(&asha), &new("f() == 1")).starts_with("HTTP/1.1 503"));
+        app.python = Some("python".into());
+        assert!(call(&app, "POST", "/api/goals", Some(&asha), &new("f()")).starts_with("HTTP/1.1 400"));
+        let plan = body_of(&call(&app, "POST", "/api/goals", Some(&asha), &new("f() == 1")));
+        let check = plan["steps"].as_array().and_then(|s| s.last()).cloned().unwrap_or_default();
+        assert_eq!(check["place"], "your tests, on this computer", "{plan}");
+    }
+
+    #[test]
+    fn test_a_goal_is_planned_run_and_shows_exactly_what_left() {
+        let mut app = app("goal");
+        app.transport = Arc::new(Agreeable);
+        let asha = sign_in(&app, "asha", "correct horse");
+        let key = json!({ "kind": "api_key", "label": "Mine", "base_url": "https://api.example.com/v1", "model": "m1", "key": "test-key-000000000000WXYZ" }).to_string();
+        call(&app, "POST", "/api/keys", Some(&asha), &key);
+        call(&app, "POST", "/api/run-mode", Some(&asha), r#"{"mode":"online"}"#);
+
+        let new = json!({ "text": "when is the launch", "material": "The launch is 3 May. Mail asha@example.com." }).to_string();
+        let plan = body_of(&call(&app, "POST", "/api/goals", Some(&asha), &new));
+        assert_eq!((plan["state"].as_str(), plan["steps"].as_array().map(Vec::len)), (Some("planned"), Some(2)), "{plan}");
+        assert_eq!(plan["steps"][0]["place"], "online: Mine");
+        let id = plan["id"].as_str().unwrap().to_string();
+        assert!(call(&app, "GET", &format!("/api/goals/{id}/steps/write/sent"), Some(&asha), "").starts_with("HTTP/1.1 404"), "nothing left yet");
+
+        assert!(call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&asha), "").starts_with("HTTP/1.1 200"));
+        let done = finished_goal(&app, &asha, &id);
+        assert_eq!((done["state"].as_str(), done["answer"].as_str()), (Some("done"), Some("The launch is on 3 May.")), "{done}");
+        assert_eq!(done["steps"][0]["left_computer"], true);
+
+        let sent = body_of(&call(&app, "GET", &format!("/api/goals/{id}/steps/write/sent"), Some(&asha), ""));
+        let text = sent["text"].as_str().unwrap();
+        assert!(text.contains("launch is 3 May") && !text.contains("asha@example.com"), "{text}");
+
+        // Another account can neither read it nor run it.
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        for (method, uri) in [("GET", format!("/api/goals/{id}")), ("POST", format!("/api/goals/{id}/start"))] {
+            assert!(call(&app, method, &uri, Some(&ravi), "").starts_with("HTTP/1.1 404"), "{uri}");
+        }
+        assert_eq!(body_of(&call(&app, "GET", "/api/goals", Some(&asha), ""))["goals"].as_array().map(Vec::len), Some(1));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a_goal_with_a_secret_is_stopped_and_flags_the_session() {
+        let mut app = app("goalflag");
+        let stub = Arc::new(Echo::default());
+        app.transport = stub.clone();
+        let asha = sign_in(&app, "asha", "correct horse");
+        let key = json!({ "kind": "api_key", "label": "Mine", "base_url": "https://api.example.com/v1", "model": "m1", "key": "test-key-000000000000WXYZ" }).to_string();
+        call(&app, "POST", "/api/keys", Some(&asha), &key);
+        call(&app, "POST", "/api/run-mode", Some(&asha), r#"{"mode":"online"}"#);
+        let plan = body_of(&call(&app, "POST", "/api/goals", Some(&asha), r#"{"text":"remember password=hunter2"}"#));
+        let id = plan["id"].as_str().unwrap();
+        call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&asha), "");
+        let end = finished_goal(&app, &asha, id);
+        assert_eq!(end["state"], "needs you", "{end}");
+        assert_eq!(stub.0.load(Ordering::SeqCst), 0, "nothing was sent");
+        assert!(!body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["flagged"].is_null());
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a_local_server_runs_a_goal_offline_and_a_step_can_be_placed() {
+        let mut app = app("goallocal");
+        app.transport = Arc::new(Agreeable);
+        let asha = sign_in(&app, "asha", "correct horse");
+        let local = r#"{"kind":"local_server","label":"Ollama","base_url":"http://127.0.0.1:11434/v1","model":"llama3"}"#;
+        app.local_files = false;
+        assert!(call(&app, "POST", "/api/keys", Some(&asha), local).starts_with("HTTP/1.1 403"), "only on the computer Maya runs on");
+        app.local_files = true;
+        let added = body_of(&call(&app, "POST", "/api/keys", Some(&asha), local));
+        let server = added["id"].as_str().unwrap().to_string();
+
+        let plan = body_of(&call(&app, "POST", "/api/goals", Some(&asha), r#"{"text":"when is the launch"}"#));
+        assert_eq!(plan["steps"][0]["place"], "local server: Ollama", "{plan}");
+        assert_eq!(plan["places"][0]["id"], server.as_str());
+        let id = plan["id"].as_str().unwrap();
+        let bad = r#"{"placements":{"write":"no-such-place"}}"#;
+        assert!(call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&asha), bad).starts_with("HTTP/1.1 400"));
+        let pick = json!({ "placements": { "write": server } }).to_string();
+        assert!(call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&asha), &pick).starts_with("HTTP/1.1 200"));
+        let done = finished_goal(&app, &asha, id);
+        // This stand-in approves everything, so its word on the result doesn't count.
+        assert_eq!((done["state"].as_str(), done["steps"][0]["left_computer"].as_bool()), (Some("not checked"), Some(false)), "{done}");
+        assert!(body_of(&call(&app, "GET", "/api/egress", Some(&asha), ""))["entries"].as_array().unwrap().is_empty());
+
+        let saved = json!({ "researcher": server }).to_string();
+        assert!(call(&app, "POST", "/api/placement", Some(&asha), &saved).starts_with("HTTP/1.1 200"));
+        assert_eq!(body_of(&call(&app, "GET", "/api/placement", Some(&asha), ""))["agents"]["researcher"], server.as_str());
+        for bad in [r#"{"researcher":"gone"}"#, r#"{"boss":"here"}"#] {
+            assert!(call(&app, "POST", "/api/placement", Some(&asha), bad).starts_with("HTTP/1.1 400"), "{bad}");
+        }
+        let advice = body_of(&call(&app, "GET", "/api/doctor", Some(&asha), ""));
+        assert!(advice["mode"].is_string() && !advice["advice"].as_array().unwrap().is_empty(), "{advice}");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a_spending_limit_stops_a_goal_before_anything_is_sent() {
+        let mut app = app("goalspend");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let key = json!({ "kind": "api_key", "label": "Mine", "base_url": "https://api.example.com/v1", "model": "m1", "key": "test-key-000000000000WXYZ", "price": 100.0 }).to_string();
+        call(&app, "POST", "/api/keys", Some(&asha), &key);
+        call(&app, "POST", "/api/run-mode", Some(&asha), r#"{"mode":"online"}"#);
+        assert!(call(&app, "POST", "/api/spend", Some(&asha), r#"{"per_goal_cents":1,"per_month_cents":null}"#).starts_with("HTTP/1.1 200"));
+
+        let stub = Arc::new(Echo::default());
+        app.transport = stub.clone();
+        let plan = body_of(&call(&app, "POST", "/api/goals", Some(&asha), r#"{"text":"when is the launch"}"#));
+        assert!(plan["estimate_cents"].as_f64().unwrap() > 1.0, "{plan}");
+        let id = plan["id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&asha), "");
+        let end = finished_goal(&app, &asha, &id);
+        assert!(end["note"].as_str().unwrap().contains("spending limit"), "{end}");
+        assert_eq!(stub.0.load(Ordering::SeqCst), 0);
+
+        app.transport = Arc::new(Agreeable);
+        call(&app, "POST", "/api/spend", Some(&asha), r#"{"per_goal_cents":1000,"per_month_cents":null}"#);
+        call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&asha), "");
+        let end = finished_goal(&app, &asha, &id);
+        assert_eq!(end["state"], "done", "{end}");
+        assert!(body_of(&call(&app, "GET", "/api/spend", Some(&asha), ""))["spent_cents"].as_f64().unwrap() > 0.0);
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_what_maya_learned_is_private_and_can_be_forgotten() {
+        let app = app("taste");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let r = call(&app, "POST", "/api/taste", Some(&asha), r#"{"length":"short","avoid":"jargon"}"#);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        call(&app, "POST", "/api/chat", Some(&asha), r#"{"message":"explain kernels and schedulers"}"#);
+        let seen = body_of(&call(&app, "GET", "/api/taste", Some(&asha), ""));
+        assert_eq!((seen["length"].as_str(), seen["avoid"].as_str()), (Some("short"), Some("jargon")));
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        assert_eq!(body_of(&call(&app, "GET", "/api/taste", Some(&ravi), ""))["topics"], json!([]));
+        let left = body_of(&call(&app, "DELETE", "/api/taste", Some(&asha), ""));
+        assert_eq!((left["topics"].clone(), left["length"].as_str()), (json!([]), Some("short")));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    /// An online provider that counts the calls it gets.
+    #[derive(Default)]
+    struct Echo(std::sync::atomic::AtomicUsize);
+
+    impl online::Transport for Echo {
+        fn post(&self, _url: &str, _key: &str, _body: &str) -> Result<(u16, String), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((200, r#"{"choices":[{"message":{"content":"from online"}}]}"#.into()))
+        }
+    }
+
+    /// A model host with one small file, counting how often it is fetched.
+    #[derive(Default)]
+    struct Host(std::sync::atomic::AtomicUsize);
+
+    impl download::Fetch for Host {
+        fn head(&self, _url: &str) -> Result<download::FileInfo, String> {
+            Ok(download::FileInfo { bytes: 4, sha256: None })
+        }
+        fn get(&self, _url: &str, _from: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            sink(b"data")
+        }
+    }
+
+    #[test]
+    fn test_nothing_downloads_without_the_users_yes() {
+        let mut app = app("downloads");
+        app.local_files = true;
+        let host = Arc::new(Host::default());
+        app.fetch = host.clone();
+        let asha = sign_in(&app, "asha", "correct horse");
+        let post = |uri: &str, body: &str| call(&app, "POST", uri, Some(&asha), body);
+        let fetched = || host.0.load(Ordering::SeqCst);
+
+        let r = post("/api/models/download/start", r#"{"token":"guess"}"#);
+        assert!(r.starts_with("HTTP/1.1 409"), "{r}");
+        let shown = body_of(&post("/api/models/download/check", r#"{"repo":"org/m","file":"m.bin"}"#));
+        assert_eq!((shown["bytes"].as_u64(), shown["checkable"].as_bool()), (Some(4), Some(false)));
+        let token = shown["token"].as_str().unwrap().to_string();
+        let r = post("/api/models/download/start", &json!({ "token": token }).to_string());
+        assert!(r.starts_with("HTTP/1.1 409"), "no check value, so ask again: {r}");
+        assert_eq!(fetched(), 0);
+
+        let yes = json!({ "token": token, "unchecked_ok": true }).to_string();
+        assert!(post("/api/models/download/start", &yes).starts_with("HTTP/1.1 200"));
+        for _ in 0..200 {
+            if body_of(&call(&app, "GET", "/api/models/download", Some(&asha), ""))["running"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read(app.root.join("models/downloads/m.bin")).unwrap(), b"data");
+        assert!(post("/api/models/download/start", &yes).starts_with("HTTP/1.1 409"), "a yes works once");
+        assert_eq!(fetched(), 1);
+
+        assert!(post("/api/run-mode", r#"{"mode":"offline","no_internet":true}"#).starts_with("HTTP/1.1 200"));
+        let r = post("/api/models/download/check", r#"{"repo":"org/m","file":"m.bin"}"#);
+        assert!(r.starts_with("HTTP/1.1 409"), "no internet: {r}");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_the_run_mode_decides_whether_anything_leaves() {
+        let mut app = app("modes");
+        let stub = Arc::new(Echo::default());
+        app.transport = stub.clone();
+        let sent = || stub.0.load(std::sync::atomic::Ordering::SeqCst);
+        let asha = sign_in(&app, "asha", "correct horse");
+        let key = "test-key-000000000000WXYZ";
+        let new = json!({ "kind": "api_key", "label": "Mine", "base_url": "https://api.example.com/v1", "model": "m1", "key": key }).to_string();
+        let r = call(&app, "POST", "/api/keys", Some(&asha), &new);
+        assert!(r.starts_with("HTTP/1.1 200") && !r.contains(key), "{r}");
+        let ask = r#"{"message":"hello","cloud":true}"#;
+
+        // Offline is the default: even with a key and a ticked box, the answer stays here.
+        assert!(!call(&app, "POST", "/api/chat", Some(&asha), ask).contains("from online"));
+        assert!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["cloud"].is_null());
+        assert_eq!(sent(), 0);
+
+        assert!(call(&app, "POST", "/api/run-mode", Some(&asha), r#"{"mode":"online"}"#).starts_with("HTTP/1.1 200"));
+        let view = call(&app, "GET", "/api/run-mode", Some(&asha), "");
+        assert!(view.contains("WXYZ") && !view.contains(key), "{view}");
+        assert!(call(&app, "POST", "/api/chat", Some(&asha), r#"{"message":"hello"}"#).contains("from online"));
+        assert_eq!(sent(), 1);
+
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        for (uri, body) in [("/api/run-mode", r#"{"mode":"online"}"#), ("/api/keys", new.as_str())] {
+            let r = call(&app, "POST", uri, Some(&ravi), body);
+            assert!(r.starts_with("HTTP/1.1 403"), "office staff can't: {r}");
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
     #[test]
     fn test_cloud_violation_flags_session_and_blocks_later_calls() {
         let mut app = app("flag");
-        app.cloud = Some("cloud-x".into());
+        let stub = Arc::new(Echo::default());
+        app.transport = stub.clone();
+        keys::add(&app.org_dir(), ProviderKind::ApiKey, "Work", "https://api.example.com/v1", "m1", "test-key-000000000000WXYZ").unwrap();
         let ravi = sign_in(&app, "ravi", "battery staple");
+        let space = app.org_dir();
+        run_mode::save(&app.root, AccountKind::Office, &space, &RunSettings { mode: RunMode::Hybrid, no_internet: false }).unwrap();
         let r = call(&app, "POST", "/api/chat", Some(&ravi), r#"{"message":"my password=hunter2","cloud":true}"#);
         assert!(r.starts_with("HTTP/1.1 403") && r.contains("flagged"), "{r}");
         assert!(call(&app, "GET", "/api/me", Some(&ravi), "").contains("payload contains a secret"));
@@ -3388,6 +4445,7 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 403"), "a flagged session sends nothing: {r}");
         let log = call(&app, "GET", "/api/egress", Some(&ravi), "");
         assert!(!log.contains("hunter2") && log.contains(r#""allowed":false"#), "{log}");
+        assert_eq!(stub.0.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was sent");
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
@@ -3422,7 +4480,8 @@ mod tests {
         assert!(call(&app, "GET", "/app.js", None, "").contains("text/javascript"));
         assert!(call(&app, "GET", "/voice-worklet.js", None, "").contains("registerProcessor"));
         assert!(is_app_route("/api/me") && is_app_route("/") && !is_app_route("/v1/chat/completions"));
-        assert_eq!(weekday(0), "thursday");
+        // Company rules like "no deploys on Friday" mean the office's Friday, not London's.
+        assert_eq!([weekday(0, 0), weekday(0, 19_800), weekday(0, -3_600), weekday(86_400 - 3_600, 19_800)], ["thursday", "thursday", "wednesday", "friday"]);
         assert_eq!(query("/x?a=1&b=two", "b").as_deref(), Some("two"));
     }
 
@@ -3792,7 +4851,7 @@ mod tests {
     }
 
     #[test]
-    fn test_step1_chat_reset_clears_history_and_bhav() {
+    fn test_step1_chat_reset_clears_history() {
         let app = app("s1_chat_reset");
         let ravi = sign_in(&app, "ravi", "battery staple");
         {
@@ -3800,7 +4859,6 @@ mod tests {
             let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
             s.history.push(OpenAiChatMessage { role: "user".into(), content: "remember secret token alpha-999".into() });
             s.history.push(OpenAiChatMessage { role: "assistant".into(), content: "noted alpha-999".into() });
-            s.bhav = BhavState::active(AffectVector::neutral(), 0.8, 1.0);
         }
         let resp = call(&app, "POST", "/api/chat/reset", Some(&ravi), "");
         assert!(resp.starts_with("HTTP/1.1 200"), "reset failed: {resp}");
@@ -3808,7 +4866,6 @@ mod tests {
             let mut sessions = app.sessions.lock().unwrap();
             let s = sessions.get_mut(&ravi, Instant::now()).unwrap();
             assert!(s.history.is_empty(), "history was not cleared");
-            assert_eq!(s.bhav.mode, BhavMode::Neutral, "bhav mode was not reset to Neutral");
         }
         let _ = std::fs::remove_dir_all(&app.root);
     }
@@ -4186,7 +5243,7 @@ mod tests {
     }
 
     #[test]
-    fn test_step3_chat_history_isolated_no_bhav_and_deletes_from_disk() {
+    fn test_step3_chat_history_isolated_and_deletes_from_disk() {
         let app = app("s3_chats");
         let asha = sign_in(&app, "asha", "correct horse");
         let ravi = sign_in(&app, "ravi", "battery staple");
@@ -4195,7 +5252,6 @@ mod tests {
         let conv_id = {
             let mut ss = app.sessions.lock().unwrap();
             let s = ss.get_mut(&asha, Instant::now()).unwrap();
-            s.bhav = BhavState::active(AffectVector::neutral(), 0.9, 1.0);
             s.history.push(OpenAiChatMessage { role: "user".into(), content: "Hello private chat".into() });
             s.conv_id
         };
@@ -4203,8 +5259,6 @@ mod tests {
 
         let list_asha = body_of(&call(&app, "GET", "/api/chats", Some(&asha), ""));
         let cid = list_asha["chats"][0]["id"].as_str().unwrap().to_string();
-        let raw_file = std::fs::read_to_string(ctx_asha.space.join("chats").join(format!("{cid}.json"))).unwrap();
-        assert!(!raw_file.to_lowercase().contains("bhav") && !raw_file.to_lowercase().contains("plutchik"), "mood leaked to chat file: {raw_file}");
 
         // Another user (ravi) cannot read or delete asha's chat!
         assert!(call(&app, "GET", &format!("/api/chats/{cid}"), Some(&ravi), "").starts_with("HTTP/1.1 404"));
@@ -4519,8 +5573,6 @@ mod tests {
                 assert!(!low.contains(name), "{name} in {reply}");
             }
         }
-        assert_eq!(Router::parse("match"), Router::Indra);
-        assert_eq!(Router::parse("balance"), Router::Varuna);
         let _ = std::fs::remove_dir_all(&app.root);
     }
 

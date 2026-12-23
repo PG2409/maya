@@ -155,7 +155,7 @@ impl Omni {
             "audio": audio.iter().map(|a| base64_std::encode(a)).collect::<Vec<_>>(),
         });
         let reply = self.sidecar.as_mut().ok_or("image helper missing")?.ask(&req);
-        if reply.as_ref().is_err_and(|e| e.contains("exited") || e.contains("bad sidecar")) {
+        if reply.is_err() {
             self.sidecar = None;
         }
         parse_reply(&reply?)

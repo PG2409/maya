@@ -7,15 +7,13 @@
 ## Maya v0.1
 
 ### 1. What it is
-Maya v0.1 is a local-first, emotion-aware AI routing and governed multi-agent execution stack running on top of the `sri` Rust + CUDA MoE streaming engine. It exposes an OpenAI-compatible HTTP server (`sri serve`), an in-memory user-affect model (`Bhav` with `Indra`/`Varuna` routers), and a governed multi-agent task-graph runner (`Graph1`) on a single 8 GB laptop GPU.
+Maya v0.1 is a local-first AI routing and governed multi-agent execution stack running on top of the `sri` Rust + CUDA MoE streaming engine. It exposes an OpenAI-compatible HTTP server (`sri serve`), and a governed multi-agent task-graph runner (`Graph1`) on a single 8 GB laptop GPU.
 
 ### 2. Architecture
 ```mermaid
 flowchart LR
     U[User / Client] --> S["sri serve (127.0.0.1:11435)"]
-    S --> B["Bhav (in-memory only, B-5)"]
-    B --> R["Indra / Varuna Router (B-2)"]
-    R --> E["SRI Engine (TefqMoeEngine + 4-Tier Store)"]
+    S --> E["SRI Engine (TefqMoeEngine + 4-Tier Store)"]
     E --> G["Graph1 (DAG + Leases + RuleLedger + EvidenceBox)"]
     SH["Shree profile (gated emotion vectors)"] -.->|"h += α·v after layer L"| E
 ```
@@ -34,10 +32,9 @@ flowchart LR
 | Component | Built (v0.1) | Designed (Not Built) | Roadmap |
 |---|---|---|---|
 | **SRI Engine** | `TefqMoeEngine`, 4-tier `FourTierExpertStore`, `WindowsIoRingStorage`, PTX kernels | Phase 2–4 Batch-Union, Schur prefetch, `MFlashKV` hibernate/radix | [SRI_MASTER_ROADMAP.md](SRI_MASTER_ROADMAP.md) |
-| **Server (`P3-lite`)** | `sri serve` (`127.0.0.1`), `/v1/chat/completions` (JSON + SSE), `/v1/models`, `/health`, 1 MiB / 4096-tok caps | Ollama/Anthropic/MCP endpoints, Jinja template engine | [MAYA_BUILD_ROADMAP.md](MAYA_BUILD_ROADMAP.md) |
-| **Bhav & Routers** | `AffectVector`, lexicon+negation `read_text`, EMA fast/slow, `Pause->Neutral`, `Indra`/`Varuna` (`X-Maya-Router`), `B-5` redaction | `B1` GoEmotions MLP heads, `B2` Kalman+CUSUM, `B5` prosody | [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
+| **Server (`P3-lite`)** | `sri serve` (`127.0.0.1`), `/v1/chat/completions` (JSON + SSE), `/v1/models`, `/health`, 1 MiB (4 MiB for chat pictures and sound) / 4096-tok caps | Ollama/Anthropic/MCP endpoints, Jinja template engine | [MAYA_BUILD_ROADMAP.md](MAYA_BUILD_ROADMAP.md) |
 | **Graph1** | DAG decompose (3/6 node caps), cycle check, leases, `RuleLedger` (cap 10, expiry), `EvidenceBox`, `IrreversibleGate`, `sri graph1`, `sri graph1-bench` , per-role Shree personas (`--shree`) | Different-species Auditor (`G2`), live Shree monitoring of agent state | [GRAPH1_ROADMAP.md](GRAPH1_ROADMAP.md) |
-| **Shree (S1–S3-lite)** | In-engine residual steering + hidden-state capture, `sri shree` (mean-difference vectors, lexical direction removed, 4 gates + NLL-bounded max strength), `serve --shree` (Bhav-driven, never mirrors distress). v2 adds model-written training pairs, a causal layer search and an independent 1–9 judge. Measured on OLMoE: steering clearly changes behaviour (calm: causal ρ 1.00, judge ρ 0.99; joy: causal ρ 1.00), but no vector passes the split-half stability gate (0.46–0.79 vs 0.80), so none is applied by default ([docs/shree_report.md](docs/shree_report.md), live outputs in [docs/shree_demo.md](docs/shree_demo.md), `sri feel --force`) | Larger stimulus bank, vigilance vector, live probes during Graph1 (`S4–S5`) | [SHREE_ROADMAP.md](SHREE_ROADMAP.md) |
+| **Shree (S1–S3-lite)** | In-engine residual steering + hidden-state capture, `sri shree` (mean-difference vectors, lexical direction removed, 4 gates + NLL-bounded max strength), `serve --shree` (office agent moods only). v2 adds model-written training pairs, a causal layer search and an independent 1–9 judge. Measured on OLMoE: steering clearly changes behaviour (calm: causal ρ 1.00, judge ρ 0.99; joy: causal ρ 1.00), but no vector passes the split-half stability gate (0.46–0.79 vs 0.80), so none is applied by default ([docs/shree_report.md](docs/shree_report.md), live outputs in [docs/shree_demo.md](docs/shree_demo.md), `sri feel --force`) | Larger stimulus bank, vigilance vector, live probes during Graph1 (`S4–S5`) | [SHREE_ROADMAP.md](SHREE_ROADMAP.md) |
 | **Senses / UI / Ethics** | — | Voice (Whisper/Kokoro), Gmail, Control Center UI, `Neelvaak` | [SHREE_ROADMAP.md](SHREE_ROADMAP.md), [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
 
 ### 5. Quick Start
@@ -90,9 +87,10 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - The layout follows the Ollama style, on a pure black background, with no example prompts:
     - a left sidebar that closes completely (Ctrl+B, or the ☰ button in the top bar), with **New** (Ctrl+K; on the Chat page it starts a fresh chat), the pages, **Running now** (each live agent: who is working, on what, which step) and **Recent** (click to reopen a result);
     - a round prompt bar with a voice orb (Enter sends, Shift+Enter adds a line);
-    - a right **Inspector** (Ctrl+I) showing where requests run, your tone reading (personal), team mood and rules (office), a privacy preview (what would leave the laptop after scrubbing; nothing is sent) and the agent log.
+    - a right **Inspector** (Ctrl+I) showing where requests run, team mood and rules (office), a privacy preview (what would leave the laptop after scrubbing; nothing is sent) and the agent log.
   - Only the panels scroll (chat, file lists, editor, logs), never the whole window, and the prompt bar stays in place.
   - Internal names and scores (the routers, emotion vectors, rule engine, agent points) stay out of the interface; leaderboards remain internal.
+  - When the model runs on the processor, a banner says so and why (for example "Windows doesn't see the graphics card right now"). **Try the graphics card again** (`POST /api/engine/retry-gpu`) reloads the same model once the card is back, without restarting Maya. Answers already running finish first, and if the card is still missing the running model stays. In the office only an administrator may reload; after `--cpu` there is nothing to retry.
 - **Sign-in codes (email OTP)**: an account with an email address must also type the 6-digit code emailed to it, after the password or passkey and before any session exists. Codes expire after 10 minutes, work once, allow 5 tries, and can be resent after 60 s (5 sends at most). Mail goes through Gmail SMTP (STARTTLS) with an app password, sent by Windows' built-in .NET mail client, so nothing is installed. Without `SRI_SMTP_USER`/`SRI_SMTP_PASS`, such accounts are refused rather than let in without a code.
 - **Passkeys** (personal accounts):
   - Add one under My profile, then sign in with Windows Hello. Only the public key is stored.
@@ -105,7 +103,7 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - Esc stops listening and turns conversation mode off.
 - **Personal accounts** get:
   - **Home**: one sentence can start several agents (for example a Learn job and a code job). They run in the background and show under Running now. Sending the same request again while it runs joins the running job instead of starting a duplicate.
-  - **Chat**, with an optional "read my mood". Answers run up to 1,200 tokens and stop only when complete; if one hits the limit, a **Continue** button picks up where it stopped. The ticks on the right edge list your earlier messages: hover to read one, click to jump back to it.
+  - **Chat**, Answers run up to 1,200 tokens and stop only when complete; if one hits the limit, a **Continue** button picks up where it stopped. The ticks on the right edge list your earlier messages: hover to read one, click to jump back to it.
     - Name a Drive file in a message ("summarise Lab07.pdf") and Maya reads it on this laptop (text files; PDF, Word .docx and Excel .xlsx through PyMuPDF, python-docx and openpyxl in `SRI_PYTHON`). If the file is not in your Drive, Maya says so instead of making up a summary.
   - **Drive**: your files on this laptop (`spaces\<kind>\<id>\drive`). Upload or drag files in (up to 1 MB each), make folders, preview (PDF, Word and Excel files as text), edit text files, download, ask Maya to summarise, or open code in the IDE. Delete moves to a `.trash` folder; uploads never overwrite.
   - **Code**: an agent-first IDE (explorer | editor tabs | agent panel, with Changes and Team log below). Open your Drive or, on a loopback server, a folder. Describe a bug, and the Indexer finds the file if none is open. Or ask for new code ("write bubble sort in C++"), or make a new file with ＋, and the coders write it. coder-1 and coder-2 write, the Inspector reviews, the Leader picks one, and you Apply or Undo. Saving refuses to overwrite a file that changed since you opened it. Fixes follow your measured coding style. Antigravity-style tools, in both spaces:
@@ -127,10 +125,11 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - **Hub**: channels, posts, and meeting notes turned into a digest that is posted to a channel.
   - **Team & rules**:
     - Team mood: a map built from the agents' work only (internally Neel).
-    - Company rules (internally Vak). Some rules block a task; others need a named person's approval before it runs, and that approval is logged.
+    - Company rules (internally Vak). Some rules block a task; others need a named person's approval before it runs, and that approval is logged. The rules also cover desktop actions and computer control; there only an administrator can do what needs an approval.
     - Org terms are scrubbed out of anything sent to the cloud.
 - **Voice**:
   - Push-to-talk: click the mic button, or press Ctrl+M. Speech is transcribed on this laptop by Whisper on the CPU.
+  - Maya ends a turn when you stop talking, measured against the room's own noise level, so a fan or traffic doesn't keep the mic open. A turn is capped at 28 s, and Whisper decodes longer clips in pieces.
   - "Voice replies" uses only voices installed on the computer, and says only what matters most: one or two sentences, no code or lists. Spoken questions also ask the model for a short answer.
 - **Pictures, video and sound clips** (with Qwen3-Omni, [src/maya/omni.rs](src/maya/omni.rs)): run the Qwen3-Omni language model as `--model` and point `--omni` at the original Qwen3-Omni folder, for example `sri app --model C:\onep\models\qwen3_omni_tefq --omni C:\onep\models\qwen3-omni-30b-a3b` with `SRI_PYTHON` set.
   - Add up to two pictures per chat message with ＋, paste or drag and drop. The browser shrinks them to about 512×512 first.
@@ -141,7 +140,7 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - Checked on the real model (`omni::tests::live_picture_and_speech`, ignored by default): it read "BLUE 42" from a test picture and wrote out a spoken sentence word for word. The first request loads the encoders (about 1 minute); a sound clip then takes about 4 s to encode.
   - With any other model, Maya says the running model can't see pictures.
   - On the GPU the engine reads a prompt in chunks of up to 1024 tokens. Each expert is loaded once per chunk and layer, not once per token. On Qwen3-30B with a 1,000-token prompt this raised prefill from 8.1 to 13.1 tok/s, with the same logits as one token at a time.
-- **Desktop actions** ([src/maya/computer.rs](src/maya/computer.rs)), typed or spoken in Home or Chat: open a folder (Downloads, Documents, Desktop, Pictures, Music, Videos), an app (Notepad, Calculator, Paint, File Explorer, Settings), a website ("open github.com") or a web search ("search the web for ..."). The whole message must match this fixed list, parsed on the laptop; the model never chooses or runs an action. Maya shows exactly what will happen and runs it only after **Allow once**. Each offer is a *proposal* with an id, tied to the session and the request that asked for it (the pattern documented for agentic desktop clients):
+- **Desktop actions** ([src/maya/computer.rs](src/maya/computer.rs)), typed or spoken in Home or Chat: open a folder (Downloads, Documents, Desktop, Pictures, Music, Videos), an app (Notepad, Calculator, Paint, File Explorer, Settings, or any app on the Start menu, such as "open WhatsApp"), a website ("open github.com"), a web search ("search the web for ...", "open my browser and search for ...") the news ("give me today's news", "news about cricket") or a YouTube search ("search youtube for ...", "play ... on youtube"). Common typos such as "serch" are fixed first. A request that goes past opening, like "open WhatsApp and message me hi" or "send hi to Mom on WhatsApp", becomes a computer-control task (below). A bare mention of YouTube or a video no longer starts a Learn playlist; that needs a learning word ("teach me", "course") or a time ("for 3 hours"). For news and searches, Maya opens the page in your browser, waits about 6 s, reads the page off the screen on this laptop, and answers from what it read. Friendly wording such as "hey Maya, can you open my WhatsApp please" is fine. Start-menu apps are found by name with `Get-StartApps` and opened with `shell:AppsFolder`. Terminals, PowerShell and admin tools are never opened. The whole message must match this fixed list, parsed on the laptop; the model never chooses or runs an action. Maya shows exactly what will happen and runs it only after **Allow once**. Each offer is a *proposal* with an id, tied to the session and the request that asked for it (the pattern documented for agentic desktop clients):
     - it runs at most once; a repeated Allow returns the stored outcome instead of acting again;
     - it expires after 60 s, and a newer request in the same session replaces it;
     - using another session's proposal is refused and flags that session;
@@ -149,35 +148,42 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 
     Programs get their argument directly, never through a shell. Web addresses are written to the egress log. Desktop actions are off when the server is reachable from other machines and in a flagged session. The idea follows OpenSky (MIT, an open desktop agent); none of its code or dependencies are used.
 - **Ask Maya, from any app** (`sri app` only):
-  - Press **Ctrl+Shift+Space** anywhere, or use the tray menu, to open a small always-on-top "Ask Maya" window at the bottom-right. It uses the main window's sign-in and opens listening when voice replies are on.
+  - Press **Ctrl+Shift+Space** anywhere, or use the tray menu, to open a small always-on-top "Ask Maya" window at the bottom-right. It uses the main window's sign-in and opens listening when voice replies are on. It has a compact chat look: a Maya title, a status pill (Ready, Listening, Thinking), chat bubbles and a round message bar.
   - **Esc** stops everything at once: the reply, the mic, speech and any pending desktop action. With nothing running, it closes the small window.
   - A see-through **status pill** sits at the top-centre of the screen ([src/maya/hud.rs](src/maya/hud.rs)). It shows Ready, Listening, Thinking or Speaking with a Stop button, and turns into a card with Confirm / Cancel when Maya asks to use your computer. A click counts only when you press and release on the same button, and Confirm works only after the card has been shown for 0.7 s. The pill is hidden from screenshots and screen sharing. Clicking it shows or hides the small window. The look follows DeskDive (MIT/Apache-2.0).
 - **Computer control** ([src/maya/control.rs](src/maya/control.rs)): say "use my computer to ...", "take control and ..." or "on my computer, ...". Maya shows the task and starts only after **Allow once**. Each step, it lists the visible windows and up to 80 items (Windows UI Automation, plus OCR words), with a screenshot when the Omni model is on. The model replies with one action: click, double-click or right-click an item by number, type, press a key, scroll, open an allowed app, folder or site, switch window, wait, done, or ask you.
-  - The laptop checks every step before it runs. Item and window numbers must exist. Terminals, PowerShell, Registry Editor, Task Manager, UAC prompts and Maya's own windows can't be clicked or typed into. The Windows key and Ctrl+Alt combinations stop the task and flag the session. Alt+F4, Alt+Tab and Esc are refused.
+  - The laptop checks every step before it runs. Item and window numbers must exist. Terminals, PowerShell, Python and Node consoles, Registry Editor, Task Manager, UAC prompts and Maya's own windows can't be clicked or typed into. In File Explorer and code editors Maya never presses Enter, because a typed line can run as a command there. The Windows key and Ctrl+Alt combinations stop the task and flag the session. Alt+F4, Alt+Tab and Esc are refused.
   - At most 15 steps and 500 typed characters per step. The same step three times in a row ends the task.
+  - **WhatsApp messages** ("open WhatsApp and message Gudii hi", "send hi to Mom on WhatsApp"): the model decides each step from the screen, as for any task, and the card shows its thought under each step. It gets one extra skill, `open_chat("name")`. The skill brings WhatsApp to the front, replaces the old search text with the name (Ctrl+F, Ctrl+A), reads the results, and clicks the chat whose name matches as a whole word, preferring an exact match. If no chat or several chats match, Maya asks you. The task's words are given to the model as a hint ("a WhatsApp message to Gudii; the words are hi"). Code checks the model's choices: typing in WhatsApp is refused until `open_chat` has opened a chat; Enter, a typed new line and clicking Send are refused, so Maya never sends; and once the asked-for words are typed in the asked-for chat, the task ends and you press Enter yourself. "Message me" (your own chat) isn't supported.
+  - Small models often add words after the action ("click(1) on the app") or write imagined later turns. Maya reads only the first "Action:" line and ignores words after the call, but two actions in one reply are still refused.
   - Maya clicks and types only while the task's window is in front. If Windows won't bring it forward, or another window comes forward mid-word, the step stops, so input never lands in the wrong window.
-  - **Esc** stops it at once, and so does Stop on the status pill. Maya's windows are minimized while it works and come back after. Each task is written to `actions.jsonl`.
+  - **Esc** stops it at once, even in the middle of a word, and so does Stop on the status pill. Maya's windows are minimized while it works and come back after. Each task is written to `actions.jsonl`.
   - It works only on an unlocked screen. A locked screen gives black captures and Windows drops the input.
 - **Screen reading**: ask "what's on my screen?" (typed or spoken). Maya asks first; after **Allow once** it captures the primary screen in memory, reads its words with Windows' built-in OCR and lists the open window titles. Nothing is saved to disk or sent off the laptop. The text is used for that one answer and is dropped after 3 minutes.
-- **DeskDive and other OpenAI-style clients**: `/v1/chat/completions` accepts text and image parts (images become a note, since the local model reads text only), `tools` (named in a hint) and `stop`. `/v1/audio/transcriptions` accepts a multipart WAV when Maya runs with `--whisper`. `sri deskdive-config [--port N] [--model-id ID] [--whisper]` prints a ready config; see [deskdive.example.toml](deskdive.example.toml). Without an API key, `/v1` refuses requests that come from a web page (they carry an `Origin` header), so a site you visit can't use your model.
+- **DeskDive and other OpenAI-style clients**: `/v1/chat/completions` accepts text and image parts (images become a note, since the local model reads text only), `tools` (named in a hint) and `stop`. `/v1/audio/transcriptions` accepts a multipart WAV when Maya runs with `--whisper`. `sri deskdive-config [--port N] [--model-id ID] [--whisper]` prints a ready config; see [deskdive.example.toml](deskdive.example.toml). Without an API key, `/v1` refuses requests that come from a web page (they carry an `Origin` header), so a site you visit can't use your model. API and app requests wait in one line, `stop` words end the answer, a prompt over the model's context is refused with 400, and work stops when the caller disconnects.
 - **Keys**: Alt+1..9 switches pages, Ctrl+K starts something new, Esc stops the mic or speech.
+- Errors, crashes, starts and normal exits are written to `%LOCALAPPDATA%\maya\maya.log` (at most 1 MiB, plus one older file), never what you said or typed.
 - Every request is checked on the server against the session; the UI only hides what the server already refuses.
-- Each account's leaderboard and egress log live in `%LOCALAPPDATA%\maya\spaces\<kind>\<id>\`. Bhav and chat history stay in memory only.
-- Passwords are stored as PBKDF2-HMAC-SHA256 (600k iterations, Windows CNG). Sessions last 12 h. Five failed sign-ins lock a name for a minute.
-- **Privacy gateway** ([src/maya/gateway.rs](src/maya/gateway.rs)): anything bound for a cloud model is checked first. Tools, secrets, oversize payloads or internal Maya state block it and flag the session, after which nothing more may leave. The egress log (size and hash only) stays on disk and is served at `/api/egress`; it is no longer a page in the app. Cloud sending itself is not enabled yet, because it needs an approved HTTPS client crate.
+- Each account's leaderboard and egress log live in `%LOCALAPPDATA%\maya\spaces\<kind>\<id>\`. Chat history stays in memory only.
+- Passwords are stored as PBKDF2-HMAC-SHA256 (600k iterations, Windows CNG). Sessions end after 12 h without use. Five failed sign-ins lock a name for a minute.
+- **Privacy gateway** ([src/maya/gateway.rs](src/maya/gateway.rs)): anything bound for a cloud model is checked first. Tools, secrets, oversize payloads or internal Maya state block it and flag the session, after which nothing more may leave. The egress log (size and hash only) stays on disk and is served at `/api/egress`; it is no longer a page in the app.
+- **Where AI runs** (Settings; a whole office shares one choice, made by an administrator): **Offline** (the default) sends nothing. **Online** sends each chat message, with private details replaced, to your own API key or server (any OpenAI-compatible `https` address). **Hybrid** answers on this computer; chat goes online when you tick the box, and a goal when its result keeps failing the check. "No internet at all" blocks both chat and downloads. Keys are encrypted with Windows DPAPI and never shown again. Chat and Goals can go online; the agent team, code page and documents stay local.
+- **Goals** (both spaces): say what you want and attach text or code. Maya shows the steps first, gives each agent only the related parts, has a separate step check the result, and shows "What was sent" for any step that left this computer. On the small 1B model the check often passes wrong work, so read the answer before relying on it.
+- **Choosing models** (Settings): add an Ollama or LM Studio server on this computer (`http://127.0.0.1:…`), pick a model for each agent, or change one step before you press Start. If a model can't be reached, the next allowed one carries on. You can cap spending per goal and per 30 days from prices you type in.
+- **Tests decide, not opinions:** give a goal Python tests such as `add(2, 2) == 4`. Maya runs the new code on this computer, sends a failure back to the writer, and shows no answer until all tests pass. Without tests the answer is marked "Not tested". A model on this computer must first refuse known wrong answers before its approval counts; one that approves everything (the 1B model does) gives "not checked", and in Hybrid mode the check goes to your online model instead.
+- **What Maya has learned about you** (Settings): answer length, things to avoid and topic words, per account, on this computer only, with pause and forget. Online models never receive it.
+- **Your own models** (Settings, on the computer Maya runs on): add a converted model folder, switch models while Maya runs (a model that fails a text check is refused and the old one returns), download a file from huggingface.co after seeing its size, and convert a GGUF file.
 
 **Which model and which emotion component runs where** ([src/maya/provider_router.rs](src/maya/provider_router.rs)):
 
-| Space / feature | Bhav (your emotions, laptop only) | Varuna/Indra + Shree on the reply | Agent moods + Shree steering | Model |
-|---|---|---|---|---|
-| Personal chat | when "read my mood" is on | yes (stressed → calm, low → care) | no | local |
-| Personal code-fix | no | no | no | local |
-| Personal learn | no (uses your stated learning profile instead) | no | no | local |
-| Office chat | no (employee emotions are never read) | no | no | local; cloud only through the gateway |
-| Office agent team / code team | no | no | **yes, the only place agent emotions run** | local |
-| Office canvas doc / meeting digest | no | no | no | local |
+| Space / feature | Agent moods + Shree steering | Model |
+|---|---|---|
+| Personal chat, code, learning | no | local |
+| Office chat | no | local, or online through the gateway |
+| Office agent team and code team | yes (the only place) | local |
+| Office documents and meetings | no | local |
 
-Grading is always mood-neutral, because [docs/review_bench.md](docs/review_bench.md) showed emotional grading catches fewer errors. Only Shree vectors that passed every gate are applied.
+Maya never reads a person's emotions. Grading is always mood-neutral, because [docs/review_bench.md](docs/review_bench.md) showed emotional grading catches fewer errors. Only Shree vectors that passed every gate are applied.
 
 ### 5c. Harness² (improve the harness, not the model)
 

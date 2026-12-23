@@ -1,7 +1,6 @@
 //! App accounts and sessions. The account kind (office or personal) decides which space, which
 //! features and which models a user gets (see `provider_router::plan`).
 
-use crate::maya::bhav::BhavState;
 use crate::maya::crypto::{ct_eq, hex, pbkdf2_sha256, random_bytes, unhex, PBKDF2_ITERS};
 use crate::server::OpenAiChatMessage;
 use serde::{Deserialize, Serialize};
@@ -90,6 +89,15 @@ impl AccountStore {
         path: &Path,
         f: impl FnOnce(&mut AccountStore) -> Result<R, String>,
     ) -> Result<R, String> {
+        Self::update_then(path, f, |_| ())
+    }
+
+    /// `update_file`, with `saved` called while the file is still locked, only if the save worked.
+    fn update_then<R>(
+        path: &Path,
+        f: impl FnOnce(&mut AccountStore) -> Result<R, String>,
+        saved: impl FnOnce(AccountStore),
+    ) -> Result<R, String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
         }
@@ -123,6 +131,7 @@ impl AccountStore {
         let mut disk = Self::load(path)?;
         let out = f(&mut disk)?;
         disk.save(path)?;
+        saved(disk);
         Ok(out)
     }
 
@@ -132,12 +141,10 @@ impl AccountStore {
         mem: &std::sync::Mutex<AccountStore>,
         f: impl FnOnce(&mut AccountStore) -> Result<R, String>,
     ) -> Result<R, String> {
-        Self::update_file(path, |disk| {
-            let out = f(disk)?;
+        Self::update_then(path, f, |disk| {
             if let Ok(mut guard) = mem.lock() {
-                *guard = disk.clone();
+                *guard = disk;
             }
-            Ok(out)
         })
     }
 
@@ -219,7 +226,7 @@ impl AccountStore {
     }
 }
 
-/// One signed-in user. Lives in memory only: Bhav (B-5) and chat history are never written to disk.
+/// One signed-in user. Lives in memory only: chat history is never written to disk.
 pub struct Session {
     pub user_id: String,
     pub name: String,
@@ -227,7 +234,6 @@ pub struct Session {
     pub expires: Instant,
     /// Set by the privacy gateway: a flagged session may not send anything off this machine.
     pub flagged: Option<String>,
-    pub bhav: BhavState,
     pub history: Vec<OpenAiChatMessage>,
     pub conv_id: u64,
     pub active_chat_id: Option<String>,
@@ -273,6 +279,20 @@ impl Sessions {
         self.failures.entry(name.to_ascii_lowercase()).or_default().push(now);
     }
 
+    /// Takes back one `fail` that was counted before the password proved right.
+    pub fn unfail(&mut self, name: &str) {
+        if let Some(v) = self.failures.get_mut(&name.to_ascii_lowercase()) {
+            v.pop();
+        }
+    }
+
+    /// The person did something: their session lasts another 12 hours from now.
+    pub fn touch(&mut self, token: &str, now: Instant) {
+        if let Some(s) = self.get_mut(token, now) {
+            s.expires = now + SESSION_TTL;
+        }
+    }
+
     /// A new session for an account whose credentials were already checked.
     pub fn start(&mut self, acc: &Account, now: Instant) -> Result<String, LoginError> {
         self.failures.remove(&acc.name.to_ascii_lowercase());
@@ -285,7 +305,6 @@ impl Sessions {
                 kind: acc.kind,
                 expires: now + SESSION_TTL,
                 flagged: None,
-                bhav: BhavState::neutral(),
                 history: Vec::new(),
                 conv_id: 0,
                 active_chat_id: None,
@@ -375,6 +394,23 @@ fn echo_restore(_mode: u32) {}
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_change_that_cannot_be_saved_is_not_kept_in_memory() {
+        let dir = std::env::temp_dir().join(format!("maya_accounts_unsaved_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("accounts.json");
+        store().save(&path).unwrap();
+        std::fs::create_dir(dir.join("accounts.json.tmp")).unwrap(); // the save can't write its file
+        let mem = std::sync::Mutex::new(store());
+        let add = |s: &mut AccountStore| s.add("new", AccountKind::Personal, "correct horse", 1_000).map(|_| ());
+        assert!(AccountStore::update_locked(&path, &mem, add).is_err());
+        assert_eq!(mem.lock().unwrap().accounts.len(), 2);
+        std::fs::remove_dir(dir.join("accounts.json.tmp")).unwrap();
+        AccountStore::update_locked(&path, &mem, add).unwrap();
+        assert_eq!(mem.lock().unwrap().accounts.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn store() -> AccountStore {
         let mut s = AccountStore::default();

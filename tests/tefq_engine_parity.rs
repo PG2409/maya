@@ -73,6 +73,11 @@ fn test_olmoe_tefq_3x64_direct_and_capped_parity() {
     )
     .expect("load OLMoE TEFQ DirectGPU");
 
+    // With too little free graphics memory the engine picks the capped mode, and part 1 would test part 2 again.
+    let mode = direct_engine.generate("a", &TefqGenerateConfig { max_tokens: 1, ..gen_cfg }).expect("one token").telemetry.mode;
+    assert!(mode == "DirectGPU" || !require_models(), "part 1 ran in {mode} mode: free some graphics memory");
+    eprintln!("[OLMoE part 1] mode={mode}");
+
     for key in ["chat", "code", "math"] {
         let entry = fixture
             .get(key)

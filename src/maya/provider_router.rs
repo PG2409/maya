@@ -1,16 +1,14 @@
-//! Which model and which emotion component runs where. This is the one table the app follows.
+//! Which model and which agent feature runs where. This is the one table the app follows.
 //!
-//! | Space / task          | Bhav (user's emotions) | Varuna/Indra + Shree on reply | Agent moods (+ Shree) | Model |
-//! |-----------------------|------------------------|-------------------------------|-----------------------|-------|
-//! | personal chat         | if the user turns it on | yes, with Bhav               | no                    | local |
-//! | personal code-fix     | no                     | no                            | no                    | local |
-//! | office chat           | no (staff emotions are not read at work) | no          | no                    | local, or cloud via the gateway |
-//! | office agents / code  | no                     | no                            | yes (only place agent emotions run) | local |
-//! | personal learn (videos) | no (uses the stated LearningProfile) | no             | no                    | local |
-//! | office doc / meeting digest | no               | no                            | no                    | local |
+//! | Space / task                | Agent moods (+ steering) | Model |
+//! |-----------------------------|--------------------------|-------|
+//! | personal chat               | no                       | local, or online via the gateway |
+//! | personal code, learn        | no                       | local |
+//! | office chat                 | no                       | local, or online via the gateway |
+//! | office agents / code        | yes (the only place)     | local |
+//! | office doc / meeting digest | no                       | local |
 //!
-//! Grading is always mood-neutral (docs/review_bench.md: emotional grading catches fewer errors).
-//! Bhav and Shree run on the local engine only (B-5), so a task that uses them never goes to a cloud.
+//! A person's emotions are never read. Grading is always mood-neutral (docs/review_bench.md).
 
 use crate::maya::accounts::AccountKind;
 
@@ -40,10 +38,6 @@ pub enum Provider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub provider: Provider,
-    /// Read the user's emotions from their messages (Bhav, in memory only).
-    pub bhav: bool,
-    /// Varuna/Indra shape the reply: prompt + Shree steering (calm, care, joy).
-    pub reply_steering: bool,
     /// Agents carry moods that are described in their prompts.
     pub agent_moods: bool,
     /// Agent moods are also applied as Shree steering (verified vectors only).
@@ -51,27 +45,29 @@ pub struct Plan {
 }
 
 /// The plan for one request, or why this account may not run the task.
-pub fn plan(kind: AccountKind, task: Task, bhav_on: bool, cloud: Option<&str>, prefer_cloud: bool) -> Result<Plan, &'static str> {
-    let local = |bhav: bool, moods: bool| Plan {
+pub fn plan(kind: AccountKind, task: Task, cloud: Option<&str>, prefer_cloud: bool) -> Result<Plan, &'static str> {
+    let local = |moods: bool| Plan {
         provider: Provider::Local,
-        bhav,
-        reply_steering: bhav,
         agent_moods: moods,
         mood_steering: moods,
     };
     Ok(match (kind, task) {
-        (AccountKind::Personal, Task::Chat) => local(bhav_on, false),
-        (AccountKind::Personal, Task::CodeFix) => local(false, false),
+        // Online only when the person's run mode and key allow it; the caller decides that.
+        (AccountKind::Personal, Task::Chat) => match cloud {
+            Some(name) if prefer_cloud => Plan { provider: Provider::Cloud(name.to_string()), ..local(false) },
+            _ => local(false),
+        },
+        (AccountKind::Personal, Task::CodeFix) => local(false),
         (AccountKind::Personal, Task::AgentTeam) => return Err("Agent teams are part of the office space"),
-        (AccountKind::Personal, Task::Learn) => local(false, false),
+        (AccountKind::Personal, Task::Learn) => local(false),
         (AccountKind::Personal, Task::Digest | Task::Doc) => return Err("Meeting digests and the document canvas are part of the office space"),
         (AccountKind::Office, Task::Learn) => return Err("Learning playlists are part of the personal space"),
-        (AccountKind::Office, Task::Digest | Task::Doc) => local(false, false),
+        (AccountKind::Office, Task::Digest | Task::Doc) => local(false),
         (AccountKind::Office, Task::Chat) => match cloud {
-            Some(name) if prefer_cloud => Plan { provider: Provider::Cloud(name.to_string()), ..local(false, false) },
-            _ => local(false, false),
+            Some(name) if prefer_cloud => Plan { provider: Provider::Cloud(name.to_string()), ..local(false) },
+            _ => local(false),
         },
-        (AccountKind::Office, Task::AgentTeam | Task::CodeFix) => local(false, true),
+        (AccountKind::Office, Task::AgentTeam | Task::CodeFix) => local(true),
     })
 }
 
@@ -79,17 +75,17 @@ pub fn plan(kind: AccountKind, task: Task, bhav_on: bool, cloud: Option<&str>, p
 pub fn describe(kind: AccountKind) -> Vec<String> {
     match kind {
         AccountKind::Personal => vec![
-            "Chat: the model on this laptop. With 'Read my mood' on, your tone is read here only, never stored, and replies adapt to it.".into(),
+            "Chat: the model on this laptop.".into(),
             "Code: the model on this laptop with two coders, a reviewer and a lead, matched to your coding style.".into(),
             "Learn: the model on this laptop plans a playlist from your learning profile (pace, depth, time).".into(),
             "Voice: speech is turned into text on this laptop; audio never leaves it.".into(),
         ],
         AccountKind::Office => vec![
-            "Chat: the model on this laptop. Your own emotions are never read.".into(),
+            "Chat: the model on this laptop. Nobody's emotions are read.".into(),
             "Agent team: a lead, an auditor and a follower plan and check each task.".into(),
             "Code: two coders, a reviewer and a lead; tests run in a sandbox when you ask.".into(),
             "Canvas and meeting notes: the model on this laptop; every task is checked against company rules first.".into(),
-            "Team status: built from agent work only, never from people's emotions.".into(),
+            "Team status: built from agent work only.".into(),
         ],
     }
 }
@@ -99,37 +95,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_emotions_run_only_where_the_brief_says() {
-        let p = plan(AccountKind::Personal, Task::Chat, true, None, false).unwrap();
-        assert!(p.bhav && p.reply_steering && !p.agent_moods);
-        let p = plan(AccountKind::Personal, Task::Chat, false, None, false).unwrap();
-        assert!(!p.bhav && !p.reply_steering);
-        let p = plan(AccountKind::Personal, Task::CodeFix, true, None, false).unwrap();
-        assert!(!p.bhav && !p.agent_moods && !p.mood_steering);
-        assert!(plan(AccountKind::Personal, Task::AgentTeam, false, None, false).is_err());
-        assert!(plan(AccountKind::Personal, Task::Doc, false, None, false).is_err());
-        assert!(plan(AccountKind::Office, Task::Learn, false, None, false).is_err());
-        let p = plan(AccountKind::Personal, Task::Learn, true, Some("cloud-x"), true).unwrap();
-        assert!(!p.bhav && p.provider == Provider::Local);
-
-        let p = plan(AccountKind::Office, Task::Chat, true, None, false).unwrap();
-        assert!(!p.bhav, "office never reads employee emotions");
+    fn test_agent_moods_run_only_for_office_agents() {
         for t in [Task::AgentTeam, Task::CodeFix] {
-            let p = plan(AccountKind::Office, t, false, Some("cloud-x"), true).unwrap();
-            assert!(p.agent_moods && p.mood_steering && !p.bhav);
-            assert_eq!(p.provider, Provider::Local, "agents need local Shree steering");
+            let p = plan(AccountKind::Office, t, Some("cloud-x"), true).unwrap();
+            assert!(p.agent_moods && p.mood_steering);
+            assert_eq!(p.provider, Provider::Local, "agents need local steering");
         }
+        for (kind, t) in [
+            (AccountKind::Personal, Task::Chat),
+            (AccountKind::Personal, Task::CodeFix),
+            (AccountKind::Personal, Task::Learn),
+            (AccountKind::Office, Task::Chat),
+            (AccountKind::Office, Task::Doc),
+        ] {
+            let p = plan(kind, t, None, false).unwrap();
+            assert!(!p.agent_moods && !p.mood_steering, "{kind:?} {t:?}");
+        }
+        assert!(plan(AccountKind::Personal, Task::AgentTeam, None, false).is_err());
+        assert!(plan(AccountKind::Personal, Task::Doc, None, false).is_err());
+        assert!(plan(AccountKind::Office, Task::Learn, None, false).is_err());
     }
 
     #[test]
-    fn test_cloud_only_for_office_chat_when_configured_and_asked() {
-        let p = plan(AccountKind::Office, Task::Chat, false, Some("cloud-x"), true).unwrap();
+    fn test_only_chat_goes_online_and_only_when_asked() {
+        let p = plan(AccountKind::Office, Task::Chat, Some("cloud-x"), true).unwrap();
         assert_eq!(p.provider, Provider::Cloud("cloud-x".into()));
-        let p = plan(AccountKind::Office, Task::Chat, false, Some("cloud-x"), false).unwrap();
-        assert_eq!(p.provider, Provider::Local);
-        let p = plan(AccountKind::Office, Task::Chat, false, None, true).unwrap();
-        assert_eq!(p.provider, Provider::Local);
-        let p = plan(AccountKind::Personal, Task::Chat, true, Some("cloud-x"), true).unwrap();
-        assert_eq!(p.provider, Provider::Local, "personal data and Bhav stay on the laptop");
+        for (cloud, prefer) in [(Some("cloud-x"), false), (None, true)] {
+            assert_eq!(plan(AccountKind::Office, Task::Chat, cloud, prefer).unwrap().provider, Provider::Local);
+        }
+        let p = plan(AccountKind::Personal, Task::CodeFix, Some("cloud-x"), true).unwrap();
+        assert_eq!(p.provider, Provider::Local, "code stays on the laptop");
     }
 }

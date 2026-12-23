@@ -1,6 +1,6 @@
 //! Neel: the office agent team's affective graph. It is derived from what the agents already
 //! produce (praise, rejections, missed intent, false alarms) and never from an employee's own
-//! emotions: Bhav stays on each person's laptop (B-5).
+//! emotions.
 
 use crate::maya::graph1::reputation::Leaderboard;
 use serde::Serialize;

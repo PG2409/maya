@@ -17,6 +17,7 @@ let pendingUnsent = null; // In-memory only: restores unsent chat input for the 
 
 const VIEWS = {
   chat: { label: "Chat", view: "chat" },
+  goals: { label: "Goals", view: "goals" },
   drive: { label: "Files", view: "drive" },
   code: { label: "Code", view: "code" },
   learn: { label: "Learn", view: "learn" },
@@ -274,7 +275,6 @@ function otpBack() {
 $("otp-back").addEventListener("click", otpBack);
 
 const INITIAL_SHELL_HTML = $("shell").innerHTML;
-let globalBound = false;
 let shellEnter = null;
 let shellCleanup = null;
 
@@ -296,6 +296,8 @@ async function enter() {
 }
 
 function initShell() {
+  // Listeners on the page itself belong to this shell only; signing out removes them with it.
+  const bound = new AbortController();
   $("logout").addEventListener("click", async () => {
     await api("POST", "/api/logout").catch(() => {});
     pendingUnsent = null;
@@ -330,7 +332,7 @@ function initShell() {
   $("greet").textContent = (hour < 12 ? "Good morning, " : hour < 18 ? "Good afternoon, " : "Good evening, ") + me.name + ".";
   buildNav();
   document.querySelectorAll(".personal-only").forEach((e) => { e.hidden = me.kind !== "personal"; });
-  $("chat-cloud-wrap").hidden = !(me.kind === "office" && me.cloud);
+  $("chat-cloud-wrap").hidden = !(me.run_mode === "hybrid" && me.cloud);
   $("details-send").hidden = $("chat-cloud-wrap").hidden;
   $("code-tests").disabled = !me.python;
   // Without a speech model the mic can't work, so the button would be an empty circle.
@@ -347,11 +349,12 @@ function initShell() {
   $("ide-root-folder").hidden = !me.local_files;
   setupVoices();
   showFlag(me.flagged);
+  showGpu(me.gpu_error);
   syncChatEmpty();
   show(QUICK ? "chat" : me.features[0]);
   if (QUICK) {
     // Voice first, like a desktop companion: answers are spoken and Maya listens right away.
-    $("greet").textContent = "Ask me anything, or say \u201cwhat\u2019s on my screen?\u201d";
+    $("greet").textContent = "Ask me anything. Try \u201copen WhatsApp\u201d, \u201cgive me today\u2019s news\u201d or \u201cwhat\u2019s on my screen?\u201d";
     $("chat-input").focus();
     clearInterval(hudTimer);
     hudTimer = setInterval(() => hudSync(), 600);
@@ -385,6 +388,25 @@ function showFlag(reason) {
   $("flag").textContent = reason ? "This session is flagged and can no longer send anything outside this laptop: " + reason : "";
 }
 
+// Answers on the processor are many times slower, so say why instead of looking broken.
+function showGpu(reason) {
+  $("gpu-banner").hidden = !reason;
+  $("gpu-reason").textContent = reason ? "Answers come from the processor, so they are slow. " + reason : "";
+  // --cpu was a choice, not a fault; in the office only an administrator may reload the model.
+  $("gpu-retry").hidden = !reason || /--cpu/.test(reason) || (me && me.kind === "office" && !me.admin);
+}
+
+$("gpu-retry").addEventListener("click", async () => {
+  const b = $("gpu-retry");
+  b.disabled = true;
+  b.textContent = "Loading the model on the graphics card…";
+  const r = await api("POST", "/api/engine/retry-gpu").catch(() => ({ ok: false, data: {} }));
+  b.disabled = false;
+  b.textContent = "Try the graphics card again";
+  if (r.ok) return showGpu(null);
+  $("gpu-reason").textContent = "Still on the processor. " + (r.data.error || "Maya couldn't reach the graphics card.");
+});
+
 // ---------- navigation ----------
 
 let current = null;
@@ -413,6 +435,7 @@ function show(feature) {
   $("view-title").textContent = $("view-" + view).dataset.title;
   if (view === "code") ideInit();
   if (view === "drive") loadDrive();
+  if (view === "goals") loadGoals();
   if (view === "code" || view === "learn" || (view === "settings" && me.kind === "personal")) loadProfile();
   if (view === "hub") {
     loadChannels();
@@ -420,6 +443,10 @@ function show(feature) {
   }
   if (view === "settings" && me.kind === "office") loadOrg();
   if (view === "settings") loadActions();
+  if (view === "settings") loadModels();
+  if (view === "settings") loadRunMode();
+  if (view === "settings") loadTaste();
+  if (view === "settings") watchDownload();
   if (view === "settings" && me.admin) loadPeople();
   if (document.documentElement.getAttribute("data-rail") === "overlay") {
     setRailMode("closed");
@@ -427,7 +454,6 @@ function show(feature) {
   $("main").focus({ preventScroll: true });
 }
 
-if (!globalBound) {
 document.addEventListener("keydown", (e) => {
   if (!me) return;
   if (e.altKey && /^[1-9]$/.test(e.key)) {
@@ -458,8 +484,7 @@ document.addEventListener("keydown", (e) => {
     // With nothing to stop, Esc closes the "Ask Maya" window (a dialog's own Esc does not).
     if (!stopAll() && QUICK && !e.defaultPrevented) window.close();
   }
-});
-}
+}, { signal: bound.signal });
 
 async function newTask() {
   if (!me) return;
@@ -527,16 +552,16 @@ function closeOverlayRail(returnFocus) {
   return true;
 }
 
-if (!globalBound) {
+{
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && closeOverlayRail(true)) e.stopPropagation();
-  });
+  }, { signal: bound.signal });
   document.addEventListener("click", (e) => {
     if (document.documentElement.getAttribute("data-rail") !== "overlay") return;
     const t = e.target;
     if ($("rail").contains(t) || $("rail-open").contains(t)) return;
     closeOverlayRail(true);
-  });
+  }, { signal: bound.signal });
   if (window.matchMedia) {
     const mq = window.matchMedia("(max-width: 860px)");
     const syncRailToWidth = (e) => {
@@ -548,7 +573,7 @@ if (!globalBound) {
         setRailMode(saved === "closed" || saved === "collapsed" ? "closed" : "open");
       }
     };
-    mq.addEventListener("change", syncRailToWidth);
+    mq.addEventListener("change", syncRailToWidth, { signal: bound.signal });
   }
 }
 
@@ -883,13 +908,14 @@ async function runControl(bot, proposal) {
   const status = el("span", "Starting\u2026 Press Esc to stop.", "meta");
   bot.append(steps, status);
   hudBody = status;
-  chatAbort = new AbortController();
+  const mine = chatAbort = new AbortController();
   setVoice("thinking");
   const res = await stream("/api/control", { proposal }, (e) => {
     if (e.queue) status.textContent = "Waiting, " + e.queue + " ahead";
     if (e.step) {
       const li = el("li", e.did);
-      if (e.thought) li.title = e.thought;
+      // Show the model's reasoning for each step, so the user sees why Maya does it.
+      if (e.thought) li.append(el("span", e.thought, "step-thought"));
       steps.append(li);
       status.textContent = "Step " + e.step + ": " + e.did + " \u00b7 Esc to stop";
     }
@@ -900,8 +926,9 @@ async function runControl(bot, proposal) {
       if (e.status === "blocked") api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
     }
     if (e.error) { status.textContent = e.error; bot.classList.add("error"); }
-  }, chatAbort.signal);
+  }, mine.signal);
   if (res.aborted) status.textContent = "Stopped. You have the mouse and keyboard back.";
+  if (chatAbort !== mine) return; // a newer message has taken over
   chatAbort = null;
   if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
   setStatusLine();
@@ -1145,10 +1172,11 @@ async function openSavedChat(id) {
 }
 
 // `again`: the same question re-asked after the user allowed a screen look; no second bubble.
-async function sendChat(text, fromVoice, again) {
+// `kept`: the pictures, video and sound of a message that is sent once more.
+async function sendChat(text, fromVoice, again, kept) {
   text = text.trim();
   if (!text) return;
-  if (!again) $("chat-input").value = "";
+  if (!again && !kept) $("chat-input").value = "";
   supersedeCards();
   const btn = $("chat-send");
   btn.textContent = "■";
@@ -1156,26 +1184,28 @@ async function sendChat(text, fromVoice, again) {
   btn.title = "Stop";
   btn.setAttribute("aria-label", "Stop");
   $("chat-form").dataset.busy = "1";
-  chatAbort = new AbortController();
+  // Talking to Maya during an answer replaces that answer: Stop can only ever hold one.
+  if (chatAbort) chatAbort.abort();
+  const mine = chatAbort = new AbortController();
 
   const log = $("chat-log");
-  const vid = again ? null : chatVideo;
-  const clip = again ? null : chatClip;
-  const pics = again ? [] : vid ? vid.frames : chatPics.splice(0);
-  if (!again) { chatVideo = null; chatClip = null; }
+  const vid = again ? null : kept ? kept.vid : chatVideo;
+  const clip = again ? null : kept ? kept.clip : chatClip;
+  const pics = again ? [] : kept ? kept.pics : vid ? vid.frames : chatPics.splice(0);
+  if (!again && !kept) { chatVideo = null; chatClip = null; }
   drawPics();
   if (!again) {
-    const mine = el("div", text, "msg user");
-    if (clip) mine.prepend(el("span", "\u266a Sound clip, " + clip.secs + " s", "msg-clip"));
+    const bubble = el("div", text, "msg user");
+    if (clip) bubble.prepend(el("span", "\u266a Sound clip, " + clip.secs + " s", "msg-clip"));
     for (const src of vid ? pics.slice(0, 1) : pics) {
       const im = document.createElement("img");
       im.src = src;
       im.alt = vid ? "Your video" : "Your picture";
       im.className = "msg-pic";
-      mine.prepend(im);
+      bubble.prepend(im);
     }
-    log.append(mine);
-    addPromptTick(mine, text);
+    log.append(bubble);
+    addPromptTick(bubble, text);
   }
   syncChatEmpty();
   log.scrollTop = log.scrollHeight;
@@ -1186,7 +1216,6 @@ async function sendChat(text, fromVoice, again) {
   bot.append(body, meta);
   log.append(bot);
   let started = false;
-  if (!$("chat-mood").checked) $("details-mood").textContent = "Mood reading is off for this message.";
   setVoice("thinking");
 
   let slowTimer = setTimeout(() => {
@@ -1230,25 +1259,25 @@ async function sendChat(text, fromVoice, again) {
       }
     }
 
-    const res = await stream("/api/chat", { message: chatText, read_mood: $("chat-mood").checked, style: $("chat-style").value, cloud: $("chat-cloud").checked, voice: !!fromVoice, images: pics, audio: clip ? [clip.wav] : [], video_secs: vid ? vid.secs : [] }, (e) => {
+    const res = await stream("/api/chat", { message: chatText, cloud: $("chat-cloud").checked, voice: !!fromVoice, images: pics, audio: clip ? [clip.wav] : [], video_secs: vid ? vid.secs : [] }, (e) => {
       // Follow the answer only while the user is at the bottom; never yank them back while they read.
       const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
       if (e.queue) { meta.textContent = "Waiting, " + e.queue + " ahead"; setStatusLine(e.queue); }
       if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
       if (e.reading) { clearSlow(); if (meta.textContent.startsWith("Waiting, ")) meta.textContent = ""; meta.textContent = "Reading " + e.reading + " in parts…"; }
       if (e.desktop) desktopCard(bot, e.desktop, () => sendChat(text, fromVoice, true));
-      if (e.steer) $("details-mood").textContent = "Your last message called for a " + e.steer.join(" and ") + " reply (read on this laptop, never stored).";
       if (e.delta) {
         clearSlow();
         setStatusLine();
         if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
         if (!started) { body.textContent = ""; started = true; }
-        body.textContent += e.delta;
+        // Blank lines a model puts before its answer would show as a gap.
+        body.textContent = (body.textContent + e.delta).trimStart();
       }
       if (e.done) {
         clearSlow();
         if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
-        body.textContent = e.text;
+        body.textContent = (e.text || "").trim();
         if (e.truncated) {
           const more = el("button", "Continue", "more");
           more.type = "button";
@@ -1266,7 +1295,7 @@ async function sendChat(text, fromVoice, again) {
         if (/flagged/.test(e.error)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
       }
       if (atBottom) log.scrollTop = log.scrollHeight;
-    }, chatAbort.signal);
+    }, mine.signal);
 
     if (res && res.error === "unauthorized") {
       clearSlow();
@@ -1275,7 +1304,7 @@ async function sendChat(text, fromVoice, again) {
       clearSlow();
       if (!started) body.textContent = "";
       meta.textContent = (meta.textContent ? meta.textContent + " · " : "") + "Stopped";
-      if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+      if (voiceState === "thinking" && chatAbort === mine) setVoice(rec ? "listening" : "idle");
     } else if (res && !res.completed) {
       clearSlow();
       if (senderName) pendingUnsent = { user: senderName, view: "chat", text };
@@ -1283,19 +1312,21 @@ async function sendChat(text, fromVoice, again) {
       meta.textContent = "Connection lost. Your message is kept.";
       const retry = el("button", "Try again", "retry-btn");
       retry.type = "button";
-      retry.addEventListener("click", () => { retry.remove(); sendChat(text, fromVoice); });
+      retry.addEventListener("click", () => { retry.remove(); sendChat(text, fromVoice, false, { vid, clip, pics }); });
       bot.append(retry);
       if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
     }
   } finally {
     clearSlow();
-    chatAbort = null;
-    setStatusLine();
-    delete $("chat-form").dataset.busy;
-    btn.textContent = "↑";
-    btn.classList.remove("stop");
-    btn.title = "Send (Enter)";
-    btn.setAttribute("aria-label", "Send");
+    if (chatAbort === mine) {
+      chatAbort = null;
+      setStatusLine();
+      delete $("chat-form").dataset.busy;
+      btn.textContent = "↑";
+      btn.classList.remove("stop");
+      btn.title = "Send (Enter)";
+      btn.setAttribute("aria-label", "Send");
+    }
   }
 }
 
@@ -2633,6 +2664,333 @@ async function loadActions() {
     : [el("li", "No computer actions yet.")]));
 }
 
+// ---------- models ----------
+
+async function loadModels() {
+  const r = await api("GET", "/api/models").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const can = r.data.can_change;
+  $("models-form").hidden = !can;
+  const button = (text, run) => {
+    const b = el("button", text, "ghost");
+    b.type = "button";
+    b.addEventListener("click", run);
+    return b;
+  };
+  const rows = (r.data.models || []).map((m) => {
+    const li = el("li", "", "row");
+    li.append(el("span", m.id + " · " + (m.bytes / 1e9).toFixed(1) + " GB" + (m.fit ? " · " + m.fit : "")));
+    if (m.in_use) li.append(el("strong", "In use"));
+    else if (can) li.append(button("Use", () => changeModel("use", { id: m.id }, "Loading the model…")));
+    if (can && m.added && !m.in_use) li.append(button("Remove from list", () => changeModel("remove", { id: m.id }, "Removing…")));
+    return li;
+  });
+  $("models-list").replaceChildren(...(rows.length ? rows : [el("li", "No models found yet.")]));
+}
+
+async function changeModel(action, body, waiting) {
+  $("models-status").textContent = waiting;
+  const r = await api("POST", "/api/models/" + action, body).catch(() => ({ ok: false, data: {} }));
+  $("models-status").textContent = r.ok ? "" : (r.data.error || "That didn't work.");
+  if (r.ok && action === "add") $("models-path").value = "";
+  await loadModels();
+}
+
+$("models-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  changeModel("add", { path: $("models-path").value }, "Adding…");
+});
+
+// ---------- what Maya has learned ----------
+
+function showTaste(t) {
+  $("taste-length").value = t.length;
+  $("taste-avoid").value = t.avoid;
+  $("taste-paused").checked = !!t.paused;
+  const rows = (t.topics || []).map((topic) => {
+    const li = el("li", "", "row");
+    const b = el("button", "Forget", "ghost");
+    b.type = "button";
+    b.addEventListener("click", () => changeTaste("DELETE", "/api/taste/" + topic));
+    li.append(el("span", topic), b);
+    return li;
+  });
+  $("taste-topics").replaceChildren(...(rows.length ? rows : [el("li", "No topics yet.")]));
+}
+
+async function changeTaste(method, url, body) {
+  const r = await api(method, url, body).catch(() => ({ ok: false, data: {} }));
+  $("taste-status").textContent = r.ok ? "" : (r.data.error || "That didn't work.");
+  if (r.ok) showTaste(r.data);
+}
+
+const loadTaste = () => changeTaste("GET", "/api/taste");
+
+$("taste-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  changeTaste("POST", "/api/taste", { length: $("taste-length").value, avoid: $("taste-avoid").value, paused: $("taste-paused").checked });
+});
+
+$("taste-forget").addEventListener("click", () => changeTaste("DELETE", "/api/taste"));
+
+// ---------- goals ----------
+
+let goalId = "", goalTimer = null, goalPicks = {};
+
+async function loadGoals() {
+  const r = await api("GET", "/api/goals").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  $("goal-list").replaceChildren(...(r.data.goals || []).map((g) => {
+    const b = el("button", g.text + " · " + g.state, "ghost");
+    b.type = "button";
+    b.addEventListener("click", () => openGoal(g.id));
+    const li = el("li");
+    li.append(b);
+    return li;
+  }));
+}
+
+function placeSelect(places, value, label, onChange) {
+  const select = el("select");
+  select.setAttribute("aria-label", label);
+  select.append(...[{ id: "", name: "Automatic" }, ...places].map((p) => {
+    const o = el("option", p.name);
+    o.value = p.id;
+    return o;
+  }));
+  select.value = value || "";
+  select.addEventListener("change", () => onChange(select.value));
+  return select;
+}
+
+function showGoal(g) {
+  if (g.id !== goalId) goalPicks = {};
+  goalId = g.id;
+  const cost = !g.answer && g.estimate_cents > 0;
+  $("goal-cost").hidden = !cost;
+  $("goal-cost").textContent = cost ? "Online steps could cost up to " + Math.round(g.estimate_cents * 10) / 10 + " cents, more if a step is retried." : "";
+  $("goal-open").hidden = false;
+  $("goal-title").textContent = g.text;
+  $("goal-note").textContent = g.note;
+  $("goal-start").hidden = g.state === "running" || !!g.answer;
+  $("goal-start").textContent = g.state === "planned" ? "Start" : "Carry on";
+  $("goal-stop").hidden = g.state !== "running";
+  $("goal-answer").hidden = !g.answer;
+  $("goal-answer").textContent = g.answer || "";
+  $("goal-weak").hidden = !g.answer;
+  $("goal-weak").textContent = g.tests_passed
+    ? "Passed your tests (" + g.tests_passed + "). Only what they cover is proven."
+    : g.state === "not checked"
+    ? "Not checked. The model in use approves wrong answers too, so this may be wrong. Choose a bigger model in Settings, under Models."
+    : "Not tested. " + (g.same_model_check ? "The same model wrote and checked this" : "Only a model checked this") + ", so it can be wrong.";
+  $("goal-steps").replaceChildren(...g.steps.map((s) => {
+    const li = el("li", "", "row");
+    const read = s.read ? " · read " + s.read + (g.notes ? " notes, you attached " + g.notes : " notes") : "";
+    li.append(el("span", s.agent + " · " + s.status + " · " + (s.problem || s.place) + read));
+    if (s.status === "pending" && g.state !== "running" && (g.places || []).length > 1) {
+      li.append(placeSelect(g.places, goalPicks[s.id], "Model for " + s.agent, (v) => { goalPicks[s.id] = v; }));
+    }
+    if (s.left_computer) {
+      const b = el("button", "What was sent", "ghost");
+      b.type = "button";
+      b.addEventListener("click", async () => {
+        const r = await api("GET", "/api/goals/" + goalId + "/steps/" + s.id + "/sent").catch(() => ({ ok: false, data: {} }));
+        $("goal-sent").hidden = false;
+        $("goal-sent").textContent = r.ok ? r.data.text : (r.data.error || "Could not show it");
+      });
+      li.append(b);
+    }
+    return li;
+  }));
+}
+
+async function openGoal(id) {
+  clearTimeout(goalTimer);
+  if (id !== goalId) $("goal-sent").hidden = true;
+  const r = await api("GET", "/api/goals/" + id).catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  showGoal(r.data);
+  if (r.data.state === "running") goalTimer = setTimeout(() => openGoal(id), 1500);
+  else await loadGoals();
+}
+
+$("goal-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("goal-status").textContent = "Planning…";
+  const r = await api("POST", "/api/goals", { text: $("goal-text").value, material: $("goal-material").value, tests: $("goal-tests").value }).catch(() => ({ ok: false, data: {} }));
+  $("goal-status").textContent = r.ok ? "" : (r.data.error || "Could not plan that");
+  if (!r.ok) return;
+  $("goal-sent").hidden = true;
+  showGoal(r.data);
+  await loadGoals();
+});
+
+$("goal-start").addEventListener("click", async () => {
+  $("goal-start").hidden = true;
+  const r = await api("POST", "/api/goals/" + goalId + "/start", { placements: goalPicks }).catch(() => ({ ok: false, data: {} }));
+  if (r.ok) await openGoal(goalId);
+  else {
+    $("goal-note").textContent = r.data.error || "Could not start";
+    $("goal-start").hidden = false;
+  }
+});
+
+$("goal-stop").addEventListener("click", () => api("POST", "/api/goals/" + goalId + "/cancel"));
+
+// ---------- model downloads ----------
+
+let offer = null, dlTimer = null;
+const gb = (b) => (b / 1e9).toFixed(1) + " GB";
+
+async function watchDownload() {
+  clearTimeout(dlTimer);
+  const r = await api("GET", "/api/models/download").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const d = r.data;
+  const part = d.running && d.total ? " " + Math.floor((100 * d.done) / d.total) + "% of " + gb(d.total) : "";
+  if (d.message) $("dl-status").textContent = d.message + part;
+  $("dl-stop").hidden = !(d.running && d.total);
+  if (d.running) dlTimer = setTimeout(watchDownload, 1000);
+  else await loadModels();
+}
+
+$("dl-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  offer = null;
+  $("dl-start").hidden = true;
+  $("dl-status").textContent = "Checking the size…";
+  const r = await api("POST", "/api/models/download/check", { repo: $("dl-repo").value.trim(), file: $("dl-file").value.trim() }).catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) {
+    $("dl-status").textContent = r.data.error || "Could not check that file";
+    return;
+  }
+  offer = r.data;
+  const warn = offer.checkable ? "" : " The site gives no check value, so a damaged download can't be detected.";
+  $("dl-status").textContent = "This file is " + gb(offer.bytes) + " (" + gb(offer.free_bytes) + " free)." + warn;
+  $("dl-start").hidden = false;
+});
+
+$("dl-start").addEventListener("click", async () => {
+  if (!offer) return;
+  $("dl-start").hidden = true;
+  const r = await api("POST", "/api/models/download/start", { token: offer.token, unchecked_ok: !offer.checkable }).catch(() => ({ ok: false, data: {} }));
+  offer = null;
+  if (!r.ok) $("dl-status").textContent = r.data.error || "Could not start";
+  else await watchDownload();
+});
+
+$("dl-stop").addEventListener("click", () => api("POST", "/api/models/download/stop"));
+
+// Converts the typed .gguf path, or else the file just downloaded.
+$("convert-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const r = await api("POST", "/api/models/convert", { path: $("models-path").value.trim() }).catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) $("dl-status").textContent = r.data.error || "Could not convert";
+  else await watchDownload();
+});
+
+// ---------- where AI runs ----------
+
+async function loadRunMode() {
+  const r = await api("GET", "/api/run-mode").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const can = r.data.can_change;
+  $("mode-select").value = r.data.mode;
+  $("mode-select").disabled = !can;
+  $("mode-no-internet").checked = !!r.data.no_internet;
+  $("mode-no-internet").disabled = !can;
+  $("key-form").hidden = !can;
+  const rows = (r.data.keys || []).map((k) => {
+    const li = el("li", "", "row");
+    li.append(el("span", k.label + " · " + k.model + (k.last4 ? " · key ending " + k.last4 : " · no key")));
+    if (can) {
+      const b = el("button", "Remove", "ghost");
+      b.type = "button";
+      b.addEventListener("click", async () => {
+        await api("DELETE", "/api/keys/" + k.id);
+        await loadRunMode();
+      });
+      li.append(b);
+    }
+    return li;
+  });
+  $("key-list").replaceChildren(...(rows.length ? rows : [el("li", "No keys yet. Without one, Maya works offline.")]));
+  await Promise.all([loadPlacement(), loadSpend(), loadDoctor()]);
+}
+
+async function loadPlacement() {
+  const r = await api("GET", "/api/placement").catch(() => ({ ok: false }));
+  if (!r.ok || !r.data.roles) return;
+  const picks = { ...r.data.agents };
+  $("agent-places").replaceChildren(...r.data.roles.map((role) => {
+    const row = el("label", role[0].toUpperCase() + role.slice(1) + " ", "row");
+    const select = placeSelect(r.data.places, picks[role], "Model for " + role, async (v) => {
+      picks[role] = v;
+      const saved = await api("POST", "/api/placement", picks).catch(() => ({ ok: false, data: {} }));
+      $("agent-status").textContent = saved.ok ? "Saved." : (saved.data.error || "Could not save");
+    });
+    select.disabled = !r.data.can_change;
+    row.append(select);
+    return row;
+  }));
+}
+
+async function loadSpend() {
+  const r = await api("GET", "/api/spend").catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) {
+    $("spend-status").textContent = (r.data && r.data.error) || "";
+    return;
+  }
+  $("spend-goal").value = r.data.per_goal_cents ?? "";
+  $("spend-month").value = r.data.per_month_cents ?? "";
+  for (const id of ["spend-goal", "spend-month", "spend-save"]) $(id).disabled = !r.data.can_change;
+  if (typeof r.data.spent_cents === "number") $("spend-status").textContent = "About " + Math.round(r.data.spent_cents * 10) / 10 + " cents spent in the last 30 days.";
+}
+
+async function loadDoctor() {
+  const r = await api("GET", "/api/doctor").catch(() => ({ ok: false }));
+  if (r.ok) $("doctor-advice").replaceChildren(...(r.data.advice || []).map((line) => el("li", line)));
+}
+
+$("spend-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const cents = (id) => ($(id).value === "" ? null : Number($(id).value));
+  const r = await api("POST", "/api/spend", { per_goal_cents: cents("spend-goal"), per_month_cents: cents("spend-month") }).catch(() => ({ ok: false, data: {} }));
+  $("spend-status").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
+});
+
+// A server on this computer usually needs no key.
+$("key-kind").addEventListener("change", () => {
+  const local = $("key-kind").value === "local_server";
+  $("key-value").required = !local;
+  $("key-url").placeholder = local ? "http://127.0.0.1:11434/v1" : "https://api.example.com/v1";
+});
+
+async function saveRunMode() {
+  const r = await api("POST", "/api/run-mode", { mode: $("mode-select").value, no_internet: $("mode-no-internet").checked }).catch(() => ({ ok: false, data: {} }));
+  $("mode-status").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
+  if (r.ok) {
+    me.run_mode = $("mode-select").value;
+    const m = await api("GET", "/api/me").catch(() => ({ ok: false }));
+    if (m.ok) me.cloud = m.data.cloud;
+    $("chat-cloud-wrap").hidden = !(me.run_mode === "hybrid" && me.cloud);
+  }
+}
+
+$("mode-select").addEventListener("change", saveRunMode);
+$("mode-no-internet").addEventListener("change", saveRunMode);
+
+$("key-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const price = $("key-price").value === "" ? null : Number($("key-price").value);
+  const body = { kind: $("key-kind").value, label: $("key-label").value, base_url: $("key-url").value, model: $("key-model").value, key: $("key-value").value, price };
+  // The key leaves the page only in this request.
+  $("key-value").value = "";
+  const r = await api("POST", "/api/keys", body).catch(() => ({ ok: false, data: {} }));
+  $("mode-status").textContent = r.ok ? "Key saved." : (r.data.error || "Could not save the key");
+  await loadRunMode();
+});
+
 // ---------- org: team status and company rules (office) ----------
 
 let currentRules = [];
@@ -2712,10 +3070,11 @@ const VOICE_LABEL = { idle: "", listening: "Listening", transcribing: "Thinking"
 const SPEECH_RMS = 0.02;        // above this a chunk counts as speech
 const BARGE_IN_RMS = 0.06;      // louder bar while Maya talks, so her own voice does not trigger it
 const END_SILENCE_MS = 1200;
-const MAX_UTTERANCE_MS = 30000; // the server takes 60 s; 30 s keeps the upload under 1 MB
+const MAX_UTTERANCE_MS = 28000; // under Whisper's 30 s window (with the pre-roll), and the upload under 1 MB
 const PREROLL_CHUNKS = 6;       // keep ~0.5 s before speech so the first word is not cut
 let voiceState = "idle";
 let rec = null;
+let voiceRun = 0; // raised by Esc, Stop and sign-out: voice work begun before then must not carry on
 
 function setVoice(state) {
   voiceState = state;
@@ -2755,9 +3114,11 @@ function caption(text) {
 
 async function startListening() {
   if (rec) return;
+  const run = voiceRun;
   let media;
   try { media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
   catch (e) {
+    if (run !== voiceRun) return;
     const why = MIC_ERROR[e && e.name] || "Microphone unavailable";
     $("voice-state").textContent = why;
     $("voice-state").title = why;
@@ -2784,12 +3145,13 @@ async function startListening() {
     $("voice-state").textContent = "This browser cannot record audio";
     return;
   }
-  if (rec) { media.getTracks().forEach((t) => t.stop()); ctx.close(); return; } // a second click while loading
+  // Stopped, or clicked a second time, while the microphone was opening.
+  if (rec || run !== voiceRun) { media.getTracks().forEach((t) => t.stop()); ctx.close(); return; }
   const src = ctx.createMediaStreamSource(media);
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 512;
   const chunkMs = 4096 / ctx.sampleRate * 1000;
-  rec = { media, ctx, src, proc, analyser, chunks: [], speech: false, loud: 0, silentMs: 0, spokenMs: 0, idleMs: 0 };
+  rec = { media, ctx, src, proc, analyser, chunks: [], speech: false, loud: 0, silentMs: 0, spokenMs: 0, idleMs: 0, floor: SPEECH_RMS / 4 };
   const r = rec;
   proc.port.onmessage = (e) => {
     if (rec !== r) return;
@@ -2797,9 +3159,12 @@ async function startListening() {
     let sum = 0;
     for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
     const rms = Math.sqrt(sum / data.length);
-    const bar = voiceState === "speaking" ? BARGE_IN_RMS : SPEECH_RMS;
+    // Bars follow the room's own noise, so a fan or a busy room still has an end of speech.
+    const bar = Math.max(voiceState === "speaking" ? BARGE_IN_RMS : SPEECH_RMS, r.floor * 3);
     r.chunks.push(data);
     if (!r.speech) {
+      // Falls fast, rises slowly and is capped, so talking right after the click is not taken as noise.
+      r.floor = rms < r.floor ? (r.floor + rms) / 2 : Math.min(0.03, r.floor * 0.98 + rms * 0.02);
       r.loud = rms > bar ? r.loud + 1 : 0;
       if (r.loud >= 2) {
         r.speech = true;
@@ -2814,7 +3179,7 @@ async function startListening() {
       return;
     }
     r.spokenMs += chunkMs;
-    r.silentMs = rms < SPEECH_RMS * 0.6 ? r.silentMs + chunkMs : 0;
+    r.silentMs = rms < Math.max(SPEECH_RMS * 0.6, r.floor * 1.8) ? r.silentMs + chunkMs : 0;
     if (r.silentMs >= END_SILENCE_MS || r.spokenMs >= MAX_UTTERANCE_MS) finishUtterance(true);
   };
   src.connect(analyser);
@@ -2843,8 +3208,17 @@ async function finishUtterance(send) {
   const got = stopListening();
   if (!got || !send) { setVoice("idle"); return; }
   setVoice("transcribing");
-  const res = await fetch("/api/voice", { method: "POST", headers: auth({ "Content-Type": "audio/wav" }), body: encodeWav(got.chunks, got.rate, 16000) });
-  const data = await res.json().catch(() => ({}));
+  const run = voiceRun;
+  let res, data;
+  try {
+    res = await fetch("/api/voice", { method: "POST", headers: auth({ "Content-Type": "audio/wav" }), body: encodeWav(got.chunks, got.rate, 16000) });
+    data = await res.json().catch(() => ({}));
+  } catch (_) {
+    res = { ok: false };
+    data = { error: "Could not reach Maya. Try again" };
+  }
+  if (run !== voiceRun) return;
+  if (res.status === 401) { signedOut("Your session ended. Sign in again."); return; }
   if ($("converse").checked) startListening();
   if (!res.ok || !data.text || !data.text.trim()) {
     setVoice(rec ? "listening" : "idle");
@@ -3048,6 +3422,7 @@ $("pw-form").addEventListener("submit", async (ev) => {
   };
   stopAll = () => {
     const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking;
+    voiceRun++;
     if (chatAbort) chatAbort.abort();
     for (const c of [...pendingCards]) c.cancel();
     $("converse").checked = false;
@@ -3056,9 +3431,11 @@ $("pw-form").addEventListener("submit", async (ev) => {
     setVoice("idle");
     return busy;
   };
-  globalBound = true;
   shellEnter = enter;
   shellCleanup = () => {
+    bound.abort();
+    voiceRun++;
+    if (chatAbort) chatAbort.abort();
     clearInterval(hudTimer);
     clearTimeout(jobsTimer);
     clearTimeout(hubTimer);

@@ -188,6 +188,8 @@ struct IoRingApi {
     read_file: FnBuildIoRingReadFile,
 }
 
+/// # Safety
+/// `module` must be a loaded module, and `T` the real signature of the export `name`.
 unsafe fn load_proc<T>(module: Handle, name: &[u8]) -> Result<T, String> {
     if std::mem::size_of::<T>() != std::mem::size_of::<*const c_void>()
         || std::mem::align_of::<T>() != std::mem::align_of::<*const c_void>()
@@ -207,6 +209,7 @@ unsafe fn load_proc<T>(module: Handle, name: &[u8]) -> Result<T, String> {
 
 impl IoRingApi {
     fn resolve() -> Result<Self, String> {
+        // SAFETY: the names are NUL-terminated, and every type below is the documented signature of that export.
         unsafe {
             let mut kb = GetModuleHandleA(c"kernelbase.dll".as_ptr().cast());
             if kb.is_null() {
@@ -232,6 +235,7 @@ impl IoRingApi {
 pub fn query_ioring_capabilities() -> Result<IoRingCapabilities, String> {
     let api = IoRingApi::resolve()?;
     let mut caps = IoRingCapabilities::default();
+    // SAFETY: `caps` is a live local with the layout Windows fills in.
     let hr = unsafe { (api.query_caps)(&mut caps) };
     if hr < 0 {
         return Err(format!("QueryIoRingCapabilities failed: HRESULT 0x{:08x}", hr as u32));
@@ -244,12 +248,14 @@ pub fn pin_current_thread_to_mask(mask: usize) -> bool {
     if mask == 0 {
         return false;
     }
+    // SAFETY: plain call on this thread's own pseudo-handle.
     unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
 }
 
 /// Enumerate physical P-cores, SMT siblings, and E-cores via `GetLogicalProcessorInformationEx`.
 pub fn probe_cpu_efficiency_topology() -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     let mut len: u32 = 0;
+    // SAFETY: a null buffer only asks for the needed size.
     unsafe {
         GetLogicalProcessorInformationEx(0, std::ptr::null_mut(), &mut len);
     }
@@ -257,6 +263,7 @@ pub fn probe_cpu_efficiency_topology() -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         return ((0..8).collect(), vec![], vec![]);
     }
     let mut buf = vec![0u8; len as usize];
+    // SAFETY: `buf` is `len` bytes long, as Windows asked.
     let ok = unsafe { GetLogicalProcessorInformationEx(0, buf.as_mut_ptr(), &mut len) };
     if ok == 0 {
         return ((0..8).collect(), vec![], vec![]);
@@ -323,6 +330,7 @@ pub fn probe_top_ram_consumers(limit: usize) -> Vec<(String, u64)> {
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
+    // SAFETY: plain call; the handle is checked below.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
         return Vec::new();
@@ -342,6 +350,7 @@ pub fn probe_top_ram_consumers(limit: usize) -> Vec<(String, u64)> {
     };
 
     let mut items = HashMap::<String, u64>::new();
+    // SAFETY: `snap` is a valid snapshot, the structs carry their own size, and each handle is closed once.
     unsafe {
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
@@ -382,10 +391,12 @@ pub fn try_query_live_system_ram() -> Result<(u64, u64), String> {
         ullAvailVirtual: 0,
         ullAvailExtendedVirtual: 0,
     };
+    // SAFETY: `ms` is a live local that carries its own size.
     let ok = unsafe { GlobalMemoryStatusEx(&mut ms) };
     if ok != 0 && ms.ullTotalPhys > 0 {
         Ok((ms.ullTotalPhys, ms.ullAvailPhys))
     } else {
+        // SAFETY: reads this thread's last error; no pointers.
         let err = unsafe { GetLastError() };
         Err(format!("AP-06 GlobalMemoryStatusEx failed: Win32 Error {err}"))
     }
@@ -515,6 +526,7 @@ struct IoRingInner {
     next_internal_tag: u64,
 }
 
+// SAFETY: the ring, handles and buffer addresses belong to no thread; they are only used through the owner's lock.
 unsafe impl Send for IoRingInner {}
 
 /// Registered Windows IoRing Direct-I/O Backend (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`).
@@ -523,13 +535,16 @@ pub struct WindowsIoRingStorage {
     inner: Mutex<IoRingInner>,
 }
 
+// SAFETY: the function pointers are plain addresses and `inner` is behind a lock.
 unsafe impl Send for WindowsIoRingStorage {}
+// SAFETY: as above: every use of the ring takes the lock.
 unsafe impl Sync for WindowsIoRingStorage {}
 
 impl WindowsIoRingStorage {
     pub fn new(requested_qd: u32) -> Result<Self, String> {
         let api = IoRingApi::resolve()?;
         let mut caps = IoRingCapabilities::default();
+        // SAFETY: `caps` is a live local with the layout Windows fills in.
         let hr = unsafe { (api.query_caps)(&mut caps) };
         if hr < 0 {
             return Err(format!("QueryIoRingCapabilities failed: 0x{:08x}", hr as u32));
@@ -561,6 +576,7 @@ impl WindowsIoRingStorage {
 
         let mut ring: HIoRing = std::ptr::null_mut();
         let flags = IoRingCreateFlags::default();
+        // SAFETY: `ring` is a live local; it is checked before use.
         let hr_c = unsafe { (api.create)(version, flags, qd, cq_size, &mut ring) };
         if hr_c < 0 || ring.is_null() {
             return Err(format!(
@@ -597,6 +613,7 @@ impl WindowsIoRingStorage {
     ) -> Result<(), String> {
         loop {
             let mut cqe = IoRingCqe::default();
+            // SAFETY: the ring is open (only `drop` closes it) and used under the lock; `cqe` is a live local.
             let hr_p = unsafe { (self.api.pop)(guard.ring, &mut cqe) };
             if hr_p == 0 {
                 if cqe.user_data as u64 == expected_tag {
@@ -615,6 +632,7 @@ impl WindowsIoRingStorage {
                 continue;
             }
             let mut submitted = 0u32;
+            // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the counter is a live local.
             let hr = unsafe { (self.api.submit)(guard.ring, 1, INFINITE, &mut submitted) };
             if hr < 0 {
                 return Err(format!("{op_name} SubmitIoRing failed: 0x{:08x}", hr as u32));
@@ -628,11 +646,13 @@ impl Drop for WindowsIoRingStorage {
         if let Ok(mut guard) = self.inner.lock() {
             while guard.in_flight > 0 {
                 let mut cqe = IoRingCqe::default();
+                // SAFETY: the ring is open (only `drop` closes it) and used under the lock; `cqe` is a live local.
                 let hr_p = unsafe { (self.api.pop)(guard.ring, &mut cqe) };
                 if hr_p == 0 {
                     guard.in_flight = guard.in_flight.saturating_sub(1);
                 } else {
                     let mut _sub = 0u32;
+                    // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the counter is a live local.
                     let hr_s = unsafe { (self.api.submit)(guard.ring, 1, INFINITE, &mut _sub) };
                     if hr_s < 0 {
                         break;
@@ -640,9 +660,11 @@ impl Drop for WindowsIoRingStorage {
                 }
             }
             for h in guard.handles.drain(..) {
+                // SAFETY: a handle this code opened, closed once and not used again.
                 unsafe { CloseHandle(h) };
             }
             if !guard.ring.is_null() {
+                // SAFETY: every read was waited for above (unless the ring itself failed), and the pointer is cleared right after.
                 unsafe { (self.api.close)(guard.ring) };
                 guard.ring = std::ptr::null_mut();
             }
@@ -663,6 +685,7 @@ impl StorageBackend for WindowsIoRingStorage {
         for path in paths {
             let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
             wide.push(0);
+            // SAFETY: `wide` is NUL-terminated and outlives the call.
             let h = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -675,8 +698,10 @@ impl StorageBackend for WindowsIoRingStorage {
                 )
             };
             if h == INVALID_HANDLE_VALUE || h.is_null() {
+                // SAFETY: reads this thread's last error; no pointers.
                 let err = unsafe { GetLastError() };
                 for opened in new_handles {
+                    // SAFETY: a handle this code opened, closed once and not used again.
                     unsafe { CloseHandle(opened) };
                 }
                 return Err(format!(
@@ -690,6 +715,7 @@ impl StorageBackend for WindowsIoRingStorage {
         if new_handles.is_empty() {
             if !guard.handles.is_empty() {
                 let tag = Self::alloc_internal_tag(&mut guard);
+                // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the handle list outlives the wait for completion below.
                 let hr = unsafe { (self.api.reg_files)(guard.ring, 0, std::ptr::null(), tag as usize) };
                 if hr < 0 {
                     return Err(format!(
@@ -699,6 +725,7 @@ impl StorageBackend for WindowsIoRingStorage {
                 }
                 self.submit_and_drain_single(&mut guard, "ClearFileHandles", tag)?;
                 for old_h in guard.handles.drain(..) {
+                    // SAFETY: a handle this code opened, closed once and not used again.
                     unsafe { CloseHandle(old_h) };
                 }
             }
@@ -706,6 +733,7 @@ impl StorageBackend for WindowsIoRingStorage {
         }
 
         let tag = Self::alloc_internal_tag(&mut guard);
+        // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the handle list outlives the wait for completion below.
         let hr = unsafe {
             (self.api.reg_files)(
                 guard.ring,
@@ -716,6 +744,7 @@ impl StorageBackend for WindowsIoRingStorage {
         };
         if hr < 0 {
             for opened in new_handles {
+                // SAFETY: a handle this code opened, closed once and not used again.
                 unsafe { CloseHandle(opened) };
             }
             return Err(format!(
@@ -725,12 +754,14 @@ impl StorageBackend for WindowsIoRingStorage {
         }
         if let Err(e) = self.submit_and_drain_single(&mut guard, "RegisterFileHandles", tag) {
             for opened in new_handles {
+                // SAFETY: a handle this code opened, closed once and not used again.
                 unsafe { CloseHandle(opened) };
             }
             return Err(e);
         }
 
         for old_h in guard.handles.drain(..) {
+            // SAFETY: a handle this code opened, closed once and not used again.
             unsafe { CloseHandle(old_h) };
         }
         guard.handles = new_handles;
@@ -769,6 +800,7 @@ impl StorageBackend for WindowsIoRingStorage {
         if infos.is_empty() {
             if !guard.buffers.is_empty() {
                 let tag = Self::alloc_internal_tag(&mut guard);
+                // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the buffer list outlives the wait for completion below.
                 let hr = unsafe { (self.api.reg_bufs)(guard.ring, 0, std::ptr::null(), tag as usize) };
                 if hr < 0 {
                     return Err(format!(
@@ -783,6 +815,7 @@ impl StorageBackend for WindowsIoRingStorage {
         }
 
         let tag = Self::alloc_internal_tag(&mut guard);
+        // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the buffer list outlives the wait for completion below.
         let hr = unsafe {
             (self.api.reg_bufs)(guard.ring, infos.len() as u32, infos.as_ptr(), tag as usize)
         };
@@ -856,6 +889,7 @@ impl StorageBackend for WindowsIoRingStorage {
                 offset: r.dst_offset,
             };
 
+            // SAFETY: the ring is open (only `drop` closes it) and used under the lock; file, buffer and range were checked above. The caller keeps the buffer alive until the read completes.
             let hr = unsafe {
                 (self.api.read_file)(
                     guard.ring,
@@ -873,6 +907,7 @@ impl StorageBackend for WindowsIoRingStorage {
         }
 
         let mut submitted = 0u32;
+        // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the counter is a live local.
         let hr = unsafe { (self.api.submit)(guard.ring, 0, 0, &mut submitted) };
         if hr < 0 {
             return Err(format!("SubmitIoRing batch failed: 0x{:08x}", hr as u32));
@@ -903,6 +938,7 @@ impl StorageBackend for WindowsIoRingStorage {
 
         let mut cqe = IoRingCqe::default();
         loop {
+            // SAFETY: the ring is open (only `drop` closes it) and used under the lock; `cqe` is a live local.
             let hr = unsafe { (self.api.pop)(guard.ring, &mut cqe) };
             if hr == 0 {
                 guard.in_flight = guard.in_flight.saturating_sub(1);
@@ -916,12 +952,14 @@ impl StorageBackend for WindowsIoRingStorage {
         while completed_now < min_complete {
             let remaining = (min_complete - completed_now) as u32;
             let mut _sub = 0u32;
+            // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the counter is a live local.
             let hr = unsafe { (self.api.submit)(guard.ring, remaining, INFINITE, &mut _sub) };
             if hr < 0 {
                 return Err(format!("SubmitIoRing wait failed: 0x{:08x}", hr as u32));
             }
             let mut popped_any = false;
             loop {
+                // SAFETY: the ring is open (only `drop` closes it) and used under the lock; `cqe` is a live local.
                 let hr_p = unsafe { (self.api.pop)(guard.ring, &mut cqe) };
                 if hr_p != 0 {
                     break;

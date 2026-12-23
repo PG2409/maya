@@ -44,6 +44,8 @@ pub struct Runtime {
     pub base: Vec<HookSpec>,
     pub library: Library,
     pub model: String,
+    /// Set while another model is loaded: its promoted artifacts were not validated on it.
+    promoted_off: std::sync::atomic::AtomicBool,
 }
 
 impl Runtime {
@@ -52,12 +54,17 @@ impl Runtime {
             base: Base::load(root)?.hooks,
             library: Library::load(&root.join("experience_library"))?,
             model: model_id(model_dir)?,
+            promoted_off: Default::default(),
         })
+    }
+
+    pub fn set_promoted_off(&self, off: bool) {
+        self.promoted_off.store(off, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Base hooks plus promoted artifacts validated on this model whose triggers match.
     pub fn select(&self, intent: &str, language: &str, text: &str) -> Selection {
-        let model = self.model.clone();
+        let model = if self.promoted_off.load(std::sync::atomic::Ordering::SeqCst) { String::new() } else { self.model.clone() };
         let eligible = move |a: &library::Artifact| a.status == Status::Promoted && a.validated_on.contains(&model);
         self.library.select(&Signals { intent, language, text }, &self.base, &eligible)
     }

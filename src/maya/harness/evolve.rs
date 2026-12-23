@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(probe.raw_chars_in_main, 0);
 
         assert!(promote(&root, "doc-reader").unwrap().contains("validated on m@1"));
-        let rt = super::super::Runtime { base: env.base.clone(), library: Library::load(&root.join("experience_library")).unwrap(), model: "m@1".into() };
+        let rt = super::super::Runtime { base: env.base.clone(), library: Library::load(&root.join("experience_library")).unwrap(), model: "m@1".into(), promoted_off: Default::default() };
         assert!(rt.select("doc_qa", "", "when is the launch").subagent.is_some());
         let other = super::super::Runtime { model: "other@2".into(), ..rt };
         assert!(other.select("doc_qa", "", "x").subagent.is_none(), "never used on a model it was not proven on");

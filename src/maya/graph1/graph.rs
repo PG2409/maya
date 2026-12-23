@@ -1,6 +1,6 @@
 //! TaskGraph DAG decomposition, cycle rejection, lease claims, and irreversible idempotency (`G-1..G-3`).
 
-use crate::maya::bhav::{BhavMode, BhavState};
+use crate::maya::board::{Role, TaskStatus, Thinking};
 use crate::maya::graph1::roles::{leader_card, render_role_prompt};
 use crate::maya::graph1::Agent;
 use serde::Deserialize;
@@ -30,7 +30,8 @@ impl Claim {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
 pub struct TaskNode {
     pub id: String,
     pub goal: String,
@@ -38,6 +39,14 @@ pub struct TaskNode {
     pub owner: String,
     pub irreversible: bool,
     pub idempotency_key: Option<[u8; 16]>,
+    /// The kind of agent that does this step; decides what it may read.
+    pub role: Option<Role>,
+    pub status: TaskStatus,
+    pub step_budget: u32,
+    pub planned: Thinking,
+    pub actual: Option<Thinking>,
+    /// The context nodes its last run was given.
+    pub read: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +239,7 @@ fn parse_graph_response(
                 owner: format!("follower-{}", idx + 1),
                 irreversible: r.irreversible,
                 idempotency_key,
+                ..Default::default()
             }
         })
         .collect();
@@ -242,17 +252,13 @@ fn parse_graph_response(
     TaskGraph::validate_and_build(nodes, leader, max_nodes)
 }
 
-/// Decomposes a user task into a validated `TaskGraph` (`B-2`, `B-5`).
-///
-/// A stressed `BhavState` caps the graph at 3 nodes (otherwise 6). Never sends Bhav data in prompts.
+/// Decomposes a user task into a validated `TaskGraph` of at most 6 nodes.
 pub fn decompose_task(
     agent: &mut dyn Agent,
     task: &str,
-    bhav: &BhavState,
     emotion_on: bool,
 ) -> Result<TaskGraph, String> {
-    let stressed = bhav.mode == BhavMode::Active && bhav.fast.is_stressed();
-    let max_nodes = if stressed { 3 } else { 6 };
+    let max_nodes = 6;
 
     let system = render_role_prompt(&leader_card(), emotion_on, 100);
     let user_prompt = format!(
@@ -283,6 +289,7 @@ pub fn decompose_task(
         owner: "follower-1".to_string(),
         irreversible: false,
         idempotency_key: None,
+        ..Default::default()
     };
     let leader = Claim {
         node: "__leader__".to_string(),
@@ -296,7 +303,6 @@ pub fn decompose_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maya::bhav::read_text;
     use crate::maya::graph1::FakeAgent;
 
     #[test]
@@ -309,6 +315,7 @@ mod tests {
                 owner: "follower-1".into(),
                 irreversible: false,
                 idempotency_key: None,
+                ..Default::default()
             },
             TaskNode {
                 id: "n2".into(),
@@ -317,6 +324,7 @@ mod tests {
                 owner: "follower-2".into(),
                 irreversible: false,
                 idempotency_key: None,
+                ..Default::default()
             },
         ];
         let leader = Claim {
@@ -353,6 +361,7 @@ mod tests {
             owner: "follower-1".into(),
             irreversible: true,
             idempotency_key: Some([7u8; 16]),
+            ..Default::default()
         };
         let mut gate = IrreversibleGate::default();
         assert!(gate.authorize_and_mark(&node, false).is_err());
@@ -363,37 +372,11 @@ mod tests {
     #[test]
     fn test_bad_json_fallback_single_node() {
         let mut fake = FakeAgent::new(vec!["not json at all", "still broken"]);
-        let bhav = BhavState::neutral();
-        let g = decompose_task(&mut fake, "Summarize quicksort", &bhav, false)
+        let g = decompose_task(&mut fake, "Summarize quicksort", false)
             .expect("fallback single-node graph");
         assert_eq!(g.nodes.len(), 1);
         assert_eq!(g.nodes[0].id, "n1");
         assert_eq!(g.nodes[0].goal, "Summarize quicksort");
     }
 
-    #[test]
-    fn test_stressed_bhav_caps_3_nodes_and_no_bhav_in_prompt() {
-        let mut st = BhavState::active(read_text("I am anxious and stressed"), 0.9, 1.0);
-        st.observe_text("I am anxious and stressed");
-        let four_nodes = r#"{"nodes":[
-            {"id":"n1","goal":"g1","deps":[]},
-            {"id":"n2","goal":"g2","deps":[]},
-            {"id":"n3","goal":"g3","deps":[]},
-            {"id":"n4","goal":"g4","deps":[]}
-        ]}"#;
-        let three_nodes = r#"{"nodes":[
-            {"id":"n1","goal":"g1","deps":[]},
-            {"id":"n2","goal":"g2","deps":["n1"]},
-            {"id":"n3","goal":"g3","deps":["n2"]}
-        ]}"#;
-        let mut fake = FakeAgent::new(vec![four_nodes, three_nodes]);
-        let g = decompose_task(&mut fake, "Plan refactor", &st, true).expect("3-node cap succeeds");
-        assert_eq!(g.nodes.len(), 3);
-        for (sys, usr) in &fake.seen_prompts {
-            assert!(!sys.to_lowercase().contains("plutchik"));
-            assert!(!sys.to_lowercase().contains("bhav"));
-            assert!(!usr.to_lowercase().contains("anxious"));
-            assert!(!usr.to_lowercase().contains("stressed"));
-        }
-    }
 }

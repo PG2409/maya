@@ -21,8 +21,7 @@ use crate::sparse::{EfpeMode, SparseModel};
 #[cfg(any(test, feature = "research"))]
 use crate::stability::KeyframeAnchorPolicy;
 
-use crate::maya::bhav::{AffectVector, BhavState};
-use crate::maya::profile::{runtime_profile, runtime_steer, Router};
+use crate::maya::taste::RuntimeProfile;
 use crate::maya::shree::ShreeProfile;
 use crate::tefq_engine::{TefqGenerateConfig, TefqLoadOptions, TefqMoeEngine};
 use serde::{Deserialize, Serialize};
@@ -2221,6 +2220,16 @@ mod tests {
 }
 
 pub const TEFQ_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// For routes that carry sound or pictures: about two minutes of 16 kHz mono sound.
+const MEDIA_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Largest request body a route accepts.
+fn max_body(uri: &str) -> usize {
+    match uri.split('?').next().unwrap_or(uri) {
+        "/api/chat" | "/api/voice" | "/v1/audio/transcriptions" => MEDIA_MAX_BODY_BYTES,
+        _ => TEFQ_MAX_BODY_BYTES,
+    }
+}
+
 pub const TEFQ_MAX_TOKENS_CAP: usize = 4096;
 pub const TEFQ_MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -2282,6 +2291,17 @@ fn format_tools_hint(tools: &[Value]) -> Option<String> {
         None
     } else {
         Some(format!("Available client tools: {}.", names.join("; ")))
+    }
+}
+
+const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+
+/// Length in bytes of the longest stop word.
+fn longest_stop(stop: Option<&Value>) -> usize {
+    match stop {
+        Some(Value::String(s)) => s.len(),
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::len).max().unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -2426,34 +2446,171 @@ pub fn format_chat_prompt(messages: &[OpenAiChatMessage], model_type: &str) -> S
 }
 
 pub struct TefqServerState {
-    pub engine: TefqMoeEngine,
+    /// `None` only if a model switch failed and the old model could not be loaded again.
+    engine: Option<TefqMoeEngine>,
     pub model_id: String,
+    /// The same name, readable by the API while a request holds the model.
+    name: Arc<Mutex<String>>,
     pub model_type: String,
-    pub bhav: BhavState,
     /// When set, every endpoint except `/health` requires `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
-    /// Verified Shree emotion vectors: when set, Varuna/Indra also steer the model's activations (B6b).
+    /// Verified Shree emotion vectors, used by the office agents only.
     pub shree: Option<ShreeProfile>,
+    /// The profile set aside while a model of another type is loaded.
+    shree_aside: Option<ShreeProfile>,
+    /// Where and how the model was loaded, so it can be loaded again.
+    model_dir: std::path::PathBuf,
+    opts: TefqLoadOptions,
 }
 
 impl TefqServerState {
     pub fn load(model_dir: &std::path::Path, opts: TefqLoadOptions) -> Result<Self, String> {
-        let engine = TefqMoeEngine::load(model_dir, opts)?;
+        let engine = TefqMoeEngine::load(model_dir, opts.clone())?;
         let model_type = engine.manifest.model_type.clone();
-        let model_id = model_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&engine.spec.model_id)
-            .to_string();
+        let model_id = model_name(model_dir, &engine);
         Ok(Self {
-            engine,
+            engine: Some(engine),
+            name: Arc::new(Mutex::new(model_id.clone())),
+            shree_aside: None,
             model_id,
             model_type,
-            bhav: BhavState::active(AffectVector::neutral(), 0.5, 1.0),
             api_key: None,
             shree: None,
+            model_dir: model_dir.to_path_buf(),
+            opts,
         })
+    }
+
+    /// Loads the same model again so it can use a graphics card that was missing when Maya started.
+    /// On any failure the running model stays as it was.
+    pub fn retry_gpu(&mut self) -> Result<(), String> {
+        if self.engine()?.gpu_error.is_none() {
+            return Err("Maya is already using the graphics card.".into());
+        }
+        if self.opts.force_cpu {
+            return Err(crate::tefq_engine::STARTED_WITH_CPU.into());
+        }
+        // A card that is still missing fails here in milliseconds, before a full reload.
+        drop(crate::gpu_runtime::TefqGpuRuntime::new().map_err(|e| crate::tefq_engine::gpu_hint(&e))?);
+        let engine = TefqMoeEngine::load(&self.model_dir, self.opts.clone())?;
+        if let Some(e) = &engine.gpu_error {
+            return Err(e.clone());
+        }
+        // The old model ran on the processor, so it holds no graphics memory the new one needs.
+        self.engine = Some(engine);
+        Ok(())
+    }
+
+    pub fn engine(&self) -> Result<&TefqMoeEngine, String> {
+        self.engine.as_ref().ok_or_else(|| NO_MODEL.to_string())
+    }
+
+    pub fn engine_mut(&mut self) -> Result<&mut TefqMoeEngine, String> {
+        self.engine.as_mut().ok_or_else(|| NO_MODEL.to_string())
+    }
+
+    pub fn model_dir(&self) -> &std::path::Path {
+        &self.model_dir
+    }
+
+    /// Replaces the model with the one in `dir`. An 8 GB card cannot hold two, so the old one is
+    /// dropped first and loaded again if the new one fails to load or fails `accept`.
+    pub fn switch_model(
+        &mut self,
+        dir: &std::path::Path,
+        accept: impl FnOnce(&mut TefqMoeEngine) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.engine = None;
+        let loaded = TefqMoeEngine::load(dir, self.opts.clone()).and_then(|mut e| accept(&mut e).map(|()| e));
+        match loaded {
+            Ok(engine) => {
+                self.model_type = engine.manifest.model_type.clone();
+                self.model_id = model_name(dir, &engine);
+                self.model_dir = dir.to_path_buf();
+                self.engine = Some(engine);
+                if let Ok(mut n) = self.name.lock() {
+                    n.clone_from(&self.model_id);
+                }
+                // Emotion vectors are measured on one model type and mean nothing on another.
+                let profile = self.shree.take().or_else(|| self.shree_aside.take());
+                match profile {
+                    Some(p) if p.model_type == self.model_type => self.shree = Some(p),
+                    other => self.shree_aside = other,
+                }
+                Ok(())
+            }
+            Err(why) => match TefqMoeEngine::load(&self.model_dir, self.opts.clone()) {
+                Ok(old) => {
+                    self.engine = Some(old);
+                    Err(why)
+                }
+                Err(again) => Err(format!("{why}. The earlier model could not be loaded again either: {again}")),
+            },
+        }
+    }
+}
+
+const NO_MODEL: &str = "No model is loaded. Choose one in Settings, under Models.";
+
+fn model_name(dir: &std::path::Path, engine: &TefqMoeEngine) -> String {
+    dir.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&engine.spec.model_id)
+        .to_string()
+}
+
+/// The model for one request. A panic in an earlier request must not end the service: each request
+/// starts with its own memory and sets its own steering, so the model is still usable.
+pub(crate) fn lock_model(m: &Mutex<TefqServerState>) -> std::sync::MutexGuard<'_, TefqServerState> {
+    m.lock().unwrap_or_else(|e| {
+        m.clear_poison();
+        e.into_inner()
+    })
+}
+
+/// What the API needs: facts it can read without waiting, and the model behind its queue.
+#[derive(Clone)]
+pub struct ApiState {
+    engine: Arc<Mutex<TefqServerState>>,
+    model_id: Arc<Mutex<String>>,
+    api_key: Option<String>,
+    /// Shared with the Maya app, so API and app requests wait in one line.
+    queue: Arc<crate::maya::app::EngineQueue>,
+}
+
+impl ApiState {
+    pub fn new(engine: Arc<Mutex<TefqServerState>>, app: Option<&crate::maya::app::AppState>) -> Self {
+        let (model_id, api_key) = {
+            let st = lock_model(&engine);
+            (Arc::clone(&st.name), st.api_key.clone())
+        };
+        Self { engine, model_id, api_key, queue: app.map(|a| Arc::clone(&a.engine_queue)).unwrap_or_default() }
+    }
+
+    fn model(&self) -> String {
+        self.model_id.lock().map(|n| n.clone()).unwrap_or_default()
+    }
+}
+
+/// A connection that can tell whether the other side has left.
+pub trait Client: Write {
+    fn gone(&self) -> bool {
+        false
+    }
+}
+
+impl Client for &mut Vec<u8> {}
+
+impl Client for std::net::TcpStream {
+    fn gone(&self) -> bool {
+        let _ = self.set_nonblocking(true);
+        let seen = self.peek(&mut [0u8; 1]);
+        let _ = self.set_nonblocking(false);
+        match seen {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
     }
 }
 
@@ -2478,13 +2635,15 @@ fn write_http_json<W: Write>(writer: &mut W, status: &str, body: &str) -> Result
 }
 
 pub fn validate_tefq_request_limits(
+    uri: &str,
     content_length: usize,
     max_tokens: Option<usize>,
 ) -> Result<(), (&'static str, &'static str)> {
-    if content_length > TEFQ_MAX_BODY_BYTES {
+    let limit = max_body(uri);
+    if content_length > limit {
         return Err((
             "413 Payload Too Large",
-            r#"{"error":"Request body exceeds 1 MiB limit"}"#,
+            if limit == MEDIA_MAX_BODY_BYTES { r#"{"error":"Request body exceeds 4 MiB limit"}"# } else { r#"{"error":"Request body exceeds 1 MiB limit"}"# },
         ));
     }
     if let Some(mt) = max_tokens {
@@ -2499,23 +2658,23 @@ pub fn validate_tefq_request_limits(
 }
 
 /// Handles one HTTP/1.1 connection for the default-build `TefqMoeEngine` OpenAI server.
-pub fn handle_tefq_http_connection<R: Read, W: Write>(
-    state: Arc<Mutex<TefqServerState>>,
+pub fn handle_tefq_http_connection<R: Read, W: Client>(
+    api: &ApiState,
     app: Option<&crate::maya::app::AppState>,
     reader: R,
     writer: W,
 ) -> Result<(), String> {
-    handle_http_connection_opt(Some(state), app, reader, writer)
+    handle_http_connection_opt(Some(api), app, reader, writer)
 }
 
-pub fn handle_http_connection_opt<R: Read, W: Write>(
-    state: Option<Arc<Mutex<TefqServerState>>>,
+pub fn handle_http_connection_opt<R: Read, W: Client>(
+    api: Option<&ApiState>,
     app: Option<&crate::maya::app::AppState>,
     reader: R,
     mut writer: W,
 ) -> Result<(), String> {
     // Hard cap on everything read from one connection: headers can't grow memory without bound.
-    let mut buf_reader = BufReader::new(reader.take((TEFQ_MAX_BODY_BYTES + TEFQ_MAX_HEADER_BYTES) as u64));
+    let mut buf_reader = BufReader::new(reader.take((MEDIA_MAX_BODY_BYTES + TEFQ_MAX_HEADER_BYTES) as u64));
     let mut req_line = String::new();
     if buf_reader.read_line(&mut req_line).map_err(|e| e.to_string())? == 0 {
         return Ok(());
@@ -2529,7 +2688,6 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
 
     let mut content_length = 0usize;
     let mut content_type: Option<String> = None;
-    let mut router = Router::default();
     let mut authorization: Option<String> = None;
     let mut host_hdr: Option<String> = None;
     let mut origin_hdr: Option<String> = None;
@@ -2557,8 +2715,6 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
                 content_length = v.trim().parse::<usize>().unwrap_or(usize::MAX);
             } else if key.eq_ignore_ascii_case("content-type") {
                 content_type = Some(v.trim().to_string());
-            } else if key.eq_ignore_ascii_case("x-maya-router") {
-                router = Router::parse(v);
             } else if key.eq_ignore_ascii_case("authorization") {
                 authorization = Some(v.trim().to_string());
             } else if key.eq_ignore_ascii_case("host") {
@@ -2569,7 +2725,7 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
         }
     }
 
-    if let Err((status, err_json)) = validate_tefq_request_limits(content_length, None) {
+    if let Err((status, err_json)) = validate_tefq_request_limits(uri, content_length, None) {
         return write_http_json(&mut writer, status, err_json);
     }
 
@@ -2583,20 +2739,19 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
         if content_length > 0 {
             buf_reader.read_exact(&mut body).map_err(|e| e.to_string())?;
         }
-        return crate::maya::app::handle(app, state.as_ref(), method, uri, authorization.as_deref(), &body, &mut writer);
+        return crate::maya::app::handle(app, api.map(|a| &a.engine), method, uri, authorization.as_deref(), &body, &mut writer);
     }
 
-    let Some(state) = state else {
+    let Some(api) = api else {
         return write_http_json(&mut writer, "503 Service Unavailable", r#"{"error":"No model loaded"}"#);
     };
-    let api_key = state.lock().map_err(|e| e.to_string())?.api_key.clone();
     // Without a key, any web page could POST here (browsers send no-cors POSTs, and DNS rebinding
     // dodges the Host). Real API clients send no Origin; browsers always do on POST.
-    if api_key.is_none() && origin_hdr.is_some() {
+    if api.api_key.is_none() && origin_hdr.is_some() {
         return write_http_json(&mut writer, "403 Forbidden", r#"{"error":"Browser requests need an API key"}"#);
     }
-    if let Some(key) = api_key {
-        if !uri.starts_with("/health") && !bearer_matches(authorization.as_deref(), &key) {
+    if let Some(key) = &api.api_key {
+        if !uri.starts_with("/health") && !bearer_matches(authorization.as_deref(), key) {
             return write_http_json(&mut writer, "401 Unauthorized", r#"{"error":"Missing or invalid API key"}"#);
         }
     }
@@ -2622,22 +2777,14 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
     }
 
     if method == "GET" && uri.starts_with("/health") {
-        let model_id = {
-            let guard = state.lock().map_err(|e| e.to_string())?;
-            guard.model_id.clone()
-        };
-        let payload = json!({ "status": "ok", "model": model_id }).to_string();
+        let payload = json!({ "status": "ok", "model": api.model() }).to_string();
         return write_http_json(&mut writer, "200 OK", &payload);
     }
 
     if method == "GET" && uri.starts_with("/v1/models") {
-        let model_id = {
-            let guard = state.lock().map_err(|e| e.to_string())?;
-            guard.model_id.clone()
-        };
         let payload = json!({
             "object": "list",
-            "data": [{ "id": model_id, "object": "model", "owned_by": "sri" }]
+            "data": [{ "id": api.model(), "object": "model", "owned_by": "sri" }]
         })
         .to_string();
         return write_http_json(&mut writer, "200 OK", &payload);
@@ -2659,19 +2806,35 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
             );
         }
         let max_tokens = req.max_tokens.unwrap_or(256);
-        if let Err((status, err_json)) = validate_tefq_request_limits(0, Some(max_tokens)) {
+        if let Err((status, err_json)) = validate_tefq_request_limits(uri, 0, Some(max_tokens)) {
             return write_http_json(&mut writer, status, err_json);
         }
         let temperature = req.temperature.unwrap_or(0.0).max(0.0);
         let greedy = temperature <= 1e-6;
         let stream = req.stream.unwrap_or(false);
 
-        let (res, model_id) = {
-            let mut guard = state.lock().map_err(|e| e.to_string())?;
-            if let Some(last_user) = req.messages.iter().rev().find(|m| m.role == "user") {
-                guard.bhav.observe_text(&last_user.content);
-            }
-            let profile = runtime_profile(&guard.bhav, router);
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let model_id = req.model.clone().unwrap_or_else(|| api.model());
+        let chunk = |delta: Value, finish: Value| {
+            json!({
+                "id": format!("chatcmpl-sri-{created}"),
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+            })
+        };
+        // Text that could be the start of a stop word waits until the next piece settles it.
+        let hold = longest_stop(req.stop.as_ref()).saturating_sub(1);
+        let (mut full, mut sent, mut stopped) = (String::new(), 0usize, false);
+        let (res, context_len) = {
+            let Ok(mut guard) = crate::maya::app::acquire_engine(&api.queue, None, &api.engine, |_| !writer.gone()) else {
+                return Ok(()); // the caller left while waiting
+            };
+            let profile = RuntimeProfile::default();
             let mut effective_msgs = Vec::with_capacity(req.messages.len() + 2);
             effective_msgs.push(OpenAiChatMessage {
                 role: "system".to_string(),
@@ -2692,24 +2855,52 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
                 temperature: eff_temp,
                 seed: 42,
             };
-            let steering = guard
-                .shree
-                .as_ref()
-                .map(|p| p.steering_for(&runtime_steer(&guard.bhav, router)))
-                .unwrap_or_default();
-            let gen_res = guard
-                .engine
-                .set_steering(steering)
-                .and_then(|()| guard.engine.generate(&prompt, &cfg));
-            // Steering is per request: never let one user's state leak into the next request.
-            let _ = guard.engine.set_steering(Vec::new());
-            let mid = req.model.unwrap_or_else(|| guard.model_id.clone());
-            (gen_res, mid)
+            let mut on_text = |d: &str| {
+                if d.is_empty() {
+                    return !writer.gone();
+                }
+                full.push_str(d);
+                let end = apply_stop_sequences(&full, req.stop.as_ref()).len();
+                stopped = end < full.len();
+                if stream {
+                    let mut safe = if stopped { end } else { full.len().saturating_sub(hold) };
+                    while !full.is_char_boundary(safe) {
+                        safe -= 1;
+                    }
+                    if safe > sent {
+                        if sent == 0 && writer.write_all(SSE_HEAD).is_err() {
+                            return false;
+                        }
+                        let ev = chunk(json!({ "role": "assistant", "content": &full[sent..safe] }), Value::Null);
+                        sent = safe;
+                        if writer.write_all(format!("data: {ev}\n\n").as_bytes()).and_then(|()| writer.flush()).is_err() {
+                            return false;
+                        }
+                    }
+                }
+                !stopped && !writer.gone()
+            };
+            match guard.engine_mut() {
+                Ok(engine) => {
+                    let gen_res = engine
+                        .set_steering(Vec::new())
+                        .and_then(|()| engine.generate_streaming(&prompt, &cfg, Some(&mut on_text)));
+                    (gen_res, engine.context_len())
+                }
+                Err(e) => (Err(e), 0),
+            }
         };
         let res = match res {
             Ok(r) => r,
+            Err(e) if e.starts_with(crate::tefq_engine::PROMPT_TOO_LONG) => {
+                return write_http_json(&mut writer, "400 Bad Request", &json!({ "error": e }).to_string());
+            }
             Err(e) => {
-                eprintln!("generation failed: {e}");
+                crate::maya::log::error(&format!("generation failed: {e}"));
+                if sent > 0 {
+                    let ev = json!({ "error": "Generation failed; see server log" });
+                    return writer.write_all(format!("data: {ev}\n\n").as_bytes()).map_err(|e| e.to_string());
+                }
                 return write_http_json(
                     &mut writer,
                     "500 Internal Server Error",
@@ -2718,10 +2909,6 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
             }
         };
 
-        let created = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         let total_accesses =
             (res.telemetry.store.hot_hits + res.telemetry.store.warm_hits + res.telemetry.store.cold_reads)
                 .max(1) as f64;
@@ -2729,7 +2916,7 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
             / total_accesses;
         let completion_tokens = res.generated_count;
         let prompt_tokens = res.tokens.len().saturating_sub(completion_tokens);
-        let finish_reason = if completion_tokens >= max_tokens {
+        let finish_reason = if !stopped && (completion_tokens >= max_tokens || res.tokens.len() >= context_len) {
             "length"
         } else {
             "stop"
@@ -2746,43 +2933,25 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
             "d2h_demotions": res.telemetry.store.d2h_demotions,
         });
 
-        let router_tag = router.as_str();
-
         if stream {
-            writer
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
-                .map_err(|e| e.to_string())?;
-            let chunk1 = json!({
-                "id": format!("chatcmpl-sri-{created}"),
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_id,
-                "choices": [{
-                    "index": 0,
-                    "delta": { "role": "assistant", "content": reply_text },
-                    "finish_reason": Value::Null,
-                }],
+            if sent == 0 {
+                writer.write_all(SSE_HEAD).map_err(|e| e.to_string())?;
+            }
+            // What was held back, or the whole text if nothing was sent yet.
+            let rest = reply_text.get(sent..).unwrap_or_default();
+            if !rest.is_empty() {
+                let ev = chunk(json!({ "role": "assistant", "content": rest }), Value::Null);
+                writer.write_all(format!("data: {ev}\n\n").as_bytes()).map_err(|e| e.to_string())?;
+            }
+            let mut last = chunk(json!({}), json!(finish_reason));
+            last["usage"] = json!({
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
             });
-            let chunk2 = json!({
-                "id": format!("chatcmpl-sri-{created}"),
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model_id,
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": finish_reason,
-                }],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                },
-                "x_sri": x_sri,
-                "router": router_tag,
-            });
+            last["x_sri"] = x_sri;
             writer
-                .write_all(format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n").as_bytes())
+                .write_all(format!("data: {last}\n\ndata: [DONE]\n\n").as_bytes())
                 .map_err(|e| e.to_string())?;
             writer.flush().map_err(|e| e.to_string())?;
             return Ok(());
@@ -2804,7 +2973,6 @@ pub fn handle_http_connection_opt<R: Read, W: Write>(
                 "total_tokens": prompt_tokens + completion_tokens,
             },
             "x_sri": x_sri,
-            "router": router_tag,
         })
         .to_string();
         return write_http_json(&mut writer, "200 OK", &resp_json);
@@ -2828,28 +2996,37 @@ pub fn check_bind_policy(host: &str, api_key: Option<&str>) -> Result<(), String
     Ok(())
 }
 
-/// Starts the default-build OpenAI-compatible HTTP server on `host:port` (default host 127.0.0.1).
+/// Takes the server's address. Done before the model is loaded, so a second start fails at once
+/// instead of loading a second copy next to the first.
+pub fn bind(host: &str, port: u16) -> Result<TcpListener, String> {
+    TcpListener::bind((host, port)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!("Port {port} is in use: Maya is probably already running. Close it first or use --port")
+        } else {
+            format!("Cannot listen on {host}:{port}: {e}")
+        }
+    })
+}
+
+/// Starts the default-build OpenAI-compatible HTTP server on `listener` (see `bind`).
 pub fn serve_tefq(
     state: Arc<Mutex<TefqServerState>>,
     app: Option<Arc<crate::maya::app::AppState>>,
-    host: &str,
-    port: u16,
+    listener: TcpListener,
 ) -> Result<(), String> {
-    let (model_id, api_key) = {
-        let guard = state.lock().map_err(|e| e.to_string())?;
-        (guard.model_id.clone(), guard.api_key.clone())
-    };
-    check_bind_policy(host, api_key.as_deref())?;
-    let listener = TcpListener::bind((host, port)).map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let api = ApiState::new(state, app.as_deref());
+    check_bind_policy(&addr.ip().to_string(), api.api_key.as_deref())?;
     println!(
-        "sri server listening on http://{host}:{port} (model={model_id}, auth={})",
-        if api_key.is_some() { "bearer" } else { "off" }
+        "sri server listening on http://{addr} (model={}, auth={})",
+        api.model(),
+        if api.api_key.is_some() { "bearer" } else { "off" }
     );
     println!("  - POST /v1/chat/completions");
     println!("  - GET  /v1/models");
     println!("  - GET  /health");
     if app.is_some() {
-        println!("Maya app: open http://{host}:{port}/ in your browser");
+        println!("Maya app: open http://{addr}/ in your browser");
     }
 
     // Each connection gets a thread; cap them so a flood can't exhaust threads or memory.
@@ -2875,16 +3052,20 @@ pub fn serve_tefq(
                 // Idle or slow clients must not pin a thread forever.
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
                 let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-                let state_clone = Arc::clone(&state);
+                let api_clone = api.clone();
                 let app_clone = app.clone();
-                std::thread::spawn(move || {
+                // `thread::spawn` would panic, and end the server, if Windows cannot start a thread.
+                let started = std::thread::Builder::new().spawn(move || {
                     if let Ok(reader_clone) = stream.try_clone() {
-                        let _ = handle_tefq_http_connection(state_clone, app_clone.as_deref(), reader_clone, stream);
+                        let _ = handle_tefq_http_connection(&api_clone, app_clone.as_deref(), reader_clone, stream);
                     }
                     drop(slot);
                 });
+                if let Err(e) = started {
+                    crate::maya::log::error(&format!("connection dropped: {e}"));
+                }
             }
-            Err(e) => eprintln!("Server accept error: {e}"),
+            Err(e) => crate::maya::log::error(&format!("Server accept error: {e}")),
         }
     }
     Ok(())
@@ -2942,20 +3123,20 @@ mod tefq_server_tests {
     #[test]
     fn test_tefq_oversize_and_max_tokens_rejection() {
         assert_eq!(
-            validate_tefq_request_limits(TEFQ_MAX_BODY_BYTES + 1, Some(32)),
+            validate_tefq_request_limits("/v1/chat/completions", TEFQ_MAX_BODY_BYTES + 1, Some(32)),
             Err((
                 "413 Payload Too Large",
                 r#"{"error":"Request body exceeds 1 MiB limit"}"#,
             ))
         );
         assert_eq!(
-            validate_tefq_request_limits(128, Some(TEFQ_MAX_TOKENS_CAP + 1)),
+            validate_tefq_request_limits("/v1/chat/completions", 128, Some(TEFQ_MAX_TOKENS_CAP + 1)),
             Err((
                 "400 Bad Request",
                 r#"{"error":"max_tokens must be in 1..=4096"}"#,
             ))
         );
-        assert!(validate_tefq_request_limits(1024, Some(256)).is_ok());
+        assert!(validate_tefq_request_limits("/v1/chat/completions", 1024, Some(256)).is_ok());
     }
 
     #[test]
@@ -2973,10 +3154,12 @@ mod tefq_server_tests {
                 .expect("load olmoe_tefq for server smoke"),
         ));
 
+        let api = ApiState::new(Arc::clone(&state), None);
+
         // 1. /health
         let mut out = Vec::new();
         handle_tefq_http_connection(
-            Arc::clone(&state),
+            &api,
             None,
             Cursor::new(b"GET /health HTTP/1.1\r\n\r\n".as_slice()),
             &mut out,
@@ -2991,7 +3174,7 @@ mod tefq_server_tests {
             TEFQ_MAX_BODY_BYTES + 1
         );
         handle_tefq_http_connection(
-            Arc::clone(&state),
+            &api,
             None,
             Cursor::new(req_413.as_bytes()),
             &mut out_413,
@@ -3008,7 +3191,7 @@ mod tefq_server_tests {
         );
         let mut out_400 = Vec::new();
         handle_tefq_http_connection(
-            Arc::clone(&state),
+            &api,
             None,
             Cursor::new(req_400.as_bytes()),
             &mut out_400,
@@ -3025,7 +3208,7 @@ mod tefq_server_tests {
         );
         let mut out_ok = Vec::new();
         handle_tefq_http_connection(
-            Arc::clone(&state),
+            &api,
             None,
             Cursor::new(req_ok.as_bytes()),
             &mut out_ok,
@@ -3035,21 +3218,21 @@ mod tefq_server_tests {
         assert!(resp_str.contains("200 OK"));
         let from_page = req_ok.replacen("\r\n", "\r\nOrigin: http://evil.test\r\n", 1);
         let mut out_page = Vec::new();
-        handle_tefq_http_connection(Arc::clone(&state), None, Cursor::new(from_page.as_bytes()), &mut out_page).expect("web page");
+        handle_tefq_http_connection(&api, None, Cursor::new(from_page.as_bytes()), &mut out_page).expect("web page");
         assert!(String::from_utf8_lossy(&out_page).contains("403 Forbidden"), "a web page must not drive the model without a key");
         assert!(resp_str.contains("x_sri"));
         assert!(resp_str.contains("completion_tokens"));
-        assert!(resp_str.contains(r#""router": "varuna""#) || resp_str.contains(r#""router":"varuna""#));
+        assert!(!resp_str.contains("\"router\""));
         assert!(!resp_str.contains("plutchik"));
         assert!(!resp_str.contains("bhav"));
         assert!(!resp_str.contains("vad"));
         assert!(!resp_str.contains("Access-Control-Allow-Origin"));
 
         // 5. With an API key set: missing key -> 401, /health stays open.
-        state.lock().expect("lock").api_key = Some("0123456789abcdef".into());
+        let api = ApiState { api_key: Some("0123456789abcdef".into()), ..api };
         let mut out_401 = Vec::new();
         handle_tefq_http_connection(
-            Arc::clone(&state),
+            &api,
             None,
             Cursor::new(b"GET /v1/models HTTP/1.1\r\n\r\n".as_slice()),
             &mut out_401,
@@ -3058,7 +3241,7 @@ mod tefq_server_tests {
         assert!(String::from_utf8_lossy(&out_401).contains("401 Unauthorized"));
         let mut out_ok_auth = Vec::new();
         handle_tefq_http_connection(
-            Arc::clone(&state),
+            &api,
             None,
             Cursor::new(b"GET /v1/models HTTP/1.1\r\nAuthorization: Bearer 0123456789abcdef\r\n\r\n".as_slice()),
             &mut out_ok_auth,
@@ -3067,7 +3250,7 @@ mod tefq_server_tests {
         assert!(String::from_utf8_lossy(&out_ok_auth).contains("200 OK"));
         let mut out_health = Vec::new();
         handle_tefq_http_connection(
-            Arc::clone(&state),
+            &api,
             None,
             Cursor::new(b"GET /health HTTP/1.1\r\n\r\n".as_slice()),
             &mut out_health,
@@ -3077,18 +3260,204 @@ mod tefq_server_tests {
     }
 
     #[test]
-    fn test_no_bhav_in_response_payload_unit() {
-        let router = Router::parse("indra");
-        let resp = json!({
-            "id": "chatcmpl-sri-0",
-            "object": "chat.completion",
-            "router": router.as_str(),
+    fn test_switching_the_model_and_keeping_the_old_one_when_the_new_one_fails() {
+        let base = std::env::temp_dir().join(format!("sri_switch_{}", std::process::id()));
+        let (a, b) = (base.join("alpha"), base.join("beta"));
+        crate::tefq_engine::tests::write_synthetic_pack(&a, 128);
+        crate::tefq_engine::tests::write_synthetic_pack(&b, 128);
+        let opts = TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), is_looped: false, force_cpu: true };
+        let mut st = TefqServerState::load(&a, opts).unwrap();
+        st.switch_model(&b, |_| Ok(())).unwrap();
+        assert_eq!(st.model_id, "beta");
+        assert_eq!(st.name.lock().unwrap().as_str(), "beta", "/v1/models follows the switch");
+
+        assert!(st.switch_model(&a, |_| Err("refused".into())).unwrap_err().contains("refused"));
+        assert!(st.switch_model(&base.join("missing"), |_| Ok(())).is_err());
+        assert_eq!(st.model_id, "beta");
+        assert!(st.engine_mut().is_ok(), "the earlier model is loaded again");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_retrying_the_graphics_card_keeps_the_model_when_it_cannot_switch() {
+        let dir = std::env::temp_dir().join(format!("sri_retry_gpu_{}", std::process::id()));
+        crate::tefq_engine::tests::write_synthetic_pack(&dir, 64);
+        let cpu = TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), is_looped: false, force_cpu: true };
+        let mut st = TefqServerState::load(&dir, cpu.clone()).unwrap();
+        let started_cpu = Some(crate::tefq_engine::STARTED_WITH_CPU);
+        assert_eq!(st.engine().unwrap().gpu_error.as_deref(), started_cpu);
+        assert_eq!(st.retry_gpu().unwrap_err(), crate::tefq_engine::STARTED_WITH_CPU);
+        assert_eq!(st.engine().unwrap().gpu_error.as_deref(), started_cpu, "the running model stays");
+        // Without --cpu: on a GPU there is nothing to retry; without one the same reason comes back.
+        let mut st = TefqServerState::load(&dir, TefqLoadOptions { force_cpu: false, ..cpu }).unwrap();
+        let before = st.engine().unwrap().gpu_error.clone();
+        let err = st.retry_gpu().unwrap_err();
+        match &before {
+            None => assert!(err.contains("already using"), "{err}"),
+            Some(reason) => assert_eq!(&err, reason),
+        }
+        assert_eq!(st.engine().unwrap().gpu_error, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real server on a free port with a tiny model. The model is returned so a test can hold it.
+    fn api(tag: &str, context: usize) -> (Arc<Mutex<TefqServerState>>, u16) {
+        api_with(tag, context, None)
+    }
+
+    fn api_with(tag: &str, context: usize, app: Option<Arc<crate::maya::app::AppState>>) -> (Arc<Mutex<TefqServerState>>, u16) {
+        let dir = std::env::temp_dir().join(format!("sri_api_{tag}_{}", std::process::id()));
+        crate::tefq_engine::tests::write_synthetic_pack(&dir, context);
+        let opts = TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), is_looped: false, force_cpu: true };
+        let state = Arc::new(Mutex::new(TefqServerState::load(&dir, opts).unwrap()));
+        let listener = bind("127.0.0.1", 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let s = Arc::clone(&state);
+        std::thread::spawn(move || serve_tefq(s, app, listener));
+        ask(port, "GET", "/health", b""); // the server has started before a test takes the model
+        (state, port)
+    }
+
+    fn send(port: u16, method: &str, uri: &str, body: &[u8]) -> std::net::TcpStream {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        s.write_all(format!("{method} {uri} HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).unwrap();
+        let _ = s.write_all(body);
+        s
+    }
+
+    fn ask(port: u16, method: &str, uri: &str, body: &[u8]) -> String {
+        let mut out = Vec::new();
+        let _ = send(port, method, uri, body).read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn chat(port: u16, content: &str, extra: Value) -> String {
+        let mut body = json!({ "messages": [{ "role": "user", "content": content }], "max_tokens": 6, "temperature": 0.0 });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        ask(port, "POST", "/v1/chat/completions", body.to_string().as_bytes())
+    }
+
+    fn json_of(r: &str) -> Value {
+        serde_json::from_str(r.split_once("\r\n\r\n").expect(r).1).expect(r)
+    }
+
+    #[test]
+    fn test_health_and_models_answer_while_the_model_is_busy() {
+        let (state, port) = api("busy", 256);
+        let _busy = state.lock().unwrap();
+        for uri in ["/health", "/v1/models"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(ask(port, "GET", uri, b"")));
+            let r = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or_default();
+            assert!(r.starts_with("HTTP/1.1 200"), "{uri} waited for the model: {r}");
+        }
+    }
+
+    #[test]
+    fn test_a_prompt_over_the_context_is_a_client_error() {
+        let (_state, port) = api("long", 256);
+        let r = chat(port, &"a".repeat(1000), json!({}));
+        assert!(r.starts_with("HTTP/1.1 400") && r.contains("too long"), "{r}");
+    }
+
+    #[test]
+    fn test_one_callers_mood_does_not_reach_the_next() {
+        let (_state, port) = api("mood", 1024);
+        let used = || json_of(&chat(port, "a plan", json!({})))["usage"]["prompt_tokens"].as_u64().unwrap();
+        let before = used();
+        for _ in 0..3 {
+            chat(port, "This is terrible!!! I am furious and angry, you failed again", json!({}));
+        }
+        assert_eq!(used(), before, "the same request must build the same prompt");
+    }
+
+    #[test]
+    fn test_work_stops_when_the_caller_leaves() {
+        let (state, port) = api("gone", 4096);
+        let body = json!({ "messages": [{ "role": "user", "content": "a" }], "max_tokens": 3500, "temperature": 0.0 }).to_string();
+        let s = send(port, "POST", "/v1/chat/completions", body.as_bytes());
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(state.try_lock().is_err(), "the answer should still be running");
+        drop(s);
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        assert!(state.try_lock().is_ok(), "the model still works for a caller who left");
+    }
+
+    #[test]
+    fn test_stream_sends_pieces_and_matches_the_plain_answer() {
+        let (_state, port) = api("stream", 1024);
+        let plain = json_of(&chat(port, "a", json!({})))["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+        let r = chat(port, "a", json!({ "stream": true }));
+        let events: Vec<Value> = r.lines().filter_map(|l| l.strip_prefix("data: ")).filter_map(|d| serde_json::from_str(d).ok()).collect();
+        let pieces: Vec<&str> = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert!(pieces.len() > 1, "everything came at the end: {r}");
+        assert_eq!(pieces.concat(), plain);
+        assert!(r.trim_end().ends_with("data: [DONE]"));
+    }
+
+    #[test]
+    fn test_stop_words_end_the_answer() {
+        let (_state, port) = api("stop", 1024);
+        let plain = json_of(&chat(port, "a", json!({ "max_tokens": 12 })));
+        let text = plain["choices"][0]["message"]["content"].as_str().unwrap();
+        let stop = &text[..2];
+        let r = json_of(&chat(port, "a", json!({ "max_tokens": 12, "stop": [stop] })));
+        assert_eq!(r["choices"][0]["message"]["content"], "");
+        assert_eq!(r["choices"][0]["finish_reason"], "stop");
+        assert!(r["usage"]["completion_tokens"].as_u64().unwrap() < 12, "{r}");
+        let s = chat(port, "a", json!({ "max_tokens": 12, "stop": [stop], "stream": true }));
+        assert!(!s.contains(&format!(r#""content":"{}"#, &stop[..1])), "part of the stop word leaked: {s}");
+    }
+
+    #[test]
+    fn test_a_panic_while_the_model_is_held_does_not_end_the_api() {
+        let (state, port) = api("poison", 1024);
+        let s = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _held = s.lock().unwrap();
+            panic!("test panic");
         })
-        .to_string();
-        assert_eq!(router.as_str(), "indra");
-        assert!(!resp.contains("plutchik"));
-        assert!(!resp.contains("bhav"));
-        assert!(!resp.contains("vad"));
+        .join();
+        assert!(chat(port, "a", json!({})).starts_with("HTTP/1.1 200"));
+        assert!(ask(port, "GET", "/health", b"").starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn test_only_media_routes_take_large_bodies() {
+        let (_state, port) = api("large", 256);
+        let two_mib = vec![b'x'; 2 * 1024 * 1024];
+        let r = ask(port, "POST", "/v1/audio/transcriptions", &two_mib);
+        assert!(r.starts_with("HTTP/1.1 503"), "a 60 s recording must reach the voice check: {r}");
+        assert_eq!(max_body("/v1/chat/completions"), TEFQ_MAX_BODY_BYTES);
+        assert_eq!(max_body("/api/chat"), max_body("/v1/audio/transcriptions"));
+        assert_eq!(max_body("/api/chats/x/rename"), TEFQ_MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn test_no_mood_reading_in_the_answer() {
+        let (_state, port) = api("leak", 1024);
+        for extra in [json!({}), json!({ "stream": true })] {
+            let r = chat(port, "I am furious and sad", extra).to_lowercase();
+            assert!(r.starts_with("http/1.1 200"), "{r}");
+            for word in ["bhav", "plutchik", "\"vad", "valence", "arousal", "anger"] {
+                assert!(!r.contains(word), "{word}: {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_api_and_app_requests_wait_in_one_line() {
+        let app = Arc::new(crate::maya::app::AppState::open(std::env::temp_dir().join(format!("sri_api_line_{}", std::process::id()))).unwrap());
+        let (_state, port) = api_with("line", 1024, Some(Arc::clone(&app)));
+        // The app is first in line, with another model, so only the line can hold the API back.
+        let (other, _) = api("line_other", 256);
+        let first = crate::maya::app::acquire_engine(&app.engine_queue, None, &other, |_| true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(chat(port, "a", json!({}))));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(1500)).is_err(), "the API jumped the line");
+        drop(first);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap().starts_with("HTTP/1.1 200"));
     }
 
     #[test]
@@ -3121,7 +3490,7 @@ mod tefq_server_tests {
     }
 
     #[test]
-    fn test_deskdive_multipart_audio_and_transcriptions_route() {
+    fn test_deskdive_multipart_audio_is_extracted() {
         let boundary = "----deskdive77";
         let ct = format!("multipart/form-data; boundary={boundary}");
         let body = format!(

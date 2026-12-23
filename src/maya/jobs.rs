@@ -187,12 +187,24 @@ pub fn classify(text: &str) -> Vec<Intent> {
         let end = (start + p.len()).min(text.len());
         let original = text.get(start..end).unwrap_or(p).trim().to_string();
         cursor = end;
-        let has = |words: &[&str]| words.iter().any(|w| p.contains(w));
-        out.push(if has(&["youtube", "video", "playlist", "course", "teach me", "learn"]) {
+        let words: Vec<&str> = p.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+        // Whole words only ("learning rate", "fixed income" are not requests); phrases match as text.
+        let has = |list: &[&str]| list.iter().any(|w| if w.contains(' ') { p.contains(w) } else { words.contains(w) });
+        // A question is answered in chat; it never starts an agent.
+        if matches!(words.first(), Some(&("what" | "what's" | "why" | "who" | "whose" | "where" | "which" | "how" | "is" | "are" | "was" | "does" | "did" | "explain" | "define"))) || p.starts_with("tell me ")
+            // "When it crashes, fix it" and "do a bug fix" are requests, not questions.
+            || (matches!(words.first(), Some(&("when" | "do"))) && p.ends_with('?') && !words.contains(&"fix"))
+        {
+            out.push(Intent::Chat(original));
+            continue;
+        }
+        // A bare "youtube" or "video" is a search or a chat; a playlist needs a learning word or a time budget.
+        let learn = has(&["playlist", "course", "teach me", "learn", "tutorial"]) || (has(&["youtube", "video", "videos"]) && time_budget(p).is_some());
+        out.push(if learn {
             Intent::Job(JobKind::Learn, original)
-        } else if has(&["bug", "fix", "error", "crash", "broken", "failing test", "traceback"]) {
+        } else if has(&["bug", "bugs", "fix", "error", "errors", "crash", "crashes", "broken", "failing test", "traceback"]) {
             Intent::Job(JobKind::CodeFix, original)
-        } else if has(&["meeting", "transcript", "minutes", "standup notes"]) {
+        } else if has(&["meeting", "transcript", "standup notes"]) {
             Intent::Job(JobKind::Digest, original)
         } else if has(&["agent team", "team plan", "plan the", "break down"]) {
             Intent::Job(JobKind::Agents, original)
@@ -279,6 +291,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_questions_are_chat_and_requests_are_jobs() {
+        for q in ["What does learning rate mean?", "what is an error bar?", "Explain fixed income", "who won the crash course prize", "tell me what a meeting quorum is", "why do bugs like light?", "is this video from 2 hours ago?", "when does the course start?", "do bugs like light?"] {
+            assert_eq!(classify(q), [Intent::Chat(q.trim_end_matches('.').into())], "{q}");
+        }
+        for (r, kind) in [
+            ("fix the bug in my cart page", JobKind::CodeFix),
+            ("My page shows an error, can you fix it?", JobKind::CodeFix),
+            ("I want to learn Rust in 3 hours", JobKind::Learn),
+            ("teach me piano", JobKind::Learn),
+            ("do a bug fix on the cart page", JobKind::CodeFix),
+            ("When I click login it crashes, can you fix it?", JobKind::CodeFix),
+            ("make a playlist about statistics", JobKind::Learn),
+            ("the login button is broken", JobKind::CodeFix),
+            ("summarize this meeting", JobKind::Digest),
+        ] {
+            assert_eq!(classify(r), [Intent::Job(kind, r.into())], "{r}");
+        }
+    }
+
+    #[test]
     fn test_classify_splits_and_routes() {
         let v = classify("Open YouTube and find me short videos that explain ML in 3 hours and also fix the login bug on my site");
         assert_eq!(v.len(), 2);
@@ -286,6 +318,9 @@ mod tests {
         assert!(matches!(&v[1], Intent::Job(JobKind::CodeFix, t) if t == "fix the login bug on my site"));
         assert_eq!(classify("How are you today?"), vec![Intent::Chat("How are you today?".into())]);
         assert!(matches!(&classify("Summarise this meeting transcript")[0], Intent::Job(JobKind::Digest, _)));
+        // The user's report: a YouTube search started an unrelated ML playlist.
+        assert!(matches!(&classify("open chrome and search youtube for vyuk")[0], Intent::Chat(_)));
+        assert!(matches!(&classify("teach me rust")[0], Intent::Job(JobKind::Learn, _)));
     }
 
     #[test]

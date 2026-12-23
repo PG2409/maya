@@ -129,6 +129,7 @@ pub fn save(base: &Path, rel_dir: &str, name: &str, bytes: &[u8]) -> Result<Stri
                     format!("{rel_norm}/{candidate}")
                 };
                 let key = canonical_meta_key(base, &cand_rel);
+                let _one = marks_lock();
                 clear_meta_entries(base, &key, false)?;
                 return Ok(candidate);
             }
@@ -155,11 +156,13 @@ pub fn mkdir(base: &Path, rel_dir: &str, name: &str) -> Result<(), String> {
         format!("{rel_norm}/{name}")
     };
     let key = canonical_meta_key(base, &dir_rel);
+    let _one = marks_lock();
     clear_meta_entries(base, &key, false)
 }
 
 /// Moves a file or folder into the hidden trash instead of deleting it, saving its marks for restore.
 pub fn trash(base: &Path, rel: &str) -> Result<(), String> {
+    let _one = marks_lock();
     let p = resolve(base, rel)?;
     if rel.trim_matches('/').is_empty() || !p.exists() {
         return Err("Nothing to delete".into());
@@ -276,6 +279,7 @@ pub fn trash_has_confidential(base: &Path, id: &str) -> bool {
 }
 
 pub fn restore_from_trash(base: &Path, id: &str) -> Result<String, String> {
+    let _one = marks_lock();
     if !list_trash(base)?.iter().any(|t| t.id == id) {
         return Err("Trash item not found".into());
     }
@@ -307,6 +311,7 @@ pub fn restore_from_trash(base: &Path, id: &str) -> Result<String, String> {
 
 /// Renames or moves a file or folder, carrying its confidential mark and child marks to the new path.
 pub fn move_item(base: &Path, from_rel: &str, to_rel: &str) -> Result<(), String> {
+    let _one = marks_lock();
     let from_norm = norm(from_rel);
     let to_norm = norm(to_rel);
     if from_norm.is_empty() || to_norm.is_empty() {
@@ -486,6 +491,14 @@ pub fn contains_confidential(base: &Path, rel: &str) -> bool {
     false
 }
 
+/// Marks and the trash list are read, changed and written back: one change at a time.
+/// shortcut: one lock for every space, one per folder if many people ever share a server.
+static MARKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn marks_lock() -> std::sync::MutexGuard<'static, ()> {
+    MARKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn clear_meta_entries(base: &Path, key: &str, include_children: bool) -> Result<(), String> {
     if !base.join(META).exists() {
         return Ok(());
@@ -514,6 +527,7 @@ pub fn set_confidential(base: &Path, rel: &str, conf: bool) -> Result<(), String
     if !resolve(base, rel)?.exists() {
         return Err("Not found".into());
     }
+    let _one = marks_lock();
     let mut meta = load_meta(base);
     meta.insert(canonical_meta_key(base, rel), conf);
     save_meta(base, &meta)
@@ -710,6 +724,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn test_marks_and_trash_survive_changes_at_the_same_time() {
+        let base = tmp("marks_race");
+        let names: Vec<String> = (0..24).map(|i| format!("f{i}.txt")).collect();
+        for n in &names {
+            save(&base, "", n, b"x").unwrap();
+        }
+        let all = |f: &(dyn Fn(&str) -> Result<(), String> + Sync)| -> Vec<Result<(), String>> {
+            std::thread::scope(|s| names.iter().map(|n| s.spawn(move || f(n))).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect())
+        };
+        let r = all(&|n| set_confidential(&base, n, true));
+        assert!(r.iter().all(Result::is_ok), "{r:?}");
+        assert!(names.iter().all(|n| load_meta(&base).get(n) == Some(&true)), "a confidential mark was lost");
+        let r = all(&|n| trash(&base, n));
+        assert!(r.iter().all(Result::is_ok), "{r:?}");
+        assert_eq!(load_trash_manifest(&base).len(), names.len());
     }
 
     #[test]

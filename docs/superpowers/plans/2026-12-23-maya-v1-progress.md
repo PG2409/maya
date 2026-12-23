@@ -1,0 +1,32 @@
+# SDD ledger — plan: docs/superpowers/plans/2026-12-23-maya-v1.md
+
+No commits (the owner has not asked). WinHTTP approved earlier. No model downloads.
+
+Task 1: complete (baseline: 332 lib tests + integration, all green)
+Task 2: complete
+Task 3: complete (gates green)
+Task 8: complete (gates green). Ruling: added "Add model by folder" (POST /api/models/add, this computer only, office admin) — the owner wants to enter their own weights. Cost if wrong: one route.
+Task 8: Ruling: no disk_free_mb in /api/hardware — the doctor report has none.
+Task 9: complete (OLMoE 3.3, Qwen3-30B 3.25; limit 6.0)
+Task 10: complete (real switch checked: OLMoE -> Qwen3-30B 12 s, back 4 s)
+Task 4: complete (board + store; gates green)
+Task 5: complete (extractor + envelope). Ruling: nodes sharing no word with the step are left out even when budget remains — "send only what is needed". Cost if wrong: a step sees less than it could.
+Task 6: complete (run modes; routes and Settings)
+Task 7: complete (DPAPI-sealed keys; routes and Settings)
+Task 11: complete (online client wired into chat). Ruling: personal chat may go online when its owner's run mode and key allow it — that is what the run modes are for. Ruling: removed MAYA_CLOUD_PROVIDER; a key in Settings replaces it. Cost if wrong: one env var back.
+Task 12: complete (download + convert; 364 tests, gates green; real HEAD/GET/resume against huggingface.co passed, no model downloaded). Ruling: added GET /api/models/download (progress) and POST /api/models/convert. Ruling: one download or conversion at a time; a GGUF only is converted (safetensors conversion needs the research build).
+Task 13: complete (gates green, docs updated, smoke run of the real app on OLMoE with a throwaway data folder). Ruling: the plan says stop for an OK after Week 1; the owner said to complete the whole implementation, so Week 2 starts now.
+
+## Week 2 (partial)
+Goals: complete (board patches, recipes, orchestrator, goals API and page, what-was-sent). Ruling: patch operations are add, new version and review only; the rest are added when something uses them. Ruling: Doc and Researcher agents may read reviews of their own work, so they can revise. Ruling: steps run one at a time (one GPU). Ruling: goals are kept for the account that made them; no shared office goals yet.
+Taste: complete (taste.json, page, style line for local models only). Ruling: one "answer length" and one "avoid" field; the other stated fields wait until something uses them.
+Gates: 376 lib tests + integration, both clippy gates, UI tests. Real goals smoke on OLMoE: 3 done, 1 wrong answer passed by its own check (the page now says when the same model checked).
+
+## Week 2 (second pass, "build for week 2")
+Built: model per agent and per step (/api/placement, start placements), LocalServer keys over loopback, fallback and resting a failing model, run limits, no plan without a check, spend caps (/api/spend), Doctor advice (/api/doctor), UI for all of these. Gates: 385 lib tests + integration, both clippy gates, UI tests, release build, real goals smoke on OLMoE.
+Ruling: fixed limits of 30 calls and 15 minutes per run, checked between calls — simpler than per-step counters; rounds already bound each step. Cost if wrong: one long generate overruns.
+Ruling: a place picked "here" never falls back online. Cost if wrong: a goal stops instead of finishing.
+Ruling: prices are typed by the user; month means the last 30 days; chat counts too. Cost if wrong: totals differ from the bill.
+Ruling: a local server can be added only on the computer Maya runs on; model names ending in "cloud" are refused there.
+Ruling: deferred tickets and drafts (no file-writing agent until Week 3), parallel steps, forced JSON and confidence (engine sampling), success estimate, earned trust, context.jsonl, moving old jobs to recipes (would delete working pages before recipes can run code).
+Final review: self-review only (no subagents unless asked).

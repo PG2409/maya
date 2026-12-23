@@ -2316,12 +2316,6 @@ fn run() -> Result<(), String> {
                 force_cpu: false,
             },
         )?;
-        let mut bhav = sri::maya::bhav::BhavState::active(
-            sri::maya::bhav::AffectVector::neutral(),
-            0.5,
-            1.0,
-        );
-        bhav.observe_text(&task);
         let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.0);
         if let Some(path) = &shree_opt {
             agent = agent.with_profile(sri::maya::shree::ShreeProfile::load(path)?)?;
@@ -2336,7 +2330,6 @@ fn run() -> Result<(), String> {
         let res = sri::maya::graph1::run::run_graph1(
             &mut agent,
             &task,
-            &bhav,
             &sri::maya::graph1::run::Graph1RunOptions {
                 emotion_on,
                 steering_on,
@@ -2630,8 +2623,11 @@ fn run() -> Result<(), String> {
         if let Some(model_dir) = model_opt {
             // The key comes only from the environment so it never lands in shell history or process lists.
             let api_key = std::env::var("SRI_API_KEY").ok().filter(|k| !k.trim().is_empty());
+            sri::maya::log::start(sri::maya::app::AppState::default_root().join("maya.log"));
+            sri::maya::log::note("start");
             // Check before loading the model, so a bad config fails in milliseconds, not after a long load.
             sri::server::check_bind_policy(&host, api_key.as_deref())?;
+            let listener = sri::server::bind(&host, port)?;
             let mut loaded = sri::server::TefqServerState::load(
                 &model_dir,
                 sri::tefq_engine::TefqLoadOptions {
@@ -2642,6 +2638,10 @@ fn run() -> Result<(), String> {
                 },
             )?;
             loaded.api_key = api_key;
+            let gpu_error = loaded.engine()?.gpu_error.clone();
+            if let Some(reason) = &gpu_error {
+                println!("Graphics card not used, answers come from the processor: {reason}");
+            }
             if let Some(path) = &shree_opt {
                 let profile = sri::maya::shree::ShreeProfile::load(path)?;
                 if profile.model_type != loaded.model_type {
@@ -2670,7 +2670,7 @@ fn run() -> Result<(), String> {
                 }
                 if let Some(dir) = omni_dir {
                     // The encoders only make sense next to the Qwen3-Omni language model they were trained with.
-                    let omni_lm = loaded.engine.manifest.model_name.to_ascii_lowercase().contains("omni");
+                    let omni_lm = loaded.engine()?.manifest.model_name.to_ascii_lowercase().contains("omni");
                     match &app.python {
                         Some(py) if omni_lm && sri::maya::omni::Omni::looks_ready(&dir) => {
                             println!("Pictures: Qwen3-Omni image encoder on the CPU from {} (loads on first use)", dir.display());
@@ -2687,7 +2687,6 @@ fn run() -> Result<(), String> {
                     println!("Harness: base hooks on, {} promoted artifact(s) for this model ({})", rt.promoted_count(), dir.display());
                     app.harness = Some(rt);
                 }
-                app.cloud = std::env::var("MAYA_CLOUD_PROVIDER").ok().filter(|s| !s.trim().is_empty());
                 app.mail = sri::maya::otp::Mail::from_env();
                 println!(
                     "Email sign-in codes: {}",
@@ -2701,6 +2700,8 @@ fn run() -> Result<(), String> {
                 if app.account_count() == 0 {
                     println!("No accounts yet. Create one with: sri user add --kind personal --name <name>");
                 }
+                app.set_gpu_error(gpu_error);
+                app.set_model_dir(&model_dir);
                 Some(std::sync::Arc::new(app))
             } else {
                 None
@@ -2708,19 +2709,8 @@ fn run() -> Result<(), String> {
             let state = std::sync::Arc::new(std::sync::Mutex::new(loaded));
             if desktop {
                 let url = format!("http://localhost:{port}/");
-                let server_host = host.clone();
-                let server = std::thread::spawn(move || sri::server::serve_tefq(state, app, &server_host, port));
-                // Open the window only once the server answers, so it never shows a connection error.
-                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                for _ in 0..50 {
-                    if server.is_finished() || std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                if server.is_finished() {
-                    return server.join().map_err(|_| "server thread panicked".to_string())?;
-                }
+                // The port is already open, so the window's first request waits instead of failing.
+                let server = std::thread::spawn(move || sri::server::serve_tefq(state, app, listener));
                 let root = sri::maya::app::AppState::default_root();
                 if let Err(e) = sri::maya::desktop::open_window(&url, &root) {
                     println!("{e}");
@@ -2732,7 +2722,7 @@ fn run() -> Result<(), String> {
                 }
                 return Ok(());
             }
-            sri::server::serve_tefq(state, app, &host, port)?;
+            sri::server::serve_tefq(state, app, listener)?;
             return Ok(());
         }
 
@@ -3484,7 +3474,8 @@ fn run() -> Result<(), String> {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("Error: {e}");
+        sri::maya::log::error(&format!("Error: {e}"));
         std::process::exit(1);
     }
+    sri::maya::log::note("normal exit");
 }

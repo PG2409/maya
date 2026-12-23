@@ -33,6 +33,10 @@ use tokenizers::{AddedToken, Tokenizer};
 /// 50.7k vs 5.4k) and no speedup. Host memory is ~24 KiB per chunk token.
 const PREFILL_CHUNK: usize = 1024;
 const INITIAL_GPU_KV_TOKENS: usize = 256;
+/// Element type the budget reserves for `GpuKvCache`.
+const GPU_KV_DTYPE: crate::budget::KvDtype = crate::budget::KvDtype::F32;
+/// Start of the error for a prompt that fills the whole context.
+pub const PROMPT_TOO_LONG: &str = "Prompt is too long";
 
 /// Build a `tokenizers::Tokenizer` directly from GGUF KV tokenizer metadata.
 ///
@@ -449,6 +453,11 @@ impl GpuKvCache {
         })
     }
 
+    /// Bytes both buffers take after the next growth.
+    fn growth_bytes(&self) -> usize {
+        2 * self.num_kv_heads * self.cap * 2 * self.head_dim * std::mem::size_of::<f32>()
+    }
+
     fn append(
         &mut self,
         rt: &TefqGpuRuntime,
@@ -508,6 +517,27 @@ impl GpuKvCache {
     }
 }
 
+pub const STARTED_WITH_CPU: &str = "Maya was started with --cpu, so it uses the processor only.";
+
+/// Turns a graphics card start-up error into a reason the user can act on.
+pub fn gpu_hint(err: &str) -> String {
+    let e = err.to_ascii_uppercase();
+    if e.contains("NO_DEVICE") {
+        "Windows doesn't see the graphics card right now. Restart the laptop; if it keeps happening, check the laptop's graphics mode (hybrid or dedicated GPU).".into()
+    } else if e.contains("INSUFFICIENT_DRIVER") || e.contains("NVCUDA") {
+        "The NVIDIA driver is missing or too old. Install the latest driver for the graphics card.".into()
+    } else if e.contains("OUT_OF_MEMORY") {
+        "The graphics card's memory is full. Close other programs that use it, then try again.".into()
+    } else {
+        format!("The graphics card couldn't start ({}).", err.chars().take(120).collect::<String>())
+    }
+}
+
+/// How many experts a tier of `budget` bytes may hold.
+fn experts_that_fit(budget: usize, largest: usize) -> usize {
+    budget / largest.max(1)
+}
+
 /// Native TEFQ MoE execution engine supporting Direct GPU residency and
 /// bounded exclusive 4-tier `WindowsIoRingStorage` NVMe streaming.
 pub struct TefqMoeEngine {
@@ -538,6 +568,8 @@ pub struct TefqMoeEngine {
     layers: Vec<TefqLayerWeights>,
     store: FourTierExpertStore,
     gpu: Option<TefqGpuRuntime>,
+    /// Why answers come from the processor, in plain words; `None` when the graphics card is used.
+    pub gpu_error: Option<String>,
     gpu_scratch: Option<TefqGpuScratch>,
     mode_name: String,
     /// Shree steering: `delta` (= alpha * unit vector) is added to the residual stream after `layer`.
@@ -1042,7 +1074,7 @@ impl TefqMoeEngine {
             num_kv_heads,
             head_dim,
             context_len,
-            kv_dtype: crate::budget::KvDtype::F16,
+            kv_dtype: GPU_KV_DTYPE,
             base_gpu_bytes: est_base_gpu_bytes,
             total_expert_bytes: est_total_expert_bytes,
             host_embd_bytes: token_embd_bytes.len(),
@@ -1054,10 +1086,16 @@ impl TefqMoeEngine {
             opts.ram_cap_mb,
         );
 
-        let gpu = if opts.force_cpu {
-            None
+        let (gpu, gpu_error) = if opts.force_cpu {
+            (None, Some(STARTED_WITH_CPU.to_string()))
         } else {
-            TefqGpuRuntime::new().ok()
+            match TefqGpuRuntime::new() {
+                Ok(rt) => (Some(rt), None),
+                Err(e) => {
+                    crate::maya::log::error(&format!("the graphics card can't be used, answers come from the processor: {e}"));
+                    (None, Some(gpu_hint(&e)))
+                }
+            }
         };
 
         let upload_matrix_bytes = |bytes: Vec<u8>,
@@ -1366,7 +1404,6 @@ impl TefqMoeEngine {
             .collect::<Result<Vec<_>, _>>()?;
 
         let total_experts = num_layers * num_experts;
-        let avg_expert_bytes = (total_expert_bytes / total_experts.max(1)).max(1);
         let tefq_path = dir.join("experts.tefq");
 
         let initial_kv_tokens = INITIAL_GPU_KV_TOKENS.min(context_len.max(1));
@@ -1415,7 +1452,7 @@ impl TefqMoeEngine {
                     + budget.cuda_ctx_bytes
                     + budget.scratch_bytes,
             );
-            let hot_cap = (hot_budget / avg_expert_bytes).clamp(1, total_experts);
+            let hot_cap = experts_that_fit(hot_budget, max_expert_bytes).clamp(1, total_experts);
 
             let warm_budget = if opts.ram_cap_mb.is_some() {
                 budget
@@ -1424,7 +1461,7 @@ impl TefqMoeEngine {
             } else {
                 budget.warm_cap_bytes
             };
-            let warm_cap = warm_budget / avg_expert_bytes;
+            let warm_cap = experts_that_fit(warm_budget, max_expert_bytes);
 
             let mode = if gpu.is_some() {
                 "Capped4TierIoRing".to_string()
@@ -1507,6 +1544,7 @@ impl TefqMoeEngine {
             layers,
             store,
             gpu,
+            gpu_error,
             gpu_scratch,
             mode_name,
             steering: Vec::new(),
@@ -2038,7 +2076,14 @@ impl TefqMoeEngine {
                 rt.upload_f32_into(&k_host, &mut scratch.d_k)?;
             }
 
-            kv_cache.append(rt, &scratch.d_k, &scratch.d_v)?;
+            if let Err(e) = kv_cache.append(rt, &scratch.d_k, &scratch.d_v) {
+                // Another program took graphics memory since the start: give up some cached experts, try once more.
+                if !e.contains("OUT_OF_MEMORY") {
+                    return Err(e);
+                }
+                self.store.free_gpu_memory(kv_cache.growth_bytes() * self.num_layers, rt)?;
+                kv_cache.append(rt, &scratch.d_k, &scratch.d_v)?;
+            }
             rt.attn_decode_gqa_f32_into(
                 &mut scratch.d_attn_out,
                 &scratch.d_q,
@@ -2256,6 +2301,10 @@ impl TefqMoeEngine {
             for (&(eid, prob), &slot_opt) in ranked.iter().zip(expert_locs.iter()) {
                 if slot_opt.is_some() {
                     continue;
+                }
+                // Placing a later expert of this step may have pushed this one out of a small HOT tier.
+                if !self.store.contains_hot(l, eid) {
+                    self.store.ensure_expert_hot(l, eid, self.gpu.as_ref())?;
                 }
                 let entry = self
                     .store
@@ -2594,6 +2643,11 @@ impl TefqMoeEngine {
         Self::run_matvec_cpu(&self.output_weight, &h_norm, &mut logits_out[..self.vocab_size])
     }
 
+    /// Most tokens one request can use, prompt and answer together.
+    pub fn context_len(&self) -> usize {
+        self.context_len
+    }
+
     pub fn generate(
         &mut self,
         prompt: &str,
@@ -2647,6 +2701,11 @@ impl TefqMoeEngine {
         cfg: &TefqGenerateConfig,
         mut on_text: Option<&mut dyn FnMut(&str) -> bool>,
     ) -> Result<TefqGenerateResult, String> {
+        let room = self.context_len.saturating_sub(prompt_tokens.len());
+        if room == 0 {
+            return Err(format!("{PROMPT_TOO_LONG}: {} tokens, and the model reads at most {} including its answer", prompt_tokens.len(), self.context_len));
+        }
+        let max_tokens = cfg.max_tokens.min(room);
         let mut sent = String::new();
         self.store.reset_stats();
         let mut logits = vec![0.0f32; self.vocab_size];
@@ -2715,7 +2774,7 @@ impl TefqMoeEngine {
             }
 
             let decode_start = Instant::now();
-            for _ in 0..cfg.max_tokens {
+            for _ in 0..max_tokens {
                 let next_tok = sample_next_token(&logits, cfg, &mut rng_state);
                 generated.push(next_tok);
                 if Some(next_tok) == self.eos_token_id || !emit_text(&mut on_text, &mut sent, &self.tokenizer, &generated) {
@@ -2787,7 +2846,7 @@ impl TefqMoeEngine {
             prefill_secs = prefill_start.elapsed().as_secs_f64().max(1e-6);
 
             let decode_start = Instant::now();
-            for _ in 0..cfg.max_tokens {
+            for _ in 0..max_tokens {
                 let next_tok = sample_next_token(&logits, cfg, &mut rng_state);
                 generated.push(next_tok);
                 if Some(next_tok) == self.eos_token_id || !emit_text(&mut on_text, &mut sent, &self.tokenizer, &generated) {
@@ -2900,7 +2959,7 @@ pub fn f32_slice_to_ggml_q8_0_bytes(vals: &[f32]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn test_text_delta_streams_pieces_and_waits_on_partial_chars() {
         let mut sent = String::new();
@@ -3253,10 +3312,79 @@ mod tests {
     }
 
     #[test]
-    fn test_olmoe_synthetic_tefq_4tier_capped_streaming() {
-        let dir = std::env::temp_dir().join("sri_olmoe_synth_tefq");
+    fn test_gpu_errors_become_reasons_the_user_can_act_on() {
+        assert!(gpu_hint(r#"DriverError(CUDA_ERROR_NO_DEVICE, "no CUDA-capable device is detected")"#).contains("Restart the laptop"));
+        assert!(gpu_hint(r#"Unable to dynamically load the "cuda" shared library - searched for library names: ["nvcuda.dll"]"#).contains("driver"));
+        assert!(gpu_hint("DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")").contains("memory is full"));
+        let odd = gpu_hint(&"x".repeat(500));
+        assert!(odd.starts_with("The graphics card couldn't start") && odd.len() < 200, "{odd}");
+    }
+
+    #[test]
+    fn test_prompt_and_answer_stay_inside_the_context() {
+        let dir = std::env::temp_dir().join(format!("sri_synth_context_{}", std::process::id()));
+        write_synthetic_pack(&dir, 32);
+        let opts = TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), is_looped: false, force_cpu: true };
+        let mut g = TefqMoeEngine::load(&dir, opts).unwrap();
+        let cfg = TefqGenerateConfig { max_tokens: 50, greedy: true, temperature: 0.0, seed: 1 };
+        let err = g.generate(&"a".repeat(32), &cfg).expect_err("a full context leaves no room to answer");
+        assert!(err.starts_with(PROMPT_TOO_LONG), "{err}");
+        let r = g.generate(&"a".repeat(20), &cfg).unwrap();
+        assert!(r.tokens.len() <= 32, "{} tokens in a context of 32", r.tokens.len());
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_kv_budget_covers_what_the_gpu_cache_uses() {
+        let used = 2 * 4 * 128 * 100 * std::mem::size_of::<f32>(); // GpuKvCache holds two f32 buffers
+        assert!(crate::budget::kv_bytes(1, 4, 128, 100, GPU_KV_DTYPE) >= used);
+    }
+
+    #[test]
+    fn test_cache_size_stays_inside_its_budget() {
+        // Capacity is reserved at the largest expert's size.
+        assert_eq!(experts_that_fit(1000, 200), 5);
+        assert_eq!(experts_that_fit(199, 200), 0);
+    }
+
+    #[test]
+    fn test_a_full_graphics_card_reuses_an_experts_place() {
+        let dir = std::env::temp_dir().join(format!("sri_synth_oom_expert_{}", std::process::id()));
+        write_synthetic_pack(&dir, 1024);
+        // With a cap, experts are placed one by one instead of all at the start.
+        let opts = TefqLoadOptions { vram_cap_mb: Some(2048), ram_cap_mb: Some(256), ..TefqLoadOptions::default() };
+        let Ok(mut g) = TefqMoeEngine::load(&dir, opts) else { return };
+        let Some(rt) = g.gpu.as_ref() else { return };
+        g.store.ensure_expert_hot(0, 0, Some(rt)).unwrap();
+        rt.fail_alloc_after(0);
+        g.store.ensure_expert_hot(0, 1, Some(rt)).expect("made room by dropping another expert");
+        assert!(g.store.contains_hot(0, 1) && !g.store.contains_hot(0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_full_graphics_card_shrinks_the_cache_instead_of_failing() {
+        let dir = std::env::temp_dir().join(format!("sri_synth_oom_{}", std::process::id()));
+        write_synthetic_pack(&dir, 1024);
+        let Ok(mut g) = TefqMoeEngine::load(&dir, TefqLoadOptions::default()) else { return };
+        if g.gpu.is_none() {
+            return;
+        }
+        let cfg = TefqGenerateConfig { max_tokens: 4, greedy: true, temperature: 0.0, seed: 1 };
+        let prompt = "a".repeat(INITIAL_GPU_KV_TOKENS + 10);
+        let want = g.generate(&prompt, &cfg).unwrap().tokens;
+        let before = g.store.hot_used_bytes();
+        // The two start buffers per layer succeed; the first growth does not.
+        g.gpu.as_ref().unwrap().fail_alloc_after(2 * g.num_layers);
+        assert_eq!(g.generate(&prompt, &cfg).expect("retried after making room").tokens, want);
+        assert!(g.store.hot_used_bytes() < before, "room was made on the card");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes a tiny two-layer model whose only one-letter token is "a".
+    pub(crate) fn write_synthetic_pack(dir: &Path, context_length: usize) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
 
         let hidden = 256usize;
         let inter = 256usize;
@@ -3453,7 +3581,7 @@ mod tests {
                 rms_epsilon: 1e-5,
                 expert_count: num_experts,
                 expert_used_count: top_k,
-                context_length: 128,
+                context_length,
                 ..Default::default()
             }),
             tokenizer: Some(GgufTokenizerMetadata {
@@ -3475,6 +3603,12 @@ mod tests {
             serde_json::to_string(&manifest).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn test_olmoe_synthetic_tefq_4tier_capped_streaming() {
+        let dir = std::env::temp_dir().join("sri_olmoe_synth_tefq");
+        write_synthetic_pack(&dir, 128);
 
         let mut engine = TefqMoeEngine::load(
             &dir,

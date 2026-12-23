@@ -7,6 +7,38 @@
 
 ---
 
+## Maya v1.0, Week 1 (2026-12-23)
+
+Built and tested: run modes, encrypted keys, online chat through the gateway, model list and switching, size-first downloads, GGUF conversion from the app, the Task & Context Graph with its file, and the context extractor. Emotion reading of people is removed.
+
+Not verified: online chat against a real provider (stubs only; no key was used), converting a downloaded GGUF and running it. The HTTPS size, hash, download and resume calls were run against huggingface.co.
+
+## Maya v1.0, Weeks 2-4 (partial)
+
+Week 2, built and tested: Goals on the graph (recipes with a required check step, patch merge with stale refusal, revise loop, hybrid escalation, resume, stop), a model per agent and per step, local model servers (Ollama, LM Studio) over loopback, fallback to the next model when one can't be reached, limits on each run (30 model calls, 15 minutes), spending caps, the Doctor's run-mode advice, the goals page, and the taste profile. Three real goals ran on OLMoE; the code answer was wrong and the same model passed it.
+
+Added after that: a goal can carry up to 10 Python tests (`call == expected`). They replace the model's check, so a result that fails them is never shown as done. On OLMoE the code fix that was wrongly passed is now refused; the model still doesn't write the right code. The test sandbox is not a security boundary against hostile code.
+
+Checker accuracy, measured on 8 right and 8 wrong answers (small set; the labels were chosen on the same set):
+
+| Checker | wrong refused | right accepted |
+|---|---|---|
+| OLMoE 1B, unlabelled or labelled | 0/8 | 8/8 |
+| Qwen3-Coder-30B, unlabelled | 7/8 | 7/8 |
+| Qwen3-Coder-30B, original and result labelled | 8/8 | 8/8 |
+
+On six new code answers the 30B model judged 4 correctly with the label "The original" and 5 with "The old code, which the request asks to change", which is now used for code. The one it still misses is a wrong approval: `age > 18` for "true from age 18". A model's check is an opinion; tests are proof.
+
+So a local model sits a three-question exam once per start before its approval counts (`swarm::exam`). Online models are not examined, because that would spend the user's money.
+
+Week 2, not built: permission tickets and draft folders (no goal writes files yet), steps running side by side, forced-JSON sampling and confidence, the success estimate and earned trust, shared context between goals, and moving the older job pages onto recipes.
+
+Not verified: goals against a real online provider or a real local server (stubs only).
+
+Weeks 3 and 4, not built: the drawn live graph, the two personal story workflows as goals, voice-made agents, office teams with moods on one goal, the first-run setup screen and the release folder.
+
+---
+
 ## §1.2 Reality inventory: Production-Wired
 
 Definition: on the live CLI or daemon path **and** backed by tests that execute it.

@@ -102,6 +102,10 @@
 
       <main id="main" tabindex="-1">
         <p id="conn-banner" class="conn-banner" role="status" hidden>Reconnecting…</p>
+        <div id="gpu-banner" class="conn-banner gpu-banner" role="status" hidden>
+          <span id="gpu-reason"></span>
+          <button id="gpu-retry" type="button" class="ghost">Try the graphics card again</button>
+        </div>
         <p id="reset-error" class="flag" role="alert" hidden></p>
         <p id="flag" class="flag" role="alert" hidden></p>
 
@@ -126,13 +130,6 @@
               <button type="submit" id="chat-send" class="send" title="Send (Enter)" aria-label="Send">↑</button>
             </div>
             <div class="options">
-              <label class="personal-only"><input type="checkbox" id="chat-mood"> Read my mood</label>
-              <label class="personal-only">Style
-                <select id="chat-style">
-                  <option value="balance">Balance me</option>
-                  <option value="match">Match me</option>
-                </select>
-              </label>
               <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Cloud model (private details removed first)</label>
             </div>
           </form>
@@ -306,6 +303,101 @@
             <p id="settings-who" class="muted small"></p>
             <button type="button" id="settings-switch" class="ghost">Switch account (sign in to another account)</button>
           </section>
+          <form id="taste-form" class="card">
+            <h2>What Maya has learned about you</h2>
+            <p class="muted small">Only topic words and what you set here, kept on this computer for your account. Nothing about feelings, and never your messages.</p>
+            <label for="taste-length">Answers</label>
+            <select id="taste-length">
+              <option value="short">Short</option>
+              <option value="normal">Normal</option>
+              <option value="detailed">Detailed, step by step</option>
+            </select>
+            <label for="taste-avoid">Things to avoid</label>
+            <input id="taste-avoid" autocomplete="off" maxlength="200">
+            <label><input type="checkbox" id="taste-paused"> Pause learning</label>
+            <ul id="taste-topics" class="plain"></ul>
+            <button type="submit" class="ghost">Save</button>
+            <button type="button" id="taste-forget" class="ghost">Forget all topics</button>
+            <span id="taste-status" class="muted small" role="status"></span>
+          </form>
+          <section class="card" aria-labelledby="mode-title">
+            <h2 id="mode-title">Where AI runs</h2>
+            <p class="muted small">Offline keeps every answer on this computer. Online and hybrid send only the message, with private details removed, to your provider.</p>
+            <label for="mode-select">Mode</label>
+            <select id="mode-select">
+              <option value="offline">Offline: this computer only</option>
+              <option value="online">Online: my provider or server</option>
+              <option value="hybrid">Hybrid: this computer, online when I ask</option>
+            </select>
+            <label><input type="checkbox" id="mode-no-internet"> No internet at all for AI</label>
+            <ul id="key-list" class="plain"></ul>
+            <form id="key-form">
+              <label for="key-kind">Type</label>
+              <select id="key-kind">
+                <option value="api_key">AI provider (API key)</option>
+                <option value="my_server">My own server</option>
+                <option value="local_server">Server on this computer (Ollama, LM Studio)</option>
+              </select>
+              <label for="key-label">Name</label>
+              <input id="key-label" autocomplete="off" maxlength="40" required>
+              <label for="key-url">Address</label>
+              <input id="key-url" type="url" autocomplete="off" placeholder="https://api.example.com/v1" required>
+              <label for="key-model">Model name</label>
+              <input id="key-model" autocomplete="off" maxlength="100" required>
+              <label for="key-value">Key</label>
+              <input id="key-value" type="password" autocomplete="off" required>
+              <label for="key-price">Price, US cents per 1,000 tokens (optional, needed for limits)</label>
+              <input id="key-price" type="number" min="0" step="any">
+              <button type="submit" class="ghost">Save key</button>
+            </form>
+            <span id="mode-status" class="muted small" role="status"></span>
+          </section>
+          <section class="card" aria-labelledby="agents-title">
+            <h2 id="agents-title">Which model each agent uses</h2>
+            <p class="muted small">Automatic follows the mode above. The checker picks a different model from the writer when there is one.</p>
+            <div id="agent-places"></div>
+            <span id="agent-status" class="muted small" role="status"></span>
+          </section>
+          <form id="spend-form" class="card" aria-labelledby="spend-title">
+            <h2 id="spend-title">Spending limits</h2>
+            <p class="muted small">Worked out from the prices you typed, so they are estimates. Leave empty for no limit.</p>
+            <label for="spend-goal">Cents per goal</label>
+            <input id="spend-goal" type="number" min="0" step="any">
+            <label for="spend-month">Cents in 30 days</label>
+            <input id="spend-month" type="number" min="0" step="any">
+            <button type="submit" id="spend-save" class="ghost">Save limits</button>
+            <span id="spend-status" class="muted small" role="status"></span>
+          </form>
+          <section class="card" aria-labelledby="doctor-title">
+            <h2 id="doctor-title">This computer</h2>
+            <ul id="doctor-advice" class="plain"></ul>
+          </section>
+          <section class="card" aria-labelledby="models-title">
+            <h2 id="models-title">AI model</h2>
+            <p class="muted small">The model that answers on this computer. Changing it pauses answers while it loads.</p>
+            <ul id="models-list" class="plain"></ul>
+            <form id="models-form">
+              <label for="models-path">Add your own model weights (folder path)</label>
+              <input id="models-path" autocomplete="off" spellcheck="false" placeholder="C:\models\my_model" required>
+              <button type="submit" class="ghost">Add model</button>
+            </form>
+            <span id="models-status" class="muted small" role="status"></span>
+            <form id="convert-form">
+              <button type="submit" class="ghost" id="convert-go">Convert a GGUF file</button>
+            </form>
+            <h3>Download a model</h3>
+            <p class="muted small">From huggingface.co. The size is shown first, and nothing downloads until you press Download.</p>
+            <form id="dl-form">
+              <label for="dl-repo">Repository</label>
+              <input id="dl-repo" autocomplete="off" placeholder="owner/name" required>
+              <label for="dl-file">File</label>
+              <input id="dl-file" autocomplete="off" placeholder="model.Q4_K_M.gguf" required>
+              <button type="submit" class="ghost">Check size</button>
+            </form>
+            <button type="button" id="dl-start" class="ghost" hidden>Download</button>
+            <button type="button" id="dl-stop" class="ghost" hidden>Stop</button>
+            <span id="dl-status" class="muted small" role="status"></span>
+          </section>
           <form id="pw-form" class="card">
             <h2>Change password</h2>
             <label for="pw-current">Current password</label>
@@ -436,6 +528,33 @@
           </div>
         </section>
 
+        <!-- Goals: a planned, checked task -->
+        <section id="view-goals" class="view narrow" data-title="Goals" hidden>
+          <form id="goal-form" class="card">
+            <label for="goal-text">What do you want done?</label>
+            <input id="goal-text" autocomplete="off" maxlength="4000" required placeholder="For example: fix the empty-token bug">
+            <label for="goal-material">Text or code to work from (optional)</label>
+            <textarea id="goal-material" rows="5"></textarea>
+            <label for="goal-tests">Tests the code must pass (optional, Python)</label>
+            <textarea id="goal-tests" rows="3" maxlength="4000" placeholder="add(2, 2) == 4" aria-describedby="goal-tests-help"></textarea>
+            <p id="goal-tests-help" class="muted small">One per line. Maya runs the new code on this computer to try them, and shows no answer until all pass.</p>
+            <button type="submit" class="primary">Plan it</button>
+            <span id="goal-status" class="muted small" role="status"></span>
+          </form>
+          <section id="goal-open" class="card" hidden aria-labelledby="goal-title">
+            <h2 id="goal-title"></h2>
+            <ol id="goal-steps" class="plain"></ol>
+            <p id="goal-note" class="muted small" role="status"></p>
+            <p id="goal-cost" class="muted small" hidden></p>
+            <button type="button" id="goal-start" class="primary">Start</button>
+            <button type="button" id="goal-stop" class="ghost" hidden>Stop</button>
+            <p id="goal-weak" role="status" hidden></p>
+            <div id="goal-answer" class="answer quiet" hidden></div>
+            <pre id="goal-sent" hidden></pre>
+          </section>
+          <ul id="goal-list" class="plain-list"></ul>
+        </section>
+
         <!-- Office: agent team -->
         <section id="view-agents" class="view narrow" data-title="Agent team" hidden>
           <form id="agents-form" class="prompt-line">
@@ -463,7 +582,7 @@
                 <input id="channel-name" placeholder="New channel">
                 <button type="submit" class="ghost">Add</button>
               </form>
-              <button type="button" id="open-agents-btn" class="ghost wide" style="margin-top:12px">Agent team</button>
+              <button type="button" id="open-agents-btn" class="ghost wide">Agent team</button>
             </aside>
             <div class="messages">
               <h2 id="channel-title"># general</h2>
@@ -499,10 +618,6 @@
       <section>
         <h2>Where this runs</h2>
         <ul id="insp-route" class="plain small"></ul>
-      </section>
-      <section class="personal-only">
-        <h2>Your tone</h2>
-        <p id="details-mood" class="small muted">Turn on “Read my mood” in Chat to let replies adapt. It stays on this laptop.</p>
       </section>
       <section class="office-only">
         <h2>Team &amp; rules</h2>

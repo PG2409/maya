@@ -4,6 +4,11 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Longest wait for a helper to load its model or answer once; after that it is stopped.
+const REPLY_LIMIT: Duration = Duration::from_secs(300);
 
 const SIDECAR: &str = r#"
 import sys, json, io, wave
@@ -22,7 +27,8 @@ for line in sys.stdin:
             if w.getnframes() > rate * 60:
                 raise ValueError("clip longer than 60 s")
             x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-        text = asr({"raw": x, "sampling_rate": rate}, generate_kwargs={"language": "en", "task": "transcribe"})["text"]
+        # Timestamps turn on long-form decoding; without them Whisper refuses clips over 30 s.
+        text = asr({"raw": x, "sampling_rate": rate}, return_timestamps=True, generate_kwargs={"language": "en", "task": "transcribe"})["text"]
         out = {"text": text.strip()}
     except Exception as e:
         out = {"error": type(e).__name__ + ": " + str(e)[:200]}
@@ -30,15 +36,18 @@ for line in sys.stdin:
 "#;
 
 pub struct Sidecar {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    limit: Duration,
 }
 
 impl Drop for Sidecar {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 
@@ -57,18 +66,22 @@ impl Sidecar {
 
     /// Starts `script` under isolated Python (`-I`) and waits for its `{"ready": true}` line.
     pub fn start_script(python: &Path, script: &str, args: &[&std::ffi::OsStr]) -> Result<Self, String> {
-        let mut child = Command::new(python)
-            .args(["-I", "-c", script])
+        let mut cmd = Command::new(python);
+        cmd.args(["-I", "-c", script])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("could not start the Python helper: {e}"))?;
+            .stderr(Stdio::null());
+        Self::launch(cmd, REPLY_LIMIT)
+    }
+
+    /// Starts a helper that must answer each request within `limit`.
+    fn launch(mut cmd: Command, limit: Duration) -> Result<Self, String> {
+        let mut child = cmd.spawn().map_err(|e| format!("could not start the Python helper: {e}"))?;
         let stdin = child.stdin.take().ok_or("no sidecar stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("no sidecar stdout")?);
-        let mut s = Self { child, stdin, stdout };
-        let ready = read_json(&mut s.stdout)?;
+        let mut s = Self { child: Arc::new(Mutex::new(child)), stdin, stdout, limit };
+        let ready = s.timed(|s| read_json(&mut s.stdout))?;
         if ready["ready"] != true {
             return Err("the Python helper failed to load its model".into());
         }
@@ -77,19 +90,29 @@ impl Sidecar {
 
     /// Sends one JSON request line and reads one JSON reply line.
     pub fn ask(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
-        writeln!(self.stdin, "{req}").map_err(|e| e.to_string())?;
-        self.stdin.flush().map_err(|e| e.to_string())?;
-        read_json(&mut self.stdout)
+        self.timed(|s| {
+            writeln!(s.stdin, "{req}").map_err(|e| e.to_string())?;
+            s.stdin.flush().map_err(|e| e.to_string())?;
+            read_json(&mut s.stdout)
+        })
     }
 
-    pub fn transcribe(&mut self, wav: &[u8]) -> Result<String, String> {
-        let reply = self.ask(&serde_json::json!({ "wav_hex": crate::maya::crypto::hex(wav) }))?;
-        match (reply["text"].as_str(), reply["error"].as_str()) {
-            (Some(t), _) => Ok(t.to_string()),
-            (_, Some(e)) => Err(e.to_string()),
-            _ => Err("empty sidecar reply".into()),
-        }
+    /// Runs `f`, stopping the helper at the limit; its closed pipes then end a blocked read or write.
+    fn timed<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        let (done, waiting) = std::sync::mpsc::channel::<()>();
+        let (child, limit) = (Arc::clone(&self.child), self.limit);
+        std::thread::spawn(move || {
+            if waiting.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                if let Ok(mut c) = child.lock() {
+                    let _ = c.kill();
+                }
+            }
+        });
+        let res = f(self);
+        drop(done);
+        res
     }
+
 }
 
 /// Checks a WAV header before it is handed to the sidecar.
@@ -111,22 +134,63 @@ impl Voice {
         if self.sidecar.is_none() {
             self.sidecar = Some(Sidecar::start(&self.python, &self.model)?);
         }
-        let res = self.sidecar.as_mut().ok_or("speech sidecar missing")?.transcribe(wav);
-        if res.as_ref().is_err_and(|e| e.contains("exited") || e.contains("bad sidecar")) {
-            // Restart cleanly next time.
+        let reply = self.sidecar.as_mut().ok_or("speech sidecar missing")?.ask(&serde_json::json!({ "wav_hex": crate::maya::crypto::hex(wav) }));
+        if reply.is_err() {
+            // The helper itself failed (an error it reports is a normal reply): start a new one next time.
             self.sidecar = None;
         }
-        res
+        let reply = reply?;
+        match (reply["text"].as_str(), reply["error"].as_str()) {
+            (Some(t), _) => Ok(t.to_string()),
+            (_, Some(e)) => Err(e.to_string()),
+            _ => Err("empty sidecar reply".into()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn test_check_wav() {
         let mut h = b"RIFF\0\0\0\0WAVE".to_vec();
         h.resize(44, 0);
         assert!(super::check_wav(&h).is_ok());
         assert!(super::check_wav(b"not audio").is_err());
+    }
+
+    /// A stand-in helper: prints the ready line, then runs `then`.
+    fn helper(then: &str, limit: Duration) -> Sidecar {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-Command", &format!("[Console]::Out.WriteLine('{{\"ready\":true}}'); {then}")]);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        Sidecar::launch(cmd, limit).unwrap()
+    }
+
+    #[test]
+    fn test_a_helper_that_died_between_requests_is_replaced() {
+        let s = helper("exit", REPLY_LIMIT);
+        s.child.lock().unwrap().wait().unwrap();
+        let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: Some(s) };
+        assert!(v.transcribe(b"x").is_err());
+        assert!(v.sidecar.is_none(), "the next request must start a new helper");
+    }
+
+    #[test]
+    fn test_an_error_answer_keeps_the_helper() {
+        let s = helper("while ($null -ne [Console]::In.ReadLine()) { [Console]::Out.WriteLine('{\"error\":\"exited early\"}') }", REPLY_LIMIT);
+        let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: Some(s) };
+        assert_eq!(v.transcribe(b"x"), Err("exited early".to_string()));
+        assert!(v.sidecar.is_some(), "the helper is fine; loading its model again would be slow");
+    }
+
+    #[test]
+    fn test_a_stuck_helper_is_stopped_at_the_limit() {
+        let mut s = helper("Start-Sleep 20", Duration::from_secs(3));
+        let t = std::time::Instant::now();
+        // Larger than the pipe, so the write blocks too.
+        assert!(s.ask(&serde_json::json!({ "wav_hex": "0".repeat(1_000_000) })).is_err());
+        assert!(t.elapsed() < Duration::from_secs(10), "waited {:?}", t.elapsed());
     }
 }

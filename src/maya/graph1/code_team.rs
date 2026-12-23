@@ -508,7 +508,7 @@ sys.stdout.write(json.dumps(out))
 
 impl PythonChecks {
     fn spawn(&self, args: &[&str], stdin: &str, dir: Option<&std::path::Path>) -> Option<(bool, String, String)> {
-        use std::io::Write;
+        use std::io::{Read, Write};
         use std::process::{Command, Stdio};
         let mut cmd = Command::new(&self.python);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -520,11 +520,21 @@ impl PythonChecks {
             }
         }
         let mut child = cmd.spawn().ok()?;
-        child.stdin.take()?.write_all(stdin.as_bytes()).ok()?;
+        // Each pipe has its own thread: a full pipe would stop the program until the time limit.
+        let (mut input, code) = (child.stdin.take()?, stdin.to_string());
+        std::thread::spawn(move || input.write_all(code.as_bytes()));
+        fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                let _ = pipe.read_to_end(&mut all);
+                all
+            })
+        }
+        let (out, err) = (drain(child.stdout.take()?), drain(child.stderr.take()?));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(s)) => break s,
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -534,12 +544,11 @@ impl PythonChecks {
                     return Some((false, String::new(), "timed out after 5 s".to_string()));
                 }
             }
-        }
-        let out = child.wait_with_output().ok()?;
+        };
         Some((
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
+            status.success(),
+            String::from_utf8_lossy(&out.join().ok()?).into_owned(),
+            String::from_utf8_lossy(&err.join().ok()?).into_owned(),
         ))
     }
 }
@@ -703,6 +712,17 @@ mod tests {
         // The fix prompt carries the bug list and the leader's words.
         assert!(fake.seen_prompts[4].1.contains("missing right operand") && fake.seen_prompts[4].1.contains("really disappointed"));
         assert_eq!(board.points("inspector"), 1.0, "confirmed report");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_a_program_that_prints_a_lot_is_not_a_timeout() {
+        let file = std::env::temp_dir().join(format!("maya_long_output_{}.txt", std::process::id()));
+        std::fs::write(&file, "x".repeat(300_000)).unwrap();
+        let shell = PythonChecks { python: "cmd".into(), run_tests: false };
+        let (ok, out, err) = shell.spawn(&["/c", "type", file.to_str().unwrap()], "", None).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!((ok, out.len(), err.as_str()), (true, 300_000, ""));
     }
 
     #[test]

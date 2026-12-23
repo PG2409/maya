@@ -675,6 +675,18 @@ impl FourTierExpertStore {
         Ok(())
     }
 
+    /// Gives at least `bytes` of graphics memory back to the driver, if the HOT tier holds that much,
+    /// and keeps the tier that much smaller from now on.
+    pub(crate) fn free_gpu_memory(&mut self, bytes: usize, rt: &TefqGpuRuntime) -> Result<(), String> {
+        let pooled: u64 = self.gpu_free_pool.iter().map(|b| b.len() as u64).sum();
+        let largest = self.hot_cache.values().map(|e| e.size_bytes() as u64).max().unwrap_or(0);
+        let hot_bytes = self.hot_used_bytes.saturating_sub((bytes as u64).saturating_sub(pooled)).max(largest);
+        self.shrink_to(TierCaps { hot_bytes, ..self.caps }, Some(rt))?;
+        // Evicted buffers wait in the pool for reuse; only dropping them frees the memory.
+        self.gpu_free_pool.clear();
+        Ok(())
+    }
+
     fn read_cold_pack(&mut self, key: (usize, usize)) -> Result<Vec<u8>, String> {
         let entry = self
             .catalog_entry(key.0, key.1)
@@ -746,7 +758,16 @@ impl FourTierExpertStore {
                 recycled
             } else {
                 let t_al = std::time::Instant::now();
-                let res = rt.upload_u8(pack)?;
+                let res = match rt.upload_u8(pack) {
+                    // The card is full: stop growing the tier and take another expert's place.
+                    Err(e) if e.contains("OUT_OF_MEMORY") && !self.hot_cache.is_empty() => {
+                        self.caps.hot_bytes = self.hot_used_bytes.max(pack_bytes);
+                        while self.hot_used_bytes + pack_bytes > self.caps.hot_bytes && self.evict_one_hot(gpu)? {}
+                        self.gpu_free_pool.clear();
+                        rt.upload_u8(pack)?
+                    }
+                    r => r?,
+                };
                 self.profile.hot_alloc_ns += t_al.elapsed().as_nanos() as u64;
                 res
             };
