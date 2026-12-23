@@ -1,0 +1,6 @@
+.claude/
+node_modules/
+target/
+shree_atlas/
+docs/graph/
+graphify-out/
