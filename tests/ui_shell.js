@@ -17,7 +17,7 @@ function world(meExtra = {}) {
       querySelectorAll: () => [], querySelector: () => null, contains: () => false,
       setAttribute(k, v) { base["@" + k] = v; }, getAttribute(k) { return base["@" + k] || null; }, removeAttribute() {},
       append(...c) { base.children.push(...c); }, prepend(...c) { base.children.unshift(...c); }, replaceChildren(...c) { base.children = c; },
-      remove() {}, focus() {}, select() {}, click() {}, close() {}, scrollIntoView() {}, requestSubmit() {},
+      remove() {}, focus() {}, select() {}, click() {}, close() {}, scrollIntoView() {}, requestSubmit() {}, showModal() {},
       getContext: () => new Proxy({}, { get: () => () => {}, set: () => true }),
       parentElement: { title: "" }, options: [], firstChild: { remove() {} },
     };
@@ -31,7 +31,7 @@ function world(meExtra = {}) {
   Object.defineProperty(shell, "innerHTML", { get: () => html, set(v) { html = v; for (const k of [...els.keys()]) if (!outside.has(k)) els.delete(k); } });
   const document = {
     getElementById: get, createElement: mk, querySelectorAll: () => [], querySelector: () => null, activeElement: null,
-    documentElement: mk("html"), body: mk("body"), title: "", addEventListener(t, f, o) { (docL[t] = docL[t] || []).push((e) => { if (!(o && o.signal && o.signal.aborted)) f(e); }); },
+    createElementNS: (_, t) => mk(t), documentElement: mk("html"), body: mk("body"), title: "", addEventListener(t, f, o) { (docL[t] = docL[t] || []).push((e) => { if (!(o && o.signal && o.signal.aborted)) f(e); }); },
   };
   const store = { maya_token: "t1" };
   const storage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; }, removeItem: (k) => { delete store[k]; } };
@@ -266,12 +266,15 @@ const tests = {
   async "an answer nobody could check says so and offers no second start"() {
     const w = await open();
     const plain = w.ctx.fetch;
-    const goal = { id: "g3", text: "do it", state: "not checked", note: "", notes: 0, answer: "Maybe.", steps: [], places: [] };
+    const goal = { id: "g3", text: "do it", state: "not checked", note: "", notes: 0, answer: "Maybe.", places: [],
+      steps: [{ id: "check", agent: "Auditor", after: [], status: "verified", place: "this computer", read: 0, left_computer: false }] };
     w.ctx.fetch = async (url, o) => (url === "/api/goals" && o.method === "POST" ? w.json(goal) : plain(url, o));
     w.get("goal-form").L.submit[0]({ preventDefault() {} });
     await sleep(30);
     assert.match(w.get("goal-weak").textContent, /^Not checked\..*bigger model/);
     assert.deepEqual([w.get("goal-weak").hidden, w.get("goal-start").hidden], [false, true]);
+    const step = all(w.get("goal-steps")).find((e) => e.className === "step");
+    assert.equal(step.dataset.state, "unsure", "an unchecked step must not look approved");
   },
   async "a goal shows its plan first and starts only when asked"() {
     const w = await open();
@@ -295,7 +298,7 @@ const tests = {
     await sleep(30);
     assert.ok(sent.some(([u]) => u === "/api/goals/g1/start"));
     assert.equal(w.get("goal-answer").textContent, "All good.");
-    assert.equal(w.get("goal-steps").children[0].children[1].textContent, "What was sent");
+    assert.ok(all(w.get("goal-steps")).some((e) => e.textContent === "What was sent"));
   },
   async "a model chosen for a step is sent with Start, and the most it could cost is shown"() {
     const w = await open();
@@ -313,7 +316,7 @@ const tests = {
     w.get("goal-form").L.submit[0]({ preventDefault() {} });
     await sleep(30);
     assert.match(w.get("goal-cost").textContent, /2\.5 cents/);
-    const select = w.get("goal-steps").children[0].children[1];
+    const select = all(w.get("goal-steps")).find((e) => e["@aria-label"] === "Model for Doc");
     select.value = "k1";
     select.L.change[0]();
     w.get("goal-start").L.click[0]();
@@ -379,6 +382,164 @@ const tests = {
     assert.deepEqual(said, ["run my news agent", "read me the news"]);
     assert.equal(w.get("agents-due").children[0].children[0].textContent, "Run “News” now");
     w.get("logout").L.click[0]();
+  },
+  async "a goal is drawn as a graph with its places, the share each step read, and its cost"() {
+    const w = await open();
+    const plain = w.ctx.fetch;
+    const step = (id, agent, after, extra) => ({ id, agent, after, status: "verified", place: "this computer", read: 0, read_tokens: 0, left_computer: false, ...extra });
+    const goal = { id: "g5", text: "report", state: "done", note: "", answer: "Done.", all_notes: 41, all_tokens: 1000, spent_cents: 1.25, cap_cents: 5, places: [], steps: [
+      step("team-1", "Doc", [], { for: "ravi" }), step("team-2", "Doc", [], { for: "mina" }),
+      step("write", "Doc", ["team-1", "team-2"], { place: "online: Mine", left_computer: true, read: 3, read_tokens: 100 }),
+      step("check", "Auditor", ["write"])] };
+    w.ctx.fetch = async (url, o) => (url === "/api/goals" && o.method === "POST" ? w.json(goal) : plain(url, o));
+    w.get("goal-form").L.submit[0]({ preventDefault() {} });
+    await sleep(30);
+    const graph = w.get("goal-steps");
+    const levels = graph.children.filter((e) => e.className === "level" || e.id === "ol");
+    assert.deepEqual(levels.map((l) => l.children.length), [2, 1, 1], "two parts side by side, then one, then the check");
+    const edges = graph.children.filter((e) => e.id === "svg");
+    assert.deepEqual(edges.map((e) => e.children.length), [2, 1]);
+    assert.deepEqual(edges[0].children.map((l) => [l["@x1"], l["@x2"]]), [["25", "50"], ["75", "50"]]);
+    const words = all(graph).map((e) => e.textContent);
+    for (const want of ["online: Mine", "Sent 3 of 41 notes, 10% of the text", "Checked by another model", "Doc for mina", "After Doc for ravi and Doc for mina"]) assert.ok(words.includes(want), want + " not in " + words);
+    assert.match(w.get("goal-cost").textContent, /1\.3 cents spent/);
+    assert.equal(w.get("goal-limits").children.length, 1);
+    assert.equal(w.get("goal-discard").hidden, true, "a finished goal has nothing to cancel");
+  },
+  async "a running goal can be paused from the side panel, and Cancel asks first"() {
+    const w = await open();
+    const sent = [], plain = w.ctx.fetch;
+    let live = true;
+    const goal = { id: "g6", text: "long work", state: "stopped", note: "", steps: [], places: [] };
+    w.ctx.fetch = async (url, o) => {
+      if (o.method === "POST") sent.push(url);
+      if (url === "/api/goals/running") return w.json({ goals: live ? [{ id: "g6", text: "long work", agent: "Doc", place: "this computer", seconds: 65 }] : [] });
+      if (url === "/api/goals/g6" || (url === "/api/goals" && o.method === "POST")) return w.json(goal);
+      return plain(url, o);
+    };
+    w.get("goal-form").L.submit[0]({ preventDefault() {} });
+    await sleep(30);
+    w.get("goal-start").L.click[0]();
+    await sleep(50);
+    const panel = all(w.get("live-agents"));
+    assert.ok(panel.some((e) => e.textContent === "Doc · this computer") && panel.some((e) => e.textContent === "1:05"));
+    live = false;
+    panel.find((e) => e.textContent === "Pause").L.click[0]();
+    await sleep(50);
+    assert.ok(sent.includes("/api/goals/g6/cancel"));
+    assert.ok(!all(w.get("live-agents")).some((e) => e.textContent === "Pause"));
+    const press = async (type) => {
+      w.get("goal-discard").L.click[0]();
+      await sleep(20);
+      (type === "ok" ? w.get("modal-form").L.submit : w.get("modal-cancel").L.click).at(-1)({ preventDefault() {} });
+      await sleep(30);
+    };
+    await press("no");
+    assert.ok(!sent.includes("/api/goals/g6/discard"), "No keeps the goal");
+    await press("ok");
+    assert.ok(sent.includes("/api/goals/g6/discard"));
+    assert.equal(w.get("goal-open").hidden, true);
+    w.get("logout").L.click[0]();
+  },
+  async "only an administrator is offered Approve"() {
+    for (const admin of [true, false]) {
+      const w = world({ kind: "office", features: ["hub"], admin });
+      const sent = [], plain = w.ctx.fetch;
+      w.ctx.fetch = async (url, o) => {
+        if (o.method === "POST") sent.push(url);
+        if (url === "/api/approvals") return w.json({ approvals: [{ id: "p1", requester_name: "ravi", rule_title: "Deploys", task: "deploy it" }] });
+        return plain(url, o);
+      };
+      await sleep(60);
+      const approve = all(w.get("pending-approvals")).find((e) => e.textContent === "Approve");
+      assert.equal(!!approve, admin);
+      if (approve) { approve.L.click[0](); await sleep(20); assert.ok(sent.includes("/api/approvals/p1/approve")); }
+      w.get("logout").L.click[0]();
+    }
+  },
+  async "a saved key shows only its last 4 characters"() {
+    const w = await open();
+    const plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => (url === "/api/run-mode" ? w.json({ mode: "hybrid", can_change: true, keys: [{ id: "k", kind: "api_key", label: "Mine", model: "m", last4: "WXYZ" }] }) : plain(url, o));
+    w.get("settings-btn").L.click[0]();
+    await sleep(40);
+    assert.equal(w.get("key-list").children[0].children[0].textContent, "Mine · m · key ending WXYZ");
+  },
+  async "the first run asks once where AI runs, and going online needs a key"() {
+    const w = world({ first_run: true, can_set_up: true });
+    const inputs = ["offline", "hybrid", "online"].map((value) => ({ value, checked: false }));
+    w.ctx.document.querySelectorAll = (q) => (q.includes("pc-mode") ? inputs : []);
+    const sent = [], plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (o.method === "POST") sent.push([url, o.body && JSON.parse(o.body)]);
+      if (url === "/api/run-mode" && o.method === "GET") return w.json({ mode: "offline", can_change: true, keys: [] });
+      if (url === "/api/doctor") return w.json({ mode: "offline", advice: ["Stay offline."] });
+      if (url === "/api/computer") return w.json({ can_change: true, models_dir: "C:\\models", python: null, voice: null, pythons: ["C:\\py\\python.exe"], voices: [] });
+      return plain(url, o);
+    };
+    await sleep(80);
+    assert.equal(w.get("view-title").textContent, w.get("view-setup").dataset.title);
+    assert.deepEqual(inputs.map((i) => i.checked), [true, false, false], "the suggestion is ticked");
+    assert.equal(w.get("pc-models").value, "C:\\models");
+    assert.equal(w.get("pc-python").value, "", "a found Python is offered, not used by itself");
+    assert.deepEqual(sent, [], "nothing is saved before the user presses a button");
+    inputs[0].checked = false; inputs[2].checked = true;
+    w.get("pc-mode-form").L.submit[0]({ preventDefault() {} });
+    await sleep(20);
+    assert.deepEqual(sent, []);
+    assert.match(w.get("pc-mode-status").textContent, /add a key or a server/);
+    w.get("pc-skip").L.click[0]();
+    await sleep(30);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent[0])), ["/api/run-mode", { mode: "offline", no_internet: false }], "skipping never goes online");
+    w.get("settings-btn").L.click[0]();
+    await sleep(30);
+    assert.ok(all(w.get("mode-key-slot")).some((e) => e.id === "key-box"), "the key form is back in Settings");
+  },
+  async "Maya greets once after signing in, Esc stops it, and switching voice off lasts"() {
+    const w = await open();
+    const said = [];
+    let stops = 0;
+    Object.assign(w.ctx.speechSynthesis, { getVoices: () => [{ localService: true, lang: "en-US", name: "v" }], speak: (u) => said.push(u), cancel: () => { stops++; } });
+    w.ctx.SpeechSynthesisUtterance = class { constructor(t) { this.text = t; } };
+    const signIn = async () => { w.get("login-form").L.submit[0]({ preventDefault() {} }); await sleep(60); };
+    assert.equal(said.length, 0, "a page that was already signed in stays quiet");
+    w.get("logout").L.click[0](); await sleep(20);
+    await signIn();
+    assert.equal(said.length, 1);
+    assert.match(said[0].text, /^Good (morning|afternoon|evening), a\. What shall we do\?$/);
+    assert.equal(w.log.openMics, 0, "the microphone opens only when it is pressed");
+    said[0].onstart(); stops = 0;
+    w.key({ key: "Escape" });
+    assert.ok(stops > 0);
+    w.get("speak").checked = false;
+    w.get("speak").L.change[0]();
+    w.get("logout").L.click[0](); await sleep(20);
+    await signIn();
+    assert.equal(said.length, 1);
+  },
+  async "a running goal keeps updating after one lost request"() {
+    const w = await open();
+    const plain = w.ctx.fetch;
+    let asked = 0;
+    const goal = { id: "g9", text: "long work", state: "running", note: "", steps: [], places: [] };
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/goals" && o.method === "POST") return w.json({ ...goal, state: "planned" });
+      if (url !== "/api/goals/g9") return plain(url, o);
+      if (++asked === 1) throw new TypeError("Failed to fetch");
+      return w.json({ ...goal, state: "done" });
+    };
+    w.get("goal-form").L.submit[0]({ preventDefault() {} });
+    await sleep(30);
+    w.get("goal-start").L.click[0]();
+    await sleep(3400);
+    assert.equal(asked, 2, "asked again, then stopped because the goal is done");
+  },
+  async "sign-in says so when Maya can't be reached"() {
+    const w = await open();
+    w.get("logout").L.click[0](); await sleep(20);
+    w.ctx.fetch = async () => { throw new TypeError("Failed to fetch"); };
+    w.get("login-form").L.submit[0]({ preventDefault() {} }); await sleep(20);
+    assert.match(w.get("login-error").textContent, /Can't reach Maya/);
   },
   async "the page follows its own security policy, and Ask Maya is black"() {
     assert.ok(!/\sstyle="/.test(ui("index.html")), "inline styles are blocked by the page's policy");

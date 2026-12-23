@@ -50,6 +50,9 @@ pub(super) struct GoalRun {
     stop: Arc<AtomicBool>,
     /// Why it stopped, when the board alone doesn't say.
     note: String,
+    started: Option<Instant>,
+    /// The user cancelled it: the goal is removed once it stops.
+    discard: bool,
 }
 
 pub(super) type GoalRuns = Arc<Mutex<HashMap<String, GoalRun>>>;
@@ -104,7 +107,7 @@ impl AppThinker {
             token: ctx.token.clone(),
             health: app.health.clone(),
             goal: goal.to_string(),
-            python: app.python.clone(),
+            python: app.python(),
             checkers: app.checkers.clone(),
             node: app.node.clone(),
             base,
@@ -288,7 +291,8 @@ fn videos_key(dir: &std::path::Path, settings: &RunSettings) -> Result<KeyInfo, 
 /// Every model this account could use, by the id the page chooses it with.
 fn choices(app: &AppState, ctx: &Ctx, engine: Option<&Engine>) -> Vec<(String, String, Thinking)> {
     let mut out = Vec::new();
-    if engine.is_some() {
+    // A model that is busy or loading is there; only a free one can be missing.
+    if engine.is_some_and(|e| e.try_lock().map_or(true, |st| st.engine().is_ok())) {
         let dir = app.current_model.lock().ok().and_then(|m| m.clone());
         let model = dir.and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "this computer".into());
         out.push(("here".to_string(), "this computer".to_string(), Thinking::ThisComputer { model }));
@@ -548,8 +552,8 @@ pub(super) fn create(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, body: &
         return Err(refuse("400 Bad Request", "The tests are too long"));
     }
     let tests = swarm::parse_tests(&req.tests).map_err(|e| refuse("400 Bad Request", &e))?;
-    if !tests.is_empty() && app.python.is_none() && (blocks.is_empty() || app.node.is_none()) {
-        return Err(refuse("503 Service Unavailable", "Running tests needs Python (start Maya with SRI_PYTHON), or Node.js for a project's .js files"));
+    if !tests.is_empty() && app.python().is_none() && (blocks.is_empty() || app.node.is_none()) {
+        return Err(refuse("503 Service Unavailable", "Running tests needs Python (choose it in Settings, under This computer), or Node.js for a project's .js files"));
     }
     let mut taste = Taste::load(&ctx.space);
     taste.observe(text, now_unix() / 86_400);
@@ -673,7 +677,7 @@ pub(super) fn start(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str
     let base = swarm::project_root(store.board()).map(|root| project_base(app, ctx, root)).transpose()?;
     let places = places(app, ctx, engine, store.board(), &req.placements);
     let stop = Arc::new(AtomicBool::new(false));
-    runs.insert(id.to_string(), GoalRun { user_id: ctx.user_id.clone(), running: true, stop: stop.clone(), note: String::new() });
+    runs.insert(id.to_string(), GoalRun { user_id: ctx.user_id.clone(), running: true, stop: stop.clone(), started: Some(Instant::now()), ..GoalRun::default() });
     drop(runs);
     let mut thinker = AppThinker::new(app, ctx, engine, id, base);
     let (goals, id) = (app.goals.clone(), id.to_string());
@@ -694,6 +698,12 @@ pub(super) fn start(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str
             if let Some(r) = runs.get_mut(&id) {
                 r.running = false;
                 r.note = note;
+                // A result that was finished before the cancel arrived is kept.
+                if r.discard && swarm::answer(store.board()).is_none() {
+                    drop(store);
+                    remove(&space, &id);
+                    runs.remove(&id);
+                }
             }
         }
     });
@@ -707,9 +717,68 @@ pub(super) fn cancel(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refus
     Ok(json!({ "ok": true }))
 }
 
+fn remove(space: &std::path::Path, id: &str) {
+    if let Err(e) = BoardStore::remove(space, id) {
+        crate::maya::log::error(&format!("goal not removed: {e}"));
+    }
+}
+
+/// Cancels an unfinished goal and throws its drafts away. A running step ends first.
+pub(super) fn discard(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
+    let mut runs = locked(&app.goals)?;
+    let (space, b) = find(app, ctx, id)?;
+    if !is_mine(&b, &ctx.user_id) {
+        return Err(refuse("403 Forbidden", "The person who made this goal cancels it"));
+    }
+    if swarm::answer(&b).is_some() {
+        return Err(refuse("409 Conflict", "This goal is finished, so there is nothing to cancel"));
+    }
+    if let Some(run) = runs.get_mut(id).filter(|r| r.running) {
+        run.discard = true;
+        run.stop.store(true, Ordering::Relaxed);
+    } else {
+        runs.remove(id);
+        remove(&space, id);
+    }
+    Ok(json!({ "ok": true }))
+}
+
+/// The user's goals at work now, for the side panel.
+pub(super) fn running(app: &AppState, ctx: &Ctx) -> Value {
+    let ids: Vec<(String, u64)> = app
+        .goals
+        .lock()
+        .map(|runs| {
+            let mine = runs.iter().filter(|(_, r)| r.running && r.user_id == ctx.user_id);
+            mine.map(|(id, r)| (id.clone(), r.started.map_or(0, |s| s.elapsed().as_secs()))).collect()
+        })
+        .unwrap_or_default();
+    let goals: Vec<Value> = ids
+        .iter()
+        .filter_map(|(id, seconds)| {
+            let (_, b) = find(app, ctx, id).ok()?;
+            let step = b.tasks.values().find(|t| t.status == TaskStatus::Running);
+            let place = step.and_then(|t| t.actual.as_ref()).map(|p| place_name(app, ctx, p, !swarm::tests_of(&b).is_empty()).0);
+            Some(json!({
+                "id": id,
+                "text": b.goal.as_ref()?.text.chars().take(100).collect::<String>(),
+                "agent": step.and_then(|t| t.role).map(|r| format!("{r:?}")),
+                "place": place,
+                "seconds": seconds,
+            }))
+        })
+        .collect();
+    json!({ "goals": goals })
+}
+
 fn running_and_note(app: &AppState, id: &str) -> (bool, String) {
     let runs = app.goals.lock().ok();
     runs.and_then(|r| r.get(id).map(|r| (r.running, r.note.clone()))).unwrap_or_default()
+}
+
+fn seconds(app: &AppState, id: &str) -> u64 {
+    let runs = app.goals.lock().ok();
+    runs.and_then(|r| r.get(id)?.started.map(|s| s.elapsed().as_secs())).unwrap_or(0)
 }
 
 fn state(running: bool, b: &Board) -> &'static str {
@@ -807,12 +876,17 @@ fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board)
                 "place": place,
                 "problem": problem,
                 "read": t.read.len(),
+                "read_tokens": t.read.iter().filter_map(|n| b.contexts.get(n)).map(|n| n.tokens).sum::<usize>(),
+                "after": t.deps,
+                "for": recipes::teams(b).into_iter().find(|p| p.user_id == t.owner).map(|p| p.name),
                 // Only the person who ran a shared goal, and never a teammate's notes.
                 "left_computer": left && may_see_sent(ctx, b, t),
                 "no_model": no_model,
             })
         })
         .collect();
+    // Every note on the board, against which each step's share is shown.
+    let notes: Vec<&ContextNode> = b.contexts.values().filter(|n| !recipes::is_hidden(n)).collect();
     let answer = swarm::answer(b);
     let draft = recipes::refused_draft(b).filter(|_| !running);
     let shown = answer.is_some() || draft.is_some();
@@ -851,6 +925,12 @@ fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board)
         "draft": draft.map(words),
         "places": choices(app, ctx, engine).into_iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
         "estimate_cents": estimate,
+        "spent_cents": spend::goal_total(&keys_dir(app, ctx), id),
+        "cap_cents": spend::load_caps(&keys_dir(app, ctx)).ok().and_then(|c| c.per_goal_cents),
+        "all_notes": notes.len(),
+        "all_tokens": notes.iter().map(|n| n.tokens).sum::<usize>(),
+        "seconds": running.then(|| seconds(app, id)),
+        "limit_seconds": Limits::default().time.as_secs(),
         "tests_passed": if swarm::answer(b).is_some() { tests } else { 0 },
         // A model agreeing with itself is weak proof, and the page says so.
         "same_model_check": swarm::answer(b).is_some()

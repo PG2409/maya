@@ -37,6 +37,7 @@
         <option value="office">Office (administrator)</option>
         <option value="personal">Personal</option>
       </select>
+      <p class="muted small">Office: team files, company rules and shared goals. Personal: your own agents, learning plans and code. Both stay on this computer.</p>
       <button type="submit" class="primary wide">Create account</button>
       <p id="setup-error" class="error" role="alert"></p>
     </form>
@@ -298,15 +299,62 @@
           <p id="learn-note" class="muted small"></p>
         </section>
 
+        <!-- Setup (both): shown once after the first sign-in, and again from Settings -->
+        <section id="view-setup" class="view narrow" data-title="Set up Maya" hidden>
+          <p class="muted">Three short questions. Skip any of them: everything can be changed later in Settings.</p>
+          <form id="pc-form" class="card" hidden>
+            <h2>1. What is on this computer?</h2>
+            <label for="pc-models">Models folder</label>
+            <input id="pc-models" autocomplete="off" spellcheck="false" placeholder="C:\models" aria-describedby="pc-models-help">
+            <p id="pc-models-help" class="muted small">The folder that holds your converted AI models. Leave it empty if you have none.</p>
+            <label for="pc-python">Python (optional)</label>
+            <input id="pc-python" list="pc-pythons" autocomplete="off" spellcheck="false" placeholder="C:\Python312\python.exe" aria-describedby="pc-python-help">
+            <datalist id="pc-pythons"></datalist>
+            <p id="pc-python-help" class="muted small">Needed for speech, for testing Python code, and for reading PDF, Word and Excel files.</p>
+            <label for="pc-voice">Speech model folder (optional)</label>
+            <input id="pc-voice" list="pc-voices" autocomplete="off" spellcheck="false" aria-describedby="pc-voice-help">
+            <datalist id="pc-voices"></datalist>
+            <p id="pc-voice-help" class="muted small">A Whisper model, so you can talk to Maya. Your speech stays on this computer.</p>
+            <button type="submit" class="primary">Check and save</button>
+            <p id="pc-status" class="small" role="status"></p>
+            <ul id="pc-models-list" class="plain"></ul>
+            <span id="pc-model-status" class="muted small" role="status"></span>
+          </form>
+          <section class="card" aria-labelledby="pc-key-title">
+            <h2 id="pc-key-title">2. Do you have an API key or your own server?</h2>
+            <p class="muted small">Optional. A key is kept encrypted on this computer and sent only to its own provider.</p>
+            <details id="pc-key-details"><summary>Add a key or a server</summary><div id="pc-key-slot"></div></details>
+          </section>
+          <form id="pc-mode-form" class="card">
+            <h2>3. Where should AI run?</h2>
+            <ul id="pc-advice" class="plain"></ul>
+            <div class="choices">
+              <label class="choice"><input type="radio" name="pc-mode" value="offline"> <span><strong>Offline</strong> <span id="pc-tip-offline" class="chip ok" hidden>Suggested</span><br>Every answer is made on this computer.</span></label>
+              <label class="choice"><input type="radio" name="pc-mode" value="hybrid"> <span><strong>Hybrid</strong> <span id="pc-tip-hybrid" class="chip ok" hidden>Suggested</span><br>This computer first. Only the notes a hard step needs go online, with private details removed.</span></label>
+              <label class="choice"><input type="radio" name="pc-mode" value="online"> <span><strong>Online</strong> <span id="pc-tip-online" class="chip ok" hidden>Suggested</span><br>Your provider or server answers. Files, tests and your taste stay here.</span></label>
+            </div>
+            <button type="submit" class="primary">Start using Maya</button>
+            <button type="button" id="pc-skip" class="ghost">Skip for now</button>
+            <p id="pc-mode-status" class="error" role="alert"></p>
+          </form>
+        </section>
+
         <!-- Settings (both): account, password, personal preferences, office team & rules -->
         <section id="view-settings" class="view narrow" data-title="Settings" hidden>
+          <nav class="jump" aria-label="Settings sections">
+            <a href="#mode-title">Where AI runs</a>
+            <a href="#models-title">Models</a>
+            <a href="#doctor-title">This computer</a>
+            <a href="#taste-title">What Maya has learned</a>
+            <a href="#account-card-title">Account</a>
+          </nav>
           <section class="card" aria-labelledby="account-card-title">
             <h2 id="account-card-title">Account</h2>
             <p id="settings-who" class="muted small"></p>
             <button type="button" id="settings-switch" class="ghost">Switch account (sign in to another account)</button>
           </section>
           <form id="taste-form" class="card">
-            <h2>What Maya has learned about you</h2>
+            <h2 id="taste-title">What Maya has learned about you</h2>
             <p class="muted small">Only topic words and what you set here, kept on this computer for your account. Nothing about feelings, and never your messages.</p>
             <label for="taste-length">Answers</label>
             <select id="taste-length">
@@ -332,6 +380,7 @@
               <option value="hybrid">Hybrid: this computer, online when I ask</option>
             </select>
             <label><input type="checkbox" id="mode-no-internet"> No internet at all for AI</label>
+            <div id="mode-key-slot"><div id="key-box">
             <ul id="key-list" class="plain"></ul>
             <form id="key-form">
               <label for="key-kind">Type</label>
@@ -354,6 +403,7 @@
               <button type="submit" class="ghost">Save key</button>
             </form>
             <span id="mode-status" class="muted small" role="status"></span>
+            </div></div>
           </section>
           <section class="card" aria-labelledby="agents-title">
             <h2 id="agents-title">Which model each agent uses</h2>
@@ -373,7 +423,9 @@
           </form>
           <section class="card" aria-labelledby="doctor-title">
             <h2 id="doctor-title">This computer</h2>
+            <ul id="hardware" class="plain"></ul>
             <ul id="doctor-advice" class="plain"></ul>
+            <button type="button" id="setup-again" class="ghost">Set up Python, models and speech</button>
           </section>
           <section class="card" aria-labelledby="models-title">
             <h2 id="models-title">AI model</h2>
@@ -537,6 +589,7 @@
           <form id="goal-form" class="card">
             <label for="goal-text">What do you want done?</label>
             <input id="goal-text" autocomplete="off" maxlength="4000" required placeholder="For example: fix the empty-token bug">
+            <details><summary>Add text, a project or tests</summary>
             <label for="goal-material">Text or code to work from (optional)</label>
             <textarea id="goal-material" rows="5"></textarea>
             <label for="goal-root">Or your project's folder (optional)</label>
@@ -545,6 +598,7 @@
             <label for="goal-tests">Tests the code must pass (optional, Python or JavaScript)</label>
             <textarea id="goal-tests" rows="3" maxlength="4000" placeholder="add(2, 2) == 4" aria-describedby="goal-tests-help"></textarea>
             <p id="goal-tests-help" class="muted small">One per line. Maya runs the new code on this computer to try them, and shows no answer until all pass.</p>
+            </details>
             <button type="submit" class="primary">Plan it</button>
             <button type="button" id="goal-suggest" class="ghost">Suggest tests</button>
             <span id="goal-status" class="muted small" role="status"></span>
@@ -580,11 +634,13 @@
               <textarea id="goal-notes" rows="5"></textarea>
               <button type="submit" class="primary">Hand over my part</button>
             </form>
-            <ol id="goal-steps" class="plain"></ol>
+            <div id="goal-steps" class="graph" role="group" aria-label="Steps of this goal"></div>
             <p id="goal-note" class="muted small" role="status"></p>
             <p id="goal-cost" class="muted small" hidden></p>
+            <div id="goal-limits" class="limits" hidden></div>
             <button type="button" id="goal-start" class="primary">Start</button>
-            <button type="button" id="goal-stop" class="ghost" hidden>Stop</button>
+            <button type="button" id="goal-stop" class="ghost" hidden>Pause</button>
+            <button type="button" id="goal-discard" class="ghost" hidden>Cancel goal</button>
             <p id="goal-weak" role="status" hidden></p>
             <div id="goal-answer" class="answer quiet" hidden></div>
             <ol id="goal-plan" class="playlist" hidden></ol>

@@ -90,6 +90,10 @@ impl BoardStore {
         Ok(record.seq)
     }
 
+    pub fn remove(space: &Path, goal_id: &str) -> Result<(), String> {
+        std::fs::remove_file(path_for(space, goal_id)?).map_err(|e| e.to_string())
+    }
+
     pub fn board(&self) -> &Board {
         &self.board
     }

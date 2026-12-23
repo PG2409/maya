@@ -52,7 +52,19 @@ Limits: a picture's document is at most about 4,800 characters; fixed rules can'
 
 Not verified: a real YouTube key, a real online provider, and Hybrid for these flows (stubs only).
 
-Weeks 3 and 4, not built: pair mode, earned trust, the office code task, the drawn live graph, the first-run setup screen and the release folder.
+Week 4, built and tested:
+
+- The live graph of a goal ([ui/app.js](../ui/app.js), `goalGraph`): place, share of the notes read, what backs each step, time and spending limits, Pause, Resume and Cancel. Running goals show in the side panel on every page.
+- The setup page ([src/maya/setup.rs](../src/maya/setup.rs)). Maya opens without a model and remembers the last one. A run-mode question once, and a short spoken greeting after signing in.
+- `release/make-release.ps1` makes `target/Maya-1.0`; [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) lists what to check by hand.
+
+Checked by driving a real browser (Edge, headless) against the release folder, with empty data and no flags: first account, setup page, model in use after about 5 s, greeting switched on, a goal with Pause, Resume and Cancel, a shared goal's graph, Settings, and a restart that came back with the same model.
+
+Every Week 3 flow was run again for real, Offline. OLMoE 1B, 12 to 25 s each: the bug fix passed its tests and Undo gave back the same file; the learning plan was done; chart, timeline and meeting notes ended "not checked"; the shared report was refused for an invented 30%. Qwen3-Coder-30B, 38 to 141 s each: the bug fix passed its tests and Undo gave back the same file; learning plan, chart, timeline and shared report done; the meeting notes were refused over wording, so they are shown as a draft that can't be posted.
+
+Not verified: the spoken greeting and speech input by ear, **Start Maya.cmd** with its window and tray, a real online provider, Hybrid for these flows, and a computer other than the one Maya is built on. In two of the browser runs one page request failed inside Edge with a Windows "no buffer space" error; the page asked again and carried on. 2,400 requests in a direct comparison, with and without a model loaded, gave no failure, so the cause is not known.
+
+Not built in v1.0: pair mode, earned trust, the office code task.
 
 ---
 

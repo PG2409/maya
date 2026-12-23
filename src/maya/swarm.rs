@@ -203,7 +203,7 @@ fn code_of(reply: &str) -> String {
 fn run_tests(thinker: &mut dyn Thinker, path: &str, code: &str, tests: &[(String, String)]) -> Result<(bool, String), String> {
     for (call, want) in tests {
         let why = match thinker.test(path, code, call, want) {
-            None => return Err("Your tests couldn't run. Python files need Maya started with SRI_PYTHON, .js files need Node.js, and other files can't be tested yet.".into()),
+            None => return Err("Your tests couldn't run. Python files need a Python chosen in Settings, .js files need Node.js, and other files can't be tested yet.".into()),
             Some(TestOutcome::Passed { .. }) => continue,
             Some(TestOutcome::Failed { actual }) => format!("{call} gave {actual}, expected {want}"),
             Some(TestOutcome::Crashed { error }) => format!("{call} crashed: {error}"),

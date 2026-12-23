@@ -1,0 +1,142 @@
+//! What the setup page saved about this computer: Python, the models folder, the speech model and
+//! the model to start with. It replaces the `--model` and `--whisper` flags and `SRI_PYTHON`.
+
+use crate::maya::graph1::code_team::run_program;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Setup {
+    pub python: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
+    /// A Whisper folder, for speech-to-text.
+    pub voice: Option<PathBuf>,
+    /// The model used last, loaded at the next start.
+    pub model: Option<PathBuf>,
+}
+
+/// What the chosen Python can do for Maya.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Packages {
+    pub voice: bool,
+    pub documents: bool,
+}
+
+/// A missing or damaged file means nothing is set up yet.
+pub fn load(root: &Path) -> Setup {
+    std::fs::read_to_string(root.join("setup.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn save(root: &Path, s: &Setup) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    let tmp = root.join("setup.json.tmp");
+    std::fs::create_dir_all(root)
+        .and_then(|()| std::fs::write(&tmp, text))
+        .and_then(|()| std::fs::rename(&tmp, root.join("setup.json")))
+        .map_err(|e| format!("Couldn't save the setup: {e}"))
+}
+
+/// A typed path, or `None` for an empty box. Windows' "Copy as path" wraps it in quotes.
+pub fn typed(text: &str) -> Result<Option<PathBuf>, String> {
+    let text = text.trim().trim_matches('"').trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let p = PathBuf::from(text);
+    // A network path would make this computer run or read another one's files.
+    if !p.is_absolute() || text.starts_with(r"\\") || text.starts_with("//") {
+        return Err("Enter the full path on this computer, for example C:\\models".into());
+    }
+    Ok(Some(p))
+}
+
+/// Starts the file only if it is called python: this setting decides which program Maya runs.
+pub fn packages(python: &Path) -> Result<Packages, String> {
+    let name = python.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let is_python = name.strip_suffix(".exe").is_some_and(|n| n.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')));
+    if !is_python || !python.is_file() {
+        return Err("That is not a Python program. Choose the file called python.exe".into());
+    }
+    const ASK: &str = "import sys\nfrom importlib.util import find_spec as f\nh = lambda *m: int(all(f(x) for x in m))\nprint('maya', sys.version_info[0], h('torch', 'transformers', 'numpy'), h('fitz', 'docx', 'openpyxl'))";
+    let out = run_program(python, &["-I", "-c", ASK], "", None).map(|(_, out, _)| out).unwrap_or_default();
+    match out.split_whitespace().collect::<Vec<_>>()[..] {
+        ["maya", "3", voice, documents] => Ok(Packages { voice: voice == "1", documents: documents == "1" }),
+        _ => Err("That Python didn't start, or it isn't Python 3".into()),
+    }
+}
+
+pub fn is_voice(dir: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Config {
+        model_type: String,
+    }
+    let config = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|s| serde_json::from_str::<Config>(&s).ok());
+    config.is_some_and(|c| c.model_type == "whisper")
+}
+
+fn folders(dir: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    all.sort();
+    all
+}
+
+pub fn find_voices(models_dir: &Path) -> Vec<PathBuf> {
+    folders(models_dir).into_iter().filter(|d| is_voice(d)).collect()
+}
+
+/// The Pythons installed in the usual places. Nothing is started.
+pub fn find_pythons() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    // Windows' own "python.exe" there only opens the Store.
+    dirs.retain(|d| !d.ends_with("WindowsApps"));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.extend(folders(&PathBuf::from(local).join("Programs").join("Python")));
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for exe in dirs.into_iter().filter(|d| d.is_absolute()).map(|d| d.join("python.exe")).filter(|p| p.is_file()) {
+        if !out.iter().any(|o| o.as_os_str().eq_ignore_ascii_case(&exe)) {
+            out.push(exe);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_setup_is_kept_and_a_damaged_file_means_not_set_up() {
+        let root = std::env::temp_dir().join(format!("maya_setup_{}", std::process::id()));
+        let s = Setup { models_dir: Some("C:\\models".into()), ..Setup::default() };
+        save(&root, &s).unwrap();
+        assert_eq!(load(&root), s);
+        std::fs::write(root.join("setup.json"), "{oops").unwrap();
+        assert_eq!(load(&root), Setup::default());
+        let voice = root.join("speech");
+        std::fs::create_dir_all(&voice).unwrap();
+        std::fs::write(voice.join("config.json"), r#"{"model_type":"whisper"}"#).unwrap();
+        assert_eq!(find_voices(&root), [voice]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_only_a_python_on_this_computer_is_ever_started() {
+        assert_eq!(typed("  "), Ok(None));
+        assert_eq!(typed("\"C:\\models\""), Ok(Some("C:\\models".into())));
+        for bad in ["models", "..\\x", "\\\\server\\share\\python.exe", "//server/share"] {
+            assert!(typed(bad).is_err(), "{bad}");
+        }
+        let cmd = PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap()).join("System32").join("cmd.exe");
+        assert!(cmd.is_file() && packages(&cmd).is_err());
+        let dir = std::env::temp_dir().join(format!("maya_setup_py_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Another program under Python's name doesn't answer like Python.
+        let fake = dir.join("python.exe");
+        std::fs::copy(cmd, &fake).unwrap();
+        assert!(packages(&fake).is_err());
+        assert!(packages(&dir.join("python-evil.exe")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

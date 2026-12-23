@@ -26,6 +26,7 @@ const VIEWS = {
   hub: { label: "Team", view: "hub" },
   agents: { label: "Agent team", view: "agents" },
   settings: { label: "Settings", view: "settings" },
+  setup: { label: "Set up Maya", view: "setup" },
 };
 
 // ---------- helpers ----------
@@ -184,10 +185,13 @@ const alertModal = (message, title) => showDialog({ title: title || "Notice", me
 
 // ---------- sign in / out ----------
 
+// A sign-in request that can't reach Maya must say so instead of doing nothing.
+const reach = (url, body) => api("POST", url, body).catch(() => ({ ok: false, data: { error: "Can't reach Maya. Check that it is still running, then try again." } }));
+
 $("setup-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("setup-error").textContent = "";
-  const r = await api("POST", "/api/setup", {
+  const r = await reach("/api/setup", {
     name: $("setup-name").value,
     password: $("setup-pass").value,
     kind: $("setup-kind").value,
@@ -202,7 +206,7 @@ $("setup-form").addEventListener("submit", async (ev) => {
 $("login-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("login-error").textContent = "";
-  const r = await api("POST", "/api/login", { name: $("login-name").value, password: $("login-pass").value });
+  const r = await reach("/api/login", { name: $("login-name").value, password: $("login-pass").value });
   $("login-pass").value = "";
   if (!r.ok) { $("login-error").textContent = r.data.error || "Sign-in failed"; return; }
   await signedIn(r.data);
@@ -211,10 +215,12 @@ $("login-form").addEventListener("submit", async (ev) => {
 // The password or passkey was accepted: either a session, or the emailed-code step first.
 let otpTicket = null;
 let resendTimer = null;
+let freshSignIn = false; // the spoken greeting follows a sign-in, not a page reload
 async function signedIn(data) {
   if (data.otp_required) { showOtp(data); return; }
   token = data.token;
   sessionStorage.setItem("maya_token", token);
+  freshSignIn = true;
   $("otp-form").hidden = true;
   $("login-form").hidden = false;
   await enter();
@@ -245,7 +251,7 @@ function resendCooldown(secs) {
 
 $("otp-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const r = await api("POST", "/api/login/otp", { ticket: otpTicket, code: $("otp-code").value.trim() });
+  const r = await reach("/api/login/otp", { ticket: otpTicket, code: $("otp-code").value.trim() });
   if (!r.ok) {
     $("otp-error").textContent = r.data.error || "That code did not work";
     $("otp-code").select();
@@ -317,6 +323,14 @@ function initShell() {
     $("view-chat").classList.toggle("is-empty", $("chat-log").children.length === 0);
   }
 
+  function showAbilities() {
+    $("code-tests").disabled = !me.python;
+    // Without a speech model the mic can't work, so the button would be an empty circle.
+    document.querySelectorAll(".orb").forEach((o) => { o.hidden = !me.voice; });
+    $("converse-wrap").hidden = !me.voice;
+    if (me.voice) drawOrbs();
+  }
+
   async function enter() {
   const r = await api("GET", "/api/me");
   if (!r.ok) return;
@@ -334,12 +348,8 @@ function initShell() {
   document.querySelectorAll(".personal-only").forEach((e) => { e.hidden = me.kind !== "personal"; });
   $("chat-cloud-wrap").hidden = !(me.run_mode === "hybrid" && me.cloud);
   $("details-send").hidden = $("chat-cloud-wrap").hidden;
-  $("code-tests").disabled = !me.python;
-  // Without a speech model the mic can't work, so the button would be an empty circle.
-  document.querySelectorAll(".orb").forEach((o) => { o.hidden = !me.voice; });
-  if (me.voice) drawOrbs();
+  showAbilities();
   $("people-form").hidden = !me.admin;
-  $("converse-wrap").hidden = !me.voice;
   $("chat-pic").hidden = !me.pictures;
   document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
   setStatusLine();
@@ -352,7 +362,10 @@ function initShell() {
   showGpu(me.gpu_error);
   syncChatEmpty();
   loadAgents();
-  show(QUICK ? "chat" : me.features[0]);
+  const first = !QUICK && me.first_run;
+  show(QUICK ? "chat" : first ? "setup" : me.features[0]);
+  if (freshSignIn && !QUICK && !first) greetAloud();
+  freshSignIn = false;
   if (QUICK) {
     // Voice first, like a desktop companion: answers are spoken and Maya listens right away.
     $("greet").textContent = "Ask me anything. Try \u201copen WhatsApp\u201d, \u201cgive me today\u2019s news\u201d or \u201cwhat\u2019s on my screen?\u201d";
@@ -445,7 +458,12 @@ function show(feature) {
   if (view === "settings" && me.kind === "office") loadOrg();
   if (view === "settings") loadActions();
   if (view === "settings") loadModels();
-  if (view === "settings") loadRunMode();
+  if (view === "settings" || view === "setup") {
+    $(view === "setup" ? "pc-key-slot" : "mode-key-slot").append($("key-box"));
+    loadRunMode();
+  }
+  if (view === "settings") loadHardware();
+  if (view === "setup") loadComputer();
   if (view === "settings") loadTaste();
   if (view === "settings") watchDownload();
   if (view === "settings" && me.admin) loadPeople();
@@ -694,6 +712,7 @@ async function poll(id) {
 }
 
 let lastApprovals = [];
+let lastGoals = [];
 let jobsTries = 0;
 async function refreshJobs() {
   clearTimeout(jobsTimer);
@@ -719,11 +738,13 @@ async function refreshJobs() {
   } else {
     lastApprovals = [];
   }
+  const gr = await api("GET", "/api/goals/running").catch(() => ({ ok: false }));
+  lastGoals = (gr.ok && gr.data.goals) || [];
   const active = lastJobs.filter((j) => j.status === "queued" || j.status === "running");
-  const running = active.length;
+  const running = active.length + lastGoals.length;
   $("running").hidden = running === 0;
   $("running").textContent = running + " working";
-  $("jobs").hidden = running === 0;
+  $("jobs").hidden = active.length === 0;
   $("jobs").replaceChildren(...active.map(jobCard));
   renderWorkers();
   if (running || lastApprovals.length) jobsTimer = setTimeout(refreshJobs, 2000);
@@ -752,6 +773,20 @@ function renderWorkers() {
     li.title = (KIND_LABEL[j.kind] || j.kind) + ": " + j.title;
     return li;
   });
+  for (const g of lastGoals) {
+    const li = el("li", null, "working");
+    const dot = el("span", "●", "dot");
+    dot.setAttribute("aria-label", "Working");
+    const open = el("button", g.text, "what link");
+    open.type = "button";
+    open.addEventListener("click", () => { show("goals"); openGoal(g.id); });
+    const pause = el("button", "Pause", "ghost small-btn");
+    pause.type = "button";
+    pause.setAttribute("aria-label", "Pause " + g.text);
+    pause.addEventListener("click", () => { pause.disabled = true; api("POST", "/api/goals/" + g.id + "/cancel").then(refreshJobs); });
+    li.append(dot, el("span", (g.agent || "Starting") + (g.place ? " · " + g.place : ""), "who"), open, el("span", clock(g.seconds), "time"), pause);
+    rows.push(li);
+  }
   for (const j of recentFail) {
     const li = el("li", null, "failed");
     li.append(el("span", "✕", "dot"), el("span", "Stopped", "who"), el("span", j.title, "what"), el("span", plainError(j.error), "why"));
@@ -2742,7 +2777,7 @@ async function loadModels() {
     b.addEventListener("click", run);
     return b;
   };
-  const rows = (r.data.models || []).map((m) => {
+  const rows = () => (r.data.models || []).map((m) => {
     const li = el("li", "", "row");
     li.append(el("span", m.id + " · " + (m.bytes / 1e9).toFixed(1) + " GB" + (m.fit ? " · " + m.fit : "")));
     if (m.in_use) li.append(el("strong", "In use"));
@@ -2750,13 +2785,17 @@ async function loadModels() {
     if (can && m.added && !m.in_use) li.append(button("Remove from list", () => changeModel("remove", { id: m.id }, "Removing…")));
     return li;
   });
-  $("models-list").replaceChildren(...(rows.length ? rows : [el("li", "No models found yet.")]));
+  for (const id of ["models-list", "pc-models-list"]) {
+    const list = rows();
+    $(id).replaceChildren(...(list.length ? list : [el("li", "No models found yet. You can download one in Settings, under Models. Its size is shown first.")]));
+  }
 }
 
 async function changeModel(action, body, waiting) {
-  $("models-status").textContent = waiting;
+  const say = (text) => { $("models-status").textContent = $("pc-model-status").textContent = text; };
+  say(waiting);
   const r = await api("POST", "/api/models/" + action, body).catch(() => ({ ok: false, data: {} }));
-  $("models-status").textContent = r.ok ? "" : (r.data.error || "That didn't work.");
+  say(r.ok ? "" : (r.data.error || "That didn't work."));
   if (r.ok && action === "add") $("models-path").value = "";
   await loadModels();
 }
@@ -2824,6 +2863,7 @@ async function runGoal(body, status) {
   const made = await api("POST", "/api/goals", body).catch(() => ({ ok: false, data: {} }));
   if (!made.ok) return fail(made);
   const started = await api("POST", "/api/goals/" + made.data.id + "/start", {}).catch(() => ({ ok: false, data: {} }));
+  if (started.ok) refreshJobs();
   return started.ok ? followGoal(made.data.id, status) : fail(started);
 }
 
@@ -2865,17 +2905,118 @@ function placeSelect(places, value, label, onChange) {
   return select;
 }
 
+const cents = (c) => Math.round(c * 10) / 10 + " cents";
+const clock = (secs) => Math.floor(secs / 60) + ":" + String(Math.floor(secs % 60)).padStart(2, "0");
+
+function limitBar(name, value, max, text) {
+  const bar = el("meter");
+  bar.max = max;
+  bar.value = value;
+  bar.high = max * 0.8;
+  bar.setAttribute("aria-label", name);
+  const label = el("span", name + " " + text, "muted small");
+  const box = el("div", null, "limit");
+  box.append(label, bar);
+  return box;
+}
+
+const STEP_STATE = { pending: "Waiting", running: "Working", verified: "Done", failed: "Stopped", stale: "Again" };
+
+// What backs a finished step, in a word or two.
+function proof(g, s) {
+  if (s.status !== "verified" || s.agent !== "Auditor") return "";
+  if (g.tests_passed) return "Passed " + g.tests_passed + (g.tests_passed === 1 ? " test" : " tests");
+  if (g.state === "not checked") return "Not checked";
+  if (s.no_model) return "Fixed rules";
+  return g.same_model_check ? "Checked by the same model" : "Checked by another model";
+}
+
+const stepName = (s) => s.agent + (s.for ? " for " + s.for : "");
+
+function stepCard(g, s) {
+  const card = el("div", null, "step");
+  const shown = proof(g, s), unsure = shown === "Not checked";
+  // Finished is not the same as approved, so this step must not look green.
+  card.dataset.state = unsure ? "unsure" : s.status;
+  const head = el("div", null, "step-head");
+  head.append(el("strong", stepName(s)), el("span", unsure ? "Finished" : STEP_STATE[s.status] || s.status, "muted small"));
+  card.append(head, el("span", s.problem || s.place, s.problem ? "chip bad" : s.left_computer ? "chip away" : "chip"));
+  if (s.read) {
+    const cut = g.all_tokens > 0 && s.read_tokens < g.all_tokens ? ", " + Math.max(1, Math.round((100 * s.read_tokens) / g.all_tokens)) + "% of the text" : "";
+    card.append(el("span", (s.left_computer ? "Sent " : "Read ") + s.read + (g.all_notes ? " of " + g.all_notes : "") + " notes" + cut, "muted small"));
+  }
+  if (shown) card.append(el("span", shown, unsure ? "chip warn" : "chip ok"));
+  if (!s.no_model && s.status === "pending" && g.state !== "running" && (g.places || []).length > 1) {
+    card.append(placeSelect(g.places, goalPicks[s.id], "Model for " + s.agent, (v) => { goalPicks[s.id] = v; }));
+  }
+  if (s.left_computer) {
+    const b = el("button", "What was sent", "ghost small-btn");
+    b.type = "button";
+    b.addEventListener("click", async () => {
+      const r = await api("GET", "/api/goals/" + goalId + "/steps/" + s.id + "/sent").catch(() => ({ ok: false, data: {} }));
+      $("goal-sent").hidden = false;
+      $("goal-sent").textContent = r.ok ? r.data.text : (r.data.error || "Could not show it");
+    });
+    card.append(b);
+  }
+  return card;
+}
+
+// Steps that wait for nothing are on top; each other step is one row below the last one it waits for.
+function goalGraph(g) {
+  const at = new Map(), rows = [];
+  for (const s of g.steps) {
+    const row = 1 + Math.max(-1, ...(s.after || []).map((id) => (at.has(id) ? at.get(id).row : -1)));
+    (rows[row] = rows[row] || []).push(s);
+    at.set(s.id, { row, col: rows[row].length - 1, name: stepName(s) });
+  }
+  const middle = (p) => String((100 * (p.col + 0.5)) / rows[p.row].length);
+  return rows.flatMap((row, i) => {
+    const level = el("ol", null, "level");
+    level.append(...row.map((s) => {
+      const li = el("li"), card = stepCard(g, s);
+      const after = (s.after || []).filter((id) => at.has(id));
+      // The lines are only drawn, so the order is also there as words.
+      if (after.length) card.append(el("span", "After " + after.map((id) => at.get(id).name).join(" and "), i - Math.min(...after.map((id) => at.get(id).row)) > 1 ? "muted small" : "sr-only"));
+      li.append(card);
+      return li;
+    }));
+    if (!i) return [level];
+    const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 100 10");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "edges");
+    for (const s of row) for (const id of s.after || []) {
+      const from = at.get(id);
+      if (!from || from.row !== i - 1) continue;
+      const line = document.createElementNS(ns, "line");
+      for (const [k, v] of [["x1", middle(from)], ["y1", "0"], ["x2", middle(at.get(s.id))], ["y2", "10"]]) line.setAttribute(k, v);
+      svg.append(line);
+    }
+    return [svg, level];
+  });
+}
+
 function showGoal(g) {
   if (g.id !== goalId) goalPicks = {};
   goalId = g.id;
-  const cost = !g.answer && g.estimate_cents > 0;
-  $("goal-cost").hidden = !cost;
-  $("goal-cost").textContent = cost ? "Online steps could cost up to " + Math.round(g.estimate_cents * 10) / 10 + " cents, more if a step is retried." : "";
+  const costs = [];
+  if (g.spent_cents > 0) costs.push("About " + cents(g.spent_cents) + " spent so far.");
+  if (!g.answer && g.estimate_cents > 0) costs.push("Online steps could cost up to " + cents(g.estimate_cents) + ", more if a step is retried.");
+  $("goal-cost").hidden = !costs.length;
+  $("goal-cost").textContent = costs.join(" ");
+  const limits = [];
+  if (typeof g.seconds === "number" && g.limit_seconds) limits.push(limitBar("Time", g.seconds, g.limit_seconds, clock(g.seconds) + " of " + clock(g.limit_seconds)));
+  if (g.cap_cents > 0 && g.spent_cents > 0) limits.push(limitBar("Spending", g.spent_cents, g.cap_cents, cents(g.spent_cents) + " of " + cents(g.cap_cents)));
+  $("goal-limits").hidden = !limits.length;
+  $("goal-limits").replaceChildren(...limits);
+  $("goal-discard").hidden = !!g.answer || g.mine === false;
   $("goal-open").hidden = false;
   $("goal-title").textContent = g.text;
   $("goal-note").textContent = g.note;
   $("goal-start").hidden = g.state === "running" || !!g.answer;
-  $("goal-start").textContent = g.state === "planned" ? "Start" : "Carry on";
+  $("goal-start").textContent = g.state === "planned" ? "Start" : "Resume";
   $("goal-stop").hidden = g.state !== "running";
   const c = g.change;
   $("goal-change").hidden = !c;
@@ -2889,28 +3030,9 @@ function showGoal(g) {
   $("goal-weak").hidden = !g.answer && !g.draft;
   $("goal-weak").textContent = goalTrust(g);
   showGoalExtras(g);
-  $("goal-steps").replaceChildren(...g.steps.map((s) => {
-    const li = el("li", "", "row");
-    const read = s.read ? " · read " + s.read + (g.notes ? " notes, you attached " + g.notes : " notes") : "";
-    li.append(el("span", s.agent + " · " + s.status + " · " + (s.problem || s.place) + read));
-    if (!s.no_model && s.status === "pending" && g.state !== "running" && (g.places || []).length > 1) {
-      li.append(placeSelect(g.places, goalPicks[s.id], "Model for " + s.agent, (v) => { goalPicks[s.id] = v; }));
-    }
-    if (s.left_computer) {
-      const b = el("button", "What was sent", "ghost");
-      b.type = "button";
-      b.addEventListener("click", async () => {
-        const r = await api("GET", "/api/goals/" + goalId + "/steps/" + s.id + "/sent").catch(() => ({ ok: false, data: {} }));
-        $("goal-sent").hidden = false;
-        $("goal-sent").textContent = r.ok ? r.data.text : (r.data.error || "Could not show it");
-      });
-      li.append(b);
-    }
-    return li;
-  }));
+  $("goal-steps").replaceChildren(...goalGraph(g));
 }
 
-// What only some goals have: a plan, a picture, notes to post, or teammates.
 function showGoalExtras(g) {
   $("goal-plan").hidden = $("goal-plan-note").hidden = !g.plan;
   $("goal-plan").replaceChildren(...(g.plan ? planRows(g.plan) : []));
@@ -3015,7 +3137,9 @@ $("agent-form").addEventListener("submit", async (ev) => {
 async function openGoal(id) {
   clearTimeout(goalTimer);
   if (id !== goalId) $("goal-sent").hidden = true;
-  const r = await api("GET", "/api/goals/" + id).catch(() => ({ ok: false }));
+  const r = await api("GET", "/api/goals/" + id).catch(() => ({ ok: false, lost: true }));
+  // Without this, one lost request would leave a running goal frozen on the page.
+  if (r.lost) goalTimer = setTimeout(() => openGoal(id), 3000);
   if (!r.ok) return;
   showGoal(r.data);
   if (r.data.state === "running") goalTimer = setTimeout(() => openGoal(id), 1500);
@@ -3059,14 +3183,28 @@ $("goal-form").addEventListener("submit", async (ev) => {
 $("goal-start").addEventListener("click", async () => {
   $("goal-start").hidden = true;
   const r = await api("POST", "/api/goals/" + goalId + "/start", { placements: goalPicks }).catch(() => ({ ok: false, data: {} }));
-  if (r.ok) await openGoal(goalId);
+  if (r.ok) { refreshJobs(); await openGoal(goalId); }
   else {
     $("goal-note").textContent = r.data.error || "Could not start";
     $("goal-start").hidden = false;
   }
 });
 
-$("goal-stop").addEventListener("click", () => api("POST", "/api/goals/" + goalId + "/cancel"));
+$("goal-stop").addEventListener("click", async () => {
+  const r = await api("POST", "/api/goals/" + goalId + "/cancel").catch(() => ({ ok: false }));
+  $("goal-note").textContent = r.ok ? "Pausing after the step that is running." : "Could not pause";
+});
+
+$("goal-discard").addEventListener("click", async () => {
+  const id = goalId;
+  if (!(await confirmModal("Cancel this goal? Its drafts are thrown away. Your files are not touched.", "Cancel goal"))) return;
+  const r = await api("POST", "/api/goals/" + id + "/discard").catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) { $("goal-note").textContent = r.data.error || "Could not cancel"; return; }
+  clearTimeout(goalTimer);
+  if (goalId === id) { goalId = null; $("goal-open").hidden = true; }
+  await loadGoals();
+  refreshJobs();
+});
 
 // ---------- model downloads ----------
 
@@ -3122,6 +3260,7 @@ $("convert-form").addEventListener("submit", async (ev) => {
 
 // ---------- where AI runs ----------
 
+let modelKeys = 0;
 async function loadRunMode() {
   const r = await api("GET", "/api/run-mode").catch(() => ({ ok: false }));
   if (!r.ok) return;
@@ -3145,6 +3284,7 @@ async function loadRunMode() {
     }
     return li;
   });
+  modelKeys = (r.data.keys || []).filter((k) => k.kind !== "videos").length;
   $("key-list").replaceChildren(...(rows.length ? rows : [el("li", "No keys yet. Without one, Maya works offline.")]));
   await Promise.all([loadPlacement(), loadSpend(), loadDoctor()]);
 }
@@ -3180,7 +3320,97 @@ async function loadSpend() {
 
 async function loadDoctor() {
   const r = await api("GET", "/api/doctor").catch(() => ({ ok: false }));
-  if (r.ok) $("doctor-advice").replaceChildren(...(r.data.advice || []).map((line) => el("li", line)));
+  if (!r.ok) return;
+  for (const id of ["doctor-advice", "pc-advice"]) $(id).replaceChildren(...(r.data.advice || []).map((line) => el("li", line)));
+  for (const mode of MODES) $("pc-tip-" + mode).hidden = mode !== r.data.mode;
+  // On the first run the suggestion is ticked; later the page shows what is already chosen.
+  const tick = me.first_run ? r.data.mode : $("mode-select").value;
+  for (const input of modeInputs()) input.checked = input.value === tick;
+}
+
+async function loadHardware() {
+  const r = await api("GET", "/api/hardware").catch(() => ({ ok: false }));
+  if (!r.ok || !r.data.ram_mb) return;
+  const h = r.data, size = (mb) => (mb / 1024).toFixed(1) + " GB";
+  $("hardware").replaceChildren(
+    el("li", h.gpu ? "Graphics card: " + size(h.vram_mb) + ", " + size(h.vram_free_mb) + " free" : "No graphics card that Maya can use"),
+    el("li", "Memory: " + size(h.ram_mb) + ", " + size(h.ram_free_mb) + " free"),
+    el("li", "Processor: " + h.cpu_threads + " threads"),
+    el("li", "Answers run on the " + h.device));
+}
+
+// ---------- setting up this computer ----------
+
+const MODES = ["offline", "hybrid", "online"];
+const modeInputs = () => [...document.querySelectorAll("input[name=pc-mode]")];
+
+function showComputer(d) {
+  $("pc-form").hidden = !d.can_change;
+  if (!d.can_change) return;
+  const options = (list) => list.map((p) => { const o = el("option"); o.value = p; return o; });
+  $("pc-models").value = d.models_dir || "";
+  $("pc-python").value = d.python || "";
+  $("pc-voice").value = d.voice || "";
+  $("pc-pythons").replaceChildren(...options(d.pythons || []));
+  $("pc-voices").replaceChildren(...options(d.voices || []));
+  // Offers what was found; nothing is used before it is saved.
+  if (!d.python && (d.pythons || []).length) $("pc-python").placeholder = "Found: " + d.pythons[0];
+  $("pc-voice").placeholder = !d.voice && (d.voices || []).length ? "Found: " + d.voices[0] : "";
+}
+
+async function loadComputer() {
+  const r = await api("GET", "/api/computer").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  showComputer(r.data);
+  if (r.data.can_change) await loadModels();
+}
+
+$("pc-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("pc-status").textContent = "Checking…";
+  const r = await api("POST", "/api/computer", { models_dir: $("pc-models").value, python: $("pc-python").value, voice: $("pc-voice").value }).catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) { $("pc-status").textContent = r.data.error || "Could not save"; return; }
+  showComputer(r.data);
+  const p = r.data.packages, notes = ["Saved."];
+  if (p && !p.voice) notes.push("This Python can't do speech: it lacks torch, transformers or numpy.");
+  if (p && !p.documents) notes.push("It can't read PDF, Word and Excel files: it lacks PyMuPDF, python-docx or openpyxl.");
+  $("pc-status").textContent = notes.join(" ");
+  const m = await api("GET", "/api/me").catch(() => ({ ok: false }));
+  if (m.ok) { me.python = m.data.python; me.voice = m.data.voice; showAbilities(); }
+  await Promise.all([loadModels(), loadDoctor()]);
+});
+
+$("pc-mode-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const chosen = modeInputs().find((i) => i.checked);
+  const mode = chosen ? chosen.value : "offline";
+  if (mode !== "offline" && !modelKeys) {
+    $("pc-key-details").open = true;
+    $("pc-mode-status").textContent = "To work online, add a key or a server in question 2 first. Or choose Offline.";
+    return;
+  }
+  await finishSetup(mode);
+});
+// Skipping never goes online: the first time it means offline, later it changes nothing.
+$("pc-skip").addEventListener("click", () => finishSetup(me.first_run ? "offline" : null));
+// A plain #link would scroll the whole window, top bar included; only the page itself may move.
+document.querySelectorAll(".jump a").forEach((a) => a.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  const to = $(a.getAttribute("href").slice(1)), top = (e) => e.getBoundingClientRect().top;
+  $("main").scrollTop += top(to) - top($("main")) - 16;
+}));
+$("setup-again").addEventListener("click", () => show("setup"));
+
+async function finishSetup(mode) {
+  $("pc-mode-status").textContent = "";
+  if (mode) {
+    $("mode-select").value = mode;
+    if (!(await saveRunMode())) { $("pc-mode-status").textContent = $("mode-status").textContent; return; }
+  }
+  const first = me.first_run;
+  me.first_run = false;
+  show(first ? me.features[0] : "settings");
+  if (first) greetAloud();
 }
 
 $("spend-form").addEventListener("submit", async (ev) => {
@@ -3208,6 +3438,7 @@ async function saveRunMode() {
     if (m.ok) me.cloud = m.data.cloud;
     $("chat-cloud-wrap").hidden = !(me.run_mode === "hybrid" && me.cloud);
   }
+  return r.ok;
 }
 
 $("mode-select").addEventListener("change", saveRunMode);
@@ -3527,8 +3758,21 @@ function setupVoices() {
     $("speak").parentElement.title = localVoice ? "Read replies aloud with " + localVoice.name + " (offline)" : "No offline voice is installed";
   };
   pick();
-  speechSynthesis.onvoiceschanged = pick;
+  speechSynthesis.onvoiceschanged = () => { pick(); if (greetSoon && localVoice) greetAloud(); };
 }
+
+// One short sentence after signing in. Turning "Voice replies" off keeps Maya quiet next time too.
+let greetSoon = false; // the browser finds its voices a moment after the page opens
+function greetAloud() {
+  greetSoon = !localVoice;
+  if (!localVoice || localStorage.getItem("maya_quiet")) return;
+  $("speak").checked = true;
+  speak($("greet").textContent + " What shall we do?");
+}
+$("speak").addEventListener("change", () => {
+  if ($("speak").checked) localStorage.removeItem("maya_quiet");
+  else { localStorage.setItem("maya_quiet", "1"); speechSynthesis.cancel(); }
+});
 
 function speak(text) {
   if (!$("speak").checked || !localVoice || !text) return;
@@ -3656,6 +3900,7 @@ $("pw-form").addEventListener("submit", async (ev) => {
   stopAll = () => {
     const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking;
     voiceRun++;
+    greetSoon = false;
     if (chatAbort) chatAbort.abort();
     for (const c of [...pendingCards]) c.cancel();
     $("converse").checked = false;

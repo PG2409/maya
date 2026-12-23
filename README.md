@@ -1,13 +1,15 @@
 # `sri`: High-Performance MoE Sparse Streaming Runtime & Cognitive Dual-System Engine
    
-> **A Rust + CUDA (PTX) runtime that streams Mixture-of-Experts weights from NVMe through a 4-tier VRAM/RAM/staging/NVMe cache. It runs Qwen3-30B-A3B with token-exact parity on an 8 GB laptop GPU (RTX 5060, 16 GB RAM), fully offline.** Measured numbers and the built-vs-designed split are in the Maya v0.1 section below. Everything after "What Is This Project?" is long-form design notes, and not all of it is built.
+> **A Rust + CUDA (PTX) runtime that streams Mixture-of-Experts weights from NVMe through a 4-tier VRAM/RAM/staging/NVMe cache. It runs Qwen3-30B-A3B with token-exact parity on an 8 GB laptop GPU (RTX 5060, 16 GB RAM), fully offline.** Measured numbers and the built-vs-designed split are in the Maya v1.0 section below. Everything after "What Is This Project?" is long-form design notes, and not all of it is built.
 
 ---
 
-## Maya v0.1
+## Maya v1.0
 
 ### 1. What it is
-Maya v0.1 is a local-first AI routing and governed multi-agent execution stack running on top of the `sri` Rust + CUDA MoE streaming engine. It exposes an OpenAI-compatible HTTP server (`sri serve`), and a governed multi-agent task-graph runner (`Graph1`) on a single 8 GB laptop GPU.
+Maya is one app with an office space and a personal space. You give it a goal; agents plan it as a graph, do the steps and check them, on this computer or, if you allow it, online. See [the app section](#5b-maya-app-one-app-your-sign-in-decides-the-space).
+
+Underneath, it is a local-first AI routing and governed multi-agent execution stack running on top of the `sri` Rust + CUDA MoE streaming engine. It exposes an OpenAI-compatible HTTP server (`sri serve`), and a governed multi-agent task-graph runner (`Graph1`) on a single 8 GB laptop GPU.
 
 ### 2. Architecture
 ```mermaid
@@ -29,13 +31,17 @@ flowchart LR
 | Governance mini-bench (`G0-lite`, `n=20/cell`) | `olmoe_tefq` | Test (a) `0.0%` exact (`100%` dup under rules/emotion); Test (b) `3.70` vs `4.00` actors (`10.0%` exact with emotion) — see [docs/graph1_bench.md](docs/graph1_bench.md) |
 
 ### 4. Built vs Designed
-| Component | Built (v0.1) | Designed (Not Built) | Roadmap |
+| Component | Built (v1.0) | Designed (Not Built) | Roadmap |
 |---|---|---|---|
+| **First run** | Setup page (models folder, Python, speech, key or server, run mode), saved in `setup.json`; opens without a model; spoken greeting | Code signing, an installer, choosing the picture encoder (`--omni`) on the page | [release checklist](docs/RELEASE_CHECKLIST.md) |
+| **Run modes** | Offline, Online, Hybrid; encrypted keys, my server, local servers, a model per agent and step, spending limits. Online was tested against stand-in servers only | Maya subscription, agents running on other machines | [spec](docs/AI_NATIVE_SWARM_PROMPT.md) |
+| **Goals** | Task graph drawn live (place, share of the notes read, checks, cost), pause, resume, cancel; notes picked per step; tests or fixed rules before a model's opinion | Steps running side by side, earned trust, permission tickets, success estimate | [spec](docs/AI_NATIVE_SWARM_PROMPT.md) |
+| **Workflows** | Bug fix in your project with tests, learning plan, document to picture, meeting notes, shared office goal, personal agents | Pair mode, unattended office code task, agents that run by themselves | [STATUS](docs/STATUS.md) |
 | **SRI Engine** | `TefqMoeEngine`, 4-tier `FourTierExpertStore`, `WindowsIoRingStorage`, PTX kernels | Phase 2–4 Batch-Union, Schur prefetch, `MFlashKV` hibernate/radix | [SRI_MASTER_ROADMAP.md](SRI_MASTER_ROADMAP.md) |
 | **Server (`P3-lite`)** | `sri serve` (`127.0.0.1`), `/v1/chat/completions` (JSON + SSE), `/v1/models`, `/health`, 1 MiB (4 MiB for chat pictures and sound) / 4096-tok caps | Ollama/Anthropic/MCP endpoints, Jinja template engine | [MAYA_BUILD_ROADMAP.md](MAYA_BUILD_ROADMAP.md) |
 | **Graph1** | DAG decompose (3/6 node caps), cycle check, leases, `RuleLedger` (cap 10, expiry), `EvidenceBox`, `IrreversibleGate`, `sri graph1`, `sri graph1-bench` , per-role Shree personas (`--shree`) | Different-species Auditor (`G2`), live Shree monitoring of agent state | [GRAPH1_ROADMAP.md](GRAPH1_ROADMAP.md) |
 | **Shree (S1–S3-lite)** | In-engine residual steering + hidden-state capture, `sri shree` (mean-difference vectors, lexical direction removed, 4 gates + NLL-bounded max strength), `serve --shree` (office agent moods only). v2 adds model-written training pairs, a causal layer search and an independent 1–9 judge. Measured on OLMoE: steering clearly changes behaviour (calm: causal ρ 1.00, judge ρ 0.99; joy: causal ρ 1.00), but no vector passes the split-half stability gate (0.46–0.79 vs 0.80), so none is applied by default ([docs/shree_report.md](docs/shree_report.md), live outputs in [docs/shree_demo.md](docs/shree_demo.md), `sri feel --force`) | Larger stimulus bank, vigilance vector, live probes during Graph1 (`S4–S5`) | [SHREE_ROADMAP.md](SHREE_ROADMAP.md) |
-| **Senses / UI / Ethics** | — | Voice (Whisper/Kokoro), Gmail, Control Center UI, `Neelvaak` | [SHREE_ROADMAP.md](SHREE_ROADMAP.md), [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
+| **Voice and desktop** | Speech-to-text (Whisper), replies with Windows voices, computer control after **Allow once**, pictures and sound with Qwen3-Omni | Maya's own voice (Kokoro), Gmail | [SHREE_ROADMAP.md](SHREE_ROADMAP.md), [MAYA_ROADMAP.md](MAYA_ROADMAP.md) |
 
 ### 5. Quick Start
 Requirements:
@@ -53,8 +59,8 @@ cargo build --release
 #    $env:SRI_API_KEY = "<long random string>"; .\target\release\sri.exe serve --model <pack-dir> --host 0.0.0.0
 #    Clients then send:  -H "Authorization: Bearer <same string>"
 
-# 2. Query with curl (optional X-Maya-Router: varuna | indra)
-curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type: application/json" -H "X-Maya-Router: varuna" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Explain binary search in one sentence.\"}],\"max_tokens\":32,\"temperature\":0.0}"
+# 2. Query with curl
+curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Explain binary search in one sentence.\"}],\"max_tokens\":32,\"temperature\":0.0}"
 
 # 3. Run a governed Graph1 task
 .\target\release\sri.exe graph1 --model <pack-dir> --task "Compare quicksort and mergesort across average speed, worst case, and memory usage."
@@ -68,18 +74,19 @@ curl.exe -s -X POST http://127.0.0.1:11435/v1/chat/completions -H "Content-Type:
 ```
 
 ### 5b. Maya App (one app; your sign-in decides the space)
+**The short way:** `release\make-release.ps1` builds `target\Maya-1.0`, a folder with `sri.exe`, a start script, a user README and an example setup file. Double-click **Start Maya.cmd** (it runs `sri app`). After the first sign-in Maya asks three things: what is on this computer (models folder, Python, speech model), whether you have an API key or your own server, and where AI should run. You can skip them all, which means offline. The answers replace `--model`, `--whisper` and `SRI_PYTHON`; Maya starts with the model used last. On a computer with office accounts, only the administrator may change them, because they name a program Maya runs. Maya installs nothing.
+
 On a fresh install the app asks for the first account; an office first account is the administrator. Administrators add more accounts in **Settings → Accounts** (names and types only are shown; passwords are hashed). The command line does the same:
 ```powershell
 .\target\release\sri.exe user add --kind personal --name <name>   # or --kind office; asks for the password
 .\target\release\sri.exe user set --name <name> --email <address>  # every sign-in then needs the emailed code
 .\target\release\sri.exe user set --name <office-name> --admin     # office admin: decides which Team files are not confidential
 $env:SRI_SMTP_USER = "<sender>@gmail.com"; $env:SRI_SMTP_PASS = "<Gmail app password>"   # needed for sign-in codes
-$env:SRI_PYTHON = "<path to python.exe>"                           # optional: syntax checks and sandboxed tests
-.\target\release\sri.exe serve --model <pack-dir> --shree <pack-dir>\shree_profile.json --ui --whisper <whisper-model-dir>
-# then open http://127.0.0.1:11435/   (--whisper is optional; it turns on the mic, needs SRI_PYTHON with torch + transformers)
+.\target\release\sri.exe serve --ui      # then open http://127.0.0.1:11435/
+#   --model and --whisper still work and win over the setup page for that start
 
 # Desktop: same server, but Maya opens in its own window (Edge app mode, separate profile) with a tray icon
-.\target\release\sri.exe app --model <pack-dir> --shree <pack-dir>\shree_profile.json --whisper <whisper-model-dir>
+.\target\release\sri.exe app
 ```
 - **Desktop shell** (`sri app`, or `serve --desktop`):
   - Maya opens at `http://localhost:11435` in its own window. Edge runs in app mode with a profile under `%LOCALAPPDATA%\maya\webview`, so no tabs, history or extensions are shared with your browser.
@@ -104,7 +111,7 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
 - **Personal accounts** get:
   - **Home**: one sentence can start several agents (for example a learning plan and a code job). They run in the background and show under Running now. Sending the same request again while it runs joins the running job instead of starting a duplicate.
   - **Chat**, Answers run up to 1,200 tokens and stop only when complete; if one hits the limit, a **Continue** button picks up where it stopped. The ticks on the right edge list your earlier messages: hover to read one, click to jump back to it.
-    - Name a Drive file in a message ("summarise Lab07.pdf") and Maya reads it on this laptop (text files; PDF, Word .docx and Excel .xlsx through PyMuPDF, python-docx and openpyxl in `SRI_PYTHON`). If the file is not in your Drive, Maya says so instead of making up a summary.
+    - Name a Drive file in a message ("summarise Lab07.pdf") and Maya reads it on this laptop (text files; PDF, Word .docx and Excel .xlsx through PyMuPDF, python-docx and openpyxl in the Python you chose). If the file is not in your Drive, Maya says so instead of making up a summary.
   - **Drive**: your files on this laptop (`spaces\<kind>\<id>\drive`). Upload or drag files in (up to 1 MB each), make folders, preview (PDF, Word and Excel files as text), edit text files, download, ask Maya to summarise, or open code in the IDE. Delete moves to a `.trash` folder; uploads never overwrite.
   - **Code**: an agent-first IDE (explorer | editor tabs | agent panel, with Changes and Team log below). Open your Drive or, on a loopback server, a folder. Describe a bug, and the Indexer finds the file if none is open. Or ask for new code ("write bubble sort in C++"), or make a new file with ＋, and the coders write it. coder-1 and coder-2 write, the Inspector reviews, the Leader picks one, and you Apply or Undo. Saving refuses to overwrite a file that changed since you opened it. Fixes follow your measured coding style. Antigravity-style tools, in both spaces:
     - **Search in files** (Enter) lists matching lines; a click opens the file at that line.
@@ -124,6 +131,7 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - **Code**: the same IDE, also on Team folders.
   - **Agent team**: Leader, Auditor and Follower, with moods.
   - **Hub**: channels, posts, and meeting notes. Maya writes the summary, decisions and actions; a number or an action owner that isn't in the transcript is refused. Nothing is posted until you press **Post**.
+  - **Goals** (the office's first page): one line for what you want, then the plan drawn as a graph. Each step shows its agent, where it runs, how many notes it read and, once done, what backs it. An unchecked result is orange, never green. **Pause** stops after the running step, **Resume** carries on, and **Cancel goal** throws an unfinished goal away. Running goals also show in the side panel on every page.
   - **Shared goals** (in Goals): two or three people share one goal. Each hands notes to their own part, which only that part's agent reads. Teammates see the finished result, not each other's notes. The person who made the goal starts it once everyone is ready.
   - **Team & rules**:
     - Team mood: a map built from the agents' work only (internally Neel).
@@ -133,7 +141,7 @@ $env:SRI_PYTHON = "<path to python.exe>"                           # optional: s
   - Push-to-talk: click the mic button, or press Ctrl+M. Speech is transcribed on this laptop by Whisper on the CPU.
   - Maya ends a turn when you stop talking, measured against the room's own noise level, so a fan or traffic doesn't keep the mic open. A turn is capped at 28 s, and Whisper decodes longer clips in pieces.
   - "Voice replies" uses only voices installed on the computer, and says only what matters most: one or two sentences, no code or lists. Spoken questions also ask the model for a short answer.
-- **Pictures, video and sound clips** (with Qwen3-Omni, [src/maya/omni.rs](src/maya/omni.rs)): run the Qwen3-Omni language model as `--model` and point `--omni` at the original Qwen3-Omni folder, for example `sri app --model C:\onep\models\qwen3_omni_tefq --omni C:\onep\models\qwen3-omni-30b-a3b` with `SRI_PYTHON` set.
+- **Pictures, video and sound clips** (with Qwen3-Omni, [src/maya/omni.rs](src/maya/omni.rs)): run the Qwen3-Omni language model as `--model` and point `--omni` at the original Qwen3-Omni folder, for example `sri app --model C:\onep\models\qwen3_omni_tefq --omni C:\onep\models\qwen3-omni-30b-a3b` with a Python chosen on the setup page.
   - Add up to two pictures per chat message with ＋, paste or drag and drop. The browser shrinks them to about 512×512 first.
   - A video becomes up to 8 frames (about one every 2 s, 256×256) plus its first 20 s of sound. A sound file becomes 16 kHz mono WAV, at most 20 s, so the request stays under the 1 MiB limit. All of this happens in the browser.
   - The helper builds the processor itself, so it needs only `torch` and `transformers` (no `torchvision`). Maya uses the Omni folder only once every weight shard in its index is present.

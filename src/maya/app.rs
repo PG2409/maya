@@ -24,6 +24,7 @@ use crate::maya::jobs::{self, Intent, JobKind, JobStatus, Jobs};
 use crate::maya::taste::{Length, Taste};
 use crate::maya::provider_router::{self, Plan, Provider, Task};
 use crate::maya::agents;
+use crate::maya::setup::{self, Setup};
 use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
@@ -37,7 +38,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -95,10 +96,10 @@ pub struct AppState {
     /// Qwen3-Omni image encoder, set only when the loaded model is Qwen3-Omni.
     omni: Mutex<Option<omni::Omni>>,
     /// Whether voice and pictures are set up, readable while a helper is busy.
-    voice_on: bool,
+    voice_on: AtomicBool,
     pictures_on: bool,
-    /// Python for code-team checks and the speech sidecar (`SRI_PYTHON`).
-    pub python: Option<PathBuf>,
+    /// Python, the models folder and the speech model, changed on the setup page while Maya runs.
+    setup: Mutex<Setup>,
     /// The Node.js on this computer, for testing a project's JavaScript.
     pub node: Option<PathBuf>,
     /// How envelopes reach online providers. Every one goes through `online::send`.
@@ -196,9 +197,9 @@ impl AppState {
             hub_lock: Arc::new(Mutex::new(())),
             voice: Mutex::new(None),
             omni: Mutex::new(None),
-            voice_on: false,
+            voice_on: AtomicBool::new(false),
             pictures_on: false,
-            python: None,
+            setup: Mutex::default(),
             node: crate::maya::project::find_node(),
             transport: Arc::new(online::WinHttp),
             fetch: Arc::new(online::WinHttp),
@@ -232,8 +233,29 @@ impl AppState {
         self.current_model = Mutex::new(Some(dir.to_path_buf()));
     }
 
-    fn models_dir(&self) -> Option<&Path> {
-        self.start_model.as_deref().and_then(Path::parent)
+    fn setup(&self) -> Setup {
+        self.setup.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Python for tests, documents and the speech helper.
+    pub fn python(&self) -> Option<PathBuf> {
+        self.setup().python
+    }
+
+    fn models_dir(&self) -> Option<PathBuf> {
+        self.setup().models_dir.or_else(|| self.start_model.as_deref().and_then(Path::parent).map(Path::to_path_buf))
+    }
+
+    /// Takes over new settings at once. The speech model loads on first use.
+    pub fn use_setup(&self, s: Setup) {
+        let voice = s.python.clone().zip(s.voice.clone()).map(|(python, model)| Voice { python, model, sidecar: None });
+        self.voice_on.store(voice.is_some(), Ordering::Relaxed);
+        if let Ok(mut v) = self.voice.lock() {
+            *v = voice;
+        }
+        if let Ok(mut now) = self.setup.lock() {
+            *now = s;
+        }
     }
 
     fn model_changed(&self) -> bool {
@@ -243,12 +265,6 @@ impl AppState {
     /// Picture encoders belong to the model they were trained with, the one Maya started with.
     fn pictures(&self) -> bool {
         self.pictures_on && !self.model_changed()
-    }
-
-    /// Turns on speech-to-text with a local Whisper model (loaded on first use).
-    pub fn enable_voice(&mut self, python: PathBuf, model: PathBuf) {
-        self.voice_on = true;
-        self.voice = Mutex::new(Some(Voice { python, model, sidecar: None }));
     }
 
     /// Turns on pictures in chat with the Qwen3-Omni encoders in `model` (loaded on first use).
@@ -700,6 +716,8 @@ pub fn handle<W: Write>(
         ("POST", "/api/accounts") => accounts_add(app, &ctx, body),
         ("GET", "/api/me") => Ok(me(app, &ctx)),
         ("POST", "/api/engine/retry-gpu") => retry_gpu(app, engine, &ctx),
+        ("GET", "/api/computer") => Ok(setup_view(app, &ctx)),
+        ("POST", "/api/computer") => save_setup(app, &ctx, body),
         ("GET", "/api/hardware") => Ok(hardware(app)),
         ("GET", "/api/run-mode") => Ok(run_mode_view(app, &ctx)),
         ("POST", "/api/run-mode") => set_run_mode(app, &ctx, body),
@@ -714,6 +732,7 @@ pub fn handle<W: Write>(
         ("POST", "/api/goals") => goals::create(app, &ctx, engine, body),
         ("POST", "/api/goals/suggest-tests") => goals::suggest_tests(app, &ctx, engine, body),
         ("GET", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
+            ["running"] => Ok(goals::running(app, &ctx)),
             [id] => goals::show(app, &ctx, engine, id),
             [id, "steps", step, "sent"] => goals::sent(app, &ctx, id, step),
             _ => Err(refuse("404 Not Found", "No such page")),
@@ -721,6 +740,7 @@ pub fn handle<W: Write>(
         ("POST", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
             [id, "start"] => goals::start(app, &ctx, engine, id, body),
             [id, "cancel"] => goals::cancel(app, &ctx, id),
+            [id, "discard"] => goals::discard(app, &ctx, id),
             [id, "apply"] => goals::apply(app, &ctx, engine, id, true),
             [id, "undo"] => goals::apply(app, &ctx, engine, id, false),
             [id, "ready"] => goals::ready(app, &ctx, engine, id, body),
@@ -1213,7 +1233,7 @@ fn is_team(uri: &str) -> bool {
 
 fn me(app: &AppState, ctx: &Ctx) -> Value {
     let features: &[&str] = match ctx.kind {
-        AccountKind::Office => &["drive", "chat", "goals", "ide", "canvas", "hub"],
+        AccountKind::Office => &["goals", "chat", "drive", "ide", "canvas", "hub"],
         AccountKind::Personal => &["chat", "goals", "code", "learn", "drive"],
     };
     json!({
@@ -1222,8 +1242,10 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
         "flagged": ctx.flagged,
         "features": features,
         "models": provider_router::describe(ctx.kind),
-        "python": app.python.is_some(),
-        "voice": app.voice_on,
+        "python": app.python().is_some(),
+        "voice": app.voice_on.load(Ordering::Relaxed),
+        "can_set_up": may_set_up(app, ctx).is_ok(),
+        "first_run": may_change_online(app, ctx).is_ok() && !run_mode::chosen(&app.root, ctx.kind, &ctx.space),
         "pictures": app.pictures(),
         "local_files": app.local_files,
         "admin": is_admin(app, ctx),
@@ -1273,7 +1295,7 @@ fn may_change_models(app: &AppState, ctx: &Ctx) -> Result<(), Refusal> {
 }
 
 fn model_list(app: &AppState, ctx: &Ctx) -> Value {
-    let mut list = models::discover(&app.root, app.models_dir());
+    let mut list = models::discover(&app.root, app.models_dir().as_deref());
     models::add_fit(&mut list);
     let current = app.current_model.lock().ok().and_then(|c| c.clone());
     let rows: Vec<Value> = list
@@ -1287,10 +1309,84 @@ fn model_list(app: &AppState, ctx: &Ctx) -> Value {
     json!({ "models": rows, "can_change": may_change_models(app, ctx).is_ok() })
 }
 
+/// Maya starts with this model next time.
+fn remember_model(app: &AppState, dir: &Path) {
+    let mut saved = setup::load(&app.root);
+    saved.model = Some(dir.to_path_buf());
+    if let Err(e) = setup::save(&app.root, &saved) {
+        crate::maya::log::error(&e);
+    }
+}
+
+// ---------- setting up this computer ----------
+
+/// The setup names a program Maya runs. Where an office shares this computer, only its
+/// administrator chooses that.
+fn may_set_up(app: &AppState, ctx: &Ctx) -> Result<(), Refusal> {
+    let office = app.accounts.lock().map_or(true, |a| a.accounts.iter().any(|a| a.kind == AccountKind::Office));
+    if !app.local_files || (office && !is_admin(app, ctx)) {
+        return Err(refuse("403 Forbidden", "Only the administrator can set up this computer, and only on the computer Maya runs on"));
+    }
+    Ok(())
+}
+
+fn setup_view(app: &AppState, ctx: &Ctx) -> Value {
+    if may_set_up(app, ctx).is_err() {
+        return json!({ "can_change": false });
+    }
+    let (now, models_dir) = (app.setup(), app.models_dir());
+    let show = |p: &Path| p.display().to_string();
+    json!({
+        "can_change": true,
+        "python": now.python.as_deref().map(show),
+        "models_dir": models_dir.as_deref().map(show),
+        "voice": now.voice.as_deref().map(show),
+        "packages": now.python.as_deref().and_then(|p| setup::packages(p).ok()),
+        "pythons": setup::find_pythons().iter().map(|p| show(p)).collect::<Vec<_>>(),
+        "voices": models_dir.iter().flat_map(|d| setup::find_voices(d)).map(|p| show(&p)).collect::<Vec<_>>(),
+    })
+}
+
+#[derive(Deserialize)]
+struct SetupReq {
+    #[serde(default)]
+    python: String,
+    #[serde(default)]
+    models_dir: String,
+    #[serde(default)]
+    voice: String,
+}
+
+/// Checks each part, saves them and uses them at once. Nothing is installed.
+fn save_setup(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_set_up(app, ctx)?;
+    let bad = |e: String| refuse("400 Bad Request", &e);
+    let req: SetupReq = parse(body).map_err(bad)?;
+    let python = setup::typed(&req.python).map_err(|e| bad(format!("Python: {e}")))?;
+    let models_dir = setup::typed(&req.models_dir).map_err(|e| bad(format!("Models folder: {e}")))?;
+    let voice = setup::typed(&req.voice).map_err(|e| bad(format!("Speech model: {e}")))?;
+    if models_dir.as_ref().is_some_and(|d| !d.is_dir()) {
+        return Err(bad("Models folder: there is no such folder".into()));
+    }
+    let packages = python.as_deref().map(setup::packages).transpose().map_err(bad)?;
+    if let Some(dir) = &voice {
+        if !setup::is_voice(dir) {
+            return Err(bad("Speech model: no Whisper model was found in that folder".into()));
+        }
+        if !packages.is_some_and(|p| p.voice) {
+            return Err(bad("Speech needs a Python that has the packages torch, transformers and numpy. Maya installs nothing by itself".into()));
+        }
+    }
+    let new = Setup { python, models_dir, voice, model: setup::load(&app.root).model };
+    setup::save(&app.root, &new).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    app.use_setup(new);
+    Ok(setup_view(app, ctx))
+}
+
 fn use_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     may_change_models(app, ctx)?;
     let req: ModelId = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
-    let (_, dir) = models::discover(&app.root, app.models_dir())
+    let (_, dir) = models::discover(&app.root, app.models_dir().as_deref())
         .into_iter()
         .find(|(e, _)| e.id == req.id)
         .ok_or_else(|| refuse("404 Not Found", "No such model"))?;
@@ -1307,10 +1403,15 @@ fn use_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) ->
     if let Some(h) = &app.harness {
         h.set_promoted_off(app.model_changed());
     }
+    let has_model = st.engine().is_ok();
     drop(st);
+    if res.is_ok() {
+        remember_model(app, &dir);
+    }
     res.map(|()| json!({ "ok": true })).map_err(|e| {
         crate::maya::log::error(&format!("model switch failed: {e}"));
-        refuse("409 Conflict", "That model couldn't be used, so the earlier one is still in place. See the log for details.")
+        let now = if has_model { "so the earlier one is still in place" } else { "and no other model is loaded" };
+        refuse("409 Conflict", &format!("That model couldn't be used, {now}. See the log for details."))
     })
 }
 
@@ -1321,7 +1422,7 @@ fn add_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
         return Err(refuse("403 Forbidden", "Models can be added only on the computer Maya runs on"));
     }
     let req: ModelFolder = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
-    models::add(&app.root, app.models_dir(), &req.path)
+    models::add(&app.root, app.models_dir().as_deref(), &req.path)
         .map(|id| json!({ "id": id }))
         .map_err(|e| refuse("400 Bad Request", &e))
 }
@@ -1329,7 +1430,7 @@ fn add_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
 fn remove_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     may_change_models(app, ctx)?;
     let req: ModelId = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
-    models::forget(&app.root, app.models_dir(), &req.id)
+    models::forget(&app.root, app.models_dir().as_deref(), &req.id)
         .map(|()| json!({ "ok": true }))
         .map_err(|e| refuse("400 Bad Request", &e))
 }
@@ -1366,7 +1467,7 @@ fn may_download(app: &AppState, ctx: &Ctx) -> Result<(), Refusal> {
 
 /// Where downloads and converted models go: beside the model in use, so they are listed.
 fn model_home(app: &AppState) -> PathBuf {
-    app.models_dir().map_or_else(|| app.root.join("models"), Path::to_path_buf)
+    app.models_dir().unwrap_or_else(|| app.root.join("models"))
 }
 
 fn busy() -> Refusal {
@@ -2044,8 +2145,8 @@ fn mentioned_file(app: &AppState, ctx: &Ctx, message: &str) -> Option<(String, R
     let (_, base, rel) = best?;
     let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
     let text = if drive::is_document(&rel) {
-        match &app.python {
-            Some(py) => drive::resolve(&base, &rel).and_then(|p| drive::document_text(py, &p, DOC_READ_CHARS)),
+        match app.python() {
+            Some(py) => drive::resolve(&base, &rel).and_then(|p| drive::document_text(&py, &p, DOC_READ_CHARS)),
             None => Err("reading PDF, Word and Excel files needs Python on this computer".into()),
         }
     } else if drive::is_text_path(&rel) {
@@ -2188,7 +2289,7 @@ fn set_spend(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
 
 /// The Doctor: hardware numbers and plain rules. It never sees what anyone is working on.
 fn doctor_advice(app: &AppState, ctx: &Ctx) -> Value {
-    let mut list = models::discover(&app.root, app.models_dir());
+    let mut list = models::discover(&app.root, app.models_dir().as_deref());
     models::add_fit(&mut list);
     let fits: Vec<models::Fit> = list.iter().filter_map(|(e, _)| e.fit).collect();
     let best = [models::Fit::Fits, models::Fit::Slow, models::Fit::WontFit].into_iter().find(|f| fits.contains(f));
@@ -2277,7 +2378,7 @@ impl AppState {
         let mut guard = self.voice.lock().map_err(|_| ("500 Internal Server Error", "voice lock poisoned".to_string()))?;
         let v = guard
             .as_mut()
-            .ok_or(("503 Service Unavailable", "Voice is not set up. Start Maya with --whisper <model dir>".to_string()))?;
+            .ok_or(("503 Service Unavailable", "Voice is not set up. Choose a speech model in Settings, under This computer".to_string()))?;
         v.transcribe(body).map_err(|e| {
             crate::maya::log::error(&format!("voice failed: {e}"));
             ("500 Internal Server Error", "Speech recognition failed; see server log".to_string())
@@ -2504,7 +2605,7 @@ fn start_job_as(
         id: id.clone(),
         kind,
         space: ctx.space.clone(),
-        python: app.python.clone(),
+        python: app.python(),
         plan,
         profile: style::load(&ctx.space),
         jobs: Arc::clone(&app.jobs),
@@ -3431,12 +3532,12 @@ fn drive_base(app: &AppState, ctx: &Ctx, uri: &str) -> Result<PathBuf, Refusal> 
 }
 
 fn drive_file(app: &AppState, base: &Path, rel: &str) -> Result<Value, Refusal> {
-    if let (true, Some(py)) = (drive::is_document(rel), &app.python) {
+    if let (true, Some(py)) = (drive::is_document(rel), app.python()) {
         let p = drive::resolve(base, rel).map_err(|e| refuse("400 Bad Request", &e))?;
         if !p.is_file() {
             return Err(refuse("404 Not Found", "File not found"));
         }
-        return Ok(match drive::document_text(py, &p, 20_000) {
+        return Ok(match drive::document_text(&py, &p, 20_000) {
             Ok(text) => json!({ "text": text, "extracted": true }),
             Err(e) => json!({ "binary": true, "detail": e }),
         });
@@ -3522,7 +3623,7 @@ fn project_run(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
     if req.code.len() > drive::MAX_TEXT_BYTES as usize {
         return Err(refuse("400 Bad Request", "The program is too large to run here"));
     }
-    let python = app.python.clone().ok_or_else(|| refuse("503 Service Unavailable", "Running code needs Python (start Maya with SRI_PYTHON)"))?;
+    let python = app.python().ok_or_else(|| refuse("503 Service Unavailable", "Running code needs Python. Choose it in Settings, under This computer"))?;
     PythonChecks { python, run_tests: true }.run_program(&req.code).map_err(|e| refuse("500 Internal Server Error", &e))
 }
 
@@ -3840,8 +3941,8 @@ mod tests {
 
     #[test]
     fn test_me_answers_while_a_helper_is_busy() {
-        let mut app = app("busy_helper");
-        app.enable_voice("python".into(), "whisper".into());
+        let app = app("busy_helper");
+        app.use_setup(Setup { python: Some("python".into()), voice: Some("whisper".into()), ..Setup::default() });
         let tok = sign_in(&app, "asha", "correct horse");
         let app = Arc::new(app);
         let _busy = (app.voice.lock().unwrap(), app.omni.lock().unwrap());
@@ -4313,6 +4414,86 @@ mod tests {
     const OK: &str = r#"{"pass":true,"why":"ok"}"#;
 
     #[test]
+    fn test_setting_up_this_computer_needs_the_right_person_and_real_folders() {
+        let mut app = app("setup");
+        app.local_files = true;
+        app.accounts.lock().unwrap().add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+        app.accounts.lock().unwrap().find_mut("boss").unwrap().admin = true;
+        let asha = sign_in(&app, "asha", "correct horse");
+        let boss = sign_in(&app, "boss", "battery staple");
+        let packs = app.root.join("packs");
+        crate::tefq_engine::tests::write_synthetic_pack(&packs.join("first"), 128);
+        let body = json!({ "models_dir": packs.display().to_string() }).to_string();
+        // It names a program Maya runs, so on an office computer only its administrator may set it.
+        assert!(call(&app, "POST", "/api/computer", Some(&asha), &body).starts_with("HTTP/1.1 403"));
+        assert_eq!(body_of(&call(&app, "GET", "/api/computer", Some(&asha), "")), json!({ "can_change": false }));
+        assert!(call(&app, "POST", "/api/computer", Some(&boss), &body).starts_with("HTTP/1.1 200"));
+        assert_eq!(body_of(&call(&app, "GET", "/api/models", Some(&boss), ""))["models"][0]["id"], "first", "used at once");
+        for bad in [json!({ "models_dir": "C:\\no\\such" }), json!({ "voice": packs.display().to_string() }), json!({ "python": "python" })] {
+            assert!(call(&app, "POST", "/api/computer", Some(&boss), &bad.to_string()).starts_with("HTTP/1.1 400"), "{bad}");
+        }
+        assert_eq!(setup::load(&app.root).models_dir, Some(packs), "a refused change keeps the old setup");
+        app.local_files = false;
+        assert!(call(&app, "POST", "/api/computer", Some(&boss), &body).starts_with("HTTP/1.1 403"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_maya_opens_without_a_model_and_takes_one_later() {
+        let mut app = app("no_model");
+        app.local_files = true;
+        let packs = app.root.join("packs");
+        crate::tefq_engine::tests::write_synthetic_pack(&packs.join("first"), 128);
+        app.use_setup(Setup { models_dir: Some(packs.clone()), ..Setup::default() });
+        let opts = crate::tefq_engine::TefqLoadOptions { force_cpu: true, ..Default::default() };
+        let engine: Engine = Arc::new(Mutex::new(TefqServerState::empty(opts)));
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ask = |method: &str, uri: &str, body: &str| {
+            let mut out = Vec::new();
+            handle(&app, Some(&engine), method, uri, Some(&format!("Bearer {asha}")), body.as_bytes(), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(body_of(&ask("GET", "/api/me", ""))["first_run"], true);
+        assert_eq!(body_of(&ask("GET", "/api/placement", ""))["places"], json!([]), "no model, so no place to think");
+        assert!(engine.lock().unwrap().switch_model(&packs.join("first"), |_| Err("noise".into())).is_err());
+        assert_eq!(body_of(&ask("GET", "/api/placement", ""))["places"], json!([]), "a refused first model leaves none");
+        let r = ask("POST", "/api/models/use", r#"{"id":"first"}"#);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(setup::load(&app.root).model, Some(packs.join("first")), "used again at the next start");
+        assert_eq!(body_of(&ask("GET", "/api/placement", ""))["places"][0]["id"], "here");
+        assert!(ask("POST", "/api/run-mode", r#"{"mode":"offline"}"#).starts_with("HTTP/1.1 200"));
+        assert_eq!(body_of(&ask("GET", "/api/me", ""))["first_run"], false, "asked once");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_the_graph_shows_order_share_and_cost_and_cancel_removes_only_unfinished_goals() {
+        let mut app = online_office("graph", Helper::new(&[]));
+        app.transport = Arc::new(Agreeable);
+        keys::set_price(&app.org_dir(), &keys::list(&app.org_dir())[0].id, Some(1.0)).unwrap();
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let mina = sign_in(&app, "mina", "battery staple");
+        let post = |tok: &str, id: &str, what: &str| call(&app, "POST", &format!("/api/goals/{id}/{what}"), Some(tok), "");
+        let goal = json!({ "text": "When is the launch?", "material": "The launch is on 3 May." });
+        let id = new_goal(&app, &ravi, &goal);
+        post(&ravi, &id, "start");
+        let done = finished_goal(&app, &ravi, &id);
+        let steps = done["steps"].as_array().unwrap();
+        assert_eq!((steps[0]["after"].clone(), steps[1]["after"].clone()), (json!([]), json!([steps[0]["id"]])), "{done}");
+        let (read, all) = (steps[0]["read_tokens"].as_u64().unwrap(), done["all_tokens"].as_u64().unwrap());
+        assert!(read > 0 && read < all, "the first step saw {read} of {all}");
+        assert!(done["spent_cents"].as_f64().unwrap() > 0.0);
+        assert_eq!(body_of(&call(&app, "GET", "/api/goals/running", Some(&ravi), "")), json!({ "goals": [] }));
+        let r = post(&ravi, &id, "discard");
+        assert!(r.starts_with("HTTP/1.1 409"), "a finished goal stays: {r} {done}");
+        let second = new_goal(&app, &ravi, &goal);
+        assert!(post(&mina, &second, "discard").starts_with("HTTP/1.1 404"));
+        assert!(post(&ravi, &second, "discard").starts_with("HTTP/1.1 200"));
+        assert!(call(&app, "GET", &format!("/api/goals/{second}"), Some(&ravi), "").starts_with("HTTP/1.1 404"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
     fn test_a_picture_shows_only_what_the_document_says() {
         let chart = "Sales grew to 95 in May.\n```json\n{\"kind\":\"chart\",\"title\":\"Sales\",\"rows_used\":[2,3],\"data\":[{\"value\":999}]}\n```";
         let table = r#"Two months. {"kind":"table","headers":["Month","Sales"],"rows":[{"cells":["April","4"],"row":2}]}"#;
@@ -4508,11 +4689,11 @@ mod tests {
 
     #[test]
     fn test_a_goal_with_tests_needs_python_and_says_the_tests_will_check_it() {
-        let mut app = app("goaltests");
+        let app = app("goaltests");
         let asha = sign_in(&app, "asha", "correct horse");
         let new = |tests: &str| json!({ "text": "fix f", "material": "def f():\n    return 0", "tests": tests }).to_string();
         assert!(call(&app, "POST", "/api/goals", Some(&asha), &new("f() == 1")).starts_with("HTTP/1.1 503"));
-        app.python = Some("python".into());
+        app.use_setup(Setup { python: Some("python".into()), ..Setup::default() });
         assert!(call(&app, "POST", "/api/goals", Some(&asha), &new("f()")).starts_with("HTTP/1.1 400"));
         let plan = body_of(&call(&app, "POST", "/api/goals", Some(&asha), &new("f() == 1")));
         let check = plan["steps"].as_array().and_then(|s| s.last()).cloned().unwrap_or_default();

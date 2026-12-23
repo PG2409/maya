@@ -2620,7 +2620,11 @@ fn run() -> Result<(), String> {
             }
         }
 
-        if let Some(model_dir) = model_opt {
+        let root = sri::maya::app::AppState::default_root();
+        let mut saved = if ui { sri::maya::setup::load(&root) } else { sri::maya::setup::Setup::default() };
+        let from_flag = model_opt.is_some();
+        let model_dir = model_opt.or_else(|| saved.model.take());
+        if ui || model_dir.is_some() {
             // The key comes only from the environment so it never lands in shell history or process lists.
             let api_key = std::env::var("SRI_API_KEY").ok().filter(|k| !k.trim().is_empty());
             sri::maya::log::start(sri::maya::app::AppState::default_root().join("maya.log"));
@@ -2628,17 +2632,21 @@ fn run() -> Result<(), String> {
             // Check before loading the model, so a bad config fails in milliseconds, not after a long load.
             sri::server::check_bind_policy(&host, api_key.as_deref())?;
             let listener = sri::server::bind(&host, port)?;
-            let mut loaded = sri::server::TefqServerState::load(
-                &model_dir,
-                sri::tefq_engine::TefqLoadOptions {
-                    vram_cap_mb,
-                    ram_cap_mb,
-                    is_looped: false,
-                    force_cpu,
-                },
-            )?;
+            let opts = sri::tefq_engine::TefqLoadOptions { vram_cap_mb, ram_cap_mb, is_looped: false, force_cpu };
+            let mut loaded = match model_dir.as_deref().map(|d| sri::server::TefqServerState::load(d, opts.clone())) {
+                Some(Ok(state)) => state,
+                Some(Err(e)) if from_flag => return Err(e),
+                Some(Err(e)) => {
+                    // A model that was moved must not stop Maya from opening: Settings is where it is fixed.
+                    sri::maya::log::error(&format!("the last model could not be loaded: {e}"));
+                    println!("The model used last could not be loaded ({e}). Choose one in Maya.");
+                    sri::server::TefqServerState::empty(opts)
+                }
+                None => sri::server::TefqServerState::empty(opts),
+            };
+            let model_dir = model_dir.filter(|_| loaded.engine().is_ok());
             loaded.api_key = api_key;
-            let gpu_error = loaded.engine()?.gpu_error.clone();
+            let gpu_error = loaded.engine().ok().and_then(|e| e.gpu_error.clone());
             if let Some(reason) = &gpu_error {
                 println!("Graphics card not used, answers come from the processor: {reason}");
             }
@@ -2653,37 +2661,40 @@ fn run() -> Result<(), String> {
                 let passing = profile.vectors.iter().filter(|v| v.passed).count();
                 println!("Shree steering: {passing}/{} verified emotion vectors", profile.vectors.len());
                 loaded.shree = Some(profile);
+            } else if let Some(d) = &model_dir {
+                // Without the flag, the profile kept beside the model is used if it belongs to it.
+                let beside = sri::maya::shree::ShreeProfile::load(&d.join("shree_profile_v3.json")).ok();
+                loaded.shree = beside.filter(|p| p.model_type == loaded.model_type);
             }
             let app = if ui {
-                let mut app = sri::maya::app::AppState::open(sri::maya::app::AppState::default_root())?;
-                app.python = std::env::var_os("SRI_PYTHON").map(std::path::PathBuf::from);
+                let mut app = sri::maya::app::AppState::open(root)?;
+                saved.python = saved.python.or_else(|| std::env::var_os("SRI_PYTHON").map(std::path::PathBuf::from));
+                saved.voice = whisper.or(saved.voice);
                 app.local_files = sri::server::check_bind_policy(&host, None).is_ok();
                 // WebAuthn accepts http only on localhost, so passkeys need the localhost address.
                 app.origin = app.local_files.then(|| format!("http://localhost:{port}"));
-                match (&app.python, whisper) {
-                    (Some(py), Some(model)) => {
-                        println!("Voice: Whisper on the CPU from {} (loads on first use)", model.display());
-                        app.enable_voice(py.clone(), model);
-                    }
-                    (None, Some(_)) => println!("Voice needs SRI_PYTHON (a Python with torch + transformers); voice is off."),
+                match (&saved.python, &saved.voice) {
+                    (Some(_), Some(model)) => println!("Voice: Whisper on the CPU from {} (loads on first use)", model.display()),
+                    (None, Some(_)) => println!("Voice needs a Python with torch + transformers: choose it in Settings. Voice is off."),
                     _ => {}
                 }
+                app.use_setup(saved);
                 if let Some(dir) = omni_dir {
                     // The encoders only make sense next to the Qwen3-Omni language model they were trained with.
-                    let omni_lm = loaded.engine()?.manifest.model_name.to_ascii_lowercase().contains("omni");
-                    match &app.python {
+                    let omni_lm = loaded.engine().is_ok_and(|e| e.manifest.model_name.to_ascii_lowercase().contains("omni"));
+                    match app.python() {
                         Some(py) if omni_lm && sri::maya::omni::Omni::looks_ready(&dir) => {
                             println!("Pictures: Qwen3-Omni image encoder on the CPU from {} (loads on first use)", dir.display());
-                            app.enable_omni(py.clone(), dir);
+                            app.enable_omni(py, dir);
                         }
                         _ => println!(
-                            "Pictures are off: they need SRI_PYTHON, a Qwen3-Omni --model, and the original Qwen3-Omni folder for --omni ({}).",
+                            "Pictures are off: they need a Python, a Qwen3-Omni --model, and the original Qwen3-Omni folder for --omni ({}).",
                             dir.display()
                         ),
                     }
                 }
                 if let Some(dir) = &harness_dir {
-                    let rt = sri::maya::harness::Runtime::load(dir, &model_dir)?;
+                    let rt = sri::maya::harness::Runtime::load(dir, model_dir.as_deref())?;
                     println!("Harness: base hooks on, {} promoted artifact(s) for this model ({})", rt.promoted_count(), dir.display());
                     app.harness = Some(rt);
                 }
@@ -2701,7 +2712,9 @@ fn run() -> Result<(), String> {
                     println!("No accounts yet. Create one with: sri user add --kind personal --name <name>");
                 }
                 app.set_gpu_error(gpu_error);
-                app.set_model_dir(&model_dir);
+                if let Some(d) = &model_dir {
+                    app.set_model_dir(d);
+                }
                 Some(std::sync::Arc::new(app))
             } else {
                 None

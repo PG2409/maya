@@ -487,3 +487,31 @@ html.quick .msg.bot { background: rgba(22, 27, 34, .72); border: 1px solid rgba(
 html.quick .prompt-bar { border-radius: 999px; background: rgba(13, 17, 23, .92); border-color: rgba(255, 255, 255, .12); box-shadow: 0 10px 30px rgba(0, 0, 0, .55), 0 0 0 1px rgba(88, 166, 255, .08); }
 html.quick .prompt-bar:focus-within { border-color: rgba(88, 166, 255, .55); }
 html.quick .greet { font-size: var(--fs-16); font-weight: 500; color: var(--muted); line-height: 1.6; padding: 0 22px; }
+
+/* ---------- a goal's steps, drawn as a graph ---------- */
+.graph { margin: 14px 0; overflow-x: auto; }
+.level { list-style: none; margin: 0; padding: 0; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(170px, 1fr); }
+.level li { padding: 0 6px; display: flex; justify-content: center; }
+.step { width: min(320px, 100%); border: 1px solid var(--line-strong); border-radius: var(--radius); padding: 10px 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.step[data-state=running] { border-color: var(--accent); }
+.step[data-state=verified] { border-color: var(--ok); }
+.step[data-state=unsure] { border-color: var(--warn); }
+.step[data-state=failed] { border-color: var(--bad); }
+.step-head { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.edges { display: block; width: 100%; height: 22px; stroke: var(--muted); }
+.edges line { vector-effect: non-scaling-stroke; stroke-width: 1.5; }
+.chip { font-size: var(--fs-12); border: 1px solid var(--line-strong); border-radius: 8px; padding: 1px 8px; color: var(--muted); }
+.chip.ok { color: var(--ok); } .chip.warn { color: var(--warn); } .chip.bad { color: var(--bad); } .chip.away { color: var(--accent); }
+.limits { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0 0 12px; }
+.limit { display: grid; gap: 2px; }
+.limit meter { width: 180px; height: 8px; }
+.live-agents button.link { border: 0; background: transparent; padding: 0; text-align: left; font-size: var(--fs-12); display: block; }
+
+/* ---------- setup and settings ---------- */
+.choices { display: grid; gap: 8px; }
+.choice { display: flex; gap: 10px; align-items: flex-start; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer; }
+.choice:hover, .choice:has(input:checked) { border-color: var(--accent); }
+.choice strong { color: var(--ink); }
+.choice input { width: auto; margin-top: 4px; accent-color: var(--accent); }
+.jump { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 16px; font-size: var(--fs-12); }
+details summary { padding: 6px 0; }

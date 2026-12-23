@@ -55,6 +55,11 @@ pub fn may_share(task: &TaskNode, n: &ContextNode) -> bool {
     }
 }
 
+/// Bookkeeping of the recipe, not a note any agent reads.
+pub fn is_hidden(n: &ContextNode) -> bool {
+    [RECIPE, READY, POSTED].contains(&n.source.as_str())
+}
+
 fn hidden(id: String, source: &str, text: &str) -> Event {
     Event::Context(ContextNode { confidential: true, ..node(id, ContextKind::Decision, source, text, 1) })
 }

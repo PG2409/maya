@@ -44,6 +44,11 @@ fn path(root: &Path, kind: AccountKind, space: &Path) -> PathBuf {
     }
 }
 
+/// Whether anyone has answered "where should AI run" yet.
+pub fn chosen(root: &Path, kind: AccountKind, space: &Path) -> bool {
+    path(root, kind, space).is_file()
+}
+
 /// A missing or damaged file means offline: Maya never goes online by accident.
 pub fn load(root: &Path, kind: AccountKind, space: &Path) -> RunSettings {
     std::fs::read_to_string(path(root, kind, space))

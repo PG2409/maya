@@ -34,6 +34,7 @@ pub mod recipes;
 pub mod provider_router;
 pub mod run_mode;
 pub mod scrub;
+pub mod setup;
 pub mod shree;
 pub mod style;
 pub mod vak;

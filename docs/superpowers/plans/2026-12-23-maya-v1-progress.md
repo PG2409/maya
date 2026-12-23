@@ -47,3 +47,13 @@ Ruling: the strict checker wording stays. Measured on Qwen3-Coder-30B, 10 sample
 Ruling: a shared goal has 2 or 3 people, so all parts fit one local prompt whole. Cost if wrong: larger teams need two goals.
 Ruling: goals under an approval rule must be made by an administrator; the old digest job could be queued for approval. Cost if wrong: one extra step in the office.
 Ruling: personal agents never run unattended. Cost if wrong: one click a day.
+
+## Week 4
+Live graph, setup page, run-mode question, greeting, settings pages, release folder and checklist: complete.
+Ruling: the setup page may be changed only by the administrator where office accounts exist, and only on this computer - it names a program Maya runs. Cost if wrong: a personal user on an office computer asks the administrator.
+Ruling: the greeting is spoken, but the microphone opens only when pressed. Cost if wrong: one press.
+Ruling: Goals is the office's first page; personal accounts still open on Chat, because the spec says "talk first". Cost if wrong: one line to change.
+Ruling: limit bars are per goal (time, spending), not per step - the limits themselves are per goal. Cost if wrong: less detail.
+Ruling: Cancel removes an unfinished goal for good, after a question; a finished goal stays. Cost if wrong: a plan is typed again.
+Ruling: skipping the setup means offline. Cost if wrong: one more click to go online.
+Final review: self-review only (no subagents unless asked).

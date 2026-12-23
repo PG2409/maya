@@ -49,11 +49,12 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub fn load(root: &Path, model_dir: &Path) -> Result<Self, String> {
+    /// Without a model only the base hooks apply.
+    pub fn load(root: &Path, model_dir: Option<&Path>) -> Result<Self, String> {
         Ok(Self {
             base: Base::load(root)?.hooks,
             library: Library::load(&root.join("experience_library"))?,
-            model: model_id(model_dir)?,
+            model: model_dir.map(model_id).transpose()?.unwrap_or_default(),
             promoted_off: Default::default(),
         })
     }

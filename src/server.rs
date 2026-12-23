@@ -2464,6 +2464,21 @@ pub struct TefqServerState {
 }
 
 impl TefqServerState {
+    /// Maya without a model yet: the setup page or an online key comes first.
+    pub fn empty(opts: TefqLoadOptions) -> Self {
+        Self {
+            engine: None,
+            name: Arc::default(),
+            shree_aside: None,
+            model_id: String::new(),
+            model_type: String::new(),
+            api_key: None,
+            shree: None,
+            model_dir: Default::default(),
+            opts,
+        }
+    }
+
     pub fn load(model_dir: &std::path::Path, opts: TefqLoadOptions) -> Result<Self, String> {
         let engine = TefqMoeEngine::load(model_dir, opts.clone())?;
         let model_type = engine.manifest.model_type.clone();
@@ -2539,6 +2554,7 @@ impl TefqServerState {
                 }
                 Ok(())
             }
+            Err(why) if self.model_dir.as_os_str().is_empty() => Err(why),
             Err(why) => match TefqMoeEngine::load(&self.model_dir, self.opts.clone()) {
                 Ok(old) => {
                     self.engine = Some(old);
@@ -2766,7 +2782,7 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             return write_http_json(
                 &mut writer,
                 "503 Service Unavailable",
-                r#"{"error":"Voice is not set up. Start sri with --ui --whisper <model dir>"}"#,
+                r#"{"error":"Voice is not set up. Choose a speech model in Settings"}"#,
             );
         };
         let wav = extract_multipart_file(content_type.as_deref(), &body).unwrap_or(body);
@@ -2782,9 +2798,10 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
     }
 
     if method == "GET" && uri.starts_with("/v1/models") {
+        let loaded = Some(api.model()).filter(|m| !m.is_empty());
         let payload = json!({
             "object": "list",
-            "data": [{ "id": api.model(), "object": "model", "owned_by": "sri" }]
+            "data": loaded.map(|m| json!({ "id": m, "object": "model", "owned_by": "sri" })).into_iter().collect::<Vec<_>>()
         })
         .to_string();
         return write_http_json(&mut writer, "200 OK", &payload);
@@ -2834,6 +2851,9 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             let Ok(mut guard) = crate::maya::app::acquire_engine(&api.queue, None, &api.engine, |_| !writer.gone()) else {
                 return Ok(()); // the caller left while waiting
             };
+            if let Err(e) = guard.engine() {
+                return write_http_json(&mut writer, "503 Service Unavailable", &json!({ "error": e }).to_string());
+            }
             let profile = RuntimeProfile::default();
             let mut effective_msgs = Vec::with_capacity(req.messages.len() + 2);
             effective_msgs.push(OpenAiChatMessage {
@@ -3316,6 +3336,20 @@ mod tefq_server_tests {
         std::thread::spawn(move || serve_tefq(s, app, listener));
         ask(port, "GET", "/health", b""); // the server has started before a test takes the model
         (state, port)
+    }
+
+    #[test]
+    fn test_the_api_says_when_no_model_is_loaded() {
+        let listener = bind("127.0.0.1", 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(TefqServerState::empty(TefqLoadOptions { force_cpu: true, ..Default::default() })));
+        std::thread::spawn(move || serve_tefq(state, None, listener));
+        assert!(ask(port, "GET", "/v1/models", b"").contains(r#""data":[]"#));
+        for stream in ["true", "false"] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#);
+            let r = ask(port, "POST", "/v1/chat/completions", body.as_bytes());
+            assert!(r.starts_with("HTTP/1.1 503") && r.contains("No model is loaded"), "{r}");
+        }
     }
 
     fn send(port: u16, method: &str, uri: &str, body: &[u8]) -> std::net::TcpStream {
