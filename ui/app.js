@@ -458,7 +458,7 @@ function show(feature) {
     requestAnimationFrame(() => { const ml = $("message-list"); if (ml) ml.scrollTop = ml.scrollHeight; });
   }
   if (view === "settings" && me.kind === "office") loadOrg();
-  if (view === "settings") loadActions();
+  if (view === "settings") { loadActions(); loadGrants(); }
   if (view === "settings") loadModels();
   if (view === "settings" || view === "setup") {
     $(view === "setup" ? "pc-key-slot" : "mode-key-slot").append($("key-box"));
@@ -896,11 +896,27 @@ function desktopCard(parent, d, onAnswer) {
   const end = Date.now() + secs * 1000;
   parent.classList.add("action-card");
   parent.prepend(el("span", "Maya wants to use your computer", "action-head"));
+  const finish = (note, r) => {
+    note.textContent = r.ok ? r.data.message : r.data.error || "Could not do that";
+    parent.classList.add("settled");
+    parent.classList.toggle("ok", !!(r.ok && r.data.status === "done"));
+    // "What's on my screen?": once allowed, ask the same question again so Maya answers from what she read.
+    if (r.ok && r.data.answer && onAnswer) onAnswer();
+    if (r.ok && r.data.control) runControl(parent, d.proposal);
+    if (/flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+  };
+  if (d.auto) {
+    const note = el("span", "Opening\u2026", "muted small");
+    parent.append(note);
+    api("POST", "/api/desktop/decide", { proposal: d.proposal, allow: true }).then((r) => finish(note, r));
+    return;
+  }
   const row = el("div", null, "confirm");
-  const yes = el("button", "Allow once", "primary");
+  const yes = el("button", d.remembers ? "Allow" : "Allow once", "primary");
   const no = el("button", "Cancel", "ghost");
   yes.type = no.type = "button";
   const note = el("span", "Expires in " + secs + " s", "muted small");
+  const hint = d.remembers ? el("p", "Maya won't ask again for " + (d.name || "this"), "muted small") : null;
   const bar = el("span", null, "action-bar");
   const fill = el("i");
   fill.style.animationDuration = secs + "s";
@@ -909,7 +925,7 @@ function desktopCard(parent, d, onAnswer) {
   const card = {
     d, end,
     settle(msg, ok) {
-      yes.remove(); no.remove(); note.textContent = msg;
+      yes.remove(); no.remove(); if (hint) hint.remove(); note.textContent = msg;
       parent.classList.add("settled");
       parent.classList.toggle("ok", !!ok);
       pendingCards.delete(card); clearTimeout(card.timer); clearInterval(tick);
@@ -920,7 +936,6 @@ function desktopCard(parent, d, onAnswer) {
     yes.disabled = no.disabled = true;
     const r = await api("POST", "/api/desktop/decide", { proposal: d.proposal, allow });
     card.settle(r.ok ? r.data.message : r.data.error || "Could not do that", r.ok && r.data.status === "done");
-    // "What's on my screen?": once allowed, ask the same question again so Maya answers from what she read.
     if (r.ok && r.data.answer && onAnswer) onAnswer();
     if (r.ok && r.data.control) runControl(parent, d.proposal);
     if (/flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
@@ -936,7 +951,7 @@ function desktopCard(parent, d, onAnswer) {
   setStatusLine();
   row.append(yes, no, note);
   // No auto-focus: an Enter meant for the next message must never approve an action.
-  parent.append(row, bar);
+  if (hint) parent.append(row, hint, bar); else parent.append(row, bar);
 }
 // Asks for the rest of a stopped task. Maya then shows it and waits for Allow once again.
 function continueButton(bot) {
@@ -2781,6 +2796,33 @@ async function loadActions() {
   $("actions-list").replaceChildren(...(items.length
     ? items.map((a) => el("li", new Date(a.unix_time * 1000).toLocaleString() + " · " + (ACTION_WORD[a.status] || a.status) + " · " + a.summary, "action-" + a.status))
     : [el("li", "No computer actions yet.")]));
+}
+
+function renderGrants(items) {
+  const rows = (items || []).map((g) => {
+    const li = el("li", "", "row");
+    li.append(el("span", g.name || g.key));
+    const b = el("button", "Remove", "ghost");
+    b.type = "button";
+    b.addEventListener("click", async () => {
+      const res = await api("POST", "/api/grants/forget", { key: g.key }).catch(() => ({ ok: false }));
+      if (res.ok) renderGrants(res.data.grants);
+    });
+    li.append(b);
+    return li;
+  });
+  $("grants-list").replaceChildren(...(rows.length ? rows : [el("li", "Nothing remembered yet.")]));
+}
+
+async function loadGrants() {
+  const card = $("grants-card");
+  if (me.kind !== "personal") {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  const r = await api("GET", "/api/grants").catch(() => ({ ok: false }));
+  if (r.ok) renderGrants(r.data.grants);
 }
 
 // ---------- models ----------

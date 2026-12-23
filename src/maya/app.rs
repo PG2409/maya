@@ -30,7 +30,7 @@ use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
 use crate::maya::otp::{self, Mail, Otp, OtpError};
-use crate::maya::{advice, computer, control, drive, hub, neel, omni, scrub, spend, vak};
+use crate::maya::{advice, computer, control, drive, grants, hub, neel, omni, scrub, spend, vak};
 use crate::server::{OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
@@ -121,6 +121,8 @@ pub struct AppState {
     pub local_files: bool,
     /// `http://localhost:<port>` when passkeys can work (WebAuthn needs a localhost or https origin).
     pub origin: Option<String>,
+    /// Hookable in tests so `desktop_decide` exercises real state transitions without spawning Explorer.
+    desktop_run: fn(&computer::Action) -> Result<(), String>,
     challenges: Mutex<Challenges>,
     /// Sends sign-in codes to accounts that have an email address.
     pub mail: Option<Mail>,
@@ -225,6 +227,7 @@ impl AppState {
             verified_emotions: Vec::new(),
             local_files: false,
             origin: None,
+            desktop_run: computer::run,
             challenges: Mutex::new(Challenges::default()),
             mail: None,
             otp: Mutex::new(Otp::default()),
@@ -856,6 +859,17 @@ pub fn handle<W: Write>(
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
         ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
         ("POST", "/api/desktop/decide") => desktop_decide(app, &ctx, body),
+        ("GET", "/api/grants") => Ok(json!({ "grants": grants::load(&ctx.space) })),
+        ("POST", "/api/grants/forget") => {
+            #[derive(Deserialize)]
+            struct ForgetReq {
+                key: String,
+            }
+            parse::<ForgetReq>(body)
+                .map_err(|e| refuse("400 Bad Request", &e))
+                .and_then(|req| grants::forget(&ctx.space, &req.key).map_err(|e| refuse("500 Internal Server Error", &e)))
+                .map(|()| json!({ "grants": grants::load(&ctx.space) }))
+        }
         ("POST", "/api/control") => return control_run(app, engine, &ctx, body, w),
         ("POST", "/api/jobs") => parse::<JobReq>(body)
             .map_err(|e| refuse("400 Bad Request", &e))
@@ -3210,8 +3224,21 @@ fn new_proposal(app: &AppState, ctx: &Ctx, action: computer::Action, history: Ve
     if map.values().any(|p| p.token == ctx.token && p.seen.is_some() && p.created.elapsed().as_secs() < SCREEN_KEEP_SECS) {
         return None;
     }
-    map.insert(id.clone(), Proposal { token: ctx.token.clone(), action, history, summary: summary.clone(), created: Instant::now(), outcome: None, seen: None });
-    Some(json!({ "proposal": id, "summary": summary, "expires_in": PROPOSAL_SECS }))
+    let mut out = json!({ "proposal": id, "summary": summary, "expires_in": PROPOSAL_SECS });
+    if ctx.kind == AccountKind::Personal && ctx.flagged.is_none() {
+        if let Some(grant_key) = grants::key(&action) {
+            if grants::has(&ctx.space, &grant_key) {
+                out["auto"] = json!(true);
+            } else {
+                out["remembers"] = json!(true);
+                if let Some(name) = grants::label(&action) {
+                    out["name"] = json!(name);
+                }
+            }
+        }
+    }
+    map.insert(id, Proposal { token: ctx.token.clone(), action, history, summary, created: Instant::now(), outcome: None, seen: None });
+    Some(out)
 }
 
 /// A new instruction makes this session's undecided proposals stale: they were asked for in an older context.
@@ -3290,7 +3317,7 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
         // screen like "what's on my screen?". No network code in Maya; the address is logged.
         // shortcut: waits ~7 s holding the proposals lock; fine for one person per Maya, move it out if shared.
         let logged = computer::address(&p.action).map_or(Ok(()), |url| EgressEntry::new("browser (you allowed)", &url, None).and_then(|e| gateway::log_egress(&ctx.space, &e)));
-        match logged.and_then(|()| computer::run(&p.action)) {
+        match logged.and_then(|()| (app.desktop_run)(&p.action)) {
             Ok(()) => {
                 std::thread::sleep(std::time::Duration::from_secs(6));
                 match computer::read_screen() {
@@ -3318,11 +3345,17 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
             Some(url) => EgressEntry::new("browser (you allowed)", &url, None).and_then(|e| gateway::log_egress(&ctx.space, &e)),
             None => Ok(()),
         };
-        match logged.and_then(|()| computer::run(&p.action)) {
+        match logged.and_then(|()| (app.desktop_run)(&p.action)) {
             Ok(()) => json!({ "status": "done", "message": "Done." }),
             Err(e) => json!({ "status": "failed", "message": e }),
         }
     };
+    if req.allow && ctx.kind == AccountKind::Personal && ctx.flagged.is_none() && outcome["status"] == "done" {
+        if let (Some(grant_key), Some(name)) = (grants::key(&p.action), grants::label(&p.action)) {
+            let at = i64::try_from(now_unix()).unwrap_or(i64::MAX);
+            let _ = grants::add(&ctx.space, grants::Grant { key: grant_key, name, at });
+        }
+    }
     audit_action(ctx, &req.proposal, &p.summary, &outcome);
     p.outcome = Some(outcome.clone());
     Ok(outcome)
@@ -4201,6 +4234,77 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
         let body = body_of(&resp);
         assert!(body["summary"].as_str().unwrap_or("").contains("Search YouTube for \u{201c}vyuk\u{201d}"), "{body}");
+    }
+
+    #[test]
+    fn test_maya_asks_the_first_time_only() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static FAIL_RUN: AtomicBool = AtomicBool::new(false);
+        fn fake_run(_: &computer::Action) -> Result<(), String> {
+            if FAIL_RUN.load(Ordering::Relaxed) {
+                Err("could not open".into())
+            } else {
+                Ok(())
+            }
+        }
+        FAIL_RUN.store(false, Ordering::Relaxed);
+        let mut app = app("grants");
+        app.local_files = true;
+        app.desktop_run = fake_run;
+        app.accounts.lock().unwrap().add("mira", AccountKind::Personal, "correct horse", 1_000).unwrap();
+        let asha = sign_in(&app, "asha", "correct horse");
+        let mira = sign_in(&app, "mira", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let offer = |tok: &str, text: &str| body_of(&call(&app, "POST", "/api/desktop", Some(tok), &json!({ "text": text }).to_string()));
+        let decide = |tok: &str, id: &Value, allow: bool| body_of(&call(&app, "POST", "/api/desktop/decide", Some(tok), &json!({ "proposal": id, "allow": allow }).to_string()));
+
+        // First time: asks, with remembers=true and no auto.
+        let o1 = offer(&asha, "open downloads");
+        assert_eq!(o1["remembers"].as_bool(), Some(true), "{o1}");
+        assert!(o1.get("auto").is_none(), "{o1}");
+
+        // Cancel does not remember.
+        assert_eq!(decide(&asha, &o1["proposal"], false)["status"], "declined");
+        let o2 = offer(&asha, "open downloads");
+        assert!(o2.get("auto").is_none(), "{o2}");
+
+        // Failed open does not remember.
+        FAIL_RUN.store(true, Ordering::Relaxed);
+        assert_eq!(decide(&asha, &o2["proposal"], true)["status"], "failed");
+        FAIL_RUN.store(false, Ordering::Relaxed);
+        let o3 = offer(&asha, "open downloads");
+        assert!(o3.get("auto").is_none(), "{o3}");
+
+        // Successful Allow remembers Downloads, but not Documents.
+        assert_eq!(decide(&asha, &o3["proposal"], true)["status"], "done");
+        let docs = offer(&asha, "open documents");
+        assert!(docs.get("auto").is_none(), "{docs}");
+
+        // Second personal account is asked for itself.
+        let mira_dl = offer(&mira, "open downloads");
+        assert!(mira_dl.get("auto").is_none(), "{mira_dl}");
+        assert_eq!(mira_dl["remembers"].as_bool(), Some(true), "{mira_dl}");
+
+        // Office account never gets auto or remembers; computer control never does either.
+        let office_dl = offer(&ravi, "open downloads");
+        assert!(office_dl.get("auto").is_none() && office_dl.get("remembers").is_none(), "{office_dl}");
+        let ctrl = offer(&asha, "use my computer to open notepad");
+        assert!(ctrl.get("auto").is_none() && ctrl.get("remembers").is_none(), "{ctrl}");
+
+        // Remembered Downloads has auto=true, and a session flagged after the offer gets blocked on decide.
+        let o4 = offer(&asha, "open downloads");
+        assert_eq!(o4["auto"].as_bool(), Some(true), "{o4}");
+        flag_session(&app, &asha, "bad");
+        assert_eq!(decide(&asha, &o4["proposal"], true)["status"], "blocked");
+
+        // Forget restores asking (in a clean session).
+        let grants = body_of(&call(&app, "GET", "/api/grants", Some(&asha), ""));
+        assert_eq!(grants["grants"].as_array().map(|a| a.len()), Some(1), "{grants}");
+        assert!(call(&app, "POST", "/api/grants/forget", Some(&asha), r#"{"key":"folder:Downloads"}"#).starts_with("HTTP/1.1 200"));
+        let asha2 = sign_in(&app, "asha", "correct horse");
+        let o5 = offer(&asha2, "open downloads");
+        assert!(o5.get("auto").is_none(), "{o5}");
+        assert_eq!(o5["remembers"].as_bool(), Some(true), "{o5}");
     }
 
     fn asha_id(app: &AppState) -> String {

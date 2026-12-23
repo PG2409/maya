@@ -679,6 +679,34 @@ const tests = {
     assert.ok(!/\sstyle="/.test(ui("index.html")), "inline styles are blocked by the page's policy");
     assert.match(ui("app.css"), /html\.quick body \{ background: #000000; \}/);
   },
+  async "a remembered action runs without an Allow button, and a fresh one asks"() {
+    const w = await open();
+    const plain = w.ctx.fetch, decided = [], forgot = [];
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/dispatch") {
+        const t = JSON.parse(o.body).text;
+        return w.json(t === "auto"
+          ? { jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "p1", summary: "Open your Downloads folder", auto: true, expires_in: 60 } }
+          : { jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "p2", summary: "Open your Documents folder", remembers: true, name: "Documents", expires_in: 60 } });
+      }
+      if (url === "/api/desktop/decide") { decided.push(JSON.parse(o.body)); return w.json({ status: "done", message: "Done." }); }
+      if (url === "/api/grants") return w.json({ grants: [{ key: "folder:Downloads", name: "Downloads", at: 1 }] });
+      if (url === "/api/grants/forget") { forgot.push(JSON.parse(o.body)); return w.json({ grants: [] }); }
+      return plain(url, o);
+    };
+    w.get("chat-input").value = "auto";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+    assert.deepEqual(decided, [{ proposal: "p1", allow: true }]);
+    assert.equal(all(w.get("chat-log")).filter((e) => e.textContent === "Allow" || e.textContent === "Allow once").length, 0);
+    w.get("chat-input").value = "ask";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+    assert.equal(decided.length, 1);
+    assert.ok(all(w.get("chat-log")).some((e) => e.textContent === "Allow"));
+    assert.ok(all(w.get("chat-log")).some((e) => e.textContent === "Maya won't ask again for Documents"));
+    w.get("settings-btn").L.click[0](); await sleep(40);
+    all(w.get("grants-list")).find((e) => e.textContent === "Remove").L.click[0](); await sleep(40);
+    assert.deepEqual(forgot, [{ key: "folder:Downloads" }]);
+  },
 };
 
 (async () => {

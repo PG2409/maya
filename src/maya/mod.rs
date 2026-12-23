@@ -12,6 +12,7 @@ pub mod desktop;
 pub mod download;
 pub mod drive;
 pub mod gateway;
+pub mod grants;
 pub mod harness;
 pub mod hud;
 pub mod graph1;

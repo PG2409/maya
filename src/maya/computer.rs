@@ -1,7 +1,7 @@
 //! Desktop actions the user asks for by voice or text: "open downloads", "open notepad",
 //! "open github.com", "search the web for rust traits". The whole request must match a fixed
-//! allowlist, parsed on this laptop. The model never picks or runs an action, and nothing runs
-//! until the user sees what will happen and allows it once.
+//! allowlist, parsed on this laptop. The model never picks or runs an action: Maya asks first,
+//! and for personal accounts remembers opening folders, apps and websites after Allow.
 
 use crate::maya::jobs::url_encode;
 
