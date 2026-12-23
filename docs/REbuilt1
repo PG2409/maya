@@ -1,0 +1,72 @@
+# ARCHITECTURAL REFACTOR & 30-DAY RELEASE PROMPT: `baseairouting` (MAYA + SRI) -> AI-NATIVE AGENT SWARM
+
+You are a Principal Systems Architect and Full-Stack Rust/TypeScript Engineer working inside `C:\onep\new\baseairouting`.
+Your goal is to transform this repository from a chat-first demo (`maya/v0.1-demo`) into a **production-ready, AI-native application powered by a governed agent swarm**, scoped strictly so v1.0 can ship in **30 days (4 weekly milestones)**.
+
+---
+
+## STEP 0: MANDATORY REPOSITORY AUDIT (DO THIS FIRST)
+Before writing code, inspect:
+- `docs/REBUILD_PROMPT.md`, `docs/MAYA_APP_ARCHITECTURE.md`, `docs/GENERALIZED_ARCHITECTURE_SPEC.md`, and `docs/STATUS.md`
+- `src/`, `harness/`, `shree_atlas/`, and `sri-prefix-storage/`
+- The **20 active Problems** in the workspace
+- Why `sri.exe` is falling back to CPU (`CUDA_ERROR_NO_DEVICE`) instead of using the local NVIDIA GPU
+
+Output a concise Audit Report listing root causes for `CUDA_ERROR_NO_DEVICE`, the 20 workspace errors, and which existing modules we will reuse vs. replace.
+
+---
+
+## STEP 1: AI-NATIVE AGENT SWARM ARCHITECTURE (CORE SHIFT)
+Do NOT bolt a chat widget onto static screens. Refactor the application so **the central intelligence layer + orchestrated agent swarm IS the execution engine**:
+
+1. **Central Intelligence & Hardware Abstraction Layer (`baseairouting` + `sri.exe`):**
+   - Expose a unified model registry where users can download, select, and manage local models (Ollama-style) and cloud endpoints.
+   - Implement System-1 / System-2 routing: fast local routing and compact inference on local hardware (`sri.exe` on GPU, with clean CPU fallback telemetry), escalating **only the minimal anonymized dependency/context subgraph** to external models when needed.
+   - Keep external routing model-agnostic by task type so no single external vendor receives the full end-to-end organizational workflow.
+
+2. **Coordinator-Led Agent Swarm (`Orchestrator` + Specialized Workers):**
+   - Build a central **Orchestrator** that decomposes user goals (voice, text, file, or code triggers) into a directed task graph (DAG) and dispatches specialized workers in parallel:
+     - `ResearchWorker` (web/YouTube/doc retrieval and synthesis)
+     - `CodeWorker` (repo indexing, root-cause isolation, user-style patch generation)
+     - `VerifyWorker` (test generation, sandboxed execution, diff verification)
+     - `DesktopBridgeWorker` (outside-app / Skydive-style OS and browser actions)
+     - `DocVisualWorker` (document ingestion -> charts, diagrams, structured summaries)
+   - **Never use unstructured peer-to-peer agent chatter.** Enforce anti-failure governance:
+     - **Single-owner task leases:** Each file or sub-task gets one owner with an expiring lock to prevent duplicate or colliding edits.
+     - **Resource quotas:** Hard per-worker limits on token budget, tool calls, and concurrent VRAM/CPU slots.
+     - **Evidence-only handoffs:** Workers pass verifiable artifacts (file diffs, test exit codes, cited URLs), never unverified claims.
+
+3. **Continuous Governance Loop & Long-Horizon Harness (`harness/`):**
+   - Monitor every active worker in real time (latency, step count, loop detection, confidence drop).
+   - Persist step checkpoints and compact context in `harness/` / `sri-prefix-storage/` so multi-step tasks survive interruptions and roll back cleanly on failure.
+   - Issue **task-scoped worker identities & permissions** (e.g., `read_only`, `workspace_write`, `external_action_requires_approval`). Block irreversible or confidential-export actions behind an explicit user approval gate.
+
+4. **Agent-Native Tool Interface:**
+   - Expose internal app capabilities (files, terminal, code graph, desktop actions) through a standardized MCP-compatible tool schema so both local and cloud workers invoke tools identically.
+
+---
+
+## STEP 2: CLEAN `#000000` UI/UX & STRICT HYGIENE RULES
+Apply the installed UI/UX design skills (`frontend-design`, `design-taste-frontend`, and `oil-ui` `SKILL.md` guidelines only—do NOT run any scripts from `oil-ui`):
+- **Pitch-Black Ollama-Style Shell:** `#000000` background, `#E6EDF3` text, `#58A6FF` accents, tray-resident quick launch (`Ctrl+Shift+Space`).
+- **Live Swarm Visibility:** Show a real-time **Active Agents** panel displaying every running worker, its current step, model target (local vs. cloud), and a one-click pause/cancel control.
+- **Fix Known UI Bugs:** Reliable sidebar collapse/expand, strict inner-pane scroll isolation (`h-screen overflow-hidden`), complete non-truncated streaming, and a compact **Previous-Prompt Jumper**.
+- **Strict Cleanliness:**
+  - Remove ALL demo fixtures, sample cards, and placeholder files.
+  - Remove `Leaderboard` and `Privacy` tabs from user navigation.
+  - **Hide all internal codenames** (`Bhav`, `Neel`, `Vak`, `Neelvak`, `Shree`) from user-facing UI strings; use plain functional labels only.
+- **Concise Voice Output:** Laptop-to-user speech must be fluent and minimal—speak only the essential outcome or question.
+
+---
+
+## STEP 3: 4-WEEK EXECUTION PLAN (STOP AFTER EACH MILESTONE FOR VERIFICATION)
+Structure implementation into 4 tight milestones for a 30-day ship:
+- **Milestone 1 (Week 1):** Fix `CUDA_ERROR_NO_DEVICE` + all 20 IDE errors; stabilize `#000000` Ollama-style shell, scroll isolation, sidebar toggle, and model downloader/selector.
+- **Milestone 2 (Week 2):** Implement `Orchestrator`, `GovernanceLoop`, task-scoped worker identities, `harness/` checkpointing, and the Live Active Agents UI panel.
+- **Milestone 3 (Week 3):** Deliver 3 verified end-to-end swarm workflows:
+  1. Voice-triggered parallel research/learning worker (e.g., curated <3h ML video plan)
+  2. Antigravity-style coding swarm (pinpoint bug -> match coding style -> patch -> run tests)
+  3. Outside-app Desktop/Skydive bridge with approval gates + Office confidential vs. non-confidential file gate
+- **Milestone 4 (Week 4):** Strip all leftover examples/internal labels, run end-to-end regression tests, and package the v1.0 release build.
+
+Start now with **Step 0 (Repository Audit)** and present your findings plus the exact file-level plan for **Milestone 1**. Do not edit code until I approve Milestone 1.

@@ -34,6 +34,17 @@ fn load(space: &Path, goal_id: &str) -> Result<(PathBuf, Board, usize, usize), S
     Ok((path, board, whole, bytes.len()))
 }
 
+/// Adds to the end of the file, or leaves it as it was: half a line would join with the next one and
+/// make the whole goal unreadable.
+fn add_line(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let before = f.metadata()?.len();
+    write(&mut f).inspect_err(|_| {
+        // Windows doesn't let a handle that only appends make a file shorter.
+        let _ = std::fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_len(before));
+    })
+}
+
 // shortcut: JSON lines read whole, move to SQLite past about 50,000 nodes in one space.
 pub struct BoardStore {
     path: PathBuf,
@@ -80,12 +91,7 @@ impl BoardStore {
         next.apply(&record)?;
         let mut line = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
         line.push(b'\n');
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| f.write_all(&line).and_then(|()| f.flush()))
-            .map_err(|e| format!("Couldn't save the goal: {e}"))?;
+        add_line(&self.path, |f| f.write_all(&line)).map_err(|e| format!("Couldn't save the goal: {e}"))?;
         self.board = next;
         Ok(record.seq)
     }
@@ -144,6 +150,18 @@ mod tests {
         assert_eq!(again.board().next_seq, 3);
         again.append(edge(EdgeKind::RequiresContext, "t1", "c1")).unwrap();
         assert_eq!(BoardStore::open(&dir, &id).unwrap().board(), again.board());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_a_write_cut_short_by_a_full_disk_leaves_the_goal_readable() {
+        let dir = temp("full");
+        let mut s = filled(&dir);
+        let id = s.id().to_string();
+        let full = add_line(&s.path, |f| f.write_all(b"{\"seq\":").and(Err(std::io::ErrorKind::StorageFull.into())));
+        assert!(full.is_err());
+        s.append(edge(EdgeKind::RequiresContext, "t1", "c1")).unwrap();
+        assert_eq!(BoardStore::open(&dir, &id).unwrap().board(), s.board());
         let _ = std::fs::remove_dir_all(dir);
     }
 

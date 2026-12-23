@@ -11,8 +11,9 @@ pub mod roles;
 pub mod run;
 
 use crate::maya::shree::ShreeProfile;
-use crate::server::{format_chat_prompt, OpenAiChatMessage};
-use crate::tefq_engine::{TefqGenerateConfig, TefqMoeEngine};
+use crate::server::OpenAiChatMessage;
+use crate::local_model::LocalModel;
+use crate::tefq_engine::TefqGenerateConfig;
 
 /// Minimal completion interface implemented by both `TefqMoeEngine` and deterministic `FakeAgent`.
 pub trait Agent {
@@ -32,9 +33,9 @@ pub trait Agent {
     }
 }
 
-/// Engine-backed agent sharing one loaded `TefqMoeEngine`.
+/// Agent sharing the one loaded model.
 pub struct EngineAgent<'a> {
-    pub engine: &'a mut TefqMoeEngine,
+    pub engine: &'a mut dyn LocalModel,
     pub temperature: f32,
     pub total_tokens: usize,
     /// Verified emotion vectors for this model (from `sri shree`).
@@ -45,7 +46,7 @@ pub struct EngineAgent<'a> {
 }
 
 impl<'a> EngineAgent<'a> {
-    pub fn new(engine: &'a mut TefqMoeEngine, temperature: f32) -> Self {
+    pub fn new(engine: &'a mut dyn LocalModel, temperature: f32) -> Self {
         Self {
             engine,
             temperature,
@@ -57,10 +58,11 @@ impl<'a> EngineAgent<'a> {
 
     /// Attaches a Shree profile after checking it was measured on this model type.
     pub fn with_profile(mut self, profile: ShreeProfile) -> Result<Self, String> {
-        if profile.model_type != self.engine.manifest.model_type {
+        if profile.model_type != self.engine.model_type() {
             return Err(format!(
                 "Shree profile is for '{}' but the model is '{}'",
-                profile.model_type, self.engine.manifest.model_type
+                profile.model_type,
+                self.engine.model_type()
             ));
         }
         self.profile = Some(profile);
@@ -97,14 +99,13 @@ impl Agent for EngineAgent<'_> {
                 content: user.to_string(),
             },
         ];
-        let prompt = format_chat_prompt(&msgs, &self.engine.manifest.model_type);
         let cfg = TefqGenerateConfig {
             max_tokens: (max_tokens as usize).clamp(1, 2048),
             greedy: self.temperature <= 1e-6,
             temperature: self.temperature.max(0.0),
             seed: 42,
         };
-        let res = self.engine.generate(&prompt, &cfg)?;
+        let res = self.engine.chat(&msgs, None, &cfg, None)?;
         self.total_tokens += res.generated_count;
         Ok(res.text)
     }

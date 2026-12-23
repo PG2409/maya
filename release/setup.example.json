@@ -2,5 +2,6 @@
   "python": "C:\\Python312\\python.exe",
   "models_dir": "C:\\models",
   "voice": "C:\\models\\whisper-large-v3-turbo",
+  "llama": "C:\\tools\\llama\\llama-server.exe",
   "model": "C:\\models\\olmoe_tefq"
 }

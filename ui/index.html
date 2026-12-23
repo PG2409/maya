@@ -317,6 +317,10 @@
             <input id="pc-voice" list="pc-voices" autocomplete="off" spellcheck="false" aria-describedby="pc-voice-help">
             <datalist id="pc-voices"></datalist>
             <p id="pc-voice-help" class="muted small">A Whisper model, so you can talk to Maya. Your speech stays on this computer.</p>
+            <label for="pc-llama">llama.cpp program (optional)</label>
+            <input id="pc-llama" list="pc-llamas" autocomplete="off" spellcheck="false" placeholder="C:\tools\llama\llama-server.exe" aria-describedby="pc-llama-help">
+            <datalist id="pc-llamas"></datalist>
+            <p id="pc-llama-help" class="muted small">Runs models that come as .gguf files, such as UI-TARS and DeepSeek. Choose the file llama-server.exe.</p>
             <button type="submit" class="primary">Check and save</button>
             <p id="pc-status" class="small" role="status"></p>
             <ul id="pc-models-list" class="plain"></ul>
@@ -449,9 +453,9 @@
             <p class="muted small">The model that answers on this computer. Changing it pauses answers while it loads.</p>
             <ul id="models-list" class="plain"></ul>
             <form id="models-form">
-              <label for="models-path">Add one model (its folder path)</label>
+              <label for="models-path">Add models (folder path)</label>
               <input id="models-path" autocomplete="off" spellcheck="false" placeholder="C:\models\my_model" aria-describedby="models-path-help" required>
-              <p id="models-path-help" class="muted small">The folder of one converted model. It has a file named manifest.json inside.</p>
+              <p id="models-path-help" class="muted small">The folder of one converted model, or a folder that holds several.</p>
               <button type="submit" class="ghost">Add model</button>
             </form>
             <span id="models-status" class="muted small" role="status"></span>

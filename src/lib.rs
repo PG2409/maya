@@ -26,6 +26,7 @@ pub mod guardrail;
 pub mod import;
 pub mod inspect;
 pub mod kv_cache;
+pub mod local_model;
 #[cfg(any(test, feature = "research"))]
 pub mod model;
 pub mod ngram_memory;

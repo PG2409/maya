@@ -747,6 +747,28 @@ fn test_rms_norm_and_rope_neox_ptx_parity() {
 }
 
 #[test]
+fn test_picture_positions_rotate_like_the_cpu() {
+    let rt = match sri::gpu_runtime::TefqGpuRuntime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Skipping test_picture_positions_rotate_like_the_cpu: CUDA unavailable ({e})");
+            return;
+        }
+    };
+    let (heads, dim, theta, sections) = (4usize, 128usize, 1_000_000.0f32, [24usize, 20, 20]);
+    let rope = [[5usize, 5, 5], [6, 6, 9], [6, 7, 1300]];
+    let x: Vec<f32> = (0..rope.len() * heads * dim).map(|i| ((i % 29) as f32 - 14.0) * 0.11).collect();
+    let mut cpu = x.clone();
+    for (row, &pos) in cpu.chunks_exact_mut(heads * dim).zip(&rope) {
+        sri::tefq_engine::apply_mrope(row, &mut [], pos, sections, heads, 0, dim, theta);
+    }
+    let table = rt.compute_stream().clone_htod(&sri::tefq_engine::mrope_table(&rope, sections, dim)).unwrap();
+    let mut d_x = rt.upload_f32(&x).unwrap();
+    rt.rope_neox_f32_batch(&mut d_x, heads, dim, 0, Some(&table), theta, rope.len()).unwrap();
+    assert_parity("rope with a position table", &rt.download_f32(&d_x).unwrap(), &cpu, 1e-4);
+}
+
+#[test]
 fn test_attn_decode_gqa_f32_ptx_parity() {
     use sri::gpu_runtime::TefqGpuRuntime;
 
@@ -780,7 +802,7 @@ fn test_attn_decode_gqa_f32_ptx_parity() {
     let d_v = rt.upload_f32(&v_cache).unwrap();
     let mut d_out = rt.alloc_f32(num_heads * head_dim).unwrap();
 
-    for &seq_len in &[1usize, 33, 129] {
+    for &seq_len in &[1usize, 7, 33, 129, 256] {
         let mut cpu = vec![0.0f32; num_heads * head_dim];
         for h in 0..num_heads {
             let kv_h = h / group_size;
@@ -831,5 +853,17 @@ fn test_attn_decode_gqa_f32_ptx_parity() {
             &cpu,
             1e-4,
         );
+    }
+
+    // Reading many tokens at once gives each one exactly what it gets alone.
+    let d_q3 = rt.upload_f32(&q.repeat(3)).unwrap();
+    let mut d_out3 = rt.alloc_f32(3 * num_heads * head_dim).unwrap();
+    rt.attn_gqa_f32_batch(&mut d_out3, &d_q3, &d_k, &d_v, num_heads, num_kv_heads, head_dim, 129, stride_tokens, scale, 3)
+        .unwrap();
+    let batch = rt.download_f32(&d_out3).unwrap();
+    for (i, row) in batch.chunks_exact(num_heads * head_dim).enumerate() {
+        rt.attn_decode_gqa_f32_into(&mut d_out, &d_q, &d_k, &d_v, num_heads, num_kv_heads, head_dim, 129 + i, stride_tokens, scale)
+            .unwrap();
+        assert!(row == rt.download_f32(&d_out).unwrap(), "token {i} of a batch");
     }
 }

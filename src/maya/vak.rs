@@ -170,9 +170,8 @@ pub fn load(org: &Path) -> Result<Vec<VakRule>, String> {
 }
 
 pub fn save(org: &Path, rules: &[VakRule]) -> Result<(), String> {
-    std::fs::create_dir_all(org).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(rules).map_err(|e| e.to_string())?;
-    std::fs::write(org.join("vak.json"), json).map_err(|e| e.to_string())
+    super::save_file(&org.join("vak.json"), json).map_err(|e| e.to_string())
 }
 
 /// Appends a decision so later tasks can cite precedent.

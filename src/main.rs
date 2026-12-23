@@ -2633,6 +2633,7 @@ fn run() -> Result<(), String> {
             sri::server::check_bind_policy(&host, api_key.as_deref())?;
             let listener = sri::server::bind(&host, port)?;
             let opts = sri::tefq_engine::TefqLoadOptions { vram_cap_mb, ram_cap_mb, is_looped: false, force_cpu };
+            sri::local_model::set_program(saved.llama.clone());
             let mut loaded = match model_dir.as_deref().map(|d| sri::server::TefqServerState::load(d, opts.clone())) {
                 Some(Ok(state)) => state,
                 Some(Err(e)) if from_flag => return Err(e),
@@ -2645,8 +2646,9 @@ fn run() -> Result<(), String> {
                 None => sri::server::TefqServerState::empty(opts),
             };
             let model_dir = model_dir.filter(|_| loaded.engine().is_ok());
+            let loaded_context = loaded.engine().map_or(0, |e| e.context_len());
             loaded.api_key = api_key;
-            let gpu_error = loaded.engine().ok().and_then(|e| e.gpu_error.clone());
+            let gpu_error = loaded.engine().ok().and_then(|e| e.gpu_error().map(str::to_string));
             if let Some(reason) = &gpu_error {
                 println!("Graphics card not used, answers come from the processor: {reason}");
             }
@@ -2679,20 +2681,7 @@ fn run() -> Result<(), String> {
                     _ => {}
                 }
                 app.use_setup(saved);
-                if let Some(dir) = omni_dir {
-                    // The encoders only make sense next to the Qwen3-Omni language model they were trained with.
-                    let omni_lm = loaded.engine().is_ok_and(|e| e.manifest.model_name.to_ascii_lowercase().contains("omni"));
-                    match app.python() {
-                        Some(py) if omni_lm && sri::maya::omni::Omni::looks_ready(&dir) => {
-                            println!("Pictures: Qwen3-Omni image encoder on the CPU from {} (loads on first use)", dir.display());
-                            app.enable_omni(py, dir);
-                        }
-                        _ => println!(
-                            "Pictures are off: they need a Python, a Qwen3-Omni --model, and the original Qwen3-Omni folder for --omni ({}).",
-                            dir.display()
-                        ),
-                    }
-                }
+                app.omni_dir = omni_dir;
                 if let Some(dir) = &harness_dir {
                     let rt = sri::maya::harness::Runtime::load(dir, model_dir.as_deref())?;
                     println!("Harness: base hooks on, {} promoted artifact(s) for this model ({})", rt.promoted_count(), dir.display());
@@ -2712,8 +2701,14 @@ fn run() -> Result<(), String> {
                     println!("No accounts yet. Create one with: sri user add --kind personal --name <name>");
                 }
                 app.set_gpu_error(gpu_error);
+                app.set_context(loaded_context);
                 if let Some(d) = &model_dir {
                     app.set_model_dir(d);
+                }
+                if app.pictures() {
+                    println!("Pictures: on");
+                } else if app.omni_dir.is_some() {
+                    println!("Pictures are off: they need a Python, the Qwen3-Omni model in use, and its original folder for --omni.");
                 }
                 Some(std::sync::Arc::new(app))
             } else {

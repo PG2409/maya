@@ -59,11 +59,8 @@ pub fn load(root: &Path, kind: AccountKind, space: &Path) -> RunSettings {
 
 pub fn save(root: &Path, kind: AccountKind, space: &Path, s: &RunSettings) -> Result<(), String> {
     let p = path(root, kind, space);
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the setting: {e}"))?;
-    }
     let text = serde_json::to_string(s).map_err(|e| e.to_string())?;
-    std::fs::write(p, text).map_err(|e| format!("Couldn't save the setting: {e}"))
+    super::save_file(&p, text).map_err(|e| format!("Couldn't save the setting: {e}"))
 }
 
 #[cfg(test)]

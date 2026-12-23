@@ -141,11 +141,16 @@ $env:SRI_SMTP_USER = "<sender>@gmail.com"; $env:SRI_SMTP_PASS = "<Gmail app pass
   - Push-to-talk: click the mic button, or press Ctrl+M. Speech is transcribed on this laptop by Whisper on the CPU.
   - Maya ends a turn when you stop talking, measured against the room's own noise level, so a fan or traffic doesn't keep the mic open. A turn is capped at 28 s, and Whisper decodes longer clips in pieces.
   - "Voice replies" uses only voices installed on the computer, and says only what matters most: one or two sentences, no code or lists. Spoken questions also ask the model for a short answer.
-- **Pictures, video and sound clips** (with Qwen3-Omni, [src/maya/omni.rs](src/maya/omni.rs)): run the Qwen3-Omni language model as `--model` and point `--omni` at the original Qwen3-Omni folder, for example `sri app --model C:\onep\models\qwen3_omni_tefq --omni C:\onep\models\qwen3-omni-30b-a3b` with a Python chosen on the setup page.
-  - Add up to two pictures per chat message with ＋, paste or drag and drop. The browser shrinks them to about 512×512 first.
+- **Models larger than the graphics card**: Maya keeps the parts ("experts") a question needs on the card and in RAM, and reads the rest from disk. Close other big programs for more speed. It notes which experts are used most in `uses.json` in the model's folder (counts only, no text), so the next start is quicker; deleting that file is safe. Measured speeds: [docs/PARETO.md](docs/PARETO.md).
+- **Models that come as `.gguf` files** ([src/local_model.rs](src/local_model.rs)): Maya runs them through [llama.cpp](https://github.com/ggml-org/llama.cpp), which you install yourself. Choose its `llama-server.exe` in Settings, under Models folder, Python and speech; the models then appear in the list like the others. llama.cpp listens only on this computer, wants a key only Maya knows, and ends with Maya. A `mmproj-*.gguf` file beside the model lets it see pictures.
+  - UI-TARS 1.5 7B fits an 8 GB card and is the quickest choice for pictures.
+  - DeepSeek V4.1 Flash is read from disk while it answers: about one token a second here.
+  - Agent moods (steering) work only with converted models.
+- **Pictures, video and sound clips** (with Qwen3-Omni, [src/maya/omni.rs](src/maya/omni.rs)): choose the Qwen3-Omni model in Settings, under Models, with a Python chosen on the setup page. The original Qwen3-Omni folder is found next to the model; `--omni <folder>` names another place. API clients can send pictures too: `image_url` parts (as `data:` URLs) in the last message of `/v1/chat/completions`.
+  - Add up to two pictures per chat message with ＋, paste or drag and drop. The browser shrinks them to about 1024×1024 first, enough for ordinary text in a screenshot. Qwen3-Omni gets 256 to 1,024 tokens per picture.
   - A video becomes up to 8 frames (about one every 2 s, 256×256) plus its first 20 s of sound. A sound file becomes 16 kHz mono WAV, at most 20 s, so the request stays under the 1 MiB limit. All of this happens in the browser.
   - The helper builds the processor itself, so it needs only `torch` and `transformers` (no `torchvision`). Maya uses the Omni folder only once every weight shard in its index is present.
-  - A Python helper runs only the model's image and audio encoders on the CPU (about 2.4 GB of RAM, loaded on first use), using the official processor and position rules. The language model itself runs in the Rust engine, with 3-axis M-RoPE positions and DeepStack features ([src/tefq_engine.rs](src/tefq_engine.rs), `generate_multimodal`).
+  - A Python helper runs only the model's image and audio encoders on the CPU (1 to 2 GB of RAM each, loaded on first use; the engine leaves room for them), using the official processor and position rules. The language model itself runs in the Rust engine, with 3-axis M-RoPE positions and DeepStack features ([src/tefq_engine.rs](src/tefq_engine.rs), `generate_multimodal`).
   - Pictures never go to a cloud model and are not saved in the chat history.
   - Checked on the real model (`omni::tests::live_picture_and_speech`, ignored by default): it read "BLUE 42" from a test picture and wrote out a spoken sentence word for word. The first request loads the encoders (about 1 minute); a sound clip then takes about 4 s to encode.
   - With any other model, Maya says the running model can't see pictures.
@@ -427,7 +432,7 @@ Compares "Always System-2" vs dynamic cognitive triage across 50 labeled prompts
 ```
 
 #### Run Combinatorial Pareto Sweep (Simulated TinyMoE Byte-Accounting):
-Ablates the 9-axis BSM matrix and generates [docs/PARETO.md](docs/PARETO.md) and [results.csv](results.csv):
+Ablates the 9-axis BSM matrix and generates [docs/PARETO_SIMULATED.md](docs/PARETO_SIMULATED.md) (simulated; [docs/PARETO.md](docs/PARETO.md) has the measured speeds) and [results.csv](results.csv):
 ```powershell
 .\target\release\sri.exe sweep --model models/tinymoe --space sweep.json --budget-runs 15 --out results.csv
 ```
@@ -628,7 +633,8 @@ c:\onep\new\baseairouting\
 │   ├── GENERALIZED_ARCHITECTURE_SPEC.md  # 8-layer architecture diagram, HAL contracts, roofline & AP-04 equations
 │   ├── MASTER_PROJECT_KNOWLEDGE_BASE.md  # Consolidated project design & hardware truths
 │   ├── STATUS.md                         # Reality audit matrix with file:line citations (§1.2–§1.5)
-│   ├── PARETO.md                         # Simulated Pareto frontier report (TinyMoE, byte-accounting) and knee-point defaults
+│   ├── PARETO.md                         # Measured speeds of the real models
+│   ├── PARETO_SIMULATED.md               # Simulated Pareto frontier report (TinyMoE, byte-accounting) from `sri sweep`
 │   └── DESIGN_LOG.md                     # Empirical telemetry logs, mathematical proofs, and ablation tables
 ├── tests/
 │   ├── budget_and_ap_enforcement.rs      # AP-01 floor matrix, AP-04 STAGE caps, --vram-cap-mb / --ram-cap-mb E2E

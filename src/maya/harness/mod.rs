@@ -49,8 +49,9 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Without a model only the base hooks apply.
+    /// Without a model, or with one that llama.cpp runs, only the base hooks apply.
     pub fn load(root: &Path, model_dir: Option<&Path>) -> Result<Self, String> {
+        let model_dir = model_dir.filter(|d| crate::tefq_engine::TefqMoeEngine::is_tefq_pack_dir(d));
         Ok(Self {
             base: Base::load(root)?.hooks,
             library: Library::load(&root.join("experience_library"))?,
@@ -72,5 +73,20 @@ impl Runtime {
 
     pub fn promoted_count(&self) -> usize {
         self.library.artifacts.iter().filter(|a| a.status == Status::Promoted && a.validated_on.contains(&self.model)).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_maya_starts_with_a_model_that_has_no_manifest() {
+        let dir = std::env::temp_dir().join(format!("maya_harness_gguf_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.gguf"), "x").unwrap();
+        let rt = Runtime::load(Path::new("harness"), Some(&dir)).unwrap();
+        assert_eq!((rt.model.as_str(), rt.promoted_count()), ("", 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

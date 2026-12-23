@@ -4,7 +4,7 @@
 //! - 3-stage combinatorial optimization (OFAT ablation -> Pairwise covering array -> Greedy Pareto search).
 //! - Automatic constraint pruning using `RunConfig::validate`.
 //! - Resumable CSV output (`results.csv`) skipping previously evaluated configs.
-//! - Automatic generation of `docs/PARETO.md` highlighting the optimal knee-point configuration.
+//! - Automatic generation of `docs/PARETO_SIMULATED.md` highlighting the optimal knee-point configuration.
 
 #[cfg(any(test, feature = "research"))]
 use crate::bsm::BsmEngine;
@@ -388,7 +388,7 @@ pub fn compute_pareto_front(runs: &[BsmTelemetry]) -> Vec<BsmTelemetry> {
     frontier
 }
 
-/// Executes the full sweep over the model, saving resumable CSV and generating `docs/PARETO.md`.
+/// Executes the full sweep over the model, saving resumable CSV and generating `docs/PARETO_SIMULATED.md`.
 #[cfg(any(test, feature = "research"))]
 pub fn run_sweep(
     model: &CausalMoEModel,
@@ -500,18 +500,18 @@ pub fn run_sweep(
         all_results.push(telem);
     }
 
-    // 4. Compute Pareto frontier and auto-generate `docs/PARETO.md`
+    // 4. Compute Pareto frontier and auto-generate `docs/PARETO_SIMULATED.md`
     let pareto_front = compute_pareto_front(&all_results);
     generate_pareto_markdown(&pareto_front, &all_results)?;
 
     Ok(all_results)
 }
 
-/// Generates `docs/PARETO.md` documentation artifact.
+/// Generates `docs/PARETO_SIMULATED.md` documentation artifact.
 pub fn generate_pareto_markdown(pareto: &[BsmTelemetry], all: &[BsmTelemetry]) -> Result<(), String> {
     let docs_dir = Path::new("docs");
     let _ = std::fs::create_dir_all(docs_dir);
-    let pareto_path = docs_dir.join("PARETO.md");
+    let pareto_path = docs_dir.join("PARETO_SIMULATED.md");
     let mut file = File::create(&pareto_path).map_err(|e| e.to_string())?;
 
     writeln!(file, "# Pareto Optimal Frontier: Budgeted Streaming MoE (BSM)\n")

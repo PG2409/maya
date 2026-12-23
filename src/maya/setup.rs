@@ -12,6 +12,8 @@ pub struct Setup {
     pub models_dir: Option<PathBuf>,
     /// A Whisper folder, for speech-to-text.
     pub voice: Option<PathBuf>,
+    /// llama.cpp's `llama-server.exe`, for models in `.gguf` files.
+    pub llama: Option<PathBuf>,
     /// The model used last, loaded at the next start.
     pub model: Option<PathBuf>,
 }
@@ -73,6 +75,19 @@ pub fn is_voice(dir: &Path) -> bool {
     }
     let config = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|s| serde_json::from_str::<Config>(&s).ok());
     config.is_some_and(|c| c.model_type == "whisper")
+}
+
+/// This setting decides which program Maya runs, so only a file with llama.cpp's own name is taken.
+pub fn is_llama(path: &Path) -> bool {
+    path.is_file() && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("llama-server.exe"))
+}
+
+/// llama.cpp in the usual places: on the path, or in `tools\llama` beside the models folder.
+/// It is only offered; nothing runs before it is saved.
+pub fn find_llama(models_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).filter(|d| d.is_absolute()).collect()).unwrap_or_default();
+    dirs.extend(models_dir.and_then(Path::parent).map(|d| d.join("tools").join("llama")));
+    dirs.into_iter().map(|d| d.join("llama-server.exe")).filter(|p| p.is_file()).collect()
 }
 
 fn folders(dir: &Path) -> Vec<PathBuf> {

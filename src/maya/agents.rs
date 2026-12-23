@@ -182,7 +182,7 @@ fn change<T>(space: &Path, f: impl FnOnce(&mut Vec<Agent>) -> Result<T, String>)
     let mut all = load(space)?;
     let out = f(&mut all)?;
     let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(space).and_then(|()| std::fs::write(space.join("agents.json"), text)).map_err(|e| format!("Couldn't save: {e}"))?;
+    super::save_file(&space.join("agents.json"), text).map_err(|e| format!("Couldn't save: {e}"))?;
     Ok(out)
 }
 

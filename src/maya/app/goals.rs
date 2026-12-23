@@ -59,15 +59,6 @@ pub(super) struct GoalRun {
 
 pub(super) type GoalRuns = Arc<Mutex<HashMap<String, GoalRun>>>;
 
-/// The names and company terms removed from anything sent out.
-fn terms(app: &AppState, ctx: &Ctx) -> Vec<String> {
-    if ctx.kind == AccountKind::Office {
-        org_terms(app)
-    } else {
-        Vec::new()
-    }
-}
-
 /// Which models on this computer passed the checker's exam.
 pub(super) type Checkers = Arc<Mutex<HashMap<String, bool>>>;
 
@@ -79,7 +70,8 @@ struct AppThinker {
     keys_dir: PathBuf,
     settings: RunSettings,
     transport: Arc<dyn online::Transport + Send + Sync>,
-    terms: Vec<String>,
+    /// Without them nothing is sent, but steps on this computer still run.
+    terms: Result<Vec<String>, String>,
     /// The account's reply style, for the model on this computer only.
     style: String,
     /// Shared by steps that run at the same time: once one is blocked, none sends anything more.
@@ -106,7 +98,7 @@ impl AppThinker {
             keys_dir: keys_dir(app, ctx),
             settings: run_mode::load(&app.root, ctx.kind, &ctx.space),
             transport: app.transport.clone(),
-            terms: terms(app, ctx),
+            terms: private_terms(app, ctx),
             style: Taste::load(&ctx.space).profile().system_preamble,
             flagged: Arc::new(AtomicBool::new(ctx.flagged.is_some())),
             held: Arc::default(),
@@ -133,7 +125,8 @@ impl AppThinker {
     /// Real videos for a plan's topics, and the searches that were sent.
     fn find_videos(&mut self, key: &str, items: &[PlaylistItem]) -> Result<(Vec<Vec<recipes::Video>>, Vec<String>), String> {
         // Someone's name or address in a topic is not part of the search.
-        let words: Vec<String> = items.iter().map(|i| scrub::scrub(&i.query, &self.terms).text).collect();
+        let terms = self.terms.clone()?;
+        let words: Vec<String> = items.iter().map(|i| scrub::scrub(&i.query, &terms).text).collect();
         let search = |w: &String| format!("search?part=snippet&type=video&maxResults=8&safeSearch=moderate&q={}", jobs::url_encode(w));
         let searches: Vec<String> = words.iter().map(search).collect();
         let answers = self.videos(key, &searches, &words.join("\n"))?;
@@ -275,7 +268,7 @@ impl Thinker for AppThinker {
         let (Thinking::MyServer { id, .. } | Thinking::Online { provider: id, .. }) = to else {
             return Err(ThinkError::Refused("This step has no model".into()));
         };
-        let env = envelope(view, shape, &self.terms).map_err(ThinkError::Refused)?;
+        let env = self.terms.as_ref().map_err(Clone::clone).and_then(|t| envelope(view, shape, t)).map_err(ThinkError::Refused)?;
         let price = keys::find(&self.keys_dir, id).and_then(|k| k.price);
         let most = env.payload.len() / 4 + ONLINE_MAX_TOKENS as usize;
         let reserve = price.map_or(0.0, |p| spend::cost(p, most));
@@ -283,8 +276,7 @@ impl Thinker for AppThinker {
         {
             // Steps that run at the same time each see what the others may still cost.
             let mut held = self.held.lock().map_err(|_| locked())?;
-            let spent = spend::goal_total(&self.keys_dir, &self.goal);
-            spend::allow(&self.keys_dir, now_unix(), spent, *held, price, most).map_err(ThinkError::Refused)?;
+            spend::allow(&self.keys_dir, now_unix(), &self.goal, *held, price, most).map_err(ThinkError::Refused)?;
             *held += reserve;
         }
         let res = online::send(&self.space, &self.keys_dir, &self.settings, to, &env, ONLINE_MAX_TOKENS, self.flagged.load(Ordering::SeqCst), &*self.transport);
@@ -415,8 +407,7 @@ pub(super) fn set_placement(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, 
         return Err(refuse("400 Bad Request", "No such agent or model"));
     }
     let text = serde_json::to_string(&picks).map_err(|e| internal(e.to_string()))?;
-    std::fs::create_dir_all(keys_dir(app, ctx))
-        .and_then(|()| std::fs::write(placement_path(app, ctx), text))
+    crate::maya::save_file(&placement_path(app, ctx), text)
         .map_err(|e| internal(format!("Couldn't save: {e}")))?;
     Ok(json!({ "ok": true }))
 }
@@ -1215,7 +1206,7 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
         "draft": draft.map(words),
         "places": choices(app, ctx, engine).into_iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
         "estimate_cents": estimate,
-        "spent_cents": spend::goal_total(&keys_dir(app, ctx), id),
+        "spent_cents": spend::goal_total(&keys_dir(app, ctx), id).unwrap_or_default(),
         "cap_cents": spend::load_caps(&keys_dir(app, ctx)).ok().and_then(|c| c.per_goal_cents),
         "all_notes": notes.len(),
         "all_tokens": notes.iter().map(|n| n.tokens).sum::<usize>(),
@@ -1276,7 +1267,7 @@ pub(super) fn sent(app: &AppState, ctx: &Ctx, id: &str, step: &str) -> Result<Va
     };
     let nodes: Vec<ContextNode> = task.read.iter().filter_map(|n| b.contexts.get(n).cloned()).collect();
     let rebuilt = View { task: step.into(), objective: task.goal.clone(), nodes, constraints: Vec::new(), left_out: 0 };
-    let env = envelope(&rebuilt, swarm::shape_for(&b, step), &terms(app, ctx)).map_err(internal)?;
+    let env = envelope(&rebuilt, swarm::shape_for(&b, step), &private_terms(app, ctx).map_err(internal)?).map_err(internal)?;
     let body = online::request_body(model, ONLINE_MAX_TOKENS, &env.payload);
     let hash = crate::convert::sha256_digest(body.as_bytes());
     if !gateway::read_egress(&ctx.space, 500).iter().any(|e| e.allowed && e.sha256 == hash) {

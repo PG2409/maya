@@ -17,6 +17,7 @@ use crate::maya::gateway::{self, EgressEntry};
 use crate::maya::graph1::code_team::{run_code_team, CodeChecks, CodeTeamOptions, NoChecks, PythonChecks};
 use crate::maya::graph1::reputation::Leaderboard;
 use crate::maya::graph1::run::{run_graph1, Graph1RunOptions};
+use crate::local_model::Seen;
 use crate::maya::graph1::{Agent, EngineAgent};
 use crate::maya::harness::hooks::{HookSpec, HookedAgent};
 use crate::maya::harness::{library::Selection, subagent, Runtime};
@@ -30,7 +31,7 @@ use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
 use crate::maya::otp::{self, Mail, Otp, OtpError};
 use crate::maya::{advice, computer, control, drive, hub, neel, omni, scrub, spend, vak};
-use crate::server::{format_chat_prompt, OpenAiChatMessage, TefqServerState};
+use crate::server::{OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -47,14 +48,17 @@ const INIT_JS: &str = include_str!("../../ui/init.js");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const APP_CSS: &str = include_str!("../../ui/app.css");
 const VOICE_WORKLET_JS: &str = include_str!("../../ui/voice-worklet.js");
-const HISTORY_MESSAGES: usize = 12;
+const HISTORY_MESSAGES: usize = 40;
+/// Old messages leave the prompt this many at a time, so between two cuts the start of the prompt
+/// stays the same and the model reads only what is new.
+const HISTORY_STEP: usize = 8;
 const MAX_MESSAGE_CHARS: usize = 8_000;
 const MAX_TASK_CHARS: usize = 4_000;
 /// OLMoE has a 4k-token context: larger inputs would be cut off mid-document.
 const MAX_CODE_BYTES: usize = 8_000;
 const MAX_DOC_CHARS: usize = 12_000;
-/// The model sees 4096 tokens in all (prompt + answer). About 3 characters per token is a safe
-/// estimate for English and code.
+/// Tokens (prompt + answer) assumed until a model says how many it reads. About 3 characters per
+/// token is a safe estimate for English and code.
 const CONTEXT_TOKENS: usize = 4096;
 const CHARS_PER_TOKEN: usize = 3;
 const CHAT_MAX_TOKENS: usize = 1200;
@@ -96,11 +100,12 @@ pub struct AppState {
     jobs: Arc<Mutex<Jobs>>,
     hub_lock: Arc<Mutex<()>>,
     voice: Mutex<Option<Voice>>,
-    /// Qwen3-Omni image encoder, set only when the loaded model is Qwen3-Omni.
-    omni: Mutex<Option<omni::Omni>>,
-    /// Whether voice and pictures are set up, readable while a helper is busy.
+    /// Qwen3-Omni picture and sound encoders, set only while the model in use is Qwen3-Omni.
+    omni: Mutex<Option<Arc<Mutex<omni::Omni>>>>,
+    /// Where the encoders are (`--omni`); otherwise they are looked for next to the model.
+    pub omni_dir: Option<PathBuf>,
+    /// Whether voice is set up, readable while the helper is busy.
     voice_on: AtomicBool,
-    pictures_on: bool,
     /// Python, the models folder and the speech model, changed on the setup page while Maya runs.
     setup: Mutex<Setup>,
     /// The Node.js on this computer, for testing a project's JavaScript.
@@ -127,9 +132,17 @@ pub struct AppState {
     pending_approvals: Mutex<Vec<PendingApproval>>,
     /// Why answers come from the processor (`None` = graphics card in use); readable while the model is busy.
     gpu_error: Mutex<Option<String>>,
+    /// How many tokens the model in use reads, its answer included.
+    context: AtomicUsize,
     /// The folder of the model Maya started with, and of the one answering now.
     start_model: Option<PathBuf>,
     current_model: Mutex<Option<PathBuf>>,
+}
+
+/// Pictures and sound ready for the model, and the encoders that read them, if any did.
+pub(crate) struct Look {
+    pub seen: Seen,
+    by: Option<Arc<Mutex<omni::Omni>>>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -202,8 +215,8 @@ impl AppState {
             hub_lock: Arc::new(Mutex::new(())),
             voice: Mutex::new(None),
             omni: Mutex::new(None),
+            omni_dir: None,
             voice_on: AtomicBool::new(false),
-            pictures_on: false,
             setup: Mutex::default(),
             node: crate::maya::project::find_node(),
             transport: Arc::new(online::WinHttp),
@@ -222,6 +235,7 @@ impl AppState {
             gpu_error: Mutex::new(None),
             start_model: None,
             current_model: Mutex::new(None),
+            context: AtomicUsize::new(CONTEXT_TOKENS),
         })
     }
 
@@ -232,10 +246,15 @@ impl AppState {
         }
     }
 
+    pub fn set_context(&self, tokens: usize) {
+        self.context.store(if tokens == 0 { CONTEXT_TOKENS } else { tokens }, Ordering::Relaxed);
+    }
+
     /// Records the model Maya started with; other packs beside it are offered in the model list.
     pub fn set_model_dir(&mut self, dir: &Path) {
         self.start_model = Some(dir.to_path_buf());
         self.current_model = Mutex::new(Some(dir.to_path_buf()));
+        self.match_encoders();
     }
 
     /// Starts the goals whose time has come. Called every few seconds while Maya is open.
@@ -260,27 +279,58 @@ impl AppState {
     pub fn use_setup(&self, s: Setup) {
         let voice = s.python.clone().zip(s.voice.clone()).map(|(python, model)| Voice { python, model, sidecar: None });
         self.voice_on.store(voice.is_some(), Ordering::Relaxed);
+        crate::local_model::set_program(s.llama.clone());
         if let Ok(mut v) = self.voice.lock() {
             *v = voice;
         }
         if let Ok(mut now) = self.setup.lock() {
             *now = s;
         }
+        self.match_encoders();
     }
 
     fn model_changed(&self) -> bool {
         self.current_model.lock().is_ok_and(|c| *c != self.start_model)
     }
 
-    /// Picture encoders belong to the model they were trained with, the one Maya started with.
-    fn pictures(&self) -> bool {
-        self.pictures_on && !self.model_changed()
+    /// Whether the model in use can take pictures and sound clips.
+    pub fn pictures(&self) -> bool {
+        self.encoders().is_some() || self.current_model.lock().is_ok_and(|m| m.as_deref().is_some_and(crate::local_model::reads_pictures))
     }
 
-    /// Turns on pictures in chat with the Qwen3-Omni encoders in `model` (loaded on first use).
-    pub fn enable_omni(&mut self, python: PathBuf, model: PathBuf) {
-        self.pictures_on = true;
-        self.omni = Mutex::new(Some(omni::Omni::new(python, model)));
+    /// Gets pictures and sound (on the last of `turns`) ready for the model in use, before the model
+    /// is taken: reading them can take many seconds, and others can use the model meanwhile.
+    pub(crate) fn look(&self, turns: Vec<(String, String)>, images: Vec<Vec<u8>>, audio: Vec<Vec<u8>>, keep_going: &mut dyn FnMut() -> bool) -> Result<Look, String> {
+        match self.encoders() {
+            Some(enc) => omni::Omni::prepare_watched(&enc, turns, images, audio, keep_going).map(|mm| Look { seen: Seen::Rows(mm), by: Some(enc) }),
+            None => Ok(Look { seen: Seen::Files { turns, images, audio }, by: None }),
+        }
+    }
+
+    pub(crate) fn encoders(&self) -> Option<Arc<Mutex<omni::Omni>>> {
+        self.omni.lock().ok()?.clone()
+    }
+
+    /// The encoders only make sense with the language model they were trained with: they are set up
+    /// (and loaded on first use) when that model comes into use, and dropped when it goes.
+    fn match_encoders(&self) {
+        let model = self.current_model.lock().ok().and_then(|m| m.clone()).filter(|d| models::is_omni(d));
+        let now = model.and_then(|m| {
+            let beside = || self.models_dir().and_then(|d| omni::Omni::find(&d)).or_else(|| omni::Omni::find(m.parent()?));
+            let dir = self.omni_dir.clone().filter(|d| omni::Omni::looks_ready(d)).or_else(beside)?;
+            Some((self.python()?, dir))
+        });
+        let Ok(mut omni) = self.omni.lock() else { return };
+        *omni = now.map(|(python, dir)| Arc::new(Mutex::new(omni::Omni::new(python, dir))));
+    }
+
+    /// Fails if the model was changed since `look`: the encoders' rows fit only their own model.
+    pub(crate) fn still_in_use(&self, look: &Look) -> Result<(), String> {
+        match (self.encoders(), &look.by) {
+            (None, None) => Ok(()),
+            (Some(now), Some(used)) if Arc::ptr_eq(&now, used) => Ok(()),
+            _ => Err("The model was changed while the picture was being read".into()),
+        }
     }
 
     pub fn account_count(&self) -> usize {
@@ -850,7 +900,7 @@ pub fn handle<W: Write>(
             .map(|rules| json!({ "rules": rules, "decisions": vak::read_decisions(&app.org_dir(), 30) }))
             .map_err(|e| refuse("500 Internal Server Error", &e)),
         ("POST", "/api/rules") => rules_save(app, &ctx, body),
-        ("GET", "/api/org/terms") => Ok(json!({ "terms": org_terms(app) })),
+        ("GET", "/api/org/terms") => org_terms(app).map(|t| json!({ "terms": t })).map_err(|e| refuse("500 Internal Server Error", &e)),
         ("POST", "/api/org/terms") => terms_save(app, &ctx, body),
         ("GET", "/api/team-status") => team_status(app),
         ("GET", "/api/actions") => Ok(json!({ "actions": read_actions(&ctx, 100) })),
@@ -1282,7 +1332,7 @@ fn retry_gpu(app: &AppState, engine: Option<&Engine>, ctx: &Ctx) -> Result<Value
     let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse("503 Service Unavailable", &e))?;
     let res = st.retry_gpu();
     if let Ok(engine) = st.engine() {
-        app.set_gpu_error(engine.gpu_error.clone());
+        app.set_gpu_error(engine.gpu_error().map(str::to_string));
     }
     drop(st);
     res.map(|()| json!({ "ok": true })).map_err(|e| refuse("409 Conflict", &e))
@@ -1355,6 +1405,8 @@ fn setup_view(app: &AppState, ctx: &Ctx) -> Value {
         "python": now.python.as_deref().map(show),
         "models_dir": models_dir.as_deref().map(show),
         "voice": now.voice.as_deref().map(show),
+        "llama": now.llama.as_deref().map(show),
+        "llamas": setup::find_llama(models_dir.as_deref()).iter().map(|p| show(p)).collect::<Vec<_>>(),
         "packages": now.python.as_deref().and_then(|p| setup::packages(p).ok()),
         "pythons": setup::find_pythons().iter().map(|p| show(p)).collect::<Vec<_>>(),
         "voices": models_dir.iter().flat_map(|d| setup::find_voices(d)).map(|p| show(&p)).collect::<Vec<_>>(),
@@ -1369,6 +1421,8 @@ struct SetupReq {
     models_dir: String,
     #[serde(default)]
     voice: String,
+    #[serde(default)]
+    llama: String,
 }
 
 /// Checks each part, saves them and uses them at once. Nothing is installed.
@@ -1382,6 +1436,10 @@ fn save_setup(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> 
     if models_dir.as_ref().is_some_and(|d| !d.is_dir()) {
         return Err(bad("Models folder: there is no such folder".into()));
     }
+    let llama = setup::typed(&req.llama).map_err(|e| bad(format!("llama.cpp: {e}")))?;
+    if llama.as_deref().is_some_and(|p| !setup::is_llama(p)) {
+        return Err(bad("llama.cpp: choose the file called llama-server.exe".into()));
+    }
     let packages = python.as_deref().map(setup::packages).transpose().map_err(bad)?;
     if let Some(dir) = &voice {
         if !setup::is_voice(dir) {
@@ -1391,7 +1449,7 @@ fn save_setup(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> 
             return Err(bad("Speech needs a Python that has the packages torch, transformers and numpy. Maya installs nothing by itself".into()));
         }
     }
-    let new = Setup { python, models_dir, voice, model: setup::load(&app.root).model };
+    let new = Setup { python, models_dir, voice, llama, model: setup::load(&app.root).model };
     setup::save(&app.root, &new).map_err(|e| refuse("500 Internal Server Error", &e))?;
     app.use_setup(new);
     Ok(setup_view(app, ctx))
@@ -1404,16 +1462,23 @@ fn use_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) ->
         .into_iter()
         .find(|(e, _)| e.id == req.id)
         .ok_or_else(|| refuse("404 Not Found", "No such model"))?;
+    // Said before the model in use is given up for one that can't start.
+    if !crate::tefq_engine::TefqMoeEngine::is_tefq_pack_dir(&dir) && crate::local_model::program().is_none() {
+        return Err(refuse("409 Conflict", crate::local_model::NO_PROGRAM));
+    }
     let e = engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?;
     // Waits its turn: answers already running finish first.
     let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse("503 Service Unavailable", &e))?;
-    let res = st.switch_model(&dir, |engine| models::health(engine).map(drop));
+    let res = st.switch_model(&dir, |engine| engine.check());
     if let Ok(engine) = st.engine() {
-        app.set_gpu_error(engine.gpu_error.clone());
+        app.set_context(engine.context_len());
+        app.set_gpu_error(engine.gpu_error().map(str::to_string));
     }
     if let Ok(mut current) = app.current_model.lock() {
         *current = st.engine().is_ok().then(|| st.model_dir().to_path_buf());
     }
+    // Before the model is free again, so no waiting picture reaches the wrong one.
+    app.match_encoders();
     if let Some(h) = &app.harness {
         h.set_promoted_off(app.model_changed());
     }
@@ -1674,7 +1739,7 @@ struct ChatReq {
     video_secs: Vec<f32>,
 }
 
-const MAX_CHAT_IMAGES: usize = 2;
+pub(crate) const MAX_CHAT_IMAGES: usize = 2;
 const MAX_VIDEO_FRAMES: usize = 8;
 
 /// Standard or URL-safe base64, optionally as a data: URL.
@@ -1685,7 +1750,7 @@ fn decode_b64(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Decodes chat pictures (or video frames) at the trust boundary: only PNG, JPEG or WebP.
-fn decode_images(list: &[String], max: usize) -> Result<Vec<Vec<u8>>, &'static str> {
+pub(crate) fn decode_images(list: &[String], max: usize) -> Result<Vec<Vec<u8>>, &'static str> {
     if list.len() > max {
         return Err("Send at most two pictures, or one short video, per message");
     }
@@ -1729,6 +1794,11 @@ fn decode_media(req: &ChatReq) -> Result<Media, &'static str> {
     Ok((images, audio, note))
 }
 
+/// The first message kept in the prompt: at or after `first`, moving only every `HISTORY_STEP` messages.
+fn cut_point(first: usize, len: usize) -> usize {
+    first.next_multiple_of(HISTORY_STEP).min(len.saturating_sub(1))
+}
+
 fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8], w: &mut W) -> Result<(), String> {
     let req: ChatReq = match parse(body) {
         Ok(r) => r,
@@ -1744,7 +1814,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     };
     let has_media = !images.is_empty() || !audio.is_empty();
     if has_media && !app.pictures() {
-        return json_err(w, "400 Bad Request", "The model running now can't see pictures or hear sound clips. Start Maya with Qwen3-Omni (--omni) to use them.");
+        return json_err(w, "400 Bad Request", "The model running now can't see pictures or hear sound clips. Choose UI-TARS (pictures) or Qwen3-Omni (both) in Settings, under Models, to use them.");
     }
     let settings = run_mode::load(&app.root, ctx.kind, &ctx.space);
     let key = online_key(app, ctx);
@@ -1815,7 +1885,8 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             system.push_str("\nThis is a spoken conversation: answer in one or two short sentences with only what matters most. No lists, no markdown.");
         }
         // Prompt and answer share the context: keep the newest turns that fit (capped at HISTORY_MESSAGES for the model), then the file.
-        let budget = (CONTEXT_TOKENS - max_tokens - 64) * CHARS_PER_TOKEN;
+        let context = app.context.load(Ordering::Relaxed);
+        let budget = context.saturating_sub(max_tokens + 64) * CHARS_PER_TOKEN;
         let mut first = s.history.len().saturating_sub(1);
         let mut used = system.len() + s.history.last().map_or(0, |m| m.content.len());
         let reserve = (if doc.is_some() { DOC_CHARS_IN_CHAT + 200 } else { 0 }) + screen.as_ref().map_or(0, |t| t.len() + 300);
@@ -1823,6 +1894,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             first -= 1;
             used += s.history[first].content.len();
         }
+        first = cut_point(first, s.history.len());
         if used > budget {
             s.history.pop();
             return json_err(w, "413 Payload Too Large", "That message is too long for the local model. Shorten it or split it");
@@ -1858,6 +1930,43 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     if let Some((name, text)) = &doc {
         sse(w, &json!({ "doc": name, "readable": text.is_ok() }));
     }
+    if let (Some(spec), Some((name, Ok(text)))) = (&reader, &doc) {
+        let mut guard = match lock_engine(app, engine, w) {
+            Ok(g) => g,
+            Err(e) => {
+                sse(w, &json!({ "error": e }));
+                return Ok(());
+            }
+        };
+        let st = &mut *guard;
+        sse(w, &json!({ "reading": name }));
+        let mut agent = EngineAgent::new(st.engine_mut()?, 0.0);
+        let mut keep = || sse_keepalive(w);
+        let notes = match subagent::digest_cancellable(&mut agent, spec, name, text, &message, &mut keep) {
+            Ok(d) => d.text,
+            Err(e) if e.contains("cancelled") => return Ok(()),
+            Err(e) => format!("(The file could not be read in parts: {e})"),
+        };
+        msgs[0].content = msgs[0].content.replace(DIGEST_SLOT, &notes);
+    }
+    let look = if !has_media {
+        None
+    } else {
+        let what = if media_note.is_some() { "your video" } else if images.is_empty() { "your sound clip" } else { "your picture" };
+        sse(w, &json!({ "reading": what }));
+        let mut turns: Vec<(String, String)> = msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
+        if let (Some(note), Some(last)) = (&media_note, turns.last_mut()) {
+            last.1 = format!("{note}\n{}", last.1);
+        }
+        match app.look(turns, images, audio, &mut || sse_keepalive(w)) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                crate::maya::log::error(&format!("reading {what} failed: {e}"));
+                sse(w, &json!({ "error": format!("Maya couldn't read {what}; see server log") }));
+                return Ok(());
+            }
+        }
+    };
     let mut guard = match lock_engine(app, engine, w) {
         Ok(g) => g,
         Err(e) => {
@@ -1866,21 +1975,6 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         }
     };
     let st = &mut *guard;
-    if let (Some(spec), Some((name, Ok(text)))) = (&reader, &doc) {
-        sse(w, &json!({ "reading": name }));
-        let mut agent = EngineAgent::new(st.engine_mut()?, 0.0);
-        let mut keep = || sse_keepalive(w);
-        let notes = match subagent::digest_cancellable(&mut agent, spec, name, text, &message, &mut keep) {
-            Ok(d) => d.text,
-            Err(e) if e.contains("cancelled") => {
-                drop(guard);
-                return Ok(());
-            }
-            Err(e) => format!("(The file could not be read in parts: {e})"),
-        };
-        msgs[0].content = msgs[0].content.replace(DIGEST_SLOT, &notes);
-    }
-    let prompt = format_chat_prompt(&msgs, &st.model_type);
     let cfg = TefqGenerateConfig { max_tokens, greedy: profile.temperature <= 1e-6, temperature: profile.temperature, seed: 42 };
     let engine = match st.engine_mut() {
         Ok(e) => e,
@@ -1891,18 +1985,9 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     };
     // Replies to people are never steered; emotion vectors are for the office agents only.
     let res = engine.set_steering(Vec::new()).and_then(|()| {
-        let mm = if !has_media {
-            None
-        } else {
-            let what = if media_note.is_some() { "your video" } else if images.is_empty() { "your sound clip" } else { "your picture" };
-            sse(w, &json!({ "reading": what }));
-            let mut turns: Vec<(String, String)> = msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
-            if let (Some(note), Some(last)) = (&media_note, turns.last_mut()) {
-                last.1 = format!("{note}\n{}", last.1);
-            }
-            let mut omni = app.omni.lock().map_err(|_| "picture lock poisoned".to_string())?;
-            Some(omni.as_mut().ok_or("pictures are off")?.prepare(&turns, &images, &audio)?)
-        };
+        if let Some(look) = &look {
+            app.still_in_use(look)?;
+        }
         let mut on_text = |d: &str| {
             if d.is_empty() {
                 sse_keepalive(w)
@@ -1910,10 +1995,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
                 sse(w, &json!({ "delta": d }))
             }
         };
-        match &mm {
-            None => engine.generate_streaming(&prompt, &cfg, Some(&mut on_text)),
-            Some(mm) => engine.generate_multimodal(mm, &cfg, Some(&mut on_text)),
-        }
+        engine.chat(&msgs, look.as_ref().map(|l| &l.seen), &cfg, Some(&mut on_text))
     });
     // Steering is per request: never let one user's state leak into the next request.
     let _ = engine.set_steering(Vec::new());
@@ -2171,16 +2253,29 @@ fn mentioned_file(app: &AppState, ctx: &Ctx, message: &str) -> Option<(String, R
     Some((name, text))
 }
 
-fn org_terms(app: &AppState) -> Vec<String> {
-    std::fs::read_to_string(app.org_dir().join("terms.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// The office's private terms. A list that can't be read is an error: "no terms" would send them out.
+fn org_terms(app: &AppState) -> Result<Vec<String>, String> {
+    match std::fs::read_to_string(app.org_dir().join("terms.json")) {
+        Ok(s) => serde_json::from_str(&s).map_err(|_| "The company's private terms can't be read. An administrator has to save them again".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("The company's private terms can't be opened: {e}")),
+    }
+}
+
+/// The words this account never sends out.
+fn private_terms(app: &AppState, ctx: &Ctx) -> Result<Vec<String>, String> {
+    match ctx.kind {
+        AccountKind::Office => org_terms(app),
+        AccountKind::Personal => Ok(Vec::new()),
+    }
 }
 
 /// A chat message answered online: scrubbed, checked and logged by `online::send`.
 fn online_chat<W: Write>(app: &AppState, ctx: &Ctx, settings: &RunSettings, key: &KeyInfo, message: &str, w: &mut W) -> Result<(), String> {
-    let terms = if ctx.kind == AccountKind::Office { org_terms(app) } else { Vec::new() };
+    let terms = match private_terms(app, ctx) {
+        Ok(terms) => terms,
+        Err(why) => return json_err(w, "409 Conflict", &why),
+    };
     let scrubbed = scrub::scrub(message, &terms);
     let env = RoutingEnvelope { payload: scrubbed.text, node_ids: Vec::new(), map: scrubbed.map };
     let to = match key.kind {
@@ -2189,7 +2284,7 @@ fn online_chat<W: Write>(app: &AppState, ctx: &Ctx, settings: &RunSettings, key:
         ProviderKind::ApiKey | ProviderKind::LocalServer | ProviderKind::Videos => Thinking::Online { provider: key.id.clone(), model: key.model.clone() },
     };
     let most = env.payload.len() / 4 + ONLINE_MAX_TOKENS as usize;
-    if let Err(why) = spend::allow(&keys_dir(app, ctx), now_unix(), 0.0, 0.0, key.price, most) {
+    if let Err(why) = spend::allow(&keys_dir(app, ctx), now_unix(), "", 0.0, key.price, most) {
         return json_err(w, "409 Conflict", &why);
     }
     // Only history that stays on this computer is used; the provider gets this message alone.
@@ -2285,10 +2380,11 @@ fn online_key(app: &AppState, ctx: &Ctx) -> Option<KeyInfo> {
 fn spend_view(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     let dir = keys_dir(app, ctx);
     let caps = spend::load_caps(&dir).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    let spent = spend::month_total(&dir, now_unix()).map_err(|e| refuse("500 Internal Server Error", &e))?;
     Ok(json!({
         "per_goal_cents": caps.per_goal_cents,
         "per_month_cents": caps.per_month_cents,
-        "spent_cents": spend::month_total(&dir, now_unix()),
+        "spent_cents": spent,
         "can_change": may_change_online(app, ctx).is_ok(),
     }))
 }
@@ -2381,13 +2477,13 @@ fn remove_key(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
 
 fn voice(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
     app.transcribe_wav(body)
-        .map(|text| json!({ "text": text }))
+        .map(|(text, language)| json!({ "text": text, "language": language }))
         .map_err(|(status, msg)| refuse(status, &msg))
 }
 
 impl AppState {
     /// Shared local Whisper transcription for both Maya UI (`/api/voice`) and OpenAI `/v1/audio/transcriptions` (DeskDive).
-    pub fn transcribe_wav(&self, body: &[u8]) -> Result<String, (&'static str, String)> {
+    pub fn transcribe_wav(&self, body: &[u8]) -> Result<(String, Option<String>), (&'static str, String)> {
         check_wav(body).map_err(|e| ("400 Bad Request", e.to_string()))?;
         let mut guard = self.voice.lock().map_err(|_| ("500 Internal Server Error", "voice lock poisoned".to_string()))?;
         let v = guard
@@ -3306,6 +3402,13 @@ fn run_on_desk<W: Write>(_: &AppState, _: &Engine, _: &str, _: &mut Vec<String>,
     control::End::Failed("using the mouse and keyboard works on Windows only".into())
 }
 
+/// What the user sees while the model chooses the next step.
+#[cfg(windows)]
+fn waiting_text(secs: u64) -> String {
+    let slow = if secs >= 45 { " This model is slow for this job: one marked Fits in Settings, under Models, is faster." } else { "" };
+    format!("Reading the screen and choosing the next step, {}:{:02} \u{b7} Esc to stop.{slow}", secs / 60, secs % 60)
+}
+
 /// The real computer and the loaded model, for one task.
 #[cfg(windows)]
 struct DeskHost<'a, W: Write> {
@@ -3334,30 +3437,36 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
     }
 
     fn think(&mut self, system: &str, user: &str, picture: Option<&[u8]>) -> Result<String, String> {
-        let mut guard = lock_engine(self.app, Some(self.engine), self.w)?;
-        let st = &mut *guard;
         let msgs = [OpenAiChatMessage { role: "system".into(), content: system.into() }, OpenAiChatMessage { role: "user".into(), content: user.into() }];
         let cfg = TefqGenerateConfig { max_tokens: 160, greedy: true, temperature: 0.0, seed: 42 };
-        st.engine_mut()?.set_steering(Vec::new())?;
-        let mm = match picture {
-            Some(png) => {
-                let turns: Vec<(String, String)> = msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
-                let mut omni = self.app.omni.lock().map_err(|_| "picture lock poisoned".to_string())?;
-                Some(omni.as_mut().ok_or("pictures are off")?.prepare(&turns, &[png.to_vec()], &[])?)
-            }
-            None => None,
-        };
-        let prompt = format_chat_prompt(&msgs, &st.model_type);
-        let (w, esc, caption, hud_stop) = (&mut *self.w, &self.desk, self.caption.clone(), self.hud_stop);
+        let (w, esc, hud_stop) = (&mut *self.w, &self.desk, self.hud_stop);
+        let (began, mut shown, mut caption) = (Instant::now(), 0, self.caption.clone());
         // Every token: still watched, no Esc, no Stop on the pill (and the pill stays up).
         let mut on_text = |_: &str| {
+            // A big model can read the screen for minutes. Without a clock that looks frozen.
+            let secs = began.elapsed().as_secs();
+            if secs >= 3 && secs != shown {
+                shown = secs;
+                caption = waiting_text(secs);
+                sse(w, &json!({ "waiting": caption }));
+            }
             let pill_ok = crate::maya::hud::report("thinking", &caption, None).map_or(true, |(seq, _)| seq <= hud_stop);
             sse_keepalive(w) && !esc.esc_pressed() && pill_ok
         };
-        let r = match &mm {
-            Some(mm) => st.engine_mut()?.generate_multimodal(mm, &cfg, Some(&mut on_text)),
-            None => st.engine_mut()?.generate_streaming(&prompt, &cfg, Some(&mut on_text)),
+        let look = match picture {
+            Some(png) => {
+                let turns = msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
+                Some(self.app.look(turns, vec![png.to_vec()], Vec::new(), &mut || on_text(""))?)
+            }
+            None => None,
         };
+        let mut guard = acquire_engine(&self.app.engine_queue, Some(&self.app.waiting), self.engine, |_| on_text(""))?;
+        let st = &mut *guard;
+        st.engine_mut()?.set_steering(Vec::new())?;
+        if let Some(look) = &look {
+            self.app.still_in_use(look)?;
+        }
+        let r = st.engine_mut()?.chat(&msgs, look.as_ref().map(|l| &l.seen), &cfg, Some(&mut on_text));
         r.map(|r| r.text)
     }
 
@@ -3482,10 +3591,8 @@ fn terms_save(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> 
     if terms.len() > 200 || terms.iter().any(|t| t.len() > 60) {
         return Err(refuse("400 Bad Request", "Up to 200 terms of at most 60 characters"));
     }
-    let org = app.org_dir();
-    std::fs::create_dir_all(&org).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
     let json = serde_json::to_string(&terms).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
-    std::fs::write(org.join("terms.json"), json).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
+    super::save_file(&app.org_dir().join("terms.json"), json).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
     Ok(json!({ "terms": terms }))
 }
 
@@ -3843,7 +3950,7 @@ fn scrub_preview(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusa
     if req.text.chars().count() > MAX_DOC_CHARS {
         return Err(refuse("400 Bad Request", "Text must be at most 12,000 characters"));
     }
-    let terms = if ctx.kind == AccountKind::Office { org_terms(app) } else { Vec::new() };
+    let terms = private_terms(app, ctx).map_err(|e| refuse("500 Internal Server Error", &e))?;
     let s = scrub::scrub(&req.text, &terms);
     let kinds: Vec<&str> = s.map.iter().map(|(p, _)| p.split('_').next().unwrap_or("")).collect();
     Ok(json!({ "text": s.text, "replaced": s.map.len(), "kinds": kinds }))
@@ -4002,7 +4109,7 @@ mod tests {
         app.use_setup(Setup { python: Some("python".into()), voice: Some("whisper".into()), ..Setup::default() });
         let tok = sign_in(&app, "asha", "correct horse");
         let app = Arc::new(app);
-        let _busy = (app.voice.lock().unwrap(), app.omni.lock().unwrap());
+        let _busy = app.voice.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let a = Arc::clone(&app);
         std::thread::spawn(move || tx.send(body_of(&call(&a, "GET", "/api/me", Some(&tok), ""))));
@@ -4486,7 +4593,7 @@ mod tests {
         assert_eq!(body_of(&call(&app, "GET", "/api/computer", Some(&asha), "")), json!({ "can_change": false }));
         assert!(call(&app, "POST", "/api/computer", Some(&boss), &body).starts_with("HTTP/1.1 200"));
         assert_eq!(body_of(&call(&app, "GET", "/api/models", Some(&boss), ""))["models"][0]["id"], "first", "used at once");
-        for bad in [json!({ "models_dir": "C:\\no\\such" }), json!({ "voice": packs.display().to_string() }), json!({ "python": "python" })] {
+        for bad in [json!({ "models_dir": "C:\\no\\such" }), json!({ "voice": packs.display().to_string() }), json!({ "python": "python" }), json!({ "llama": std::env::current_exe().unwrap().display().to_string() })] {
             assert!(call(&app, "POST", "/api/computer", Some(&boss), &bad.to_string()).starts_with("HTTP/1.1 400"), "{bad}");
         }
         assert_eq!(setup::load(&app.root).models_dir, Some(packs), "a refused change keeps the old setup");
@@ -4520,6 +4627,12 @@ mod tests {
         assert_eq!(body_of(&ask("GET", "/api/placement", ""))["places"][0]["id"], "here");
         assert!(ask("POST", "/api/run-mode", r#"{"mode":"offline"}"#).starts_with("HTTP/1.1 200"));
         assert_eq!(body_of(&ask("GET", "/api/me", ""))["first_run"], false, "asked once");
+        // A GGUF model without llama.cpp says what is missing, and the model in use stays.
+        std::fs::create_dir_all(packs.join("other")).unwrap();
+        std::fs::write(packs.join("other").join("m.gguf"), "x").unwrap();
+        let r = ask("POST", "/api/models/use", r#"{"id":"other"}"#);
+        assert!(r.starts_with("HTTP/1.1 409") && r.contains("llama-server.exe"), "{r}");
+        assert!(engine.lock().unwrap().engine().is_ok());
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
@@ -4547,6 +4660,23 @@ mod tests {
         assert!(post(&mina, &second, "discard").starts_with("HTTP/1.1 404"));
         assert!(post(&ravi, &second, "discard").starts_with("HTTP/1.1 200"));
         assert!(call(&app, "GET", &format!("/api/goals/{second}"), Some(&ravi), "").starts_with("HTTP/1.1 404"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_nothing_is_sent_while_the_private_terms_cannot_be_read() {
+        let stub = Helper::new(&[("", &[OK])]);
+        let app = online_office("badterms", stub.clone());
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        std::fs::write(app.org_dir().join("terms.json"), r#"["ProjectX""#).unwrap();
+        let r = call(&app, "POST", "/api/chat", Some(&ravi), r#"{"message":"Is ProjectX late?"}"#);
+        assert!(!r.starts_with("HTTP/1.1 200"), "{r}");
+        let id = new_goal(&app, &ravi, &json!({ "text": "Is ProjectX late?" }));
+        call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&ravi), "");
+        let done = finished_goal(&app, &ravi, &id);
+        assert!(stub.sent().is_empty(), "{:?}", stub.sent());
+        assert!(done.to_string().contains("private terms"), "the goal says why: {done}");
+        assert!(call(&app, "GET", "/api/org/terms", Some(&ravi), "").starts_with("HTTP/1.1 500"));
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
@@ -4896,6 +5026,13 @@ mod tests {
         assert_eq!(get()["runs"], 0);
         let _ = std::fs::remove_dir_all(site);
         let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_a_long_wait_shows_a_clock_and_then_the_reason() {
+        assert!(waiting_text(9).contains("0:09") && !waiting_text(9).contains("slow"));
+        assert!(waiting_text(80).contains("1:20") && waiting_text(80).contains("slow"));
     }
 
     #[test]
@@ -6362,6 +6499,82 @@ mod tests {
         let r = call(&app, "POST", "/api/chat", Some(&asha), &json!({ "message": "what is this sound?", "audio": [wav] }).to_string());
         assert!(r.starts_with("HTTP/1.1 400") && r.contains("hear sound clips"), "{r}");
         assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["pictures"], false);
+    }
+
+    #[test]
+    fn test_pictures_follow_the_model_in_use_and_never_hold_it_up() {
+        let mut app = app("omni_follow");
+        let packs = app.root.join("packs");
+        for (dir, name) in [("omni", "Qwen3-Omni-Test"), ("text", "Text-Test")] {
+            crate::tefq_engine::tests::write_synthetic_pack(&packs.join(dir), 128);
+            let path = packs.join(dir).join("manifest.json");
+            let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            m["model_name"] = json!(name);
+            std::fs::write(&path, m.to_string()).unwrap();
+        }
+        let original = packs.join("original");
+        std::fs::create_dir_all(&original).unwrap();
+        for f in ["preprocessor_config.json", "chat_template.json", "model.safetensors"] {
+            std::fs::write(original.join(f), "{}").unwrap();
+        }
+        std::fs::write(original.join("config.json"), r#"{"model_type":"qwen3_omni_moe"}"#).unwrap();
+
+        app.set_model_dir(&packs.join("text"));
+        app.use_setup(Setup { python: Some("no-such-python".into()), ..Setup::default() });
+        assert!(!app.pictures(), "a text model sees nothing");
+        // Maya started with the text model; the user switches to Omni, and later back.
+        let switch = |name: &str| {
+            *app.current_model.lock().unwrap() = Some(packs.join(name));
+            app.match_encoders();
+        };
+        switch("omni");
+        assert!(app.pictures());
+        let first = Look { seen: Seen::Rows(Default::default()), by: app.encoders() };
+        assert!(app.still_in_use(&first).is_ok());
+
+        // Someone else is using the model: the picture is read (here: fails) without waiting for it.
+        let opts = crate::tefq_engine::TefqLoadOptions { vram_cap_mb: None, ram_cap_mb: None, is_looped: false, force_cpu: true };
+        let engine: Engine = Arc::new(Mutex::new(TefqServerState::empty(opts)));
+        let busy = engine.lock().unwrap();
+        let tok = sign_in(&app, "asha", "correct horse");
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let body = json!({ "message": "what is this?", "images": [png] }).to_string();
+        let r = std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (app, engine, tok) = (&app, &engine, &tok);
+            s.spawn(move || {
+                let mut out = Vec::new();
+                handle(app, Some(engine), "POST", "/api/chat", Some(&format!("Bearer {tok}")), body.as_bytes(), &mut out).unwrap();
+                tx.send(String::from_utf8(out).unwrap())
+            });
+            let r = rx.recv_timeout(Duration::from_secs(10));
+            drop(busy);
+            r.expect("the picture waited for the model")
+        });
+        assert!(r.contains("couldn't read your picture"), "{r}");
+
+        switch("text");
+        assert!(!app.pictures());
+        assert!(app.still_in_use(&first).is_err(), "rows for Omni must not reach another model");
+
+        // A GGUF model with its picture file reads pictures itself; one without can't.
+        for f in ["m.gguf", "mmproj-m.gguf"] {
+            std::fs::create_dir_all(packs.join("tars")).unwrap();
+            assert!(!app.pictures());
+            std::fs::write(packs.join("tars").join(f), "x").unwrap();
+            switch("tars");
+        }
+        assert!(app.pictures());
+        assert!(matches!(app.look(vec![], vec![vec![1]], vec![], &mut || true), Ok(Look { seen: Seen::Files { .. }, by: None })));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_old_messages_leave_a_few_at_a_time() {
+        // One more message at a time: the start of the prompt moves only every few messages.
+        let cuts: Vec<usize> = (20..36).map(|len| cut_point(len - 12, len)).collect();
+        assert_eq!(cuts, [8, 16, 16, 16, 16, 16, 16, 16, 16, 24, 24, 24, 24, 24, 24, 24]);
+        assert_eq!((cut_point(0, 5), cut_point(3, 4), cut_point(9, 10)), (0, 3, 9), "a short chat is whole, and the newest message always stays");
     }
 
     /// "hello world" in standard base64.

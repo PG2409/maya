@@ -191,8 +191,14 @@ impl SafetensorsInspector {
         Ok((metadata, tensors))
     }
 
-    /// Inspect a directory containing model.safetensors or model.safetensors.index.json.
+    /// Inspect a converted model (manifest.json), or a directory containing model.safetensors or
+    /// model.safetensors.index.json.
     pub fn inspect_directory(dir: &Path) -> Result<ModelMetadata, String> {
+        if crate::tefq_engine::TefqMoeEngine::is_tefq_pack_dir(dir) {
+            let raw = std::fs::read_to_string(dir.join("manifest.json")).map_err(|e| format!("failed to read manifest.json: {e}"))?;
+            let manifest = serde_json::from_str(&raw).map_err(|e| format!("invalid manifest.json: {e}"))?;
+            return Ok(crate::convert::metadata_from_manifest(&manifest));
+        }
         let config_path = dir.join("config.json");
         let config_val = if config_path.exists() {
             let data = std::fs::read_to_string(&config_path)

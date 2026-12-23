@@ -2,7 +2,7 @@
 //!
 //! Enforces the **EXCLUSIVE invariant**: an expert `(layer, expert)` resides in at most
 //! one of `HOT` or `WARM` at any point in time. Cold misses promote directly to `HOT`;
-//! `HOT` evictions demote asynchronously via `TefqGpuRuntime::download_u8_async_into_vec`
+//! `HOT` evictions demote asynchronously via `TefqGpuRuntime::download_u8_len_async_into_vec`
 //! into `WARM` (or move `CpuPack` directly) without stalling the compute stream.
 
 use crate::gpu_runtime::TefqGpuRuntime;
@@ -59,6 +59,15 @@ pub struct ExpertCatalogEntry {
     pub w2_offset: usize,
     pub w2_bytes: usize,
     pub w2_dtype: WeightDtype,
+}
+
+impl ExpertCatalogEntry {
+    /// Q4_K gate and up with a Q4_K or Q6_K down matrix run in one combined kernel.
+    pub(crate) fn has_fused_kernel(&self) -> bool {
+        self.w1_dtype == WeightDtype::Q4K
+            && self.w3_dtype == WeightDtype::Q4K
+            && matches!(self.w2_dtype, WeightDtype::Q4K | WeightDtype::Q6K)
+    }
 }
 
 /// Resident `HOT`-tier payload for one expert.
@@ -155,71 +164,75 @@ impl ColdIoRingReader {
         self.stage_ring_bytes
     }
 
-    pub fn read_expert_pack(&mut self, offset: u64, size_bytes: usize) -> Result<Vec<u8>, String> {
-        let mut out = self.read_expert_packs_batch(&[(offset, size_bytes)])?;
+    fn read_expert_pack(&mut self, offset: u64, size_bytes: usize, pool: &mut Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+        let mut out = self.read_expert_packs_batch(&[(offset, size_bytes)], pool)?;
         out.pop()
             .ok_or_else(|| "IoRing single cold read returned empty result".to_string())
     }
 
-    pub fn read_expert_packs_batch(
+    /// Reads packs into buffers from `pool` where it has some: fresh memory costs a page fault every 4 KiB.
+    fn read_expert_packs_batch(
         &mut self,
         items: &[(u64, usize)],
+        pool: &mut Vec<Vec<u8>>,
     ) -> Result<Vec<Vec<u8>>, String> {
-        const MAX_IORING_QD: usize = 16;
-        if items.is_empty() {
-            return Ok(Vec::new());
+        let mut results = Vec::with_capacity(items.len());
+        while results.len() < items.len() {
+            let layout = self.submit(&items[results.len()..])?;
+            results.extend(self.collect(&layout, pool)?);
         }
-
-        let mut results: Vec<Vec<u8>> = Vec::with_capacity(items.len());
-        let mut idx = 0usize;
-
-        while idx < items.len() {
-            let mut reqs: Vec<IoReadRequest> = Vec::with_capacity(MAX_IORING_QD);
-            let mut layout: Vec<(usize, usize)> = Vec::with_capacity(MAX_IORING_QD);
-            let mut stage_cursor = 0usize;
-
-            while idx < items.len() && reqs.len() < MAX_IORING_QD {
-                let (offset, size_bytes) = items[idx];
-                let aligned_len = size_bytes.div_ceil(STORAGE_PAGE_ALIGN) * STORAGE_PAGE_ALIGN;
-                if aligned_len > self.stage_buf.len() {
-                    return Err(format!(
-                        "Expert pack size {aligned_len} exceeds registered STAGE buffer {}",
-                        self.stage_buf.len()
-                    ));
-                }
-                if stage_cursor + aligned_len > self.stage_buf.len() {
-                    break;
-                }
-                reqs.push(IoReadRequest {
-                    file: self.file_handle,
-                    file_offset: offset,
-                    dst_buf: self.stage_buf_id,
-                    dst_offset: stage_cursor as u32,
-                    len: aligned_len as u32,
-                    user_tag: reqs.len() as u64,
-                });
-                layout.push((stage_cursor, size_bytes));
-                stage_cursor += aligned_len;
-                idx += 1;
-            }
-
-            self.backend.submit_batch(&reqs)?;
-            let mut completions = Vec::with_capacity(reqs.len());
-            self.backend.poll_completions(&mut completions, reqs.len())?;
-            for (_, hr) in &completions {
-                if *hr < 0 {
-                    return Err(format!(
-                        "IoRing cold read failed: HRESULT 0x{:08x}",
-                        *hr as u32
-                    ));
-                }
-            }
-            for &(dst_off, size_bytes) in &layout {
-                results.push(self.stage_buf[dst_off..dst_off + size_bytes].to_vec());
-            }
-        }
-
         Ok(results)
+    }
+
+    /// Starts reading as many of the first `items` as fit at once and returns where each will lie in
+    /// `stage_buf`. Nothing else may use the reader until `collect` has taken them.
+    fn submit(&mut self, items: &[(u64, usize)]) -> Result<Vec<(usize, usize)>, String> {
+        const MAX_IORING_QD: usize = 16;
+        let mut reqs: Vec<IoReadRequest> = Vec::with_capacity(MAX_IORING_QD);
+        let mut layout: Vec<(usize, usize)> = Vec::with_capacity(MAX_IORING_QD);
+        let mut stage_cursor = 0usize;
+        for &(offset, size_bytes) in items.iter().take(MAX_IORING_QD) {
+            let aligned_len = size_bytes.div_ceil(STORAGE_PAGE_ALIGN) * STORAGE_PAGE_ALIGN;
+            if aligned_len > self.stage_buf.len() {
+                return Err(format!(
+                    "Expert pack size {aligned_len} exceeds registered STAGE buffer {}",
+                    self.stage_buf.len()
+                ));
+            }
+            if stage_cursor + aligned_len > self.stage_buf.len() {
+                break;
+            }
+            reqs.push(IoReadRequest {
+                file: self.file_handle,
+                file_offset: offset,
+                dst_buf: self.stage_buf_id,
+                dst_offset: stage_cursor as u32,
+                len: aligned_len as u32,
+                user_tag: reqs.len() as u64,
+            });
+            layout.push((stage_cursor, size_bytes));
+            stage_cursor += aligned_len;
+        }
+        self.backend.submit_batch(&reqs)?;
+        Ok(layout)
+    }
+
+    /// Waits for the reads `submit` started and copies them out.
+    fn collect(&mut self, layout: &[(usize, usize)], pool: &mut Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, String> {
+        let mut completions = Vec::with_capacity(layout.len());
+        self.backend.poll_completions(&mut completions, layout.len())?;
+        if let Some((_, hr)) = completions.iter().find(|(_, hr)| *hr < 0) {
+            return Err(format!("IoRing cold read failed: HRESULT 0x{:08x}", *hr as u32));
+        }
+        Ok(layout
+            .iter()
+            .map(|&(off, size_bytes)| {
+                let mut pack = pool.pop().unwrap_or_default();
+                pack.clear();
+                pack.extend_from_slice(&self.stage_buf[off..off + size_bytes]);
+                pack
+            })
+            .collect())
     }
 }
 
@@ -294,19 +307,36 @@ pub struct StoreProfile {
     pub d2h_calls: u64,
 }
 
+/// Disk reads under way for `prefetch_to_warm`.
+struct ReadAhead {
+    layer: usize,
+    ids: Vec<u32>,
+    /// Where each pack lands in the reader's buffer.
+    layout: Vec<(usize, usize)>,
+}
+
 /// Exclusive 4-tier expert store with $O(\log n)$ LRU, async D2H demotion, and dynamic `shrink_to`.
 pub struct FourTierExpertStore {
     catalog: Vec<Vec<ExpertCatalogEntry>>,
     caps: TierCaps,
     hot_used_bytes: u64,
     warm_used_bytes: u64,
+    /// Set while a prompt is read: it goes through nearly all experts in turn, so swapping one hot
+    /// expert for another only costs time.
+    pub(crate) sweeping: bool,
+    /// What HOT gave up for a long chat (`lend_gpu_memory`).
+    lent_bytes: u64,
     hot_cache: HashMap<(usize, usize), CachedExpert>,
     hot_lru: LruIndex,
     warm_cache: HashMap<(usize, usize), Vec<u8>>,
     warm_lru: LruIndex,
+    /// Recent uses, for choosing what stays in `HOT`.
     freq: HashMap<(usize, usize), u32>,
+    /// Uses over weeks, `[layer][expert]`, for `preload` at the next start.
+    uses: Vec<Vec<u32>>,
     access_ticks: u64,
     ioring: Option<ColdIoRingReader>,
+    ahead: Option<ReadAhead>,
     fallback_file: Option<File>,
     gpu_free_pool: Vec<CudaSlice<u8>>,
     cpu_free_pool: Vec<Vec<u8>>,
@@ -330,10 +360,13 @@ impl FourTierExpertStore {
         let est_hot = (caps.hot_bytes / avg_pack) as usize;
         let est_warm = (caps.warm_bytes / avg_pack) as usize;
         Self {
+            uses: catalog.iter().map(|l| vec![0; l.len()]).collect(),
             catalog,
             caps,
             hot_used_bytes: 0,
             warm_used_bytes: 0,
+            sweeping: false,
+            lent_bytes: 0,
             hot_cache: HashMap::with_capacity(est_hot),
             hot_lru: LruIndex::with_capacity(est_hot),
             warm_cache: HashMap::with_capacity(est_warm),
@@ -341,6 +374,7 @@ impl FourTierExpertStore {
             freq: HashMap::with_capacity(est_hot + est_warm),
             access_ticks: 0,
             ioring,
+            ahead: None,
             fallback_file,
             gpu_free_pool: Vec::new(),
             cpu_free_pool: Vec::new(),
@@ -414,6 +448,40 @@ impl FourTierExpertStore {
         };
     }
 
+    pub fn uses(&self) -> &[Vec<u32>] {
+        &self.uses
+    }
+
+    /// Fills `HOT`, then `WARM`, with the experts used most before. Old counts are halved, so habits
+    /// may change. Counts of another model are ignored.
+    pub fn preload(&mut self, uses: Vec<Vec<u32>>, gpu: Option<&TefqGpuRuntime>) -> Result<(), String> {
+        if uses.len() != self.catalog.len() || uses.iter().zip(&self.catalog).any(|(u, c)| u.len() != c.len()) {
+            return Ok(());
+        }
+        let mut order: Vec<(u32, usize, usize)> = uses.iter().enumerate().flat_map(|(l, row)| row.iter().enumerate().map(move |(e, &n)| (n, l, e))).filter(|u| u.0 > 0).collect();
+        order.sort_unstable_by(|a, b| b.cmp(a));
+        self.uses = uses.into_iter().map(|l| l.into_iter().map(|n| n / 2).collect()).collect();
+        let mut left = [self.caps.hot_bytes, self.caps.warm_bytes];
+        let mut plan = vec![[Vec::new(), Vec::new()]; self.catalog.len()];
+        let mut tier = 0;
+        for (_, l, e) in order {
+            let size = self.catalog[l][e].size_bytes as u64;
+            if left[tier] < size {
+                tier += 1;
+            }
+            if tier > 1 || left[tier] < size {
+                break;
+            }
+            left[tier] -= size;
+            plan[l][tier].push(e as u32);
+        }
+        for (l, [hot, warm]) in plan.iter().enumerate() {
+            self.stage_cold_experts_batch(l, hot, gpu)?;
+            self.stage_cold_experts_to_warm_batch(l, warm)?;
+        }
+        Ok(())
+    }
+
     /// Counts `n` extra uses, so a batched prefill (one load serving many tokens) leaves the same
     /// use counts as running the tokens one by one, and the cache keeps the right experts hot.
     pub fn record_uses(&mut self, layer: usize, expert: usize, n: usize) {
@@ -430,9 +498,57 @@ impl FourTierExpertStore {
                 *v > 0
             });
         }
+        if let Some(n) = self.uses.get_mut(key.0).and_then(|l| l.get_mut(key.1)) {
+            *n = n.saturating_add(1);
+        }
         let entry = self.freq.entry(key).or_insert(0);
         *entry = entry.saturating_add(1);
         *entry
+    }
+
+    /// Starts reading cold experts that are needed soon, while the card works on others. They reach
+    /// `WARM` at the next `finish_prefetch`, which every other disk read does first.
+    pub fn prefetch_to_warm(&mut self, layer: usize, cold_ids: &[u32]) -> Result<(), String> {
+        self.finish_prefetch()?;
+        let items = cold_ids
+            .iter()
+            .map(|&e| self.catalog_entry(layer, e as usize).map(|c| (c.offset, c.size_bytes)).ok_or_else(|| format!("Invalid expert ({layer}, {e}) in catalog")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(ring) = self.ioring.as_mut() else { return Ok(()) };
+        if items.first().is_none_or(|&(_, size)| self.caps.warm_bytes < size as u64) {
+            return Ok(());
+        }
+        let layout = ring.submit(&items)?;
+        self.ahead = Some(ReadAhead { layer, ids: cold_ids[..layout.len()].to_vec(), layout });
+        Ok(())
+    }
+
+    /// Takes in what `prefetch_to_warm` started.
+    pub fn finish_prefetch(&mut self) -> Result<(), String> {
+        let (Some(ReadAhead { layer, ids, layout }), Some(ring)) = (self.ahead.take(), self.ioring.as_mut()) else { return Ok(()) };
+        let t_io = std::time::Instant::now();
+        let packs = ring.collect(&layout, &mut self.cpu_free_pool)?;
+        self.profile.cold_io_ns += t_io.elapsed().as_nanos() as u64;
+        self.profile.cold_calls += ids.len() as u64;
+        self.keep_cold_packs(layer, &ids, packs);
+        Ok(())
+    }
+
+    /// Puts packs just read from disk into `WARM`, unless they got into `HOT` meanwhile.
+    fn keep_cold_packs(&mut self, layer: usize, ids: &[u32], packs: Vec<Vec<u8>>) {
+        for (&eid, pack) in ids.iter().zip(packs) {
+            let key = (layer, eid as usize);
+            self.stats.cold_reads += 1;
+            self.stats.cold_bytes += pack.len() as u64;
+            if self.hot_cache.contains_key(&key) {
+                self.hot_lru.touch(key);
+                if self.cpu_free_pool.len() < 32 {
+                    self.cpu_free_pool.push(pack);
+                }
+                continue;
+            }
+            self.insert_warm(key, pack);
+        }
     }
 
     /// Batch-stages cold experts into `WARM` (CPU RAM) with zero `HOT` evictions or D2H demotions.
@@ -444,6 +560,7 @@ impl FourTierExpertStore {
         if cold_ids.is_empty() {
             return Ok(());
         }
+        self.finish_prefetch()?;
         let exp_bytes = self
             .catalog
             .get(layer)
@@ -478,22 +595,10 @@ impl FourTierExpertStore {
                 .ioring
                 .as_mut()
                 .ok_or_else(|| "IoRing reader missing during batch stage".to_string())?
-                .read_expert_packs_batch(&items)?;
+                .read_expert_packs_batch(&items, &mut self.cpu_free_pool)?;
             self.profile.cold_io_ns += t_io.elapsed().as_nanos() as u64;
             self.profile.cold_calls += chunk.len() as u64;
-            for (&eid, pack) in chunk.iter().zip(packs) {
-                let key = (layer, eid as usize);
-                self.stats.cold_reads += 1;
-                self.stats.cold_bytes += pack.len() as u64;
-                if self.hot_cache.contains_key(&key) {
-                    self.hot_lru.touch(key);
-                    if self.cpu_free_pool.len() < 32 {
-                        self.cpu_free_pool.push(pack);
-                    }
-                    continue;
-                }
-                self.insert_warm(key, pack);
-            }
+            self.keep_cold_packs(layer, chunk, packs);
         }
         Ok(())
     }
@@ -525,7 +630,7 @@ impl FourTierExpertStore {
         let victim_freq = victim.map(|(_, f)| f).unwrap_or(0);
         let should_promote = has_hot_room
             || !can_use_warm
-            || (cand_freq >= 6 && cand_freq > victim_freq);
+            || (!self.sweeping && cand_freq >= 6 && cand_freq > victim_freq);
 
         if should_promote {
             if !has_hot_room {
@@ -596,6 +701,7 @@ impl FourTierExpertStore {
         if cold_ids.is_empty() {
             return Ok(());
         }
+        self.finish_prefetch()?;
         let Some(stage_bytes) = self.ioring.as_ref().map(|r| r.stage_ring_bytes()) else {
             for &eid in cold_ids {
                 self.ensure_expert_hot(layer, eid as usize, gpu)?;
@@ -622,7 +728,7 @@ impl FourTierExpertStore {
                 .ioring
                 .as_mut()
                 .ok_or_else(|| "IoRing reader missing during batch stage".to_string())?
-                .read_expert_packs_batch(&items)?;
+                .read_expert_packs_batch(&items, &mut self.cpu_free_pool)?;
             self.profile.cold_io_ns += t_io.elapsed().as_nanos() as u64;
             self.profile.cold_calls += 1;
             for (&eid, pack) in chunk.iter().zip(packs) {
@@ -687,7 +793,23 @@ impl FourTierExpertStore {
         Ok(())
     }
 
+    /// Makes the HOT tier `bytes` smaller, down to one expert, until `return_gpu_memory`.
+    pub(crate) fn lend_gpu_memory(&mut self, bytes: usize, rt: &TefqGpuRuntime) -> Result<(), String> {
+        let largest = self.catalog.iter().flatten().map(|e| e.size_bytes as u64).max().unwrap_or(0);
+        let left = self.caps.hot_bytes.saturating_sub(bytes as u64).max(largest);
+        self.lent_bytes += self.caps.hot_bytes.saturating_sub(left);
+        self.shrink_to(TierCaps { hot_bytes: left, ..self.caps }, Some(rt))?;
+        self.gpu_free_pool.clear();
+        Ok(())
+    }
+
+    /// Gives the HOT tier back all it lent.
+    pub(crate) fn return_gpu_memory(&mut self) {
+        self.caps.hot_bytes += std::mem::take(&mut self.lent_bytes);
+    }
+
     fn read_cold_pack(&mut self, key: (usize, usize)) -> Result<Vec<u8>, String> {
+        self.finish_prefetch()?;
         let entry = self
             .catalog_entry(key.0, key.1)
             .ok_or_else(|| format!("Invalid expert key ({}, {})", key.0, key.1))?;
@@ -696,9 +818,10 @@ impl FourTierExpertStore {
 
         let t_io = std::time::Instant::now();
         let pack = if let Some(ioring) = &mut self.ioring {
-            ioring.read_expert_pack(offset, size_bytes)?
+            ioring.read_expert_pack(offset, size_bytes, &mut self.cpu_free_pool)?
         } else if let Some(file) = &mut self.fallback_file {
-            let mut buf = vec![0u8; size_bytes];
+            let mut buf = self.cpu_free_pool.pop().unwrap_or_default();
+            buf.resize(size_bytes, 0);
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| e.to_string())?;
             file.read_exact(&mut buf).map_err(|e| e.to_string())?;
@@ -751,7 +874,7 @@ impl FourTierExpertStore {
             let d_pack = if let Some(idx) = self
                 .gpu_free_pool
                 .iter()
-                .rposition(|buf| buf.len() >= pack.len())
+                .rposition(|buf| buf.len() == pack.len()) // a longer one would take room that isn't counted
             {
                 let mut recycled = self.gpu_free_pool.swap_remove(idx);
                 rt.upload_u8_into(pack, &mut recycled)?;
@@ -824,7 +947,7 @@ impl FourTierExpertStore {
                     None
                 }
             }
-            CachedExpert::Gpu { pack, size_bytes } => {
+            CachedExpert::Gpu { mut pack, size_bytes } => {
                 let res = if need_demote {
                     let rt = gpu.ok_or_else(|| {
                         "GPU runtime required for async D2H demotion of GPU CachedExpert"
@@ -835,7 +958,7 @@ impl FourTierExpertStore {
                         .pop()
                         .unwrap_or_else(|| Vec::with_capacity(size_bytes));
                     let t_d2h = std::time::Instant::now();
-                    rt.download_u8_len_async_into_vec(&pack, size_bytes, &mut host_vec)?;
+                    rt.download_u8_len_async_into_vec(&mut pack, size_bytes, &mut host_vec)?;
                     self.profile.d2h_ns += t_d2h.elapsed().as_nanos() as u64;
                     self.profile.d2h_calls += 1;
                     Some(host_vec)

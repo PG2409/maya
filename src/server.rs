@@ -23,7 +23,8 @@ use crate::stability::KeyframeAnchorPolicy;
 
 use crate::maya::taste::RuntimeProfile;
 use crate::maya::shree::ShreeProfile;
-use crate::tefq_engine::{TefqGenerateConfig, TefqLoadOptions, TefqMoeEngine};
+use crate::local_model::{self, LocalModel};
+use crate::tefq_engine::{TefqGenerateConfig, TefqLoadOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -2225,7 +2226,7 @@ const MEDIA_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Largest request body a route accepts.
 fn max_body(uri: &str) -> usize {
     match uri.split('?').next().unwrap_or(uri) {
-        "/api/chat" | "/api/voice" | "/v1/audio/transcriptions" => MEDIA_MAX_BODY_BYTES,
+        "/api/chat" | "/api/voice" | "/v1/audio/transcriptions" | "/v1/chat/completions" => MEDIA_MAX_BODY_BYTES,
         _ => TEFQ_MAX_BODY_BYTES,
     }
 }
@@ -2239,6 +2240,21 @@ where
 {
     let val = Value::deserialize(deserializer)?;
     Ok(extract_openai_content_value(&val))
+}
+
+/// Stands in for a picture the model can't see.
+const IMAGE_NOTE: &str = "[screenshot attached; local text model relies on UI/accessibility text]";
+
+/// The picture addresses in the last message of a chat request. Earlier ones stay a note: each
+/// picture costs hundreds of tokens, and agents send a new screenshot every turn.
+fn last_message_images(body: &[u8]) -> Vec<String> {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let parts = v["messages"].as_array().and_then(|m| m.last()).and_then(|m| m["content"].as_array());
+    parts
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["image_url"]["url"].as_str().or_else(|| p["image_url"].as_str()).map(str::to_string))
+        .collect()
 }
 
 fn extract_openai_content_value(val: &Value) -> String {
@@ -2265,7 +2281,7 @@ fn extract_openai_content_value(val: &Value) -> String {
                 }
             }
             if has_image {
-                texts.push("[screenshot attached; local text model relies on UI/accessibility text]".into());
+                texts.push(IMAGE_NOTE.into());
             }
             texts.join("\n")
         }
@@ -2447,7 +2463,7 @@ pub fn format_chat_prompt(messages: &[OpenAiChatMessage], model_type: &str) -> S
 
 pub struct TefqServerState {
     /// `None` only if a model switch failed and the old model could not be loaded again.
-    engine: Option<TefqMoeEngine>,
+    engine: Option<Box<dyn LocalModel>>,
     pub model_id: String,
     /// The same name, readable by the API while a request holds the model.
     name: Arc<Mutex<String>>,
@@ -2480,9 +2496,9 @@ impl TefqServerState {
     }
 
     pub fn load(model_dir: &std::path::Path, opts: TefqLoadOptions) -> Result<Self, String> {
-        let engine = TefqMoeEngine::load(model_dir, opts.clone())?;
-        let model_type = engine.manifest.model_type.clone();
-        let model_id = model_name(model_dir, &engine);
+        let engine = local_model::load(model_dir, &opts)?;
+        let model_type = engine.model_type().to_string();
+        let model_id = model_name(model_dir);
         Ok(Self {
             engine: Some(engine),
             name: Arc::new(Mutex::new(model_id.clone())),
@@ -2499,7 +2515,7 @@ impl TefqServerState {
     /// Loads the same model again so it can use a graphics card that was missing when Maya started.
     /// On any failure the running model stays as it was.
     pub fn retry_gpu(&mut self) -> Result<(), String> {
-        if self.engine()?.gpu_error.is_none() {
+        if self.engine()?.gpu_error().is_none() {
             return Err("Maya is already using the graphics card.".into());
         }
         if self.opts.force_cpu {
@@ -2507,21 +2523,24 @@ impl TefqServerState {
         }
         // A card that is still missing fails here in milliseconds, before a full reload.
         drop(crate::gpu_runtime::TefqGpuRuntime::new().map_err(|e| crate::tefq_engine::gpu_hint(&e))?);
-        let engine = TefqMoeEngine::load(&self.model_dir, self.opts.clone())?;
-        if let Some(e) = &engine.gpu_error {
-            return Err(e.clone());
+        let engine = local_model::load(&self.model_dir, &self.opts)?;
+        if let Some(e) = engine.gpu_error() {
+            return Err(e.to_string());
         }
         // The old model ran on the processor, so it holds no graphics memory the new one needs.
         self.engine = Some(engine);
         Ok(())
     }
 
-    pub fn engine(&self) -> Result<&TefqMoeEngine, String> {
-        self.engine.as_ref().ok_or_else(|| NO_MODEL.to_string())
+    pub fn engine(&self) -> Result<&dyn LocalModel, String> {
+        self.engine.as_deref().ok_or_else(|| NO_MODEL.to_string())
     }
 
-    pub fn engine_mut(&mut self) -> Result<&mut TefqMoeEngine, String> {
-        self.engine.as_mut().ok_or_else(|| NO_MODEL.to_string())
+    pub fn engine_mut(&mut self) -> Result<&mut dyn LocalModel, String> {
+        match &mut self.engine {
+            Some(e) => Ok(e.as_mut()),
+            None => Err(NO_MODEL.to_string()),
+        }
     }
 
     pub fn model_dir(&self) -> &std::path::Path {
@@ -2533,14 +2552,14 @@ impl TefqServerState {
     pub fn switch_model(
         &mut self,
         dir: &std::path::Path,
-        accept: impl FnOnce(&mut TefqMoeEngine) -> Result<(), String>,
+        accept: impl FnOnce(&mut dyn LocalModel) -> Result<(), String>,
     ) -> Result<(), String> {
         self.engine = None;
-        let loaded = TefqMoeEngine::load(dir, self.opts.clone()).and_then(|mut e| accept(&mut e).map(|()| e));
+        let loaded = local_model::load(dir, &self.opts).and_then(|mut e| accept(e.as_mut()).map(|()| e));
         match loaded {
             Ok(engine) => {
-                self.model_type = engine.manifest.model_type.clone();
-                self.model_id = model_name(dir, &engine);
+                self.model_type = engine.model_type().to_string();
+                self.model_id = model_name(dir);
                 self.model_dir = dir.to_path_buf();
                 self.engine = Some(engine);
                 if let Ok(mut n) = self.name.lock() {
@@ -2555,7 +2574,7 @@ impl TefqServerState {
                 Ok(())
             }
             Err(why) if self.model_dir.as_os_str().is_empty() => Err(why),
-            Err(why) => match TefqMoeEngine::load(&self.model_dir, self.opts.clone()) {
+            Err(why) => match local_model::load(&self.model_dir, &self.opts) {
                 Ok(old) => {
                     self.engine = Some(old);
                     Err(why)
@@ -2568,11 +2587,11 @@ impl TefqServerState {
 
 const NO_MODEL: &str = "No model is loaded. Choose one in Settings, under Models.";
 
-fn model_name(dir: &std::path::Path, engine: &TefqMoeEngine) -> String {
+fn model_name(dir: &std::path::Path) -> String {
     dir.file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(&engine.spec.model_id)
+        .unwrap_or("model")
         .to_string()
 }
 
@@ -2787,7 +2806,7 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
         };
         let wav = extract_multipart_file(content_type.as_deref(), &body).unwrap_or(body);
         return match app_state.transcribe_wav(&wav) {
-            Ok(text) => write_http_json(&mut writer, "200 OK", &json!({ "text": text }).to_string()),
+            Ok((text, _)) => write_http_json(&mut writer, "200 OK", &json!({ "text": text }).to_string()),
             Err((status, msg)) => write_http_json(&mut writer, status, &json!({ "error": msg }).to_string()),
         };
     }
@@ -2847,6 +2866,43 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
         // Text that could be the start of a stop word waits until the next piece settles it.
         let hold = longest_stop(req.stop.as_ref()).saturating_sub(1);
         let (mut full, mut sent, mut stopped) = (String::new(), 0usize, false);
+        let profile = RuntimeProfile::default();
+        let mut effective_msgs = Vec::with_capacity(req.messages.len() + 2);
+        effective_msgs.push(OpenAiChatMessage {
+            role: "system".to_string(),
+            content: profile.system_preamble,
+        });
+        if let Some(hint) = req.tools.as_deref().and_then(format_tools_hint) {
+            effective_msgs.push(OpenAiChatMessage {
+                role: "system".to_string(),
+                content: hint,
+            });
+        }
+        effective_msgs.extend(req.messages.iter().cloned());
+        // Pictures are read before the model is taken, so others can use it meanwhile.
+        let eyes = app.filter(|a| a.pictures());
+        let urls = if eyes.is_some() { last_message_images(&body) } else { Vec::new() };
+        let seen = match eyes {
+            Some(app) if !urls.is_empty() => {
+                let images = match crate::maya::app::decode_images(&urls, crate::maya::app::MAX_CHAT_IMAGES) {
+                    Ok(i) => i,
+                    Err(e) => return write_http_json(&mut writer, "400 Bad Request", &json!({ "error": format!("{e} (as a data: URL)") }).to_string()),
+                };
+                let mut turns: Vec<(String, String)> = effective_msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
+                if let Some(last) = turns.last_mut() {
+                    last.1 = last.1.trim_end_matches(IMAGE_NOTE).trim_end().to_string();
+                }
+                match app.look(turns, images, Vec::new(), &mut || !writer.gone()) {
+                    Ok(look) => Some((app, look)),
+                    Err(_) if writer.gone() => return Ok(()),
+                    Err(e) => {
+                        crate::maya::log::error(&format!("reading a picture failed: {e}"));
+                        return write_http_json(&mut writer, "500 Internal Server Error", r#"{"error":"The picture could not be read; see server log"}"#);
+                    }
+                }
+            }
+            _ => None,
+        };
         let (res, context_len) = {
             let Ok(mut guard) = crate::maya::app::acquire_engine(&api.queue, None, &api.engine, |_| !writer.gone()) else {
                 return Ok(()); // the caller left while waiting
@@ -2854,20 +2910,6 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             if let Err(e) = guard.engine() {
                 return write_http_json(&mut writer, "503 Service Unavailable", &json!({ "error": e }).to_string());
             }
-            let profile = RuntimeProfile::default();
-            let mut effective_msgs = Vec::with_capacity(req.messages.len() + 2);
-            effective_msgs.push(OpenAiChatMessage {
-                role: "system".to_string(),
-                content: profile.system_preamble,
-            });
-            if let Some(hint) = req.tools.as_deref().and_then(format_tools_hint) {
-                effective_msgs.push(OpenAiChatMessage {
-                    role: "system".to_string(),
-                    content: hint,
-                });
-            }
-            effective_msgs.extend(req.messages.iter().cloned());
-            let prompt = format_chat_prompt(&effective_msgs, &guard.model_type);
             let eff_temp = req.temperature.unwrap_or(profile.temperature).max(0.0);
             let cfg = TefqGenerateConfig {
                 max_tokens,
@@ -2902,9 +2944,12 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             };
             match guard.engine_mut() {
                 Ok(engine) => {
-                    let gen_res = engine
-                        .set_steering(Vec::new())
-                        .and_then(|()| engine.generate_streaming(&prompt, &cfg, Some(&mut on_text)));
+                    let gen_res = engine.set_steering(Vec::new()).and_then(|()| {
+                        if let Some((app, look)) = &seen {
+                            app.still_in_use(look)?;
+                        }
+                        engine.chat(&effective_msgs, seen.as_ref().map(|(_, l)| &l.seen), &cfg, Some(&mut on_text))
+                    });
                     (gen_res, engine.context_len())
                 }
                 Err(e) => (Err(e), 0),
@@ -2935,8 +2980,8 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
         let hit_rate = (res.telemetry.store.hot_hits + res.telemetry.store.warm_hits) as f64
             / total_accesses;
         let completion_tokens = res.generated_count;
-        let prompt_tokens = res.tokens.len().saturating_sub(completion_tokens);
-        let finish_reason = if !stopped && (completion_tokens >= max_tokens || res.tokens.len() >= context_len) {
+        let prompt_tokens = res.telemetry.prefill_tokens;
+        let finish_reason = if !stopped && (completion_tokens >= max_tokens || prompt_tokens + completion_tokens >= context_len) {
             "length"
         } else {
             "stop"
@@ -3085,7 +3130,13 @@ pub fn serve_tefq(
                 // `thread::spawn` would panic, and end the server, if Windows cannot start a thread.
                 let started = std::thread::Builder::new().spawn(move || {
                     if let Ok(reader_clone) = stream.try_clone() {
+                        let closer = stream.try_clone();
                         let _ = handle_tefq_http_connection(&api_clone, app_clone.as_deref(), reader_clone, stream);
+                        // A helper started meanwhile holds a copy of this connection, so letting go
+                        // of ours would not end it and the client would wait forever.
+                        if let Ok(c) = closer {
+                            let _ = c.shutdown(std::net::Shutdown::Write);
+                        }
                     }
                     drop(slot);
                 });
@@ -3151,7 +3202,7 @@ mod tefq_server_tests {
     #[test]
     fn test_tefq_oversize_and_max_tokens_rejection() {
         assert_eq!(
-            validate_tefq_request_limits("/v1/chat/completions", TEFQ_MAX_BODY_BYTES + 1, Some(32)),
+            validate_tefq_request_limits("/v1/models", TEFQ_MAX_BODY_BYTES + 1, Some(32)),
             Err((
                 "413 Payload Too Large",
                 r#"{"error":"Request body exceeds 1 MiB limit"}"#,
@@ -3171,7 +3222,7 @@ mod tefq_server_tests {
     fn test_tefq_server_live_smoke_olmoe() {
         let model_dir = std::path::Path::new(r"C:\onep\models\olmoe_tefq");
         let require = std::env::var("SRI_REQUIRE_MODELS").as_deref() == Ok("1");
-        if !model_dir.exists() || !TefqMoeEngine::is_tefq_pack_dir(model_dir) {
+        if !model_dir.exists() || !crate::tefq_engine::TefqMoeEngine::is_tefq_pack_dir(model_dir) {
             if require {
                 panic!("SRI_REQUIRE_MODELS=1 set, but OLMoE TEFQ pack missing");
             }
@@ -3199,7 +3250,7 @@ mod tefq_server_tests {
         let mut out_413 = Vec::new();
         let req_413 = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            TEFQ_MAX_BODY_BYTES + 1
+            MEDIA_MAX_BODY_BYTES + 1
         );
         handle_tefq_http_connection(
             &api,
@@ -3313,18 +3364,18 @@ mod tefq_server_tests {
         let cpu = TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), is_looped: false, force_cpu: true };
         let mut st = TefqServerState::load(&dir, cpu.clone()).unwrap();
         let started_cpu = Some(crate::tefq_engine::STARTED_WITH_CPU);
-        assert_eq!(st.engine().unwrap().gpu_error.as_deref(), started_cpu);
+        assert_eq!(st.engine().unwrap().gpu_error(), started_cpu);
         assert_eq!(st.retry_gpu().unwrap_err(), crate::tefq_engine::STARTED_WITH_CPU);
-        assert_eq!(st.engine().unwrap().gpu_error.as_deref(), started_cpu, "the running model stays");
+        assert_eq!(st.engine().unwrap().gpu_error(), started_cpu, "the running model stays");
         // Without --cpu: on a GPU there is nothing to retry; without one the same reason comes back.
         let mut st = TefqServerState::load(&dir, TefqLoadOptions { force_cpu: false, ..cpu }).unwrap();
-        let before = st.engine().unwrap().gpu_error.clone();
+        let before = st.engine().unwrap().gpu_error().map(str::to_string);
         let err = st.retry_gpu().unwrap_err();
         match &before {
             None => assert!(err.contains("already using"), "{err}"),
             Some(reason) => assert_eq!(&err, reason),
         }
-        assert_eq!(st.engine().unwrap().gpu_error, before);
+        assert_eq!(st.engine().unwrap().gpu_error().map(str::to_string), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3358,6 +3409,23 @@ mod tefq_server_tests {
             let r = ask(port, "POST", "/v1/chat/completions", body.as_bytes());
             assert!(r.starts_with("HTTP/1.1 503") && r.contains("No model is loaded"), "{r}");
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_an_answer_ends_while_a_helper_started_during_it_still_runs() {
+        let (_state, port) = api_with("helper", 128, None);
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Like the speech and picture helpers, which stay and get a copy of every inheritable handle.
+        let mut helper = std::process::Command::new("ping").args(["-n", "8", "127.0.0.1"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        s.write_all(b"\r\n").unwrap();
+        let ended = s.read_to_end(&mut Vec::new());
+        let _ = helper.kill();
+        let _ = helper.wait();
+        assert!(ended.is_ok(), "the connection stayed open: {ended:?}");
     }
 
     fn send(port: u16, method: &str, uri: &str, body: &[u8]) -> std::net::TcpStream {
@@ -3471,7 +3539,7 @@ mod tefq_server_tests {
         let two_mib = vec![b'x'; 2 * 1024 * 1024];
         let r = ask(port, "POST", "/v1/audio/transcriptions", &two_mib);
         assert!(r.starts_with("HTTP/1.1 503"), "a 60 s recording must reach the voice check: {r}");
-        assert_eq!(max_body("/v1/chat/completions"), TEFQ_MAX_BODY_BYTES);
+        assert_eq!(max_body("/v1/chat/completions"), MEDIA_MAX_BODY_BYTES, "it can carry screenshots");
         assert_eq!(max_body("/api/chat"), max_body("/v1/audio/transcriptions"));
         assert_eq!(max_body("/api/chats/x/rename"), TEFQ_MAX_BODY_BYTES);
     }
@@ -3521,11 +3589,14 @@ mod tefq_server_tests {
             ],
             "stop": ["DONE"]
         });
-        let req: OpenAiChatRequest = serde_json::from_value(payload).expect("multimodal OpenAI request");
+        let req: OpenAiChatRequest = serde_json::from_value(payload.clone()).expect("multimodal OpenAI request");
         assert_eq!(req.messages[0].content, "");
         assert!(req.messages[1].content.contains("Click the Save button"));
         assert!(req.messages[1].content.contains("screenshot attached"));
         assert!(!req.messages[1].content.contains("AAAA"));
+        assert_eq!(last_message_images(payload.to_string().as_bytes()), ["data:image/png;base64,AAAA"]);
+        let older = json!({ "messages": [payload["messages"][1], { "role": "user", "content": "and now?" }] });
+        assert!(last_message_images(older.to_string().as_bytes()).is_empty(), "only the newest message's pictures are read");
         let hint = format_tools_hint(req.tools.as_deref().unwrap_or(&[])).expect("tools hint");
         assert!(hint.contains("desktop_act"));
         assert_eq!(apply_stop_sequences("click x DONE extra", req.stop.as_ref()), "click x ");

@@ -79,9 +79,7 @@ impl Taste {
 
     pub fn save(&self, space: &Path) -> Result<(), String> {
         let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(space)
-            .and_then(|()| std::fs::write(space.join("taste.json"), text))
-            .map_err(|e| format!("Couldn't save: {e}"))
+        super::save_file(&space.join("taste.json"), text).map_err(|e| format!("Couldn't save: {e}"))
     }
 
     /// Counts the topics of one request. Older interests fade by half every 30 days.

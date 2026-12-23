@@ -1382,6 +1382,34 @@ pub fn spec_from_manifest(m: &StreamingManifest) -> ModelSpec {
     }
 }
 
+/// What the fit check needs to know about a converted model, from its manifest.
+pub fn metadata_from_manifest(m: &StreamingManifest) -> crate::inspect::ModelMetadata {
+    use crate::inspect::{ArchitectureFamily, AttentionType, ModelMetadata};
+    let spec = spec_from_manifest(m);
+    let arch = m.gguf_arch.as_ref();
+    let heads = arch.map_or(16, |a| a.head_count.max(1));
+    let per_expert = 3 * (spec.hidden_dim as u64) * (spec.expert_ffn_dim as u64);
+    let base: u64 = m.base_weights.iter().map(|b| b.shape.iter().map(|&d| d as u64).product::<u64>()).sum();
+    ModelMetadata {
+        model_id: m.model_name.clone(),
+        format: "tefq".into(),
+        architecture_name: m.model_type.clone(),
+        arch_family: ArchitectureFamily::MoE { num_routed_experts: m.num_experts, num_shared_experts: 0, top_k: m.top_k },
+        attention_type: AttentionType::GQA { num_query_heads: heads, num_kv_heads: arch.map_or(heads, |a| a.head_count_kv.max(1)) },
+        num_layers: m.num_layers,
+        hidden_dim: spec.hidden_dim,
+        intermediate_dim: spec.expert_ffn_dim,
+        vocab_size: spec.vocab_size,
+        context_length: spec.native_context_len,
+        total_parameters: base + per_expert * (m.num_layers * m.num_experts) as u64,
+        active_parameters_per_token: base + per_expert * (m.num_layers * m.top_k) as u64,
+        is_tied_embeddings: arch.is_some_and(|a| a.tie_word_embeddings),
+        head_dim: Some(spec.head_dim),
+        lora_ranks: Vec::new(),
+        tensors: Vec::new(),
+    }
+}
+
 /// HAL [`ModelAdapter`] implementation for GGUF-backed MoE models and TEFQ directories.
 pub struct GgufMoeAdapter;
 

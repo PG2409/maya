@@ -20,6 +20,7 @@ Maya is then in the tray, near the clock. Click the icon to open the window agai
 
 - Choose your models folder on the setup page or in **Settings → Models folder, Python and speech**, then press **Use** next to a model.
 - To download one: **Settings → Models**. The size is shown first, and nothing downloads until you press Download. A GGUF file must then be converted: press **Convert a GGUF file**.
+- Some models, such as UI-TARS and DeepSeek, run through llama.cpp instead. Install it yourself and choose its `llama-server.exe` in **Settings → Models folder, Python and speech**.
 - A small model answers fast, but makes more mistakes. When Maya can't check an answer, it says "Not checked".
 
 ## Work without you

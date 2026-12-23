@@ -1,23 +1,44 @@
-# Pareto Optimal Frontier: Budgeted Streaming MoE (BSM)
+# Measured speeds of the real models
 
-> [!WARNING]
-> **Status: `simulated (TinyMoE, byte-accounting)`** — All figures in this document (`tok/s`, `TTFT`, `VRAM Hit %`, `NVMe/tok (MB)`, `ΔPPL %`) were produced by `BsmCacheManager` byte bookkeeping over the in-RAM f32 `models/tinymoe` fixture (`src/bsm.rs`), and have **not** been reproduced on a real NVMe-streaming MoE model (`OLMoE-1B-7B` or `Qwen3-30B-A3B`) via `sri bench`.
+Measured on 2026-12-24 through Maya's own server (`/v1/chat/completions`), one request at a time, on a
+laptop with an RTX 5060 (8 GB), 16 GB of RAM and an NVMe SSD. Each model was started fresh, then got
+two different questions about the same notes (prompts of about 510 tokens, up to 64 tokens of answer). DeepSeek
+got one short question (26 tokens). UI-TARS and DeepSeek were measured earlier the same day. These are single runs: expect them to vary by 10-20%, and more for
+models read from disk.
 
-> Generated automatically by `sri sweep` (`simulated (TinyMoE, byte-accounting)`). Evaluated 15 total configurations across the 9-axis optimization matrix on commodity laptop envelope (RTX 5060 8 GB VRAM + 16 GB RAM + NVMe SSD).
+"Second" is the second question: the parts of the model it needs are mostly in memory by then. Its
+reading speed is not shown, because only the end of the prompt is new.
 
-## 1. Optimal Pareto Frontier Summary
+| Model | Limits | Reads, first | Writes, first | Writes, second | Experts found in memory, first / second |
+|---|---|---|---|---|---|
+| OLMoE 1B-7B | none (all on the card) | 321 tok/s | **107 tok/s** | 106 tok/s | 100% / 100% |
+| OLMoE 1B-7B | 2 GB card, 2 GB RAM | 225 tok/s | 29 tok/s | 37 tok/s | 87% / 97% |
+| OLMoE 1B-7B | 1 GB card, 1 GB RAM | 250 tok/s | 12 tok/s | 11 tok/s | 71% / 71% |
+| Qwen3-30B-A3B | none, first start ever | 57 tok/s | 10.9 tok/s | **24.8 tok/s** | 83% / 98% |
+| Qwen3-30B-A3B | none, started again | 90 tok/s | 18.5 tok/s | **27.6 tok/s** | 89% / 98% |
+| Qwen3-30B-A3B | 2 GB RAM, first start | 69 tok/s | 9.2 tok/s | 18.4 tok/s | 78% / 93% |
+| UI-TARS 1.5 7B (llama.cpp) | none (all on the card) | 842 tok/s | **24.5 tok/s** | 23.6 tok/s | - |
+| DeepSeek V4.1 Flash (llama.cpp) | none (read from disk) | 0.8 tok/s | 1.2 tok/s | - | - |
 
-| Rank | Configuration Hash | tok/s (↑) | TTFT (ms) | VRAM Hit % | NVMe/tok (MB) | ΔPPL % (↓) | Top-1 Agree % | Classification |
-|---|---|---|---|---|---|---|---|---|
-| 1 | `Q4_0_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None` | **35.9** | 129.0 | 83.1% | 1.60 | +0.15% | 100.0% | **Knee-Point Default** |
-| 2 | `IQ2_XXS_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None` | **33.5** | 144.7 | 83.1% | 0.73 | +0.15% | 100.0% | High Throughput |
-| 3 | `Q4_0_Lru_RouterLookahead_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None` | **32.3** | 154.5 | 85.9% | 1.87 | +0.15% | 100.0% | High Throughput |
-| 4 | `Q4_0_Lru_MarginHesitation_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None` | **32.1** | 143.5 | 83.4% | 1.63 | +0.15% | 100.0% | High Throughput |
-| 5 | `Q4_0_LearnedPinning_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None` | **30.7** | 137.1 | 86.2% | 1.31 | +0.15% | 100.0% | High Throughput |
-| 6 | `FP32_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None` | **30.5** | 183.0 | 83.1% | 11.39 | +0.00% | 100.0% | Lossless Reference |
+"Started again" is a best case: it asked the same questions, so the experts Maya loaded at the start were
+the right ones. Loading then takes about 7 s instead of 1 to 3 s.
 
-## 2. Production Recommendation (Knee Point)
+## What made the 30B model faster
 
-- **Recommended Configuration:** `Q4_0_Lru_None_MmapStandard_AllGpu_FullExpert_FullKv_Greedy_None`
-- **Speedup:** 35.9 tok/s with only +0.15% ΔPPL degradation vs uncompressed FP32 baseline.
-- **Memory Efficiency:** 83.1% VRAM hit rate, streaming only 1.60 MB per token across NVMe.
+The build before this one, with the same questions: 7.7 tok/s, then 12.5 tok/s (2 GB RAM: 5.4, then 8.5).
+
+- The card's memory goes to the experts. A long chat takes room from them as it grows, and a new chat gives
+  it back. Before, 3 GB lay empty, kept for the longest possible chat.
+- The disk reads missing experts while the card works on the others, and several threads copy experts to the card.
+- While a prompt is read, experts are not swapped in and out of the card.
+- The experts used most are noted in `uses.json` in the model's folder (counts only, no text) and loaded at the start.
+
+## What to choose
+
+- **Speed:** OLMoE. **Better answers:** Qwen3-30B-A3B, at about a quarter of the speed.
+- **Pictures:** UI-TARS answers about a full screenshot in about 5 s; Qwen3-Omni needs 20 to 50 s but also hears sound.
+- **More RAM is worth it for the 30B model:** a 2 GB limit made it 15 to 25% slower.
+- **DeepSeek V4.1 Flash** runs, but only for a question you can leave alone.
+
+Quality was not measured here. The simulated study that used to be on this page is in
+[PARETO_SIMULATED.md](PARETO_SIMULATED.md).

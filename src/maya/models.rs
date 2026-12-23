@@ -4,6 +4,7 @@
 use crate::budget::{ConstraintStrategyPlanner, HardwareInfo};
 use crate::doctor::DoctorEngine;
 use crate::inspect::SafetensorsInspector;
+use crate::local_model::Gguf;
 use crate::tefq_engine::TefqMoeEngine;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -42,16 +43,18 @@ fn saved_path(root: &Path) -> PathBuf {
     root.join("models.json")
 }
 
-fn load_saved(root: &Path) -> Saved {
-    std::fs::read_to_string(saved_path(root))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// A file that can't be read is an error, so saving never writes over a list that may still be there.
+fn load_saved(root: &Path) -> Result<Saved, String> {
+    match std::fs::read_to_string(saved_path(root)) {
+        Ok(s) => serde_json::from_str(&s).map_err(|_| "The saved model list can't be read".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Saved::default()),
+        Err(e) => Err(format!("The saved model list can't be opened: {e}")),
+    }
 }
 
 fn save(root: &Path, s: &Saved) -> Result<(), String> {
     let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    std::fs::write(saved_path(root), text).map_err(|e| format!("Couldn't save the model list: {e}"))
+    super::save_file(&saved_path(root), text).map_err(|e| format!("Couldn't save the model list: {e}"))
 }
 
 /// All usable packs, as `(entry, folder)`. `fit` is left empty; see [`add_fit`].
@@ -62,22 +65,31 @@ pub fn discover(root: &Path, models_dir: Option<&Path>) -> Vec<(ModelEntry, Path
         .flatten()
         .flatten()
         .map(|e| e.path())
+        // Downloaded GGUF models often sit one folder deeper, in a folder named after their size.
+        .flat_map(|d| {
+            let deeper = if is_model(&d) { None } else { std::fs::read_dir(&d).ok() };
+            let deeper: Vec<PathBuf> = deeper.into_iter().flatten().flatten().map(|e| e.path()).filter(|p| Gguf::find(p).is_some()).collect();
+            std::iter::once(d).chain(deeper)
+        })
         .collect();
     near.sort();
-    let added = load_saved(root).folders;
+    let added = load_saved(root).unwrap_or_default().folders;
     let mut out: Vec<(ModelEntry, PathBuf)> = Vec::new();
     for (dir, is_added) in near.into_iter().map(|d| (d, false)).chain(added.into_iter().map(|d| (d, true))) {
-        if !TefqMoeEngine::is_tefq_pack_dir(&dir) || out.iter().any(|(_, d)| same_folder(d, &dir)) {
+        if !is_model(&dir) || out.iter().any(|(_, d)| same_folder(d, &dir)) {
             continue;
         }
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { continue };
+        // "IQ2_XXS" alone says nothing: the folder above has the model's name.
+        let above = dir.parent().filter(|p| !is_added && Some(*p) != models_dir).and_then(|p| p.file_name()).and_then(|n| n.to_str());
+        let name = &above.map_or(name.to_string(), |a| format!("{a}-{name}"));
         let mut id = name.to_string();
         let mut n = 2;
         while out.iter().any(|(e, _)| e.id == id) {
             id = format!("{name}-{n}");
             n += 1;
         }
-        let entry = ModelEntry { id, bytes: folder_bytes(&dir), model_type: model_type(&dir), added: is_added, fit: None };
+        let entry = ModelEntry { id, bytes: size_of(&dir), model_type: if is_pack(&dir) { head(&dir).model_type } else { "llama.cpp".into() }, added: is_added, fit: None };
         out.push((entry, dir));
     }
     out
@@ -88,6 +100,18 @@ fn same_folder(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+fn is_pack(dir: &Path) -> bool {
+    TefqMoeEngine::is_tefq_pack_dir(dir)
+}
+
+fn is_model(dir: &Path) -> bool {
+    is_pack(dir) || Gguf::find(dir).is_some()
+}
+
+fn size_of(dir: &Path) -> u64 {
+    Gguf::find(dir).filter(|_| !is_pack(dir)).map_or_else(|| folder_bytes(dir), |g| g.bytes)
 }
 
 fn folder_bytes(dir: &Path) -> u64 {
@@ -101,28 +125,47 @@ fn folder_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-fn model_type(dir: &Path) -> String {
-    #[derive(Deserialize)]
-    struct Head {
-        model_type: String,
-    }
-    std::fs::read_to_string(dir.join("manifest.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Head>(&s).ok())
-        .map(|h| h.model_type)
-        .unwrap_or_default()
+#[derive(Default, Deserialize)]
+struct Head {
+    #[serde(default)]
+    model_name: String,
+    #[serde(default)]
+    model_type: String,
+}
+
+fn head(dir: &Path) -> Head {
+    std::fs::read_to_string(dir.join("manifest.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// Whether the converted model in `dir` is Qwen3-Omni, which can take pictures and sound.
+pub fn is_omni(dir: &Path) -> bool {
+    head(dir).model_name.to_ascii_lowercase().contains("omni")
 }
 
 /// Says for each pack whether it fits this computer (the same check as `sri can-run`).
 pub fn add_fit(list: &mut [(ModelEntry, PathBuf)]) {
-    let hw = HardwareInfo::from(&DoctorEngine::probe());
+    judge_fit(list, HardwareInfo::from(&DoctorEngine::probe()));
+}
+
+fn judge_fit(list: &mut [(ModelEntry, PathBuf)], mut hw: HardwareInfo) {
+    // Choosing a model unloads the one in use first, so what that one holds now doesn't count.
+    hw.vram_free_bytes = hw.vram_total_bytes;
+    hw.ram_free_bytes = hw.ram_total_bytes;
     for (entry, dir) in list {
+        if !is_pack(dir) {
+            // llama.cpp reads what doesn't fit from the disk, so any size runs, however slowly.
+            let room = hw.vram_total_bytes.saturating_sub(hw.wddm_reserve_bytes) as u64;
+            entry.fit = Some(if entry.bytes <= room { Fit::Fits } else { Fit::Slow });
+            continue;
+        }
         let Ok(meta) = SafetensorsInspector::inspect_directory(dir) else { continue };
-        let run = ConstraintStrategyPlanner::can_run(&meta, &hw);
-        entry.fit = Some(if !run.can_run {
+        let plan = ConstraintStrategyPlanner::plan(&meta, &hw);
+        // The looped plan is for models built that way; a converted one runs all its layers.
+        let ways: Vec<&str> = plan.candidates.iter().filter(|c| c.is_feasible && c.id != "tefq_looped_moe_bsm").map(|c| c.id.as_str()).collect();
+        entry.fit = Some(if ways.is_empty() {
             Fit::WontFit
-        } else if entry.bytes > hw.vram_total_bytes as u64 || run.vram_headroom_mb < 0 {
-            // Larger than the card: experts are read from disk while it answers.
+        } else if entry.bytes > hw.vram_total_bytes.saturating_sub(hw.wddm_reserve_bytes) as u64 || ways == ["cpu_avx2_fallback"] {
+            // Larger than the card: experts are read from disk while it answers. Or the processor does it all.
             Fit::Slow
         } else {
             Fit::Fits
@@ -130,7 +173,8 @@ pub fn add_fit(list: &mut [(ModelEntry, PathBuf)]) {
     }
 }
 
-/// Puts the user's own weight folder on the list. Returns its id.
+/// Puts the user's own model folder on the list, or every model in a folder of models.
+/// Returns the (first) id.
 pub fn add(root: &Path, models_dir: Option<&Path>, typed: &str) -> Result<String, String> {
     // Windows' "Copy as path" wraps the path in quotes.
     let typed = typed.trim().trim_matches('"').trim();
@@ -144,19 +188,28 @@ pub fn add(root: &Path, models_dir: Option<&Path>, typed: &str) -> Result<String
             && std::fs::read_dir(&dir).into_iter().flatten().flatten().any(|e| {
                 e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("safetensors") || x.eq_ignore_ascii_case("gguf"))
             }));
-    if !TefqMoeEngine::is_tefq_pack_dir(&dir) {
-        return Err(if gguf {
-            "That is a GGUF file. Press Convert to turn it into a model Maya can use.".into()
-        } else if weights {
-            format!("These are raw weights. Convert them first: sri convert --model \"{typed}\" --out <new folder>, then add the new folder.")
-        } else {
-            "No model was found there. Choose a converted model folder (it has manifest.json).".into()
-        });
+    if !is_pack(&dir) {
+        // A folder that holds models: each of them is meant, even beside a loose GGUF file.
+        let mut inside: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_model(p)).collect();
+        inside.sort();
+        let ids = inside.iter().map(|p| add(root, models_dir, &p.display().to_string())).collect::<Result<Vec<_>, _>>()?;
+        if let Some(first) = ids.into_iter().next() {
+            return Ok(first);
+        }
+        if !is_model(&dir) {
+            return Err(if gguf {
+                "That is a GGUF file. Press Convert to turn it into a model Maya can use.".into()
+            } else if weights {
+                format!("These are raw weights. Convert them first: sri convert --model \"{typed}\" --out <new folder>, then add the new folder.")
+            } else {
+                "No model was found there. Choose a converted model folder (it has manifest.json), or one with a .gguf file.".into()
+            });
+        }
     }
     if let Some((e, _)) = discover(root, models_dir).into_iter().find(|(_, d)| same_folder(d, &dir)) {
         return Ok(e.id);
     }
-    let mut s = load_saved(root);
+    let mut s = load_saved(root)?;
     s.folders.push(dir.clone());
     save(root, &s)?;
     discover(root, models_dir)
@@ -173,7 +226,7 @@ pub fn forget(root: &Path, models_dir: Option<&Path>, id: &str) -> Result<(), St
         .find(|(e, _)| e.id == id && e.added)
         .map(|(_, d)| d)
         .ok_or("Only a model you added can be removed from the list")?;
-    let mut s = load_saved(root);
+    let mut s = load_saved(root)?;
     s.folders.retain(|f| !same_folder(f, &dir));
     save(root, &s)
 }
@@ -203,6 +256,36 @@ mod tests {
     }
 
     #[test]
+    fn test_gguf_folders_are_listed_with_their_real_size() {
+        let root = temp("gguf");
+        let at = |d: &str, f: &str, n: usize| {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join(f), vec![0; n]).unwrap();
+        };
+        at("tars", "tars.gguf", 5);
+        at("tars", "mmproj-tars.gguf", 2);
+        at("tars", "tars.gguf.bak", 100);
+        at("deep/IQ2", "deep-00001-of-00001.gguf", 9_000);
+        at("raw", "model.safetensors", 5);
+        let mut list = discover(&root.join("none"), Some(&root));
+        let hw = HardwareInfo { vram_total_bytes: 1_000, wddm_reserve_bytes: 0, ..HardwareInfo::from(&DoctorEngine::probe()) };
+        judge_fit(&mut list, hw);
+        let got: Vec<_> = list.iter().map(|(e, _)| (e.id.as_str(), e.bytes, e.fit)).collect();
+        assert_eq!(got, [("deep-IQ2", 9_000, Some(Fit::Slow)), ("tars", 7, Some(Fit::Fits))]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_an_unreadable_model_list_is_never_written_over() {
+        let root = std::env::temp_dir().join(format!("maya_models_damaged_{}", std::process::id()));
+        crate::tefq_engine::tests::write_synthetic_pack(&root.join("mine"), 128);
+        std::fs::write(root.join("models.json"), "{\"folders\":[").unwrap();
+        assert!(add(&root, None, &root.join("mine").display().to_string()).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("models.json")).unwrap(), "{\"folders\":[");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn test_packs_are_found_and_the_user_can_add_their_own() {
         let root = temp("root");
         let near = temp("near");
@@ -226,6 +309,61 @@ mod tests {
         for d in [root, near] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn test_adding_a_folder_of_models_lists_each_of_them() {
+        let (root, many) = (temp("many_root"), temp("many"));
+        for name in ["a", "b"] {
+            crate::tefq_engine::tests::write_synthetic_pack(&many.join(name), 128);
+        }
+        std::fs::write(many.join("loose.gguf"), b"x").unwrap();
+        for _ in 0..2 {
+            assert_eq!(add(&root, None, &many.display().to_string()).unwrap(), "a");
+            assert_eq!(discover(&root, None).len(), 2);
+        }
+        for d in [root, many] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn test_fit_is_judged_on_the_converted_model_itself() {
+        let root = temp("fit");
+        crate::tefq_engine::tests::write_synthetic_pack(&root.join("m"), 128);
+        let gb = 1usize << 30;
+        let hw = HardwareInfo {
+            vram_total_bytes: 8 * gb,
+            vram_free_bytes: gb / 10, // the model in use fills the card
+            ram_total_bytes: 16 * gb,
+            ram_free_bytes: 2 * gb,
+            wddm_reserve_bytes: gb / 2,
+            os_ram_reserve_bytes: 4 * gb,
+            pcie_bandwidth_gbps: 12.0,
+            is_wddm: true,
+        };
+        let fit = |set: &dyn Fn(&mut serde_json::Value), bytes: u64| {
+            let path = root.join("m").join("manifest.json");
+            let whole = std::fs::read_to_string(&path).unwrap();
+            let mut m = serde_json::from_str(&whole).unwrap();
+            set(&mut m);
+            std::fs::write(&path, m.to_string()).unwrap();
+            let mut list = discover(&root, Some(&root));
+            list[0].0.bytes = bytes;
+            judge_fit(&mut list, hw.clone());
+            std::fs::write(&path, whole).unwrap();
+            list[0].0.fit
+        };
+        assert_eq!(fit(&|_| {}, 1000), Some(Fit::Fits));
+        assert_eq!(fit(&|_| {}, 17 << 30), Some(Fit::Slow));
+        // The parts that must always be on the card are larger than the card, and all of it than the RAM.
+        let huge = |m: &mut serde_json::Value| {
+            m["hidden_size"] = 16384.into();
+            m["num_layers"] = 96.into();
+            m["base_weights"][0]["shape"] = serde_json::json!([200_000, 200_000]);
+        };
+        assert_eq!(fit(&huge, 400 << 30), Some(Fit::WontFit));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

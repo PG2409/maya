@@ -4,6 +4,7 @@
 use crate::maya::crypto::{hex, random_bytes, seal, unhex, unseal};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,17 +50,25 @@ struct Stored {
 
 const UNREADABLE: &str = "This key can't be opened on this computer. Please enter it again";
 
-fn load(dir: &Path) -> Vec<Stored> {
-    std::fs::read_to_string(dir.join("keys.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// Changes are read, made and saved one at a time.
+static CHANGING: Mutex<()> = Mutex::new(());
+
+fn changing() -> Result<MutexGuard<'static, ()>, String> {
+    CHANGING.lock().map_err(|_| "The keys are locked. Restart Maya".into())
+}
+
+/// A file that can't be read is an error, so saving never writes over keys that may still be there.
+fn load(dir: &Path) -> Result<Vec<Stored>, String> {
+    match std::fs::read_to_string(dir.join("keys.json")) {
+        Ok(s) => serde_json::from_str(&s).map_err(|_| "Your saved keys can't be read".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("Your saved keys can't be opened: {e}")),
+    }
 }
 
 fn save(dir: &Path, all: &[Stored]) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the key: {e}"))?;
     let text = serde_json::to_string_pretty(all).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("keys.json"), text).map_err(|e| format!("Couldn't save the key: {e}"))
+    super::save_file(&dir.join("keys.json"), text).map_err(|e| format!("Couldn't save the key: {e}"))
 }
 
 /// HTTPS only, with no name or password inside the address.
@@ -116,14 +125,15 @@ pub fn add(dir: &Path, kind: ProviderKind, label: &str, base_url: &str, model: &
         last4: key[key.len().saturating_sub(4)..].to_string(),
         price: None,
     };
-    let mut all = load(dir);
+    let _guard = changing()?;
+    let mut all = load(dir)?;
     all.push(Stored { info: info.clone(), sealed: hex(&seal(key.as_bytes())?) });
     save(dir, &all)?;
     Ok(info)
 }
 
 pub fn list(dir: &Path) -> Vec<KeyInfo> {
-    load(dir).into_iter().map(|s| s.info).collect()
+    load(dir).unwrap_or_default().into_iter().map(|s| s.info).collect()
 }
 
 pub fn find(dir: &Path, id: &str) -> Option<KeyInfo> {
@@ -131,7 +141,8 @@ pub fn find(dir: &Path, id: &str) -> Option<KeyInfo> {
 }
 
 pub fn remove(dir: &Path, id: &str) -> Result<(), String> {
-    let mut all = load(dir);
+    let _guard = changing()?;
+    let mut all = load(dir)?;
     let before = all.len();
     all.retain(|s| s.info.id != id);
     if all.len() == before {
@@ -144,14 +155,15 @@ pub fn set_price(dir: &Path, id: &str, price: Option<f32>) -> Result<(), String>
     if price.is_some_and(|p| !(0.0..=10_000.0).contains(&p)) {
         return Err("Enter the price in cents per 1,000 tokens".into());
     }
-    let mut all = load(dir);
+    let _guard = changing()?;
+    let mut all = load(dir)?;
     all.iter_mut().find(|s| s.info.id == id).ok_or("No such key")?.info.price = price;
     save(dir, &all)
 }
 
 /// The key itself. Only the code that sends a request may ask for it.
 pub(crate) fn secret(dir: &Path, id: &str) -> Result<String, String> {
-    let stored = load(dir).into_iter().find(|s| s.info.id == id).ok_or("No such key")?;
+    let stored = load(dir)?.into_iter().find(|s| s.info.id == id).ok_or("No such key")?;
     let sealed = unhex(&stored.sealed).ok_or(UNREADABLE)?;
     let plain = unseal(&sealed).map_err(|_| UNREADABLE.to_string())?;
     String::from_utf8(plain).map_err(|_| UNREADABLE.to_string())
@@ -192,6 +204,32 @@ mod tests {
         bytes[at] = if bytes[at] == b'0' { b'1' } else { b'0' };
         std::fs::write(dir.join("keys.json"), bytes).unwrap();
         assert_eq!(secret(&dir, &k.id).unwrap_err(), UNREADABLE);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_an_unreadable_list_is_never_written_over() {
+        let dir = temp("unreadable");
+        let k = add(&dir, ProviderKind::ApiKey, "Work", "https://api.example.com/v1", "m1", KEY).unwrap();
+        let file = dir.join("keys.json");
+        let cut = std::fs::read_to_string(&file).unwrap().replacen("]", "", 1);
+        std::fs::write(&file, &cut).unwrap();
+        assert!(add(&dir, ProviderKind::ApiKey, "Second", "https://api.example.com/v1", "m1", KEY).is_err());
+        assert!(remove(&dir, &k.id).is_err() && set_price(&dir, &k.id, None).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), cut, "the first key can still be rescued");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_keys_added_at_the_same_time_are_all_kept() {
+        let dir = temp("together");
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let dir = &dir;
+                s.spawn(move || add(dir, ProviderKind::ApiKey, &format!("k{i}"), "https://api.example.com/v1", "m1", KEY).unwrap());
+            }
+        });
+        assert_eq!(list(&dir).len(), 8);
         let _ = std::fs::remove_dir_all(dir);
     }
 

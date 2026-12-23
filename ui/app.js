@@ -964,6 +964,7 @@ async function runControl(bot, proposal) {
       steps.append(li);
       status.textContent = "Step " + e.step + ": " + e.did + " \u00b7 Esc to stop";
     }
+    if (e.waiting) status.textContent = e.waiting;
     if (e.done) {
       status.textContent = e.text;
       bot.classList.toggle("error", e.status === "blocked" || e.status === "failed");
@@ -1016,9 +1017,9 @@ function addPromptTick(msg, text) {
 let chatAbort = null;
 let hudBody = null; // the reply being written, for the status pill
 
-// Pictures for the next chat message, as small JPEG data URLs (the model sees ~512x512 anyway).
+// Pictures for the next chat message, as small JPEG data URLs (the model sees no more than this).
 let chatPics = [];
-const PIC_MAX_AREA = 512 * 512;
+const PIC_MAX_AREA = 1024 * 1024;
 function shrinkPicture(file) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
@@ -1223,6 +1224,7 @@ async function openSavedChat(id) {
 async function sendChat(text, fromVoice, again, kept) {
   text = text.trim();
   if (!text) return;
+  if (!fromVoice) heardLanguage = null;
   if (!again && !kept) $("chat-input").value = "";
   supersedeCards();
   const btn = $("chat-send");
@@ -3419,8 +3421,11 @@ function showComputer(d) {
   $("pc-models").value = d.models_dir || "";
   $("pc-python").value = d.python || "";
   $("pc-voice").value = d.voice || "";
+  $("pc-llama").value = d.llama || "";
   $("pc-pythons").replaceChildren(...options(d.pythons || []));
   $("pc-voices").replaceChildren(...options(d.voices || []));
+  $("pc-llamas").replaceChildren(...options(d.llamas || []));
+  if (!d.llama && (d.llamas || []).length) $("pc-llama").placeholder = "Found: " + d.llamas[0];
   // Offers what was found; nothing is used before it is saved.
   if (!d.python && (d.pythons || []).length) $("pc-python").placeholder = "Found: " + d.pythons[0];
   $("pc-voice").placeholder = !d.voice && (d.voices || []).length ? "Found: " + d.voices[0] : "";
@@ -3436,7 +3441,7 @@ async function loadComputer() {
 $("pc-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("pc-status").textContent = "Checking…";
-  const r = await api("POST", "/api/computer", { models_dir: $("pc-models").value, python: $("pc-python").value, voice: $("pc-voice").value }).catch(() => ({ ok: false, data: {} }));
+  const r = await api("POST", "/api/computer", { models_dir: $("pc-models").value, python: $("pc-python").value, voice: $("pc-voice").value, llama: $("pc-llama").value }).catch(() => ({ ok: false, data: {} }));
   if (!r.ok) { $("pc-status").textContent = r.data.error || "Could not save"; return; }
   showComputer(r.data);
   const p = r.data.packages, notes = ["Saved."];
@@ -3768,6 +3773,7 @@ async function finishUtterance(send) {
   setVoice("thinking");
   caption("You: " + data.text.trim());
   if (current !== "chat") show("chat");
+  heardLanguage = data.language || null;
   sendChat(data.text, true);
 }
 
@@ -3824,6 +3830,15 @@ function encodeWav(chunks, inRate, outRate) {
 }
 
 let localVoice = null;
+let heardLanguage = null; // what Whisper heard, for example "german"; null for typed messages
+
+// The voice for the language just spoken. Without one the answer stays on the page: an English
+// voice reading another language can't be understood.
+function voiceFor(language) {
+  if (!language || language === "english") return localVoice;
+  const names = new Intl.DisplayNames(["en"], { type: "language" });
+  return speechSynthesis.getVoices().find((v) => v.localService && names.of(v.lang.split(/[-_]/)[0]).toLowerCase() === language);
+}
 
 // Only voices that run on this computer: online voices would send the text away.
 function setupVoices() {
@@ -3851,11 +3866,13 @@ $("speak").addEventListener("change", () => {
 });
 
 function speak(text) {
-  if (!$("speak").checked || !localVoice || !text) return;
+  const voice = voiceFor(heardLanguage);
+  if (!$("speak").checked || !voice || !text) return;
   speechSynthesis.cancel();
   const said = brief(text);
   const u = new SpeechSynthesisUtterance(said);
-  u.voice = localVoice;
+  u.voice = voice;
+  u.lang = voice.lang;
   caption("Maya: " + said);
   u.onstart = () => { setVoice("speaking"); drawOrbs(); };
   u.onend = u.onerror = () => { if (voiceState === "speaking") setVoice(rec ? "listening" : "idle"); };

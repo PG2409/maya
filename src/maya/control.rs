@@ -649,6 +649,7 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
         let (system, user) = prompt(task, history, &obs);
         let reply = match host.think(&system, &user, obs.picture.as_deref()) {
             Ok(r) => r,
+            Err(_) if host.stopped() => return End::Stopped, // Esc cancelled the answer
             Err(e) => return End::Failed(format!("the model could not answer ({e})")),
         };
         if host.stopped() {
@@ -1367,6 +1368,29 @@ mod tests {
         assert!(w.0.acted.is_empty(), "nothing is done twice");
         let seen = &w.1[0];
         assert!(seen.contains("Placed by the user") && seen.contains(TOOK_OVER) && seen.contains(&history[0]), "{seen}");
+
+        // Esc while the model is still thinking cancels its answer: that is a takeover, not a failure.
+        struct Cut(Fake, bool);
+        impl Host for Cut {
+            fn observe(&mut self) -> Result<Observation, String> {
+                self.0.observe()
+            }
+            fn think(&mut self, _: &str, _: &str, _: Option<&[u8]>) -> Result<String, String> {
+                self.1 = true;
+                Err("Generation cancelled by client".into())
+            }
+            fn act(&mut self, step: &Step, obs: &Observation) -> Result<(), String> {
+                self.0.act(step, obs)
+            }
+            fn stopped(&mut self) -> bool {
+                self.1
+            }
+            fn report(&mut self, n: usize, t: &str, d: &str) -> bool {
+                self.0.report(n, t, d)
+            }
+        }
+        assert_eq!(carry_on("x", &mut Vec::new(), &mut Cut(fake(vec![]), false)), End::Stopped);
+        assert!(matches!(run_task("x", &mut fake(vec![])), End::Failed(_)), "a model that really fails still says so");
 
         for yes in ["continue", "Continue.", "ok maya, please carry on", "keep going", "continue the task"] {
             assert!(is_continue(yes), "{yes}");

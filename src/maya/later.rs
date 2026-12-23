@@ -46,7 +46,7 @@ fn change(space: &Path, f: impl FnOnce(&mut Vec<Later>) -> Result<(), String>) -
     let mut all = load(space)?;
     f(&mut all)?;
     let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(space).and_then(|()| std::fs::write(space.join("later.json"), text)).map_err(|e| format!("Couldn't save: {e}"))
+    super::save_file(&space.join("later.json"), text).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 pub fn put(space: &Path, goal: &str, at: i64) -> Result<(), String> {

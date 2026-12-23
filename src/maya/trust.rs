@@ -61,7 +61,7 @@ fn change<T: Default + Serialize + serde::de::DeserializeOwned>(dir: &Path, file
     let mut all: T = read(&path);
     f(&mut all);
     let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir).and_then(|()| std::fs::write(path, text)).map_err(|e| format!("Couldn't save: {e}"))
+    super::save_file(&path, text).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 pub fn load(space: &Path) -> Trust {

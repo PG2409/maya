@@ -176,7 +176,8 @@ c:\onep\new\baseairouting\
 │   ├── MASTER_PROJECT_KNOWLEDGE_BASE.md  # This comprehensive engineering manual
 │   ├── STATUS.md                 # Reality audit matrix with file:line citations (§1.2–§1.5)
 │   ├── DESIGN_LOG.md             # Empirical logs, mathematical proofs, and ablation tables
-│   ├── PARETO.md                 # Simulated Pareto frontier report (TinyMoE, byte-accounting) and knee-point defaults
+│   ├── PARETO.md                 # Measured speeds of the real models
+│   ├── PARETO_SIMULATED.md       # Simulated Pareto frontier report (TinyMoE, byte-accounting) from `sri sweep`
 │   └── graph/                    # Graphify dependency and call-flow graph reports
 ├── data/
 │   └── triage_prompts.jsonl      # 50 labeled benchmark prompts for cognitive triage
@@ -349,7 +350,7 @@ Directly measures tok/s, ACT mean computational depth, and text output compariso
 ```powershell
 .\target\release\sri.exe sweep --model models/tinymoe --space sweep.json --budget-runs 15 --out results.csv
 ```
-Explores the 9-axis BSM configuration space on `models/tinymoe` and outputs simulated telemetry to `results.csv` and [docs/PARETO.md](../docs/PARETO.md).
+Explores the 9-axis BSM configuration space on `models/tinymoe` and outputs simulated telemetry to `results.csv` and [docs/PARETO_SIMULATED.md](PARETO_SIMULATED.md).
 
 #### 4. Colibrì Head-to-Head Comparative Benchmark (Synthetic PRNG Simulation)
 ```powershell

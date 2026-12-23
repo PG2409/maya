@@ -1,5 +1,5 @@
 //! Image and audio understanding for Qwen3-Omni. A resident Python helper runs only the model's
-//! image and audio encoders (on the CPU, about 2.4 GB) and the official processor, and returns a
+//! image and audio encoders (on the CPU, 1-2 GB each, loaded when first needed) and the official processor, and returns a
 //! prompt for the engine: token ids, M-RoPE positions and the encoder rows. The language model
 //! itself runs in the Rust engine. Nothing leaves the machine.
 
@@ -9,15 +9,15 @@ use crate::tefq_engine::{MmPrompt, MmSlot};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Largest image area handed to the encoder. One image token covers 32x32 pixels, so this is
-/// about 256 tokens.
-/// shortcut: small images keep a picture to ~100-256 tokens (5-20 s of prefill on Qwen3-Omni);
-/// raise it when small text in screenshots must be read.
-pub const MAX_IMAGE_PIXELS: u32 = 512 * 512;
+/// Smallest and largest picture the encoder gets. One token covers 32x32 pixels, so a picture is
+/// 256 to 1,024 tokens: enough for ordinary text in a screenshot. Video frames are never enlarged.
+const PICTURE_PIXELS: [u32; 2] = [512 * 512, 1024 * 1024];
 
 const HELPER: &str = r#"
-import sys, json, io, base64, wave
+import sys, json, io, base64, wave, functools
 import numpy as np, torch
 from PIL import Image
 from safetensors import safe_open
@@ -25,7 +25,7 @@ from transformers import AutoConfig, AutoFeatureExtractor, AutoImageProcessor, A
 from transformers.models.qwen3_omni_moe import modeling_qwen3_omni_moe as M
 from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import Qwen3OmniMoeProcessor
 torch.set_grad_enabled(False)
-root, max_pixels = sys.argv[1], int(sys.argv[2])
+root, min_pixels, max_pixels = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 cfg = AutoConfig.from_pretrained(root).thinker_config
 # Built by hand: the stock loader also builds the video processor, which needs torchvision (not
 # installed). Video arrives as frames, which go through the image path.
@@ -38,19 +38,27 @@ except FileNotFoundError:
     with safe_open(root + "/model.safetensors", "pt") as f:
         weight_map = {k: "model.safetensors" for k in f.keys()}
 
-def load(cls, sub_cfg, prefix):
-    mod = cls._from_config(sub_cfg, dtype=torch.bfloat16).eval()
-    sd = {}
+def load(cls, sub_cfg, prefix, dtype):
+    mod = cls._from_config(sub_cfg, dtype=dtype).eval()
+    # Copied in one by one, so memory never holds the weights twice.
+    todo = dict(mod.state_dict())
     for shard in sorted({f for k, f in weight_map.items() if k.startswith(prefix)}):
         with safe_open(root + "/" + shard, "pt") as f:
             for k in f.keys():
                 if k.startswith(prefix):
-                    sd[k[len(prefix):]] = f.get_tensor(k)
-    mod.load_state_dict(sd, strict=True)
+                    todo.pop(k[len(prefix):]).copy_(f.get_tensor(k))
+    if todo:
+        raise ValueError("weights missing: " + ", ".join(list(todo)[:3]))
     return mod
 
-visual = load(M.Qwen3OmniMoeVisionEncoder, cfg.vision_config, "thinker.visual.")
-audio = load(M.Qwen3OmniMoeAudioEncoder, cfg.audio_config, "thinker.audio_tower.")
+# Each is loaded when it is first needed. Pictures use f32: most processors only imitate bf16, which
+# takes almost five times as long.
+@functools.cache
+def visual():
+    return load(M.Qwen3OmniMoeVisionEncoder, cfg.vision_config, "thinker.visual.", torch.float32)
+@functools.cache
+def audio():
+    return load(M.Qwen3OmniMoeAudioEncoder, cfg.audio_config, "thinker.audio_tower.", torch.bfloat16)
 # get_rope_index needs only the config, so it runs on a bare instance with no weights.
 rope = object.__new__(M.Qwen3OmniMoePreTrainedModelForConditionalGeneration)
 rope.__dict__.update(config=cfg, spatial_merge_size=cfg.vision_config.spatial_merge_size)
@@ -60,12 +68,15 @@ sections = list(rope_cfg.get("mrope_section", [24, 20, 20]))
 def b64(t):
     return base64.urlsafe_b64encode(t.float().contiguous().numpy().astype("<f4").tobytes()).rstrip(b"=").decode()
 
-def image(data):
+def image(data, enlarge):
     im = Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
-    scale = (max_pixels / (im.width * im.height)) ** 0.5
-    if scale < 1:
-        im = im.resize((max(32, int(im.width * scale)), max(32, int(im.height * scale))))
-    return im
+    # Small pictures are enlarged too: each 32x32 square is one token, and with few of them the
+    # model misreads even large letters. Video frames are not: eight of them would fill the prompt.
+    area = im.width * im.height
+    scale = (min(max(area, min_pixels if enlarge else 0), max_pixels) / area) ** 0.5
+    if scale == 1:
+        return im
+    return im.resize((max(32, int(im.width * scale)), max(32, int(im.height * scale))))
 
 def wav16k(data):
     with wave.open(io.BytesIO(base64.b64decode(data))) as w:
@@ -83,7 +94,7 @@ sys.stdout.write(json.dumps({"ready": True}) + "\n"); sys.stdout.flush()
 for line in sys.stdin:
     try:
         req = json.loads(line)
-        images = [image(d) for d in req.get("images", [])]
+        images = [image(d, len(req["images"]) <= 2) for d in req.get("images", [])]
         audios = [wav16k(d) for d in req.get("audio", [])]
         conv = [{"role": m["role"], "content": [{"type": "text", "text": m["content"]}]} for m in req["messages"]]
         conv[-1]["content"] = [{"type": "image"} for _ in images] + [{"type": "audio"} for _ in audios] + conv[-1]["content"]
@@ -96,7 +107,7 @@ for line in sys.stdin:
         slots = []
         flat = ids[0]
         if images:
-            out = visual(inp["pixel_values"].to(torch.bfloat16), grid_thw=inp["image_grid_thw"])
+            out = visual()(inp["pixel_values"], grid_thw=inp["image_grid_thw"])
             rows, deep = out.pooler_output, out.deepstack_features
             where = (flat == cfg.image_token_id).nonzero().flatten().tolist()
             if len(where) != rows.shape[0]:
@@ -104,7 +115,7 @@ for line in sys.stdin:
             slots += [{"i": i, "embed": b64(rows[j]), "deepstack": [b64(d[j]) for d in deep]} for j, i in enumerate(where)]
         if audios:
             feats = inp["input_features"].permute(0, 2, 1)[inp["feature_attention_mask"].bool()].permute(1, 0)
-            rows = audio(feats.to(torch.bfloat16), feature_lens=alens, return_dict=True).last_hidden_state
+            rows = audio()(feats.to(torch.bfloat16), feature_lens=alens, return_dict=True).last_hidden_state
             where = (flat == cfg.audio_token_id).nonzero().flatten().tolist()
             if len(where) != rows.shape[0]:
                 raise ValueError("audio tokens and audio features differ")
@@ -142,12 +153,48 @@ impl Omni {
         files && shards == Some(true)
     }
 
+    /// The original Qwen3-Omni folder in `dir`, if there is a complete one.
+    pub fn find(dir: &Path) -> Option<PathBuf> {
+        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|d| {
+            let omni = std::fs::read_to_string(d.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .is_some_and(|c| c["model_type"] == "qwen3_omni_moe");
+            omni && Self::looks_ready(d)
+        })
+    }
+
+    /// Like `prepare`, but asks `keep_going` every second. When it says no, this returns at once and
+    /// the helper finishes in the background.
+    pub fn prepare_watched(
+        omni: &Arc<Mutex<Omni>>,
+        messages: Vec<(String, String)>,
+        images: Vec<Vec<u8>>,
+        audio: Vec<Vec<u8>>,
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> Result<MmPrompt, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let omni = Arc::clone(omni);
+        std::thread::spawn(move || {
+            let mut omni = omni.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = tx.send(omni.prepare(&messages, &images, &audio));
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(r) => return r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if keep_going() => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err("Generation cancelled by client".into()),
+                Err(e) => return Err(format!("the picture helper failed: {e}")),
+            }
+        }
+    }
+
     /// Builds the engine prompt for `messages` (role, text), with images (PNG/JPEG bytes) and 16-bit
     /// mono WAV clips attached to the last message.
     pub fn prepare(&mut self, messages: &[(String, String)], images: &[Vec<u8>], audio: &[Vec<u8>]) -> Result<MmPrompt, String> {
         if self.sidecar.is_none() {
-            let px = MAX_IMAGE_PIXELS.to_string();
-            self.sidecar = Some(Sidecar::start_script(&self.python, HELPER, &[self.model.as_os_str(), px.as_ref()])?);
+            let [least, most] = PICTURE_PIXELS.map(|p| p.to_string());
+            self.sidecar = Some(Sidecar::start_script(&self.python, HELPER, &[self.model.as_os_str(), least.as_ref(), most.as_ref()])?);
         }
         let req = json!({
             "messages": messages.iter().map(|(r, c)| json!({ "role": r, "content": c })).collect::<Vec<_>>(),
@@ -163,7 +210,7 @@ impl Omni {
 }
 
 /// Standard base64 (with padding) for the request, which Python decodes with `b64decode`.
-mod base64_std {
+pub(crate) mod base64_std {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     pub fn encode(bytes: &[u8]) -> String {
         let url = super::b64url(bytes);

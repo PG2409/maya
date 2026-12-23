@@ -331,3 +331,54 @@ fn test_mixed_size_gpu_pool_reuse_preserves_demoted_size() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[cfg(windows)]
+#[test]
+fn test_reading_ahead_gives_the_same_packs_as_reading_directly() {
+    let (path, packs, catalog) = make_synthetic_store_file("ahead", 24);
+    let caps = TierCaps { hot_bytes: (4 * PACK_BYTES) as u64, warm_bytes: (6 * PACK_BYTES) as u64, stage_bytes: 128 * 1024 };
+    let ring = sri::tefq_store::ColdIoRingReader::open(&path, 128 * 1024).expect("open the disk ring");
+    let mut store = FourTierExpertStore::from_reader(catalog, caps, Some(ring), None);
+    let whole = |s: &FourTierExpertStore, e: usize| s.warm_pack(0, e).is_some_and(|p| p == packs[e]);
+
+    store.prefetch_to_warm(0, &[0, 1, 2]).unwrap();
+    assert!(!store.contains_warm(0, 0), "nothing is used before it has arrived");
+    store.finish_prefetch().unwrap();
+    assert!([0, 1, 2].iter().all(|&e| whole(&store, e)));
+
+    // Another read while one is under way must not mix the two up.
+    store.prefetch_to_warm(0, &[3, 4]).unwrap();
+    store.stage_cold_experts_to_warm_batch(0, &[5]).unwrap();
+    assert!([3, 4, 5].iter().all(|&e| whole(&store, e)));
+    store.prefetch_to_warm(0, &[6, 7]).unwrap();
+    assert_eq!(store.ensure_expert_hot(0, 8, None).unwrap(), Tier::Cold);
+    assert!([6, 7].iter().all(|&e| whole(&store, e)));
+    // The very pack that is being fetched is asked for directly: it ends up in one place only.
+    store.prefetch_to_warm(0, &[9]).unwrap();
+    store.ensure_expert_hot(0, 9, None).unwrap();
+    assert!(store.contains_hot(0, 9) && !store.contains_warm(0, 9));
+    assert!(store.warm_used_bytes() <= caps.warm_bytes && store.hot_used_bytes() <= caps.hot_bytes);
+    // Left unfinished: closing waits for it.
+    store.prefetch_to_warm(0, &[10, 11]).unwrap();
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_the_experts_used_most_before_are_ready_at_the_start() {
+    let (path, _, catalog) = make_synthetic_store_file("preload", 6);
+    let caps = TierCaps { hot_bytes: (2 * PACK_BYTES) as u64, warm_bytes: (2 * PACK_BYTES) as u64, stage_bytes: 64 * 1024 };
+    let open = || FourTierExpertStore::from_reader(catalog.clone(), caps, None, Some(File::open(&path).expect("open synthetic tefq")));
+
+    let mut store = open();
+    store.preload(vec![vec![5, 0, 9, 1, 8, 3]], None).unwrap();
+    assert_eq!(store.hot_keys().into_iter().collect::<HashSet<_>>(), HashSet::from([(0, 2), (0, 4)]));
+    assert_eq!(store.warm_keys().into_iter().collect::<HashSet<_>>(), HashSet::from([(0, 0), (0, 5)]));
+    store.prepare_expert_for_gpu(0, 2, None).unwrap();
+    assert_eq!(store.uses(), [vec![2, 0, 5, 0, 4, 1]], "old habits fade, new uses count");
+
+    let mut store = open();
+    store.preload(vec![vec![5, 0]], None).unwrap();
+    assert!(store.hot_keys().is_empty(), "the counts of another model are ignored");
+    let _ = std::fs::remove_file(&path);
+}

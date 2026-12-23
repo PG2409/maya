@@ -1,0 +1,567 @@
+//! The model in use, whichever engine runs it: Maya's own (converted packs), or llama.cpp for a
+//! folder of `.gguf` files. llama.cpp runs as a child program that listens only on this computer,
+//! wants a key that only Maya knows, and ends when Maya ends.
+
+use crate::maya::crypto::{hex, random_bytes};
+use crate::server::{format_chat_prompt, OpenAiChatMessage};
+use crate::tefq_engine::{MmPrompt, SteeringDelta, TefqGenerateConfig, TefqGenerateResult, TefqMoeEngine, TefqTelemetry, PROMPT_TOO_LONG};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+
+pub type OnText<'a> = Option<&'a mut dyn FnMut(&str) -> bool>;
+
+/// Pictures and sound for one answer, in the form the engine in use needs.
+pub enum Seen {
+    /// Read by the Qwen3-Omni encoders, for Maya's own engine.
+    Rows(MmPrompt),
+    /// As they came, for llama.cpp, which reads them itself. `turns` replaces the messages.
+    Files { turns: Vec<(String, String)>, images: Vec<Vec<u8>>, audio: Vec<Vec<u8>> },
+}
+
+const MODEL_CHANGED: &str = "The model was changed while the picture was being read";
+
+pub trait LocalModel: Send {
+    fn model_type(&self) -> &str;
+    /// Why answers come from the processor; `None` when the graphics card is used.
+    fn gpu_error(&self) -> Option<&str>;
+    fn context_len(&self) -> usize;
+    fn set_steering(&mut self, steering: Vec<SteeringDelta>) -> Result<(), String>;
+    /// Refuses a model whose answers would be noise.
+    fn check(&mut self) -> Result<(), String>;
+    /// `on_text` gets each new piece, and "" now and then while there is none; `false` stops.
+    fn chat(&mut self, msgs: &[OpenAiChatMessage], seen: Option<&Seen>, cfg: &TefqGenerateConfig, on_text: OnText) -> Result<TefqGenerateResult, String>;
+}
+
+impl LocalModel for TefqMoeEngine {
+    fn model_type(&self) -> &str {
+        &self.manifest.model_type
+    }
+    fn gpu_error(&self) -> Option<&str> {
+        self.gpu_error.as_deref()
+    }
+    fn context_len(&self) -> usize {
+        TefqMoeEngine::context_len(self)
+    }
+    fn set_steering(&mut self, steering: Vec<SteeringDelta>) -> Result<(), String> {
+        TefqMoeEngine::set_steering(self, steering)
+    }
+    fn check(&mut self) -> Result<(), String> {
+        crate::maya::models::health(self).map(drop)
+    }
+    fn chat(&mut self, msgs: &[OpenAiChatMessage], seen: Option<&Seen>, cfg: &TefqGenerateConfig, on_text: OnText) -> Result<TefqGenerateResult, String> {
+        match seen {
+            None => {
+                let prompt = format_chat_prompt(msgs, &self.manifest.model_type);
+                self.generate_streaming(&prompt, cfg, on_text)
+            }
+            Some(Seen::Rows(mm)) => self.generate_multimodal(mm, cfg, on_text),
+            Some(Seen::Files { .. }) => Err(MODEL_CHANGED.into()),
+        }
+    }
+}
+
+pub fn load(dir: &Path, opts: &crate::tefq_engine::TefqLoadOptions) -> Result<Box<dyn LocalModel>, String> {
+    match Gguf::find(dir) {
+        Some(files) if !TefqMoeEngine::is_tefq_pack_dir(dir) => Ok(Box::new(LlamaServer::start(&files, opts.force_cpu)?)),
+        _ => Ok(Box::new(TefqMoeEngine::load(dir, opts.clone())?)),
+    }
+}
+
+// ---------- the files ----------
+
+/// One llama.cpp model: its file (the first, if it has parts) and its picture reader.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gguf {
+    pub model: PathBuf,
+    pub reader: Option<PathBuf>,
+    /// All parts of the model and the reader.
+    pub bytes: u64,
+}
+
+impl Gguf {
+    /// The model in `dir`: the first `.gguf` by name. `None` if there is none, or a part is missing.
+    pub fn find(dir: &Path) -> Option<Self> {
+        let mut files: Vec<(String, PathBuf, u64)> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                let size = e.metadata().ok().filter(std::fs::Metadata::is_file)?.len();
+                name.ends_with(".gguf").then(|| (name, e.path(), size))
+            })
+            .collect();
+        files.sort();
+        let (readers, models): (Vec<_>, Vec<_>) = files.into_iter().partition(|(n, ..)| n.starts_with("mmproj"));
+        let (name, model, size) = models.first()?.clone();
+        let mut bytes = size;
+        if let Some((stem, count)) = name.strip_suffix(".gguf").and_then(|n| n.rsplit_once("-of-")).and_then(|(n, c)| Some((n.strip_suffix("-00001")?, c))) {
+            let part = |i: usize| models.iter().find(|(n, ..)| *n == format!("{stem}-{i:05}-of-{count}.gguf"));
+            bytes = (1..=count.parse().ok()?).map(|i| part(i).map(|p| p.2)).sum::<Option<u64>>()?;
+        }
+        let reader = readers.into_iter().next();
+        bytes += reader.as_ref().map_or(0, |r| r.2);
+        Some(Self { model, reader: reader.map(|r| r.1), bytes })
+    }
+}
+
+/// Whether the model in `dir` runs in llama.cpp and can take pictures there.
+pub fn reads_pictures(dir: &Path) -> bool {
+    !TefqMoeEngine::is_tefq_pack_dir(dir) && Gguf::find(dir).is_some_and(|g| g.reader.is_some())
+}
+
+// ---------- the program ----------
+
+/// Chosen on the setup page. It decides which program Maya runs, so it is never looked for near a model.
+static PROGRAM: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+pub fn set_program(path: Option<PathBuf>) {
+    *PROGRAM.write().unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+}
+
+pub fn program() -> Option<PathBuf> {
+    PROGRAM.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().filter(|p| p.is_file())
+}
+
+pub const NO_PROGRAM: &str = "This model runs in llama.cpp. Choose the file llama-server.exe in Settings, under This computer, then try again";
+/// A big model is read from disk at the start, and Windows checks new files first.
+const START_LIMIT: Duration = Duration::from_secs(600);
+/// How long an answer may show no sign of life before the caller is asked whether to go on.
+const TICK: Duration = Duration::from_millis(500);
+
+/// Closing the last handle ends every program in the job, so a Maya that is killed or crashes
+/// leaves no model behind on the graphics card.
+#[cfg(windows)]
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a job handle may be used and closed from any thread.
+#[cfg(windows)]
+unsafe impl Send for Job {}
+
+#[cfg(windows)]
+impl Job {
+    fn holding(child: &Child) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+        // SAFETY: null attributes and name are allowed; the handle is checked and owned by `Job`.
+        let job = Self(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
+        if job.0.is_null() {
+            return Err(failed("no job for llama.cpp"));
+        }
+        // SAFETY: the structure is plain data, and its true size is passed.
+        let ok = unsafe {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32) != 0
+                && AssignProcessToJobObject(job.0, child.as_raw_handle()) != 0
+        };
+        if ok { Ok(job) } else { Err(failed("llama.cpp could not be tied to Maya")) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// Stops the program when dropped, also while it is still starting.
+struct Running {
+    child: Child,
+    #[cfg(windows)]
+    _job: Option<Job>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub struct LlamaServer {
+    run: Running,
+    port: u16,
+    key: String,
+    context: usize,
+    gpu_error: Option<String>,
+    log: PathBuf,
+}
+
+impl LlamaServer {
+    fn start(files: &Gguf, force_cpu: bool) -> Result<Self, String> {
+        let program = program().ok_or(NO_PROGRAM)?;
+        let vram = crate::doctor::DoctorEngine::probe().memory.total_vram_bytes as u64;
+        // Leaves a gigabyte for the screen and the chat's memory.
+        let on_card = !force_cpu && files.bytes + (1 << 30) < vram;
+        let context = if on_card { 16_384 } else { 8_192 };
+        // The port is free now and taken again at once; if another program is quicker, the start fails.
+        let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+        let key = hex(&random_bytes(16)?);
+        let log = std::env::temp_dir().join(format!("maya-llama-{}.log", std::process::id()));
+        let out = std::fs::File::create(&log).map_err(|e| format!("no log for llama.cpp: {e}"))?;
+        let mut cmd = Command::new(&program);
+        cmd.arg("-m").arg(&files.model);
+        if let Some(r) = &files.reader {
+            // Qwen's own advice is at least 1,024 per picture; a model read from disk would need minutes for that.
+            let (least, most) = if on_card { ("1024", "2048") } else { ("256", "1024") };
+            cmd.arg("-mm").arg(r).args(["--image-min-tokens", least, "--image-max-tokens", most]);
+        }
+        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "-c", &context.to_string()])
+            .args(["-np", "1", "--cache-ram", "0", "--offline", "--no-ui", "--reasoning-budget", "0"]);
+        if force_cpu {
+            cmd.args(["-ngl", "0", "--no-mmproj-offload"]);
+        }
+        // The key goes in the environment: command lines can be read by other programs.
+        cmd.env("LLAMA_API_KEY", &key).stdin(Stdio::null()).stdout(Stdio::null()).stderr(out);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let child = cmd.spawn().map_err(|e| format!("llama.cpp could not be started: {e}"))?;
+        #[cfg(windows)]
+        let run = {
+            let mut run = Running { child, _job: None };
+            run._job = Some(Job::holding(&run.child)?);
+            run
+        };
+        #[cfg(not(windows))]
+        let run = Running { child };
+        let gpu_error = if force_cpu { Some(crate::tefq_engine::STARTED_WITH_CPU.to_string()) } else { None };
+        let mut s = Self { run, port, key, context, gpu_error, log };
+        let began = Instant::now();
+        while !s.ready() {
+            if s.run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                return Err(format!("llama.cpp could not load the model: {}", s.last_error()));
+            }
+            if began.elapsed() > START_LIMIT {
+                return Err("llama.cpp took too long to load the model".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(s)
+    }
+
+    fn last_error(&self) -> String {
+        let text = std::fs::read(&self.log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        text.lines().rev().find(|l| l.contains("error") || l.contains("failed")).unwrap_or("no reason given").trim().to_string()
+    }
+
+    fn connect(&self, method: &str, path: &str, body: &str) -> Result<TcpStream, String> {
+        let gone = |e: std::io::Error| format!("llama.cpp doesn't answer: {e}");
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).map_err(gone)?;
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.key,
+            body.len()
+        )
+        .map_err(gone)?;
+        Ok(s)
+    }
+
+    fn ready(&self) -> bool {
+        let Ok(s) = self.connect("GET", "/health", "") else { return false };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        read_head(&mut BufReader::new(s)).is_ok_and(|(status, _)| status == 200)
+    }
+}
+
+/// The status, and whether the body comes in chunks.
+fn read_head(r: &mut impl BufRead) -> Result<(u16, bool), String> {
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| e.to_string())?;
+    let status = line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or("llama.cpp sent no answer")?;
+    let mut chunked = false;
+    loop {
+        line.clear();
+        if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 || line.trim().is_empty() {
+            return Ok((status, chunked));
+        }
+        let l = line.to_ascii_lowercase();
+        chunked |= l.starts_with("transfer-encoding:") && l.contains("chunked");
+    }
+}
+
+/// The body of a chunked answer.
+struct Chunks<R> {
+    inner: R,
+    left: usize,
+}
+
+impl<R: BufRead> Read for Chunks<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            let mut size = String::new();
+            // The line end after the chunk before this one comes first.
+            while size.trim().is_empty() {
+                size.clear();
+                if self.inner.read_line(&mut size)? == 0 {
+                    return Ok(0);
+                }
+            }
+            let size = size.split(';').next().unwrap_or("").trim();
+            self.left = usize::from_str_radix(size, 16).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if self.left == 0 {
+                return Ok(0);
+            }
+        }
+        let n = buf.len().min(self.left);
+        let n = self.inner.read(&mut buf[..n])?;
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+/// Reads the whole answer on its own thread, sending each event as it comes.
+fn read_events(stream: TcpStream, tx: &std::sync::mpsc::Sender<Result<Value, String>>) -> Result<(), String> {
+    let mut r = BufReader::new(stream);
+    let (status, chunked) = read_head(&mut r)?;
+    let body: Box<dyn Read> = if chunked { Box::new(Chunks { inner: r, left: 0 }) } else { Box::new(r) };
+    let mut body = BufReader::new(body);
+    if status != 200 {
+        let mut text = String::new();
+        let _ = body.take(64 * 1024).read_to_string(&mut text);
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        let e = &v["error"];
+        return Err(match e["type"].as_str() {
+            Some("exceed_context_size_error") => format!("{PROMPT_TOO_LONG}: {} tokens, and the model reads at most {} including its answer", e["n_prompt_tokens"], e["n_ctx"]),
+            _ => format!("llama.cpp refused ({status}): {}", e["message"].as_str().unwrap_or("no reason given")),
+        });
+    }
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if body.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Err("llama.cpp stopped in the middle of an answer".into());
+        }
+        let Some(data) = line.trim().strip_prefix("data: ") else { continue };
+        if data == "[DONE]" {
+            return Ok(());
+        }
+        let v = serde_json::from_str(data).map_err(|e| format!("bad answer from llama.cpp: {e}"))?;
+        if tx.send(Ok(v)).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+fn request(msgs: &[OpenAiChatMessage], seen: Option<&Seen>, cfg: &TefqGenerateConfig) -> Result<Value, String> {
+    let messages: Vec<Value> = match seen {
+        None => msgs.iter().map(|m| json!({ "role": m.role, "content": m.content })).collect(),
+        Some(Seen::Files { turns, images, audio }) => {
+            let mut all: Vec<Value> = turns.iter().map(|(r, c)| json!({ "role": r, "content": c })).collect();
+            let last = all.last_mut().ok_or("no message")?;
+            let b64 = crate::maya::omni::base64_std::encode;
+            let mut parts: Vec<Value> = images.iter().map(|i| json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", b64(i)) } })).collect();
+            parts.extend(audio.iter().map(|a| json!({ "type": "input_audio", "input_audio": { "data": b64(a), "format": "wav" } })));
+            parts.push(json!({ "type": "text", "text": last["content"] }));
+            last["content"] = json!(parts);
+            all
+        }
+        Some(Seen::Rows(_)) => return Err(MODEL_CHANGED.into()),
+    };
+    Ok(json!({
+        "messages": messages,
+        "max_tokens": cfg.max_tokens,
+        "temperature": if cfg.greedy { 0.0 } else { cfg.temperature },
+        "seed": cfg.seed,
+        "stream": true,
+        "timings_per_token": true,
+        // Thinking first would cost minutes on a model read from disk. Templates use either name.
+        "chat_template_kwargs": { "enable_thinking": false, "thinking": false },
+    }))
+}
+
+impl LocalModel for LlamaServer {
+    fn model_type(&self) -> &str {
+        "gguf"
+    }
+    fn gpu_error(&self) -> Option<&str> {
+        self.gpu_error.as_deref()
+    }
+    fn context_len(&self) -> usize {
+        self.context
+    }
+    /// Emotion vectors need Maya's own engine. Clearing them is always fine.
+    fn set_steering(&mut self, steering: Vec<SteeringDelta>) -> Result<(), String> {
+        if steering.is_empty() { Ok(()) } else { Err("steering works only with converted models".into()) }
+    }
+    /// llama.cpp checks the file as it loads it, and a test answer could take minutes.
+    fn check(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn chat(&mut self, msgs: &[OpenAiChatMessage], seen: Option<&Seen>, cfg: &TefqGenerateConfig, mut on_text: OnText) -> Result<TefqGenerateResult, String> {
+        let stream = self.connect("POST", "/v1/chat/completions", &request(msgs, seen, cfg)?.to_string())?;
+        let closer = stream.try_clone().map_err(|e| e.to_string())?;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            if let Err(e) = read_events(stream, &tx) {
+                let _ = tx.send(Err(e));
+            }
+        });
+        let mut keep = |piece: &str| on_text.as_mut().is_none_or(|f| f(piece));
+        let (mut text, mut timings, mut stopped) = (String::new(), Value::Null, false);
+        loop {
+            let piece = match rx.recv_timeout(TICK) {
+                Ok(v) => {
+                    let v = v?;
+                    if v["timings"].is_object() {
+                        timings = v["timings"].clone();
+                    }
+                    if let Some(e) = v["error"]["message"].as_str() {
+                        return Err(format!("llama.cpp: {e}"));
+                    }
+                    v["choices"][0]["delta"]["content"].as_str().unwrap_or_default().to_string()
+                }
+                Err(RecvTimeoutError::Timeout) => String::new(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            text.push_str(&piece);
+            if !keep(&piece) {
+                // Closing the connection makes llama.cpp stop working on the answer.
+                let _ = closer.shutdown(Shutdown::Both);
+                stopped = true;
+                break;
+            }
+        }
+        if stopped && text.is_empty() {
+            return Err("Generation cancelled by client".into());
+        }
+        let num = |k: &str| timings[k].as_f64().unwrap_or(0.0);
+        let (read, reused) = (num("prompt_n") as usize, num("cache_n") as usize);
+        let written = num("predicted_n") as usize;
+        Ok(TefqGenerateResult {
+            text,
+            tokens: Vec::new(),
+            generated_count: written,
+            telemetry: TefqTelemetry {
+                mode: "llama.cpp".into(),
+                prefill_tokens: read + reused,
+                prefill_tok_per_sec: num("prompt_per_second"),
+                reused_tokens: reused,
+                decode_tokens: written,
+                decode_tok_per_sec: num("predicted_per_second"),
+                ..TefqTelemetry::default()
+            },
+        })
+    }
+}
+
+impl Drop for LlamaServer {
+    fn drop(&mut self) {
+        let _ = self.run.child.kill();
+        let _ = self.run.child.wait();
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("maya_gguf_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn test_a_folder_counts_only_when_every_part_is_there() {
+        let d = temp("parts");
+        assert_eq!(Gguf::find(&d), None);
+        for (n, size) in [("Big-00001-of-00002.gguf", 10), ("Big-00001-of-00002.gguf.bak", 10), ("Other.gguf", 500), ("mmproj-Big.gguf", 3)] {
+            std::fs::write(d.join(n), vec![0; size]).unwrap();
+        }
+        assert_eq!(Gguf::find(&d), None, "part 2 is still missing");
+        std::fs::write(d.join("Big-00002-of-00002.gguf"), [0; 7]).unwrap();
+        let g = Gguf::find(&d).unwrap();
+        assert_eq!((g.model, g.reader, g.bytes), (d.join("Big-00001-of-00002.gguf"), Some(d.join("mmproj-Big.gguf")), 20));
+        assert!(reads_pictures(&d));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn test_chunks_are_joined_wherever_they_were_cut() {
+        let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\ndata:\r\nA;x=1\r\n {\"a\":1}\r\n\r\n1\r\n\n\r\n0\r\n\r\n";
+        let mut r = BufReader::with_capacity(3, raw.as_bytes());
+        assert_eq!(read_head(&mut r).unwrap(), (200, true));
+        let mut text = String::new();
+        Chunks { inner: r, left: 0 }.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "data: {\"a\":1}\r\n\n");
+    }
+
+    /// Answers one request with `events` and hands back what was asked.
+    fn stand_in(status: &'static str, events: &'static [&'static str], wait: Duration) -> (LlamaServer, std::thread::JoinHandle<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let (mut head, mut len) = (String::new(), 0);
+            while !head.ends_with("\r\n\r\n") {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if let Some(n) = line.strip_prefix("Content-Length: ") {
+                    len = n.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            std::thread::sleep(wait);
+            let _ = write!(s, "HTTP/1.1 {status}\r\n\r\n{}", events.concat());
+            head + &String::from_utf8(body).unwrap()
+        });
+        let child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let run = Running { child, #[cfg(windows)] _job: None };
+        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, log: "none".into() }, t)
+    }
+
+    const OK: &str = "200 OK";
+
+    #[test]
+    fn test_an_answer_arrives_in_pieces_with_its_counts() {
+        let events = &[
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hé\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"llo\"}}]}\n\n",
+            "data: {\"choices\":[],\"timings\":{\"prompt_n\":5,\"cache_n\":7,\"predicted_n\":2,\"predicted_per_second\":3.5}}\n\ndata: [DONE]\n\n",
+        ];
+        let (mut m, t) = stand_in(OK, events, Duration::ZERO);
+        let seen = Seen::Files { turns: vec![("user".into(), "what?".into())], images: vec![b"PIC".to_vec()], audio: vec![] };
+        let mut got = String::new();
+        let r = m.chat(&[], Some(&seen), &TefqGenerateConfig::default(), Some(&mut |p: &str| { got.push_str(p); true })).unwrap();
+        assert_eq!((r.text.as_str(), got.as_str(), r.generated_count, r.telemetry.prefill_tokens), ("Héllo", "Héllo", 2, 12));
+        let asked = t.join().unwrap();
+        assert!(asked.contains("Authorization: Bearer k1") && asked.contains("data:image/png;base64,UElD"), "{asked}");
+    }
+
+    #[test]
+    fn test_stopping_refusals_and_broken_answers() {
+        let msgs = [OpenAiChatMessage { role: "user".into(), content: "hi".into() }];
+        let cfg = TefqGenerateConfig::default();
+        let (mut m, _t) = stand_in(OK, &[], Duration::from_secs(4));
+        let began = Instant::now();
+        assert!(m.chat(&msgs, None, &cfg, Some(&mut |_: &str| false)).unwrap_err().contains("cancelled"));
+        assert!(began.elapsed() < Duration::from_secs(3), "stop works while the prompt is being read");
+        let (mut m, _t) = stand_in("400 Bad Request", &["{\"error\":{\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":9000,\"n_ctx\":8192}}"], Duration::ZERO);
+        assert!(m.chat(&msgs, None, &cfg, None).unwrap_err().starts_with(PROMPT_TOO_LONG));
+        let (mut m, _t) = stand_in(OK, &["data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"], Duration::ZERO);
+        assert!(m.chat(&msgs, None, &cfg, None).unwrap_err().contains("in the middle"), "a cut answer is not shown as a whole one");
+        assert!(m.chat(&msgs, Some(&Seen::Rows(MmPrompt::default())), &cfg, None).unwrap_err().contains("model was changed"));
+    }
+}

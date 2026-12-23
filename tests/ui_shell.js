@@ -469,6 +469,24 @@ const tests = {
       assert.equal(w.get("pc-models").value, can ? "C:\\models" : "");
     }
   },
+  async "a long step on the computer shows that it is still working"() {
+    const w = await open();
+    const plain = w.ctx.fetch;
+    let end;
+    const hold = new Promise((r) => { end = r; });
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/dispatch") return w.json({ jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "p1", summary: "Use your mouse", expires_in: 60 } });
+      if (url === "/api/desktop/decide") return w.json({ status: "allowed", control: true, message: "Working" });
+      if (url === "/api/control") return sse([{ step: 1, did: "Open whatsapp" }, { waiting: "Choosing the next step, 1:20" }], hold);
+      return plain(url, o);
+    };
+    const texts = () => all(w.get("chat-log")).map((e) => e.textContent).join("|");
+    w.get("chat-input").value = "use my computer to tidy up";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+    all(w.get("chat-log")).filter((e) => e.textContent === "Allow once").at(-1).L.click[0]({ isTrusted: true }); await sleep(80);
+    assert.match(texts(), /Choosing the next step, 1:20/);
+    end();
+  },
   async "without speech the microphone stays, and leads to where it is set up"() {
     const w = await open({ voice: false });
     const plain = w.ctx.fetch;
@@ -522,6 +540,21 @@ const tests = {
     w.get("settings-btn").L.click[0]();
     await sleep(30);
     assert.ok(all(w.get("mode-key-slot")).some((e) => e.id === "key-box"), "the key form is back in Settings");
+  },
+  async "replies are read by a voice of the language that was spoken, or not at all"() {
+    const w = await open(), said = [];
+    const voices = [{ localService: true, lang: "en-US", name: "e" }, { localService: true, lang: "de-DE", name: "d" }, { localService: false, lang: "fr-FR", name: "f" }];
+    Object.assign(w.ctx.speechSynthesis, { getVoices: () => voices, speak: (u) => said.push(u.voice.name) });
+    w.ctx.speechSynthesis.onvoiceschanged();
+    w.get("speak").checked = true;
+    w.setChatReply(() => sse([{ done: true, text: "Hi." }]));
+    const after = async (language) => {
+      said.length = 0;
+      w.setVoiceReply(async () => w.json({ text: "hello", language }));
+      await mic(w); w.talk(); await mic(w); await sleep(80);
+      return said.at(-1) || "none";
+    };
+    assert.deepEqual([await after("english"), await after("german"), await after("french"), await after(undefined)], ["e", "d", "none", "e"]);
   },
   async "Maya greets once after signing in, Esc stops it, and switching voice off lasts"() {
     const w = await open();

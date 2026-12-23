@@ -28,8 +28,9 @@ for line in sys.stdin:
                 raise ValueError("clip longer than 60 s")
             x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
         # Timestamps turn on long-form decoding; without them Whisper refuses clips over 30 s.
-        text = asr({"raw": x, "sampling_rate": rate}, return_timestamps=True, generate_kwargs={"language": "en", "task": "transcribe"})["text"]
-        out = {"text": text.strip()}
+        text = asr({"raw": x, "sampling_rate": rate}, return_timestamps=True, return_language=True, generate_kwargs={"task": "transcribe"})
+        # Whisper names the language in English, for example "german".
+        out = {"text": text["text"].strip(), "language": next((c["language"] for c in text.get("chunks", []) if c.get("language")), None)}
     except Exception as e:
         out = {"error": type(e).__name__ + ": " + str(e)[:200]}
     sys.stdout.write(json.dumps(out) + "\n"); sys.stdout.flush()
@@ -130,7 +131,8 @@ pub struct Voice {
 }
 
 impl Voice {
-    pub fn transcribe(&mut self, wav: &[u8]) -> Result<String, String> {
+    /// The words, and the language Whisper heard (its English name, in lower case).
+    pub fn transcribe(&mut self, wav: &[u8]) -> Result<(String, Option<String>), String> {
         if self.sidecar.is_none() {
             self.sidecar = Some(Sidecar::start(&self.python, &self.model)?);
         }
@@ -141,7 +143,7 @@ impl Voice {
         }
         let reply = reply?;
         match (reply["text"].as_str(), reply["error"].as_str()) {
-            (Some(t), _) => Ok(t.to_string()),
+            (Some(t), _) => Ok((t.to_string(), reply["language"].as_str().map(str::to_string))),
             (_, Some(e)) => Err(e.to_string()),
             _ => Err("empty sidecar reply".into()),
         }

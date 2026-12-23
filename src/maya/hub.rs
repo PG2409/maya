@@ -42,8 +42,7 @@ pub fn create_channel(org: &Path, name: &str) -> Result<Vec<String>, String> {
     let mut list = channels(org);
     if !list.iter().any(|c| c == name) {
         list.push(name.to_string());
-        std::fs::create_dir_all(org).map_err(|e| e.to_string())?;
-        std::fs::write(org.join("channels.json"), serde_json::to_string(&list).map_err(|e| e.to_string())?)
+        super::save_file(&org.join("channels.json"), serde_json::to_string(&list).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     }
     Ok(list)

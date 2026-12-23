@@ -264,9 +264,8 @@ pub fn load(space: &Path) -> UserStyleProfile {
 }
 
 pub fn save(space: &Path, p: &UserStyleProfile) -> Result<(), String> {
-    std::fs::create_dir_all(space).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
-    std::fs::write(space.join("style.json"), json).map_err(|e| e.to_string())
+    super::save_file(&space.join("style.json"), json).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
