@@ -35,7 +35,11 @@ Week 2, not built: permission tickets and draft folders (no goal writes files ye
 
 Not verified: goals against a real online provider or a real local server (stubs only).
 
-Weeks 3 and 4, not built: the drawn live graph, the two personal story workflows as goals, voice-made agents, office teams with moods on one goal, the first-run setup screen and the release folder.
+Week 3, built and tested: story 2, a bug fixed in the user's own project (index, find, write, cheap checks, tests, Apply, Undo). Run for real in Offline mode on a 4-file sample shop: OLMoE 1B in 24 s and Qwen3-Coder-30B in 90 s both fixed the right function and passed both tests; Undo gave back the same file. Hybrid was not run for this flow; Online was tested against a stub only.
+
+Story 2 limits: one function per fix; only the 8 best matching files are read; a test sees one file without its imports or a page; only .py and .js files can be tested.
+
+Weeks 3 and 4, not built: the drawn live graph, story 1 (the YouTube learning plan), voice-made agents, office teams with moods on one goal, the first-run setup screen and the release folder.
 
 ---
 

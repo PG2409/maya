@@ -2775,7 +2775,14 @@ function showGoal(g) {
   $("goal-start").hidden = g.state === "running" || !!g.answer;
   $("goal-start").textContent = g.state === "planned" ? "Start" : "Carry on";
   $("goal-stop").hidden = g.state !== "running";
-  $("goal-answer").hidden = !g.answer;
+  const c = g.change;
+  $("goal-change").hidden = !c;
+  $("goal-path").textContent = c ? c.path : "";
+  $("goal-old").textContent = c ? c.old : "";
+  $("goal-new").textContent = c ? c.new : "";
+  $("goal-apply").hidden = !c || c.applied;
+  $("goal-undo").hidden = !c || !c.applied;
+  $("goal-answer").hidden = !g.answer || !!c;
   $("goal-answer").textContent = g.answer || "";
   $("goal-weak").hidden = !g.answer;
   $("goal-weak").textContent = g.tests_passed
@@ -2814,10 +2821,33 @@ async function openGoal(id) {
   else await loadGoals();
 }
 
+const goalInput = () => ({ text: $("goal-text").value, material: $("goal-material").value, tests: $("goal-tests").value, root: $("goal-root").value.trim() });
+
+for (const what of ["apply", "undo"]) {
+  $("goal-" + what).addEventListener("click", async () => {
+    const r = await api("POST", "/api/goals/" + goalId + "/" + what).catch(() => ({ ok: false, data: {} }));
+    if (!r.ok) {
+      $("goal-note").textContent = r.data.error || "Could not change the file";
+      return;
+    }
+    showGoal(r.data);
+    $("goal-note").textContent = what === "apply" ? "Saved in " + r.data.change.path + "." : "Put back as it was.";
+  });
+}
+
+$("goal-suggest").addEventListener("click", async () => {
+  $("goal-suggest").disabled = true;
+  $("goal-status").textContent = "Thinking of tests…";
+  const r = await api("POST", "/api/goals/suggest-tests", goalInput()).catch(() => ({ ok: false, data: {} }));
+  $("goal-suggest").disabled = false;
+  if (r.ok && r.data.tests) $("goal-tests").value = [$("goal-tests").value.trim(), r.data.tests].filter(Boolean).join("\n");
+  $("goal-status").textContent = !r.ok ? (r.data.error || "Could not suggest tests") : r.data.tests ? "Read these before you use them: a model wrote them, and a wrong test blocks a right fix." : "No usable tests came back. Write one yourself, like add(2, 2) == 4.";
+});
+
 $("goal-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("goal-status").textContent = "Planning…";
-  const r = await api("POST", "/api/goals", { text: $("goal-text").value, material: $("goal-material").value, tests: $("goal-tests").value }).catch(() => ({ ok: false, data: {} }));
+  const r = await api("POST", "/api/goals", goalInput()).catch(() => ({ ok: false, data: {} }));
   $("goal-status").textContent = r.ok ? "" : (r.data.error || "Could not plan that");
   if (!r.ok) return;
   $("goal-sent").hidden = true;

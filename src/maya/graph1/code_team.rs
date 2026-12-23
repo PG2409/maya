@@ -506,50 +506,55 @@ else:
 sys.stdout.write(json.dumps(out))
 "#;
 
+/// Runs a program with `stdin`, at most 5 s: (ended well, output, errors). With a `dir` it gets an empty environment.
+pub(crate) fn run_program(program: &std::path::Path, args: &[&str], stdin: &str, dir: Option<&std::path::Path>) -> Option<(bool, String, String)> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(d) = dir {
+        // Minimal environment: Windows Python needs SYSTEMROOT to start.
+        cmd.current_dir(d).env_clear();
+        if let Some(root) = std::env::var_os("SYSTEMROOT") {
+            cmd.env("SYSTEMROOT", root);
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
+    // Each pipe has its own thread: a full pipe would stop the program until the time limit.
+    let (mut input, code) = (child.stdin.take()?, stdin.to_string());
+    std::thread::spawn(move || input.write_all(code.as_bytes()));
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = pipe.read_to_end(&mut all);
+            all
+        })
+    }
+    let (out, err) = (drain(child.stdout.take()?), drain(child.stderr.take()?));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some((false, String::new(), "timed out after 5 s".to_string()));
+            }
+        }
+    };
+    Some((
+        status.success(),
+        String::from_utf8_lossy(&out.join().ok()?).into_owned(),
+        String::from_utf8_lossy(&err.join().ok()?).into_owned(),
+    ))
+}
+
 impl PythonChecks {
     fn spawn(&self, args: &[&str], stdin: &str, dir: Option<&std::path::Path>) -> Option<(bool, String, String)> {
-        use std::io::{Read, Write};
-        use std::process::{Command, Stdio};
-        let mut cmd = Command::new(&self.python);
-        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if let Some(d) = dir {
-            // Minimal environment: Windows Python needs SYSTEMROOT to start.
-            cmd.current_dir(d).env_clear();
-            if let Some(root) = std::env::var_os("SYSTEMROOT") {
-                cmd.env("SYSTEMROOT", root);
-            }
-        }
-        let mut child = cmd.spawn().ok()?;
-        // Each pipe has its own thread: a full pipe would stop the program until the time limit.
-        let (mut input, code) = (child.stdin.take()?, stdin.to_string());
-        std::thread::spawn(move || input.write_all(code.as_bytes()));
-        fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-            std::thread::spawn(move || {
-                let mut all = Vec::new();
-                let _ = pipe.read_to_end(&mut all);
-                all
-            })
-        }
-        let (out, err) = (drain(child.stdout.take()?), drain(child.stderr.take()?));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Some((false, String::new(), "timed out after 5 s".to_string()));
-                }
-            }
-        };
-        Some((
-            status.success(),
-            String::from_utf8_lossy(&out.join().ok()?).into_owned(),
-            String::from_utf8_lossy(&err.join().ok()?).into_owned(),
-        ))
+        run_program(&self.python, args, stdin, dir)
     }
 }
 

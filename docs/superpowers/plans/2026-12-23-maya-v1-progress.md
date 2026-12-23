@@ -30,3 +30,11 @@ Ruling: prices are typed by the user; month means the last 30 days; chat counts 
 Ruling: a local server can be added only on the computer Maya runs on; model names ending in "cloud" are refused there.
 Ruling: deferred tickets and drafts (no file-writing agent until Week 3), parallel steps, forced JSON and confidence (engine sampling), success estimate, earned trust, context.jsonl, moving old jobs to recipes (would delete working pages before recipes can run code).
 Final review: self-review only (no subagents unless asked).
+
+## Checker and Week 3 (story 2)
+Checker: tests replace a model's opinion; a local model sits an exam of three wrong answers before its approval counts; notes are labelled. Measured: OLMoE refused 0 of 8 wrong answers with every prompt tried; Qwen3-Coder-30B 8 of 8 on the first set, and missed one off-by-one on a later set.
+Story 2: complete (project.rs, js_runner.js, create_in_project, apply/undo, suggest-tests, page). Real Offline runs passed on both models.
+Ruling: the writer rewrites one whole block instead of a diff - a small model's diff often doesn't apply. Cost if wrong: bugs across two functions need two goals.
+Ruling: JavaScript tests use the user's own Node.js with --permission, and only when the user wrote tests. Cost if wrong: one module.
+Ruling: suggested tests are never used by themselves - a wrong test blocks a right fix. Cost if wrong: one extra click.
+Ruling: Drive files follow the Drive's confidential mark, so they don't go online until unmarked; folders on this computer have no mark. Cost if wrong: a goal pauses instead of sending.

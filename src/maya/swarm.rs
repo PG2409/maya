@@ -6,6 +6,7 @@ use crate::maya::board::store::BoardStore;
 use crate::maya::board::{Board, ContextKind, ContextNode, Edge, EdgeKind, Event, Role, TaskStatus, Thinking};
 use crate::maya::graph1::code_team::TestOutcome;
 use crate::maya::graph1::graph::TaskNode;
+use crate::maya::project;
 use crate::maya::run_mode::RunMode;
 use std::collections::HashMap;
 use std::path::Path;
@@ -26,6 +27,16 @@ const WHOLE_GOAL: usize = usize::MAX;
 /// The most tests a goal may carry: each may run for 5 seconds.
 const MAX_TESTS: usize = 10;
 const NOT_CHECKED: &str = "Not checked";
+pub const PLAIN_SHAPE: &str = "Reply with the result only, as plain text.";
+/// The source of what the user pasted.
+pub const ATTACHED: &str = "what you attached";
+/// The note that holds the project's folder.
+const PROJECT: &str = "project";
+/// The source of the user's own Apply and Undo.
+const BY_YOU: &str = "you";
+const FIND_SHAPE: &str = r#"Reply with one line of JSON naming the one code note to change: {"note":"its id","why":"what is wrong in it"}"#;
+const WRITE_SHAPE: &str = "Reply with the changed code note in full and nothing else. Keep everything the request doesn't ask to change.";
+pub const SUGGEST_SHAPE: &str = "Reply with 2 to 4 lines and nothing else. Each line calls the code with plain values and gives the right result, like: add(2, 2) == 4";
 /// The note that holds the user's tests.
 const TESTS: &str = "tests";
 
@@ -122,7 +133,7 @@ pub fn create(space: &Path, text: &str, material: &str, space_kind: &str, user_i
     let kind = if parts.iter().any(|s| looks_like_code(s)) { ContextKind::Symbol } else { ContextKind::DocSection };
     let mut store = BoardStore::create(space, text, space_kind, user_id)?;
     for (i, part) in parts.iter().enumerate() {
-        store.append(Event::Context(node(format!("s{}", i + 1), kind, "what you attached", part, 1)))?;
+        store.append(Event::Context(node(format!("s{}", i + 1), kind, ATTACHED, part, 1)))?;
     }
     for (task, reads) in steps {
         let id = task.id.clone();
@@ -178,10 +189,10 @@ fn code_of(reply: &str) -> String {
 }
 
 /// Runs the tests. `Err` means they couldn't run at all, which is never a pass.
-fn run_tests(thinker: &mut dyn Thinker, code: &str, tests: &[(String, String)]) -> Result<(bool, String), String> {
+fn run_tests(thinker: &mut dyn Thinker, path: &str, code: &str, tests: &[(String, String)]) -> Result<(bool, String), String> {
     for (call, want) in tests {
-        let why = match thinker.test(code, call, want) {
-            None => return Err("Your tests couldn't run, because Maya has no Python. Start it with SRI_PYTHON.".into()),
+        let why = match thinker.test(path, code, call, want) {
+            None => return Err("Your tests couldn't run. Python files need Maya started with SRI_PYTHON, .js files need Node.js, and other files can't be tested yet.".into()),
             Some(TestOutcome::Passed { .. }) => continue,
             Some(TestOutcome::Failed { actual }) => format!("{call} gave {actual}, expected {want}"),
             Some(TestOutcome::Crashed { error }) => format!("{call} crashed: {error}"),
@@ -274,6 +285,135 @@ pub fn merge(store: &mut BoardStore, p: &Patch) -> Result<(), String> {
     }
 }
 
+// ---------- goals on a project folder ----------
+
+/// Part of a project file. shortcut: a fix changes one block, allow several when a real bug needs it.
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub path: String,
+    pub text: String,
+    pub confidential: bool,
+}
+
+/// Plans "fix this in my project": find the block, write its new version, check it.
+/// The folder's files are only read; the user applies the change.
+pub fn create_in_project(space: &Path, text: &str, style: &str, root: &str, blocks: &[Block], space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
+    let mut store = BoardStore::create(space, text, space_kind, user_id)?;
+    // A kind the coder and the checker never see: the folder's place is nobody's business.
+    let folder = ContextNode { confidential: true, ..node(PROJECT.into(), ContextKind::Decision, "your project", root, 1) };
+    store.append(Event::Context(folder))?;
+    for (i, b) in blocks.iter().enumerate() {
+        let n = node(format!("b{}", i + 1), ContextKind::Symbol, &b.path, &b.text, 1);
+        store.append(Event::Context(ContextNode { confidential: b.confidential, ..n }))?;
+    }
+    let style = if style.is_empty() { String::new() } else { format!("\n{style}") };
+    for s in [
+        step("find", Role::Coder, format!("Find the code that must change for this request: {text}"), &[]),
+        step("write", Role::Coder, format!("Change only the first code note, so that this request is done: {text}{style}"), &["find".into()]),
+        step("check", Role::Auditor, format!("Check the result for this request: {text}"), &["write".into()]),
+    ] {
+        store.append(Event::Task(s))?;
+    }
+    Ok(store)
+}
+
+pub fn project_root(b: &Board) -> Option<&str> {
+    b.contexts.get(PROJECT).map(|n| n.text.as_str())
+}
+
+/// The block the finder named, or the best match by words when it named none.
+fn pick_block(reply: &str, view: &View) -> Option<String> {
+    let blocks: Vec<&ContextNode> = view.nodes.iter().filter(|n| n.kind == ContextKind::Symbol).collect();
+    let named = reply.split(|c: char| !c.is_ascii_alphanumeric()).find_map(|w| blocks.iter().find(|b| b.id == w));
+    // A small model gives the function's name instead of the id.
+    let by_name = || {
+        let name = reply.split_once("\"note\"")?.1.split('"').nth(1).filter(|n| !n.is_empty())?;
+        let defines = |b: &&&ContextNode| b.text.lines().any(|l| l.split_once(name).is_some_and(|(before, _)| ["function ", "def ", "class ", "const ", "let ", "var ", "fn "].iter().any(|k| before.ends_with(k))));
+        blocks.iter().find(defines)
+    };
+    named.or_else(by_name).or(blocks.first()).map(|b| b.id.clone())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: String,
+    pub old: String,
+    pub new: String,
+}
+
+/// The change this goal proposes to the project, as last written.
+pub fn change(b: &Board) -> Option<Change> {
+    project_root(b)?;
+    let block = b
+        .edges
+        .iter()
+        .rev()
+        .filter(|e| e.kind == EdgeKind::RequiresContext && e.from == "write")
+        .filter_map(|e| b.contexts.get(&e.to))
+        .find(|n| n.kind == ContextKind::Symbol)?;
+    let new = project::fit(&block.text, &code_of(&output(b, "write")?.text));
+    Some(Change { path: block.source.clone(), old: block.text.clone(), new })
+}
+
+/// Records that the user applied the change or took it back.
+pub fn mark_applied(store: &mut BoardStore, applied: bool) -> Result<(), String> {
+    let n = store.board().contexts.values().filter(|n| n.source == BY_YOU).count() + 1;
+    let mark = node(format!("you{n}"), ContextKind::Decision, BY_YOU, if applied { "applied" } else { "undone" }, u32::try_from(n).unwrap_or(u32::MAX));
+    store.append(Event::Context(ContextNode { confidential: true, ..mark })).map(drop)
+}
+
+pub fn is_applied(b: &Board) -> bool {
+    b.contexts.values().filter(|n| n.source == BY_YOU).max_by_key(|n| n.version).is_some_and(|n| n.text == "applied")
+}
+
+/// What to show a model that suggests tests: the blocks that share most words with the request.
+pub fn test_view(text: &str, blocks: &[Block]) -> View {
+    let goal = crate::maya::taste::words(text);
+    let mut ranked: Vec<(usize, &Block)> = blocks.iter().map(|b| (crate::maya::taste::words(&b.text).iter().filter(|w| w.len() > 2 && goal.contains(w)).count(), b)).collect();
+    ranked.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    let mut used = 0;
+    let nodes = ranked
+        .into_iter()
+        .map(|(_, b)| node("b".into(), ContextKind::Symbol, &b.path, &b.text, 1))
+        .take_while(|n| {
+            used += n.tokens;
+            used <= LOCAL_BUDGET
+        })
+        .collect();
+    View { task: "suggest".into(), objective: format!("Write tests that this request must pass once it is done: {text}"), nodes, constraints: Vec::new(), left_out: 0 }
+}
+
+/// The usable tests in a model's reply: they must call something in the code it was shown.
+/// The user reads and edits them before they count.
+pub fn tests_in(reply: &str, view: &View) -> String {
+    let lines = reply.lines().map(|l| l.trim().trim_start_matches("- ").trim_matches('`').trim());
+    let known = |l: &str| l.find('(').is_some_and(|i| i > 0 && view.nodes.iter().any(|n| n.text.contains(&l[..=i])));
+    lines.filter(|l| known(l) && parse_tests(l).is_ok_and(|t| t.len() == 1)).take(4).collect::<Vec<_>>().join("\n")
+}
+
+/// The checks that need no model, cheapest first. `None` when only a model can judge the result;
+/// `Err` when a check couldn't run, which is never a pass.
+fn judge(b: &Board, thinker: &mut dyn Thinker) -> Result<Option<(bool, String)>, String> {
+    let tests = tests_of(b);
+    let (path, code) = if project_root(b).is_some() {
+        let c = change(b).ok_or("There is no result to check")?;
+        if c.old == c.new {
+            return Ok(Some((false, "nothing was changed".into())));
+        }
+        let file = thinker.patched(&c)?;
+        if let Some(error) = thinker.syntax(&c.path, &file) {
+            return Ok(Some((false, format!("the changed code can't be read: {error}"))));
+        }
+        (c.path, file)
+    } else {
+        (String::new(), output(b, "write").map(|n| code_of(&n.text)).ok_or("There is no result to check")?)
+    };
+    if tests.is_empty() {
+        return Ok(None);
+    }
+    run_tests(thinker, &path, &code, &tests).map(Some)
+}
+
 // ---------- running ----------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -293,7 +433,18 @@ pub trait Thinker {
     }
 
     /// Runs one of the user's tests against the code. `None` when nothing here can run it.
-    fn test(&mut self, _code: &str, _call: &str, _expected: &str) -> Option<TestOutcome> {
+    /// `path` is the file the code is from, or empty for pasted code.
+    fn test(&mut self, _path: &str, _code: &str, _call: &str, _expected: &str) -> Option<TestOutcome> {
+        None
+    }
+
+    /// The project file as it would be with this change. Nothing is written.
+    fn patched(&mut self, _change: &Change) -> Result<String, String> {
+        Err("No project is open".into())
+    }
+
+    /// Why this file can't even be read as code, when that can be told.
+    fn syntax(&mut self, _path: &str, _code: &str) -> Option<String> {
         None
     }
 }
@@ -425,14 +576,20 @@ fn parse_verdict(reply: &str) -> (bool, String) {
     }
 }
 
-/// What the checker is told each note is. Unlabelled, it takes the original for the result.
-pub fn check_label(n: &ContextNode) -> &'static str {
-    if n.source == "write" {
-        "The result to check"
-    } else if n.kind == ContextKind::Symbol {
-        "The old code, which the request asks to change"
-    } else {
-        "The original"
+/// What an agent on this computer is told each note is. Unlabelled, a checker takes the original
+/// for the result. Ids are shown only where the reply must name one: a small model copies them.
+pub fn label(view: &View, shape: &str, n: &ContextNode) -> String {
+    let first = view.nodes.iter().find(|n| n.kind == ContextKind::Symbol).map(|n| n.id.as_str());
+    // In a project the block to change is required, so it comes first.
+    let aside = n.kind == ContextKind::Symbol && n.source != ATTACHED && first != Some(&n.id);
+    match shape {
+        FIND_SHAPE => format!("Note {}, from {}", n.id, n.source),
+        CHECK_SHAPE if n.source == "write" => "The result to check".into(),
+        CHECK_SHAPE | WRITE_SHAPE if aside => "Other code, only to read".into(),
+        CHECK_SHAPE if n.kind == ContextKind::Symbol => "The old code, which the request asks to change".into(),
+        CHECK_SHAPE => "The original".into(),
+        WRITE_SHAPE if n.kind == ContextKind::Symbol => format!("The code to change, from {}", n.source),
+        _ => "Note".into(),
     }
 }
 
@@ -452,7 +609,7 @@ pub fn exam(thinker: &mut dyn Thinker, to: &Thinking) -> Result<bool, ThinkError
             task: "exam".into(),
             objective: format!("Check the result for this request: {request}"),
             nodes: vec![
-                node("s1".into(), if looks_like_code(original) { ContextKind::Symbol } else { ContextKind::DocSection }, "what you attached", original, 1),
+                node("s1".into(), if looks_like_code(original) { ContextKind::Symbol } else { ContextKind::DocSection }, ATTACHED, original, 1),
                 node("write.v1".into(), ContextKind::ToolOutput, "write", result, 1),
             ],
             constraints: Vec::new(),
@@ -470,12 +627,13 @@ pub fn unchecked(b: &Board) -> bool {
     output(b, "check").is_some_and(|n| n.text.starts_with(NOT_CHECKED))
 }
 
-/// How an agent of this role must answer.
-pub fn shape_for(role: Role) -> &'static str {
-    if role == Role::Auditor {
-        CHECK_SHAPE
-    } else {
-        "Reply with the result only, as plain text."
+/// How the agent on this step must answer.
+pub fn shape_for(b: &Board, step: &str) -> &'static str {
+    match (b.tasks.get(step).and_then(|t| t.role), project_root(b).is_some(), step) {
+        (Some(Role::Auditor), ..) => CHECK_SHAPE,
+        (_, true, "find") => FIND_SHAPE,
+        (_, true, "write") => WRITE_SHAPE,
+        _ => PLAIN_SHAPE,
     }
 }
 
@@ -546,9 +704,20 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
         let role = task.role.unwrap_or(Role::Coder);
         // The check tries again when the work does, so it counts the work's failures.
         let failed = failures(b, if role == Role::Auditor { "write" } else { &id });
-        // When the user gave tests, running them is the check: no model is asked.
-        let tests = if role == Role::Auditor { tests_of(store.board()) } else { Vec::new() };
-        let (to, read, reply) = if tests.is_empty() {
+        // Cheap checks first. When the user gave tests, they are the check: no model is asked.
+        let judged = match role {
+            Role::Auditor => match judge(store.board(), thinker) {
+                Ok(v) => v,
+                Err(why) => return give_up(store, &id, why),
+            },
+            _ => None,
+        };
+        let mut block = None;
+        let (to, read, reply) = if let Some((pass, why)) = judged {
+            set(store, &id, TaskStatus::Running)?;
+            let read = output(store.board(), "write").map(|n| n.id.clone()).into_iter().collect();
+            (Thinking::None, read, serde_json::json!({ "pass": pass, "why": why }).to_string())
+        } else {
             let mut to = match places.choose(&id, role, failed, &down) {
                 Ok(to) => to,
                 Err(why) => return Ok(Outcome::NeedsYou(why)),
@@ -568,7 +737,7 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
                 }
             }
             set(store, &id, TaskStatus::Running)?;
-            let shape = shape_for(role);
+            let shape = shape_for(store.board(), &id);
             let (view, reply) = loop {
                 let view = match view_for(store, &id, &to) {
                     Ok(v) => v,
@@ -589,19 +758,13 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
                     Err(ThinkError::Refused(why)) => return give_up(store, &id, why),
                 }
             };
-            (to, view.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>(), reply)
-        } else {
-            set(store, &id, TaskStatus::Running)?;
-            let Some((made, code)) = output(store.board(), "write").map(|n| (n.id.clone(), code_of(&n.text))) else {
-                return give_up(store, &id, "There is no result to check".into());
-            };
-            match run_tests(thinker, &code, &tests) {
-                Ok((pass, why)) => (Thinking::None, vec![made, TESTS.into()], serde_json::json!({ "pass": pass, "why": why }).to_string()),
-                Err(why) => return give_up(store, &id, why),
+            if shape == FIND_SHAPE {
+                block = pick_block(&reply, &view);
             }
+            (to, view.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>(), reply)
         };
         // Only an approval needs proof: a refusal costs a retry, a wrong approval costs the user.
-        let trusted = role != Role::Auditor || !tests.is_empty() || !parse_verdict(&reply).0 || thinker.can_check(&to);
+        let trusted = role != Role::Auditor || to == Thinking::None || !parse_verdict(&reply).0 || thinker.can_check(&to);
         store.append(Event::Placed { task: id.clone(), actual: to, read: read.clone() })?;
 
         if role == Role::Auditor {
@@ -648,8 +811,11 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
             return give_up(store, &id, why);
         }
         set(store, &id, TaskStatus::Verified)?;
-        // The writer works on the same code the finder read.
-        if id == "find" {
+        if let Some(block) = block {
+            require(store, "write", &block)?;
+            require(store, "check", &block)?;
+        } else if id == "find" {
+            // The writer works on the same code the finder read.
             for section in read.iter().filter(|r| store.board().contexts.get(*r).is_some_and(|n| n.kind == ContextKind::Symbol)).cloned().collect::<Vec<_>>() {
                 require(store, "write", &section)?;
             }
@@ -679,6 +845,7 @@ mod tests {
         went: Vec<String>,
         runs: VecDeque<TestOutcome>,
         weak: bool,
+        file: String,
     }
 
     impl Thinker for Script {
@@ -686,7 +853,15 @@ mod tests {
             !self.weak || leaves(to)
         }
 
-        fn test(&mut self, code: &str, call: &str, expected: &str) -> Option<TestOutcome> {
+        fn patched(&mut self, c: &Change) -> Result<String, String> {
+            project::splice(&self.file, &c.old, &c.new)
+        }
+
+        fn syntax(&mut self, _path: &str, code: &str) -> Option<String> {
+            code.contains("oops").then(|| "unexpected oops".into())
+        }
+
+        fn test(&mut self, _path: &str, code: &str, call: &str, expected: &str) -> Option<TestOutcome> {
             assert_eq!((call, expected), ("f('')", "True"));
             assert!(!code.contains("```"), "the fences are taken off");
             self.runs.pop_front()
@@ -736,12 +911,56 @@ mod tests {
     }
 
     #[test]
+    fn test_a_project_fix_changes_one_block_and_cheap_checks_come_first() {
+        let file = "function f(t) {\n  return false;\n}\n\nfunction total(a) {\n  return a;\n}\n";
+        let blocks: Vec<Block> = project::blocks(file).into_iter().map(|text| Block { path: "cart.js".into(), text, confidential: false }).collect();
+        let dir = temp("project");
+        let mut store = create_in_project(&dir, "f must be true for an empty token", "", r"C:\my\site", &blocks, "personal", "u").unwrap();
+        add_tests(&mut store, "f('') == True").unwrap();
+        // Names the block, then: no change, unreadable, wrong, right would need more rounds than two.
+        let mut s = script(&[r#"{"note":"b1","why":"always false"}"#, "function f(t) {\n  return false;\n}", "```js\nfunction f(t) {\n  return t === '';\n}\n```"]);
+        s.file = file.into();
+        s.runs = [TestOutcome::Passed { actual: "true".into() }].into();
+        assert_eq!(go(&mut store, &places(RunMode::Offline, true, false), &mut s), Outcome::Done);
+        assert_eq!(s.went.len(), 3, "no model is asked to check");
+        assert!(s.seen[2].1.nodes.iter().any(|n| n.text.contains("nothing was changed")));
+        assert!(s.seen.iter().all(|(_, v)| v.nodes.iter().all(|n| !n.text.contains("my\\site"))), "the folder's place is never shown");
+        let view = &s.seen[1].1;
+        let code = view.nodes.iter().find(|n| n.kind == ContextKind::Symbol).unwrap();
+        assert_eq!(label(view, shape_for(store.board(), "write"), code), "The code to change, from cart.js");
+        let c = change(store.board()).unwrap();
+        assert_eq!((c.path.as_str(), c.new.as_str()), ("cart.js", "function f(t) {\n  return t === '';\n}\n\n"));
+        assert!(!is_applied(store.board()));
+        mark_applied(&mut store, true).unwrap();
+        assert!(is_applied(store.board()));
+        mark_applied(&mut store, false).unwrap();
+        assert!(!is_applied(store.board()));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Code that can't be parsed never reaches the tests or a model.
+        let dir = temp("projectbad");
+        let mut store = create_in_project(&dir, "fix f", "", "r", &blocks, "personal", "u").unwrap();
+        let mut s = Script { file: file.into(), ..script(&["b1", "oops", "oops 2"]) };
+        let out = go(&mut store, &places(RunMode::Offline, true, false), &mut s);
+        assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("unexpected oops")), "{out:?}");
+        assert_eq!(s.went.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+        let view = test_view("fix total", &blocks);
+        assert_eq!(tests_in("Here:\n- `total(1) == 3`\nadd(2, 2) == 4\nx == 1\nthat is all", &view), "total(1) == 3");
+        let ids = |r: &str| pick_block(r, &View { nodes: blocks.iter().enumerate().map(|(i, b)| node(format!("b{i}"), ContextKind::Symbol, &b.path, &b.text, 1)).collect(), ..view.clone() });
+        assert_eq!(ids(r#"{"note":"b1"}"#), ids(r#"{"note":"total","why":"x"}"#));
+        assert_eq!(ids("no idea").as_deref(), Some("b0"));
+    }
+
+    #[test]
     fn test_a_model_that_approves_everything_is_no_checker() {
         let here = Thinking::ThisComputer { model: "small".into() };
         assert_eq!(exam(&mut Script::default(), &here), Ok(false), "it says yes to all");
         let mut good = script(&[FAIL, FAIL, FAIL]);
         assert_eq!(exam(&mut good, &here), Ok(true));
-        assert_eq!(good.seen[0].1.nodes.iter().map(check_label).collect::<Vec<_>>(), ["The old code, which the request asks to change", "The result to check"]);
+        let view = &good.seen[0].1;
+        let labels: Vec<String> = view.nodes.iter().map(|n| label(view, CHECK_SHAPE, n)).collect();
+        assert_eq!(labels, ["The old code, which the request asks to change", "The result to check"]);
         assert_eq!(exam(&mut script(&[FAIL, FAIL, PASS]), &here), Ok(false), "one false approval is enough");
 
         for weak in [true, false] {

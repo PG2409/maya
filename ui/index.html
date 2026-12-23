@@ -535,10 +535,14 @@
             <input id="goal-text" autocomplete="off" maxlength="4000" required placeholder="For example: fix the empty-token bug">
             <label for="goal-material">Text or code to work from (optional)</label>
             <textarea id="goal-material" rows="5"></textarea>
-            <label for="goal-tests">Tests the code must pass (optional, Python)</label>
+            <label for="goal-root">Or your project's folder (optional)</label>
+            <input id="goal-root" autocomplete="off" maxlength="400" placeholder="C:\my-site" aria-describedby="goal-root-help">
+            <p id="goal-root-help" class="muted small">Maya reads the files that match your request. Your files change only when you press Apply.</p>
+            <label for="goal-tests">Tests the code must pass (optional, Python or JavaScript)</label>
             <textarea id="goal-tests" rows="3" maxlength="4000" placeholder="add(2, 2) == 4" aria-describedby="goal-tests-help"></textarea>
             <p id="goal-tests-help" class="muted small">One per line. Maya runs the new code on this computer to try them, and shows no answer until all pass.</p>
             <button type="submit" class="primary">Plan it</button>
+            <button type="button" id="goal-suggest" class="ghost">Suggest tests</button>
             <span id="goal-status" class="muted small" role="status"></span>
           </form>
           <section id="goal-open" class="card" hidden aria-labelledby="goal-title">
@@ -550,6 +554,15 @@
             <button type="button" id="goal-stop" class="ghost" hidden>Stop</button>
             <p id="goal-weak" role="status" hidden></p>
             <div id="goal-answer" class="answer quiet" hidden></div>
+            <div id="goal-change" hidden>
+              <h3 id="goal-path"></h3>
+              <p class="muted small">Before</p>
+              <pre id="goal-old"></pre>
+              <p class="muted small">After</p>
+              <pre id="goal-new"></pre>
+              <button type="button" id="goal-apply" class="primary">Apply</button>
+              <button type="button" id="goal-undo" class="ghost">Undo</button>
+            </div>
             <pre id="goal-sent" hidden></pre>
           </section>
           <ul id="goal-list" class="plain-list"></ul>

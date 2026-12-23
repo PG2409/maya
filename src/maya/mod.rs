@@ -28,6 +28,7 @@ pub mod omni;
 pub mod otp;
 pub mod passkey;
 pub mod taste;
+pub mod project;
 pub mod provider_router;
 pub mod run_mode;
 pub mod scrub;

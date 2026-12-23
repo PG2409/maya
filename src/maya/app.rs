@@ -98,6 +98,8 @@ pub struct AppState {
     pictures_on: bool,
     /// Python for code-team checks and the speech sidecar (`SRI_PYTHON`).
     pub python: Option<PathBuf>,
+    /// The Node.js on this computer, for testing a project's JavaScript.
+    pub node: Option<PathBuf>,
     /// How envelopes reach online providers. Every one goes through `online::send`.
     transport: Arc<dyn online::Transport + Send + Sync>,
     /// How model files are fetched, and the one download or conversion under way.
@@ -196,6 +198,7 @@ impl AppState {
             voice_on: false,
             pictures_on: false,
             python: None,
+            node: crate::maya::project::find_node(),
             transport: Arc::new(online::WinHttp),
             fetch: Arc::new(online::WinHttp),
             downloads: Arc::default(),
@@ -705,6 +708,7 @@ pub fn handle<W: Write>(
         ("DELETE", _) if p.starts_with("/api/keys/") => remove_key(app, &ctx, &p["/api/keys/".len()..]),
         ("GET", "/api/goals") => Ok(goals::list(app, &ctx)),
         ("POST", "/api/goals") => goals::create(app, &ctx, engine, body),
+        ("POST", "/api/goals/suggest-tests") => goals::suggest_tests(app, &ctx, engine, body),
         ("GET", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
             [id] => goals::show(app, &ctx, engine, id),
             [id, "steps", step, "sent"] => goals::sent(app, &ctx, id, step),
@@ -713,6 +717,8 @@ pub fn handle<W: Write>(
         ("POST", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
             [id, "start"] => goals::start(app, &ctx, engine, id, body),
             [id, "cancel"] => goals::cancel(app, &ctx, id),
+            [id, "apply"] => goals::apply(app, &ctx, engine, id, true),
+            [id, "undo"] => goals::apply(app, &ctx, engine, id, false),
             _ => Err(refuse("404 Not Found", "No such page")),
         },
         ("GET", "/api/models") => Ok(model_list(app, &ctx)),
@@ -4187,6 +4193,85 @@ mod tests {
             let text = if body.contains("Check the result") { r#"{"pass":true}"# } else { "The launch is on 3 May." };
             Ok((200, json!({ "choices": [{ "message": { "content": text } }] }).to_string()))
         }
+    }
+
+    /// Fixes `total` in a project, and keeps what it was sent.
+    #[derive(Default)]
+    struct Fixer(Mutex<Vec<String>>);
+
+    impl online::Transport for Fixer {
+        fn post(&self, _url: &str, _key: &str, body: &str) -> Result<(u16, String), String> {
+            self.0.lock().unwrap().push(body.into());
+            let text = if body.contains("naming the one code note") {
+                r#"{"note":"b2","why":"the tax is never added"}"#
+            } else if body.contains("changed code note in full") {
+                "```js\nfunction total(price) {\n  return price * 1.2;\n}\n```"
+            } else {
+                "total(10) == 12\nsome words"
+            };
+            Ok((200, json!({ "choices": [{ "message": { "content": text } }] }).to_string()))
+        }
+    }
+
+    #[test]
+    fn test_a_project_bug_is_fixed_in_each_mode_and_only_the_user_applies_it() {
+        let site = std::env::temp_dir().join(format!("maya_site_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&site);
+        std::fs::create_dir_all(&site).unwrap();
+        let file = site.join("cart.js");
+        let before = "const shop = 'x';\r\n\r\nfunction total(price) {\r\n  return price;\r\n}\r\n\r\nfunction secretPlan() {\r\n  return 1;\r\n}\r\n";
+        std::fs::write(&file, before).unwrap();
+        let root = site.to_string_lossy().to_string();
+        for (mode, tag, key) in [
+            ("online", "fixonline", json!({ "kind": "api_key", "label": "Mine", "base_url": "https://api.example.com/v1", "model": "m1", "key": "test-key-000000000000WXYZ" })),
+            ("offline", "fixoffline", json!({ "kind": "local_server", "label": "Ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "llama3" })),
+        ] {
+            let mut app = app(tag);
+            app.local_files = true;
+            let stub = Arc::new(Fixer::default());
+            app.transport = stub.clone();
+            let asha = sign_in(&app, "asha", "correct horse");
+            assert!(call(&app, "POST", "/api/keys", Some(&asha), &key.to_string()).starts_with("HTTP/1.1 200"));
+            call(&app, "POST", "/api/run-mode", Some(&asha), &json!({ "mode": mode }).to_string());
+            let new = json!({ "text": "the cart total must add 20% tax", "root": root, "tests": "total(10) == 12" }).to_string();
+            let r = call(&app, "POST", "/api/goals", Some(&asha), &new);
+            if app.node.is_none() {
+                assert!(r.starts_with("HTTP/1.1 503"), "tests can't run here");
+                continue;
+            }
+            let id = body_of(&r)["id"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+            let go = |what: &str| call(&app, "POST", &format!("/api/goals/{id}/{what}"), Some(&asha), "");
+            assert!(go("apply").starts_with("HTTP/1.1 409"), "nothing to apply yet");
+            assert!(go("start").starts_with("HTTP/1.1 200"));
+            let done = finished_goal(&app, &asha, &id);
+            assert_eq!((done["state"].as_str(), done["tests_passed"].as_u64(), done["change"]["path"].as_str()), (Some("done"), Some(1), Some("cart.js")), "{done}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "a goal never writes to the project");
+            let sent = stub.0.lock().unwrap().join("\n");
+            assert!(!sent.contains("maya_site_"), "the folder's place never leaves");
+
+            assert!(go("apply").starts_with("HTTP/1.1 200"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before.replace("return price;", "return price * 1.2;"));
+            assert!(go("apply").starts_with("HTTP/1.1 409"), "once");
+            assert!(go("undo").starts_with("HTTP/1.1 200"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+            // An edit made since is never overwritten.
+            std::fs::write(&file, before.replace("return price;", "return price + 0;")).unwrap();
+            assert!(go("apply").contains("The file changed"));
+            std::fs::write(&file, before).unwrap();
+            let ravi = sign_in(&app, "ravi", "battery staple");
+            assert!(call(&app, "POST", &format!("/api/goals/{id}/apply"), Some(&ravi), "").starts_with("HTTP/1.1 404"));
+
+            let r = call(&app, "POST", "/api/goals/suggest-tests", Some(&asha), &new);
+            match mode {
+                "offline" => assert_eq!(body_of(&r)["tests"], "total(10) == 12"),
+                _ => assert!(r.starts_with("HTTP/1.1 503"), "suggesting never goes online"),
+            }
+            let none = json!({ "text": "zebra crossing", "root": root }).to_string();
+            assert!(call(&app, "POST", "/api/goals", Some(&asha), &none).starts_with("HTTP/1.1 404"));
+            let _ = std::fs::remove_dir_all(&app.root);
+        }
+        let _ = std::fs::remove_dir_all(site);
     }
 
     #[test]

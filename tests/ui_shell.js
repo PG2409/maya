@@ -229,6 +229,37 @@ const tests = {
     await sleep(30);
     assert.equal(sent[0].key, "test-key-000000000000");
   },
+  async "a project fix is shown before and after, and changes the file only on Apply"() {
+    const w = await open();
+    const plain = w.ctx.fetch;
+    const sent = [];
+    const goal = (applied) => ({ id: "g4", text: "fix it", state: "done", note: "", notes: 3, answer: "new", tests_passed: 1, steps: [], places: [],
+      change: { path: "cart.js", old: "old code", new: "new code", applied } });
+    w.ctx.fetch = async (url, o) => {
+      if (!url.startsWith("/api/goals")) return plain(url, o);
+      if (o.method === "POST") sent.push([url, o.body && JSON.parse(o.body)]);
+      if (url.endsWith("suggest-tests")) return w.json({ tests: "total(10) == 12" });
+      if (o.method === "GET") return w.json({ goals: [] });
+      return w.json(goal(url.endsWith("/apply")));
+    };
+    w.get("goal-tests").value = "";
+    w.get("goal-root").value = " C:\\my-site ";
+    w.get("goal-suggest").L.click[0]();
+    await sleep(30);
+    assert.equal(w.get("goal-tests").value, "total(10) == 12");
+    w.get("goal-form").L.submit[0]({ preventDefault() {} });
+    await sleep(30);
+    assert.equal(sent[1][1].root, "C:\\my-site");
+    assert.deepEqual([w.get("goal-old").textContent, w.get("goal-new").textContent, w.get("goal-answer").hidden], ["old code", "new code", true]);
+    assert.ok(!sent.some(([u]) => u.endsWith("/apply")), "nothing is applied by itself");
+    w.get("goal-apply").L.click[0]();
+    await sleep(30);
+    assert.deepEqual([w.get("goal-apply").hidden, w.get("goal-undo").hidden], [true, false]);
+    w.get("goal-undo").L.click[0]();
+    await sleep(30);
+    assert.equal(sent.at(-1)[0], "/api/goals/g4/undo");
+    assert.equal(w.get("goal-apply").hidden, false);
+  },
   async "an answer nobody could check says so and offers no second start"() {
     const w = await open();
     const plain = w.ctx.fetch;
