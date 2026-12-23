@@ -46,8 +46,8 @@ const MESSAGE_TYPOS: [&str; 5] = ["massage", "mesage", "messege", "massege", "me
 /// "open whatsapp and message me hi": opening is only the first step, so the whole task goes to computer control.
 const FOLLOW_UPS: [&str; 9] = ["message ", "send ", "text ", "type ", "write ", "reply ", "msg ", "call ", "chat with "];
 /// "open my browser and search for ...": the browser part is how the search happens anyway.
-const VIA_BROWSER: [&str; 10] = [
-    "open my browser and ", "open the browser and ", "open browser and ", "open chrome and ", "open google chrome and ", "open edge and ", "open google and ", "go online and ", "use the internet to ", "use google to ",
+const VIA_BROWSER: [&str; 11] = [
+    "open my browser and ", "open the browser and ", "open browser and ", "open chrome and ", "open google chrome and ", "open edge and ", "open microsoft edge and ", "open google and ", "go online and ", "use the internet to ", "use google to ",
 ];
 
 const CONTROL_PREFIXES: [&str; 13] = [
@@ -90,8 +90,42 @@ const FILE_EXTS: [&str; 24] = [
 ];
 const MAX_QUERY: usize = 200;
 
-/// The action this whole request asks for, or None (then it is an ordinary chat message).
-pub fn parse(text: &str) -> Option<Action> {
+/// Turns the first " then " or " and then " into " and " when an opener starts the step
+/// and no " and ", "search", "find" or "play" stands between them.
+fn join_steps(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut opener_end = None;
+    for op in ["open ", "go to ", "launch ", "start "] {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(op) {
+            let idx = from + rel;
+            let boundary = idx == 0 || matches!(lower.as_bytes()[idx - 1], b' ' | b'\t' | b',' | b':');
+            if boundary {
+                let end = idx + op.len();
+                if opener_end.is_none_or(|cur| end < cur) {
+                    opener_end = Some(end);
+                }
+                break;
+            }
+            from = idx + 1;
+        }
+    }
+    let Some(start) = opener_end else { return text.to_string() };
+    let after = &lower[start..];
+    let sep = [(" and then ", 10usize), (" then ", 6usize)]
+        .into_iter()
+        .filter_map(|(pat, len)| after.find(pat).map(|pos| (pos, len)))
+        .min_by_key(|(pos, _)| *pos);
+    let Some((rel, len)) = sep else { return text.to_string() };
+    let between = &after[..rel];
+    if between.contains(" and ") || ["search", "find", "play"].iter().any(|w| between.contains(w)) {
+        return text.to_string();
+    }
+    let abs = start + rel;
+    format!("{} and {}", &text[..abs], &text[abs + len..])
+}
+
+fn clean_text(text: &str) -> String {
     let fixed: String = text
         .split_whitespace()
         .map(|w| TYPOS.iter().find(|(bad, _)| w.eq_ignore_ascii_case(bad)).map_or(w, |(_, good)| good))
@@ -103,19 +137,51 @@ pub fn parse(text: &str) -> Option<Action> {
     } else {
         fixed
     };
-    let mut t = fixed.trim().trim_end_matches(['.', '!', '?']).trim();
+    join_steps(&fixed)
+}
+
+fn strip_polite<'a>(mut t: &'a str, extra: &[&str]) -> &'a str {
+    t = t.trim().trim_end_matches(['.', '!', '?']).trim();
     loop {
         let before = t;
-        for p in POLITE.iter().chain(&VIA_BROWSER) {
+        for p in POLITE.iter().chain(extra) {
             t = strip_prefix_ci(t, p).unwrap_or(t).trim_start();
         }
         for s in [" please", " for me", " right now", " now"] {
             t = strip_suffix_ci(t, s).unwrap_or(t).trim_end();
         }
         if t == before {
-            break;
+            return t;
         }
     }
+}
+
+/// Splits "open <app> and <anything>" (after joining "then" and stripping polite openers)
+/// into the app name and the whole task, or None if the app name is invalid.
+pub fn app_then_task(text: &str) -> Option<(String, String)> {
+    let joined = clean_text(text);
+    let t = strip_polite(&joined, &[]);
+    let rest = ["open up ", "open ", "launch ", "start ", "go to ", "run "].iter().find_map(|v| strip_prefix_ci(t, v))?;
+    let i = rest.to_ascii_lowercase().find(" and ")?;
+    let after = rest[i + 5..].trim();
+    if after.is_empty() || t.chars().count() > crate::maya::control::MAX_TASK_CHARS {
+        return None;
+    }
+    let mut app = rest[..i].trim();
+    for p in ["my ", "the "] {
+        app = strip_prefix_ci(app, p).unwrap_or(app);
+    }
+    for s in [" app", " application"] {
+        app = strip_suffix_ci(app, s).unwrap_or(app);
+    }
+    let app = app.trim();
+    app_name_ok(app).then(|| (app.to_string(), t.to_string()))
+}
+
+/// The action this whole request asks for, or None (then it is an ordinary chat message).
+pub fn parse(text: &str) -> Option<Action> {
+    let fixed = clean_text(text);
+    let t = strip_polite(&fixed, &VIA_BROWSER);
     if let Some(task) = CONTROL_PREFIXES.iter().find_map(|p| strip_prefix_ci(t, p)) {
         let task = task.trim();
         return (!task.is_empty() && task.chars().count() <= crate::maya::control::MAX_TASK_CHARS).then(|| Action::Control(task.to_string()));
@@ -596,5 +662,31 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
         assert_eq!(tidy_screen("Open windows:\r\n- Notepad\r\n\r\nWords on the screen:\r\n  \r\n"), None);
         assert_eq!(tidy_screen("Open windows:\n- Notepad\n\nWords on the screen:\nHello  \n").as_deref(), Some("Open windows:\n- Notepad\nWords on the screen:\nHello"));
         assert_eq!(tidy_screen(&format!("Words on the screen:\n{}", "x".repeat(9000))).map(|t| t.chars().count()), Some(SCREEN_CHARS));
+    }
+
+    #[test]
+    fn test_steps_joined_by_then_are_one_request() {
+        for t in [
+            "open edge then youtube and find vyuk",
+            "open edge then youtube and search vyuk",
+            "open edge and then go to youtube and search for vyuk",
+            "open microsoft edge then youtube and find vyuk",
+        ] {
+            assert_eq!(parse(t), Some(Action::YouTube("vyuk".into())), "{t}");
+        }
+        assert_eq!(parse("open notepad then type hello"), Some(Action::Control("open notepad and type hello".into())));
+    }
+
+    #[test]
+    fn test_then_inside_a_search_or_a_sentence_is_left_alone() {
+        assert_eq!(parse("open edge and search for if then else"), Some(Action::Search("if then else".into())));
+        assert_eq!(parse("what happens if I open a file then close it"), None);
+    }
+
+    #[test]
+    fn test_an_app_and_a_task_are_split() {
+        assert_eq!(app_then_task("open spotify then play lofi"), Some(("spotify".into(), "open spotify and play lofi".into())));
+        assert_eq!(app_then_task("open spotify"), None);
+        assert_eq!(app_then_task("open C:\\x.exe and run it"), None);
     }
 }

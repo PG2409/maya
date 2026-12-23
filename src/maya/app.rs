@@ -3166,7 +3166,11 @@ fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> 
         // Offered only if Windows has an app by that name; otherwise the text is ordinary chat.
         Some(computer::Action::Installed(name, id)) if id.is_empty() => computer::find_app(&name),
         a => a,
-    };
+    }
+    .or_else(|| {
+        let (app_name, task) = computer::app_then_task(text)?;
+        computer::find_app(&app_name).map(|_| computer::Action::Control(task))
+    });
     let Some(action) = action else { return Ok(None) };
     desktop_rules(app, ctx, text)?;
     Ok(new_proposal(app, ctx, action, Vec::new()))
@@ -4186,6 +4190,17 @@ mod tests {
         assert!(run(&ravi, &o["proposal"]).starts_with("HTTP/1.1 403"));
         assert!(body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""))["flagged"].is_string());
         assert!(run(&ravi, &o["proposal"]).starts_with("HTTP/1.1 403"), "a flagged session cannot start tasks");
+    }
+
+    #[test]
+    fn test_open_edge_then_youtube_is_offered() {
+        let mut app = app("then_yt");
+        app.local_files = true;
+        let asha = sign_in(&app, "asha", "correct horse");
+        let resp = call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open edge then youtube and find vyuk"}"#);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let body = body_of(&resp);
+        assert!(body["summary"].as_str().unwrap_or("").contains("Search YouTube for \u{201c}vyuk\u{201d}"), "{body}");
     }
 
     fn asha_id(app: &AppState) -> String {
