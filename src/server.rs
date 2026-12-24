@@ -2244,17 +2244,31 @@ where
 
 /// Stands in for a picture the model can't see.
 const IMAGE_NOTE: &str = "[screenshot attached; local text model relies on UI/accessibility text]";
+/// Stands in for a sound clip the model can't hear.
+const AUDIO_NOTE: &str = "[sound clip attached; this model can't hear it]";
+
+fn last_message_parts<'a>(v: &'a Value, pick: impl Fn(&'a Value) -> Option<&'a str>) -> Vec<String> {
+    v["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .and_then(|m| m["content"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| pick(p).map(str::to_string))
+        .collect()
+}
 
 /// The picture addresses in the last message of a chat request. Earlier ones stay a note: each
 /// picture costs hundreds of tokens, and agents send a new screenshot every turn.
 fn last_message_images(body: &[u8]) -> Vec<String> {
     let v: Value = serde_json::from_slice(body).unwrap_or_default();
-    let parts = v["messages"].as_array().and_then(|m| m.last()).and_then(|m| m["content"].as_array());
-    parts
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p["image_url"]["url"].as_str().or_else(|| p["image_url"].as_str()).map(str::to_string))
-        .collect()
+    last_message_parts(&v, |p| p["image_url"]["url"].as_str().or_else(|| p["image_url"].as_str()))
+}
+
+/// The sound clip payloads in the last message of a chat request.
+fn last_message_audio(body: &[u8]) -> Vec<String> {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    last_message_parts(&v, |p| p["input_audio"]["data"].as_str())
 }
 
 fn extract_openai_content_value(val: &Value) -> String {
@@ -2264,6 +2278,7 @@ fn extract_openai_content_value(val: &Value) -> String {
         Value::Array(parts) => {
             let mut texts = Vec::new();
             let mut has_image = false;
+            let mut has_audio = false;
             for part in parts {
                 if let Some(s) = part.as_str() {
                     if !s.is_empty() {
@@ -2274,6 +2289,8 @@ fn extract_openai_content_value(val: &Value) -> String {
                 let ty = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if matches!(ty, "image_url" | "input_image") || part.get("image_url").is_some() {
                     has_image = true;
+                } else if ty == "input_audio" || part.get("input_audio").is_some() {
+                    has_audio = true;
                 } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                     if !t.is_empty() {
                         texts.push(t.to_string());
@@ -2282,6 +2299,9 @@ fn extract_openai_content_value(val: &Value) -> String {
             }
             if has_image {
                 texts.push(IMAGE_NOTE.into());
+            }
+            if has_audio {
+                texts.push(AUDIO_NOTE.into());
             }
             texts.join("\n")
         }
@@ -2879,25 +2899,42 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             });
         }
         effective_msgs.extend(req.messages.iter().cloned());
-        // Pictures are read before the model is taken, so others can use it meanwhile.
+        // Pictures and sound clips are read before the model is taken, so others can use it meanwhile.
         let eyes = app.filter(|a| a.pictures());
         let urls = if eyes.is_some() { last_message_images(&body) } else { Vec::new() };
+        let clips = if eyes.is_some() { last_message_audio(&body) } else { Vec::new() };
         let seen = match eyes {
-            Some(app) if !urls.is_empty() => {
+            Some(app) if !urls.is_empty() || !clips.is_empty() => {
                 let images = match crate::maya::app::decode_images(&urls, crate::maya::app::MAX_CHAT_IMAGES) {
                     Ok(i) => i,
                     Err(e) => return write_http_json(&mut writer, "400 Bad Request", &json!({ "error": format!("{e} (as a data: URL)") }).to_string()),
                 };
+                let audio = match crate::maya::app::decode_audio(&clips) {
+                    Ok(a) => a,
+                    Err(e) => return write_http_json(&mut writer, "400 Bad Request", &json!({ "error": e }).to_string()),
+                };
                 let mut turns: Vec<(String, String)> = effective_msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
                 if let Some(last) = turns.last_mut() {
-                    last.1 = last.1.trim_end_matches(IMAGE_NOTE).trim_end().to_string();
+                    let mut s = last.1.trim_end();
+                    loop {
+                        let before = s;
+                        s = s.strip_suffix(AUDIO_NOTE).unwrap_or(s).trim_end();
+                        s = s.strip_suffix(IMAGE_NOTE).unwrap_or(s).trim_end();
+                        if s == before {
+                            break;
+                        }
+                    }
+                    last.1 = s.to_string();
                 }
-                match app.look(turns, images, Vec::new(), &mut || !writer.gone()) {
+                match app.look(turns, images, audio, &mut || !writer.gone()) {
                     Ok(look) => Some((app, look)),
                     Err(_) if writer.gone() => return Ok(()),
+                    Err(e) if e == "This model can't hear sound clips" => {
+                        return write_http_json(&mut writer, "400 Bad Request", &json!({ "error": e }).to_string());
+                    }
                     Err(e) => {
-                        crate::maya::log::error(&format!("reading a picture failed: {e}"));
-                        return write_http_json(&mut writer, "500 Internal Server Error", r#"{"error":"The picture could not be read; see server log"}"#);
+                        crate::maya::log::error(&format!("reading media failed: {e}"));
+                        return write_http_json(&mut writer, "500 Internal Server Error", r#"{"error":"The picture or sound clip could not be read; see server log"}"#);
                     }
                 }
             }
@@ -2959,6 +2996,9 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             Ok(r) => r,
             Err(e) if e.starts_with(crate::tefq_engine::PROMPT_TOO_LONG) => {
                 return write_http_json(&mut writer, "400 Bad Request", &json!({ "error": e }).to_string());
+            }
+            Err(e) if sent == 0 && !clips.is_empty() && (e.contains("can't hear") || e.to_ascii_lowercase().contains("audio")) => {
+                return write_http_json(&mut writer, "400 Bad Request", r#"{"error":"This model can't hear sound clips"}"#);
             }
             Err(e) => {
                 crate::maya::log::error(&format!("generation failed: {e}"));
@@ -3611,5 +3651,44 @@ mod tefq_server_tests {
         );
         let extracted = extract_multipart_file(Some(&ct), body.as_bytes()).expect("multipart file");
         assert_eq!(extracted, b"RIFFfake");
+    }
+
+    #[test]
+    fn test_sound_in_the_newest_message_is_found() {
+        let part = json!({ "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } });
+        let new = json!({ "messages": [{ "role": "user", "content": [part, { "type": "text", "text": "what is this?" }] }] });
+        assert_eq!(last_message_audio(new.to_string().as_bytes()), ["UklGRg=="]);
+        let old = json!({ "messages": [new["messages"][0], { "role": "user", "content": "and now?" }] });
+        assert!(last_message_audio(old.to_string().as_bytes()).is_empty());
+        assert!(extract_openai_content_value(&new["messages"][0]["content"]).contains(AUDIO_NOTE));
+
+        let root = std::env::temp_dir().join(format!("sri_api_audio_app_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gguf = root.join("tars");
+        std::fs::create_dir_all(&gguf).unwrap();
+        std::fs::write(gguf.join("m.gguf"), b"x").unwrap();
+        std::fs::write(gguf.join("mmproj-m.gguf"), b"x").unwrap();
+        let mut app = crate::maya::app::AppState::open(root.clone()).unwrap();
+        app.set_model_dir(&gguf);
+        assert!(app.pictures());
+        let (_state, port) = api_with("audio", 1024, Some(Arc::new(app)));
+        let send = |parts: Value| {
+            let body = json!({ "messages": [{ "role": "user", "content": parts }] });
+            ask(port, "POST", "/v1/chat/completions", body.to_string().as_bytes())
+        };
+        let bad = send(json!([{ "type": "input_audio", "input_audio": { "data": "bm90LXdhdg==", "format": "wav" } }]));
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        let wav = crate::maya::omni::base64_std::encode(&{
+            let mut b = vec![0u8; 44];
+            b[..4].copy_from_slice(b"RIFF");
+            b[8..12].copy_from_slice(b"WAVE");
+            b
+        });
+        let p = json!({ "type": "input_audio", "input_audio": { "data": wav, "format": "wav" } });
+        let two = send(json!([p.clone(), p.clone()]));
+        assert!(two.starts_with("HTTP/1.1 400"), "{two}");
+        let no_ears = send(json!([p, { "type": "text", "text": "hear?" }]));
+        assert!(no_ears.starts_with("HTTP/1.1 400") && no_ears.contains("This model can't hear sound clips"), "{no_ears}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -306,6 +306,7 @@ impl AppState {
     pub(crate) fn look(&self, turns: Vec<(String, String)>, images: Vec<Vec<u8>>, audio: Vec<Vec<u8>>, keep_going: &mut dyn FnMut() -> bool) -> Result<Look, String> {
         match self.encoders() {
             Some(enc) => omni::Omni::prepare_watched(&enc, turns, images, audio, keep_going).map(|mm| Look { seen: Seen::Rows(mm), by: Some(enc) }),
+            None if !audio.is_empty() => Err("This model can't hear sound clips".into()),
             None => Ok(Look { seen: Seen::Files { turns, images, audio }, by: None }),
         }
     }
@@ -1782,6 +1783,20 @@ pub(crate) fn decode_images(list: &[String], max: usize) -> Result<Vec<Vec<u8>>,
 /// (pictures or video frames, sound clips, note for the model when the pictures are video frames).
 type Media = (Vec<Vec<u8>>, Vec<Vec<u8>>, Option<String>);
 
+/// Decodes chat sound clips at the trust boundary: at most one WAV recording.
+pub(crate) fn decode_audio(list: &[String]) -> Result<Vec<Vec<u8>>, &'static str> {
+    if list.len() > 1 {
+        return Err("Send one sound clip per message");
+    }
+    list.iter()
+        .map(|a| {
+            let wav = decode_b64(a).ok_or("The sound clip could not be read")?;
+            check_wav(&wav)?;
+            Ok(wav)
+        })
+        .collect()
+}
+
 /// Pictures, video frames and a sound clip, checked at the trust boundary.
 fn decode_media(req: &ChatReq) -> Result<Media, &'static str> {
     let video = !req.video_secs.is_empty();
@@ -1789,18 +1804,7 @@ fn decode_media(req: &ChatReq) -> Result<Media, &'static str> {
     if video && (req.video_secs.len() != images.len() || req.video_secs.iter().any(|t| !t.is_finite() || !(0.0..=3600.0).contains(t))) {
         return Err("Video frames need one time each");
     }
-    if req.audio.len() > 1 {
-        return Err("Send one sound clip per message");
-    }
-    let audio = req
-        .audio
-        .iter()
-        .map(|a| {
-            let wav = decode_b64(a).ok_or("The sound clip could not be read")?;
-            check_wav(&wav)?;
-            Ok(wav)
-        })
-        .collect::<Result<Vec<_>, &'static str>>()?;
+    let audio = decode_audio(&req.audio)?;
     let note = video.then(|| {
         let at: Vec<String> = req.video_secs.iter().map(|t| format!("{t:.1} s")).collect();
         format!("(The pictures are frames of one video, at {}{}.)", at.join(", "), if audio.is_empty() { "" } else { "; the sound clip is its audio" })
@@ -1974,6 +1978,10 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         }
         match app.look(turns, images, audio, &mut || sse_keepalive(w)) {
             Ok(r) => Some(r),
+            Err(e) if e == "This model can't hear sound clips" => {
+                sse(w, &json!({ "error": e }));
+                return Ok(());
+            }
             Err(e) => {
                 crate::maya::log::error(&format!("reading {what} failed: {e}"));
                 sse(w, &json!({ "error": format!("Maya couldn't read {what}; see server log") }));
