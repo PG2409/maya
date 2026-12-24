@@ -20,6 +20,17 @@ reading speed is not shown, because only the end of the prompt is new.
 | UI-TARS 1.5 7B (llama.cpp) | none (all on the card) | 842 tok/s | **24.5 tok/s** | 23.6 tok/s | - |
 | DeepSeek V4.1 Flash (llama.cpp) | none (read from disk) | 0.8 tok/s | 1.2 tok/s | - | - |
 
+### F16 chat memory (`MAX_CONTEXT = 32,768`, 2026-12-24)
+
+Measured with two ~620-token questions on the same notes (`max_tokens = 64`, `temperature = 0.0`) before and after switching the GPU KV cache from F32 to F16:
+
+| Model | KV dtype | Reads, first | Writes, first | Writes, second | Experts found in memory, first / second |
+|---|---|---|---|---|---|
+| OLMoE 1B-7B | F32 (before) | 305.3 tok/s | 110.72 tok/s | 113.31 tok/s | 100% / 100% |
+| OLMoE 1B-7B | F16 (after) | 311.6 tok/s | 105.86 tok/s | 111.32 tok/s | 100% / 100% |
+| Qwen3-30B-A3B | F32 (before) | 80.8 tok/s | 13.08 tok/s | 19.11 tok/s | 89.4% / 97.7% |
+| Qwen3-30B-A3B | F16 (after) | 86.3 tok/s | 17.22 tok/s | 22.42 tok/s | 89.1% / 97.8% |
+
 "Started again" is a best case: it asked the same questions, so the experts Maya loaded at the start were
 the right ones. Loading then takes about 7 s instead of 1 to 3 s.
 

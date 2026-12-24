@@ -3207,7 +3207,7 @@ DONE_ROPE:
     ret;
 }
 
-.visible .entry attn_decode_gqa_f32(
+.visible .entry attn_decode_gqa_f16(
     .param .u64 out_ptr,
     .param .u64 q_ptr,
     .param .u64 k_cache_ptr,
@@ -3221,7 +3221,7 @@ DONE_ROPE:
 )
 {
     .reg .pred %p<5>;
-    .reg .b32 %r<18>;
+    .reg .b32 %r<19>;
     .reg .b32 %b<2>;
     .reg .b64 %rd<18>;
     .reg .f32 %f<18>;
@@ -3291,7 +3291,7 @@ ATTN_T_LOOP:
 
     add.u32 %r13, %r11, %r12;         // kv_tok_idx = kv_base_tok + t
     mul.lo.u32 %r14, %r13, %r2;
-    mul.wide.u32 %rd9, %r14, 4;
+    mul.wide.u32 %rd9, %r14, 2;       // f16: 2 bytes per element
     add.u64 %rd10, %rd2, %rd9;        // k_tok_ptr
     add.u64 %rd11, %rd3, %rd9;        // v_tok_ptr
 
@@ -3302,9 +3302,11 @@ ATTN_DOT_LOOP:
     @%p2 bra ATTN_DOT_DONE;
     mul.wide.u32 %rd5, %r9, 4;
     add.u64 %rd12, %rd8, %rd5;
+    mul.wide.u32 %rd5, %r9, 2;
     add.u64 %rd13, %rd10, %rd5;
     ld.global.f32 %f4, [%rd12];
-    ld.global.f32 %f5, [%rd13];
+    ld.global.b16 %r18, [%rd13];
+    cvt.f32.f16 %f5, %r18;
     fma.rn.f32 %f3, %f4, %f5, %f3;
     add.u32 %r9, %r9, 32;
     bra ATTN_DOT_LOOP;
@@ -3352,9 +3354,11 @@ ATTN_V_LOOP:
     @%p4 bra ATTN_V_DONE;
     mul.wide.u32 %rd5, %r9, 4;
     add.u64 %rd6, %rd4, %rd5;
+    mul.wide.u32 %rd5, %r9, 2;
     add.u64 %rd14, %rd11, %rd5;
     ld.shared.f32 %f13, [%rd6];
-    ld.global.f32 %f14, [%rd14];
+    ld.global.b16 %r18, [%rd14];
+    cvt.f32.f16 %f14, %r18;
     mul.f32 %f13, %f13, %f10;
     fma.rn.f32 %f13, %f12, %f14, %f13;
     st.shared.f32 [%rd6], %f13;
@@ -3686,8 +3690,8 @@ DONE_MV_Q6KB:
     ret;
 }
 
-// Copies tokens [token][head][dim] into the cache layout [head][stride_tokens][dim] at start_token.
-.visible .entry kv_append_f32(
+// Copies tokens [token][head][dim] (F32) into the F16 cache layout [head][stride_tokens][dim] at start_token.
+.visible .entry kv_append_f16(
     .param .u64 cache_ptr,
     .param .u64 src_ptr,
     .param .u32 num_kv_heads,
@@ -3697,7 +3701,7 @@ DONE_MV_Q6KB:
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<14>;
+    .reg .b32 %r<15>;
     .reg .b64 %rd<8>;
     .reg .f32 %f<1>;
 
@@ -3721,15 +3725,16 @@ DONE_MV_Q6KB:
     mul.wide.u32 %rd2, %r10, 4;
     add.u64 %rd3, %rd1, %rd2;
     ld.global.f32 %f0, [%rd3];
+    cvt.rn.f16.f32 %r14, %f0;
 
     div.u32 %r11, %r7, %r1;           // head
     rem.u32 %r12, %r7, %r1;           // dim
     add.u32 %r13, %r3, %r9;
     mad.lo.u32 %r13, %r11, %r2, %r13; // head * stride + start + token
     mad.lo.u32 %r13, %r13, %r1, %r12;
-    mul.wide.u32 %rd4, %r13, 4;
+    mul.wide.u32 %rd4, %r13, 2;
     add.u64 %rd5, %rd0, %rd4;
-    st.global.f32 [%rd5], %f0;
+    st.global.b16 [%rd5], %r14;
 
 DONE_KV_APPEND:
     ret;

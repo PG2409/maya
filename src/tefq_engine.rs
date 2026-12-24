@@ -1,4 +1,4 @@
-﻿//! Generalized TEFQ Sparse MoE Inference Engine (`OLMoE`, `Qwen3-30B-A3B`, etc.),
+//! Generalized TEFQ Sparse MoE Inference Engine (`OLMoE`, `Qwen3-30B-A3B`, etc.),
 //! Embedded GGUF BPE Tokenizer (`olmo` + `qwen2`/`qwen3`), Pre-RoPE `q_norm`/`k_norm`,
 //! and Dual Direct-GPU / Capped 4-Tier `WindowsIoRingStorage` Streaming Runtime.
 
@@ -38,11 +38,11 @@ const ATTENTION_BATCH: usize = 256;
 const STAGE_SLOTS: usize = 8;
 const INITIAL_GPU_KV_TOKENS: usize = 256;
 /// Element type the budget reserves for `GpuKvCache`.
-const GPU_KV_DTYPE: crate::budget::KvDtype = crate::budget::KvDtype::F32;
+const GPU_KV_DTYPE: crate::budget::KvDtype = crate::budget::KvDtype::F16;
 /// Start of the error for a prompt that fills the whole context.
 /// The chat memory grows as it is needed, taking graphics memory from the experts: at this length
-/// Qwen3-30B holds about 3 GB of it.
-const MAX_CONTEXT: usize = 16_384;
+/// Qwen3-30B holds about 3 GB of it in F16.
+const MAX_CONTEXT: usize = 32_768;
 const ENCODER_BYTES: usize = 3_500 << 20;
 pub const PROMPT_TOO_LONG: &str = "Prompt is too long";
 
@@ -496,11 +496,11 @@ struct KvMemory {
     kv: Vec<GpuKvCache>,
 }
 
-/// Per-layer GPU KV cache with `[num_kv_heads, stride_tokens, head_dim]` layout
-/// matching `attn_decode_gqa_f32` and chunked 2x capacity growth.
+/// Per-layer GPU KV cache with `[num_kv_heads, stride_tokens, head_dim]` F16 layout
+/// matching `attn_decode_gqa_f16` and chunked 2x capacity growth.
 struct GpuKvCache {
-    k: CudaSlice<f32>,
-    v: CudaSlice<f32>,
+    k: CudaSlice<u16>,
+    v: CudaSlice<u16>,
     len: usize,
     cap: usize,
     num_kv_heads: usize,
@@ -518,8 +518,8 @@ impl GpuKvCache {
         let cap = INITIAL_GPU_KV_TOKENS.min(max_context_len.max(1)).max(1);
         let elems = num_kv_heads * cap * head_dim;
         Ok(Self {
-            k: rt.alloc_f32(elems)?,
-            v: rt.alloc_f32(elems)?,
+            k: rt.alloc_u16(elems)?,
+            v: rt.alloc_u16(elems)?,
             len: 0,
             cap,
             num_kv_heads,
@@ -535,7 +535,7 @@ impl GpuKvCache {
 
     /// Bytes both buffers of one layer take for `cap` tokens.
     fn bytes(num_kv_heads: usize, head_dim: usize, cap: usize) -> usize {
-        2 * num_kv_heads * cap * head_dim * std::mem::size_of::<f32>()
+        2 * num_kv_heads * cap * head_dim * std::mem::size_of::<u16>()
     }
 
     /// Bytes both buffers take after growing for `n` more tokens.
@@ -554,8 +554,8 @@ impl GpuKvCache {
         if self.len + n > self.cap {
             let new_cap = self.grown_cap(n);
             let new_elems = self.num_kv_heads * new_cap * self.head_dim;
-            let mut new_k = rt.alloc_f32(new_elems)?;
-            let mut new_v = rt.alloc_f32(new_elems)?;
+            let mut new_k = rt.alloc_u16(new_elems)?;
+            let mut new_v = rt.alloc_u16(new_elems)?;
             let copy_len = self.len * self.head_dim;
             if copy_len > 0 {
                 let stream = rt.compute_stream();
@@ -576,8 +576,8 @@ impl GpuKvCache {
             self.v = new_v;
             self.cap = new_cap;
         }
-        rt.kv_append_f32(&mut self.k, d_k, self.num_kv_heads, self.head_dim, self.cap, self.len, n)?;
-        rt.kv_append_f32(&mut self.v, d_v, self.num_kv_heads, self.head_dim, self.cap, self.len, n)?;
+        rt.kv_append_f16(&mut self.k, d_k, self.num_kv_heads, self.head_dim, self.cap, self.len, n)?;
+        rt.kv_append_f16(&mut self.v, d_v, self.num_kv_heads, self.head_dim, self.cap, self.len, n)?;
         self.len += n;
         Ok(())
     }
@@ -2188,7 +2188,7 @@ impl TefqMoeEngine {
             self.store.free_gpu_memory(kv_cache.growth_bytes(n) * self.num_layers, rt)?;
             kv_cache.append(rt, &b.d_k, &b.d_v, n)?;
         }
-        rt.attn_gqa_f32_batch(
+        rt.attn_gqa_f16_batch(
             &mut b.d_attn_out,
             &b.d_q,
             &kv_cache.k,
@@ -3550,7 +3550,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_kv_budget_covers_what_the_gpu_cache_uses() {
-        let used = 2 * 4 * 128 * 100 * std::mem::size_of::<f32>(); // GpuKvCache holds two f32 buffers
+        let used = 2 * 4 * 128 * 100 * std::mem::size_of::<u16>(); // GpuKvCache holds two f16 buffers
         assert!(crate::budget::kv_bytes(1, 4, 128, 100, GPU_KV_DTYPE) >= used);
     }
 

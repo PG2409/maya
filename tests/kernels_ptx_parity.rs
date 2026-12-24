@@ -769,13 +769,13 @@ fn test_picture_positions_rotate_like_the_cpu() {
 }
 
 #[test]
-fn test_attn_decode_gqa_f32_ptx_parity() {
+fn test_attn_decode_gqa_f16_ptx_parity() {
     use sri::gpu_runtime::TefqGpuRuntime;
 
     let rt = match TefqGpuRuntime::new() {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("Skipping test_attn_decode_gqa_f32_ptx_parity: CUDA unavailable ({e})");
+            eprintln!("Skipping test_attn_decode_gqa_f16_ptx_parity: CUDA unavailable ({e})");
             return;
         }
     };
@@ -790,18 +790,42 @@ fn test_attn_decode_gqa_f32_ptx_parity() {
     let q: Vec<f32> = (0..num_heads * head_dim)
         .map(|i| ((i % 19) as f32 - 9.0) * 0.08)
         .collect();
-    let k_cache: Vec<f32> = (0..num_kv_heads * stride_tokens * head_dim)
+    let k_toks: Vec<f32> = (0..stride_tokens * num_kv_heads * head_dim)
         .map(|i| (((i * 7) % 23) as f32 - 11.0) * 0.06)
         .collect();
-    let v_cache: Vec<f32> = (0..num_kv_heads * stride_tokens * head_dim)
+    let v_toks: Vec<f32> = (0..stride_tokens * num_kv_heads * head_dim)
         .map(|i| (((i * 11) % 17) as f32 - 8.0) * 0.07)
         .collect();
 
-    let d_q = rt.upload_f32(&q).unwrap();
-    let d_k = rt.upload_f32(&k_cache).unwrap();
-    let d_v = rt.upload_f32(&v_cache).unwrap();
-    let mut d_out = rt.alloc_f32(num_heads * head_dim).unwrap();
+    let mut k_cache = vec![0.0f32; num_kv_heads * stride_tokens * head_dim];
+    let mut v_cache = vec![0.0f32; num_kv_heads * stride_tokens * head_dim];
+    for t in 0..stride_tokens {
+        for h in 0..num_kv_heads {
+            for d in 0..head_dim {
+                let src = (t * num_kv_heads + h) * head_dim + d;
+                let dst = (h * stride_tokens + t) * head_dim + d;
+                k_cache[dst] = f16_to_f32(f32_to_f16(k_toks[src]));
+                v_cache[dst] = f16_to_f32(f32_to_f16(v_toks[src]));
+            }
+        }
+    }
 
+    let half = 128usize;
+    let per_tok = num_kv_heads * head_dim;
+    let d_q = rt.upload_f32(&q).unwrap();
+    let mut d_k = rt.alloc_u16(num_kv_heads * stride_tokens * head_dim).unwrap();
+    let mut d_v = rt.alloc_u16(num_kv_heads * stride_tokens * head_dim).unwrap();
+    let d_k0 = rt.upload_f32(&k_toks[..half * per_tok]).unwrap();
+    let d_v0 = rt.upload_f32(&v_toks[..half * per_tok]).unwrap();
+    let d_k1 = rt.upload_f32(&k_toks[half * per_tok..]).unwrap();
+    let d_v1 = rt.upload_f32(&v_toks[half * per_tok..]).unwrap();
+    rt.kv_append_f16(&mut d_k, &d_k0, num_kv_heads, head_dim, stride_tokens, 0, half).unwrap();
+    rt.kv_append_f16(&mut d_v, &d_v0, num_kv_heads, head_dim, stride_tokens, 0, half).unwrap();
+    // Append starting in the middle (token 128).
+    rt.kv_append_f16(&mut d_k, &d_k1, num_kv_heads, head_dim, stride_tokens, half, stride_tokens - half).unwrap();
+    rt.kv_append_f16(&mut d_v, &d_v1, num_kv_heads, head_dim, stride_tokens, half, stride_tokens - half).unwrap();
+
+    let mut d_out = rt.alloc_f32(num_heads * head_dim).unwrap();
     for &seq_len in &[1usize, 7, 33, 129, 256] {
         let mut cpu = vec![0.0f32; num_heads * head_dim];
         for h in 0..num_heads {
@@ -833,7 +857,7 @@ fn test_attn_decode_gqa_f32_ptx_parity() {
             }
         }
 
-        rt.attn_decode_gqa_f32_into(
+        rt.attn_decode_gqa_f16_into(
             &mut d_out,
             &d_q,
             &d_k,
@@ -848,22 +872,22 @@ fn test_attn_decode_gqa_f32_ptx_parity() {
         .unwrap();
         let gpu = rt.download_f32(&d_out).unwrap();
         assert_parity(
-            &format!("attn_decode_gqa_f32(seq_len={seq_len})"),
+            &format!("attn_decode_gqa_f16(seq_len={seq_len})"),
             &gpu,
             &cpu,
-            1e-4,
+            1e-3,
         );
     }
 
-    // Reading many tokens at once gives each one exactly what it gets alone.
     let d_q3 = rt.upload_f32(&q.repeat(3)).unwrap();
     let mut d_out3 = rt.alloc_f32(3 * num_heads * head_dim).unwrap();
-    rt.attn_gqa_f32_batch(&mut d_out3, &d_q3, &d_k, &d_v, num_heads, num_kv_heads, head_dim, 129, stride_tokens, scale, 3)
+    rt.attn_gqa_f16_batch(&mut d_out3, &d_q3, &d_k, &d_v, num_heads, num_kv_heads, head_dim, 129, stride_tokens, scale, 3)
         .unwrap();
     let batch = rt.download_f32(&d_out3).unwrap();
     for (i, row) in batch.chunks_exact(num_heads * head_dim).enumerate() {
-        rt.attn_decode_gqa_f32_into(&mut d_out, &d_q, &d_k, &d_v, num_heads, num_kv_heads, head_dim, 129 + i, stride_tokens, scale)
+        rt.attn_decode_gqa_f16_into(&mut d_out, &d_q, &d_k, &d_v, num_heads, num_kv_heads, head_dim, 129 + i, stride_tokens, scale)
             .unwrap();
-        assert!(row == rt.download_f32(&d_out).unwrap(), "token {i} of a batch");
+        assert!(row == rt.download_f32(&d_out).unwrap(), "token {i} of an f16 batch");
     }
 }
+

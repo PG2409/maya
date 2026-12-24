@@ -108,13 +108,13 @@ pub struct TefqGpuRuntime {
     fn_axpy_f32_inplace: CudaFunction,
     fn_rms_norm_f32_warp: CudaFunction,
     fn_rope_neox_f32: CudaFunction,
-    fn_attn_decode_gqa_f32: CudaFunction,
+    fn_attn_decode_gqa_f16: CudaFunction,
     fn_silu_mul_f32_inplace: CudaFunction,
     fn_copy_f32_at_row: CudaFunction,
     fn_fused_swiglu_q4k_batch: CudaFunction,
     fn_matvec_q4k_axpy_batch: CudaFunction,
     fn_matvec_q6k_axpy_batch: CudaFunction,
-    fn_kv_append_f32: CudaFunction,
+    fn_kv_append_f16: CudaFunction,
     /// Tests only: allocations left before one fails as if the card were full.
     #[cfg(test)]
     fail_alloc: std::sync::atomic::AtomicUsize,
@@ -161,13 +161,13 @@ impl TefqGpuRuntime {
             fn_axpy_f32_inplace: load("axpy_f32_inplace")?,
             fn_rms_norm_f32_warp: load("rms_norm_f32_warp")?,
             fn_rope_neox_f32: load("rope_neox_f32")?,
-            fn_attn_decode_gqa_f32: load("attn_decode_gqa_f32")?,
+            fn_attn_decode_gqa_f16: load("attn_decode_gqa_f16")?,
             fn_silu_mul_f32_inplace: load("silu_mul_f32_inplace")?,
             fn_copy_f32_at_row: load("copy_f32_at_row")?,
             fn_fused_swiglu_q4k_batch: load("fused_swiglu_q4k_batch")?,
             fn_matvec_q4k_axpy_batch: load("matvec_q4_k_axpy_batch")?,
             fn_matvec_q6k_axpy_batch: load("matvec_q6_k_axpy_batch")?,
-            fn_kv_append_f32: load("kv_append_f32")?,
+            fn_kv_append_f16: load("kv_append_f16")?,
             #[cfg(test)]
             fail_alloc: std::sync::atomic::AtomicUsize::new(usize::MAX),
         })
@@ -303,6 +303,12 @@ impl TefqGpuRuntime {
         #[cfg(test)]
         self.fail_if_asked()?;
         self.compute.alloc_zeros::<f32>(len).map_err(|e| e.to_string())
+    }
+
+    pub fn alloc_u16(&self, len: usize) -> Result<CudaSlice<u16>, String> {
+        #[cfg(test)]
+        self.fail_if_asked()?;
+        self.compute.alloc_zeros::<u16>(len).map_err(|e| e.to_string())
     }
 
     pub fn alloc_u8(&self, len: usize) -> Result<CudaSlice<u8>, String> {
@@ -729,12 +735,12 @@ impl TefqGpuRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn attn_decode_gqa_f32_into(
+    pub fn attn_decode_gqa_f16_into(
         &self,
         out: &mut CudaSlice<f32>,
         q: &CudaSlice<f32>,
-        k_cache: &CudaSlice<f32>,
-        v_cache: &CudaSlice<f32>,
+        k_cache: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u16>,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -742,20 +748,20 @@ impl TefqGpuRuntime {
         stride_tokens: usize,
         scale: f32,
     ) -> Result<(), String> {
-        self.attn_gqa_f32_batch(
+        self.attn_gqa_f16_batch(
             out, q, k_cache, v_cache, num_heads, num_kv_heads, head_dim, seq_len, stride_tokens, scale, 1,
         )
     }
 
-    /// Attention for `batch` tokens in a row. The first one sees `seq_len` cached tokens, each later
-    /// one a token more, so no token sees those after it.
+    /// Attention for `batch` tokens in a row against an F16 KV cache. The first one sees `seq_len`
+    /// cached tokens, each later one a token more, so no token sees those after it.
     #[allow(clippy::too_many_arguments)]
-    pub fn attn_gqa_f32_batch(
+    pub fn attn_gqa_f16_batch(
         &self,
         out: &mut CudaSlice<f32>,
         q: &CudaSlice<f32>,
-        k_cache: &CudaSlice<f32>,
-        v_cache: &CudaSlice<f32>,
+        k_cache: &CudaSlice<u16>,
+        v_cache: &CudaSlice<u16>,
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
@@ -780,7 +786,7 @@ impl TefqGpuRuntime {
         // SAFETY: argument order and types match the kernel in `kernels.ptx`; sizes are not checked here, the engine must pass buffers that hold them.
         unsafe {
             self.compute
-                .launch_builder(&self.fn_attn_decode_gqa_f32)
+                .launch_builder(&self.fn_attn_decode_gqa_f16)
                 .arg(out)
                 .arg(q)
                 .arg(k_cache)
@@ -797,12 +803,12 @@ impl TefqGpuRuntime {
         Ok(())
     }
 
-    /// Writes `batch` tokens' keys or values (`[token][head][dim]`) into the cache
+    /// Writes `batch` tokens' F32 keys or values (`[token][head][dim]`) into the F16 cache
     /// (`[head][stride_tokens][dim]`) from token `start` on.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn kv_append_f32(
+    pub fn kv_append_f16(
         &self,
-        cache: &mut CudaSlice<f32>,
+        cache: &mut CudaSlice<u16>,
         src: &CudaSlice<f32>,
         num_kv_heads: usize,
         head_dim: usize,
@@ -820,7 +826,7 @@ impl TefqGpuRuntime {
         // SAFETY: argument order and types match the kernel in `kernels.ptx`; the sizes were checked above.
         unsafe {
             self.compute
-                .launch_builder(&self.fn_kv_append_f32)
+                .launch_builder(&self.fn_kv_append_f16)
                 .arg(cache)
                 .arg(src)
                 .arg(&heads)
