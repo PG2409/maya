@@ -34,7 +34,7 @@ impl Element {
 }
 
 /// What Maya sees before one step.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Observation {
     /// Titles of open windows; the first is the one Maya works in.
     pub windows: Vec<String>,
@@ -383,7 +383,7 @@ pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
     if is_whatsapp(obs) {
         let sends = match step {
             Step::Key(k) => k.split('+').any(|p| p == "enter"),
-            Step::Type(s) => s.contains('\n'),
+            Step::Type(s) => s.contains(['\n', '\r']),
             Step::Click(n) | Step::DoubleClick(n) => obs.elements.get(n.wrapping_sub(1)).is_some_and(|e| e.name.trim().to_ascii_lowercase().starts_with("send")),
             _ => false,
         };
@@ -535,7 +535,7 @@ pub fn whatsapp_message(task: &str) -> Option<(String, String)> {
         // "send hi to mom"
         let i = rl.rfind(" to ")?;
         (rest[i + 4..].trim(), rest[..i].trim())
-    } else if let Some((i, n)) = [":", " saying ", " that "].iter().find_map(|sep| rl.find(sep).map(|i| (i, sep.len()))) {
+    } else if let Some((i, n)) = [":", " saying ", " that "].iter().filter_map(|sep| rl.find(sep).map(|i| (i, sep.len()))).min() {
         (rest[..i].trim(), rest[i + n..].trim())
     } else {
         // "message gudii hi": the name is one word ("my mom" counts as one).
@@ -638,6 +638,8 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
     // The chat open_chat opened; until then, typing in WhatsApp could reach the wrong person.
     let mut chat: Option<String> = None;
     let mut unclear = 0;
+    // The screen before the previous step.
+    let mut before: Option<Observation> = None;
     for n in 1..=MAX_STEPS {
         if host.stopped() {
             return End::Stopped;
@@ -711,9 +713,12 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
                 return End::Done(format!("typed \u{201c}{words}\u{201d} in your chat with {who}. Check it is the right person, then press Enter to send it"));
             }
         }
-        if history.len() >= 3 && history[history.len() - 3..].iter().all(|h| *h == history[history.len() - 1]) {
+        // Scrolling a long page is no loop while each scroll still shows something new.
+        let moving = acted && matches!(step, Step::Scroll(_)) && before.as_ref() != Some(&obs);
+        if !moving && history.len() >= 3 && history[history.len() - 3..].iter().all(|h| *h == history[history.len() - 1]) {
             return End::Failed("it kept repeating the same step".into());
         }
+        before = Some(obs);
     }
     End::OutOfSteps
 }
@@ -1146,6 +1151,20 @@ $k = New-Object Windows.Forms.Timer; $k.Interval = 40000; $k.Add_Tick({ $f.Close
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_a_return_in_the_text_never_sends_a_whatsapp_message() {
+        let obs = Observation { windows: vec!["WhatsApp".into()], process: "WhatsApp".into(), ..Default::default() };
+        for text in ["hi\n", "hi\r"] {
+            assert!(matches!(check(&Step::Type(text.into()), &obs), Err(Problem::Refused(e)) if e.contains("never sends")), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_the_first_separator_ends_the_contacts_name() {
+        assert_eq!(whatsapp_message("tell sam that the plan is: go on whatsapp"), Some(("sam".into(), "the plan is: go".into())));
+        assert_eq!(whatsapp_message("message sam: I know that on whatsapp"), Some(("sam".into(), "I know that".into())));
+    }
+
     fn obs() -> Observation {
         Observation {
             windows: vec!["Untitled - Notepad".into(), "Downloads".into(), "Ask Maya".into(), "Windows PowerShell".into()],
@@ -1270,6 +1289,8 @@ mod tests {
         stop_after: usize,
         reported: usize,
         screen: Observation,
+        /// Scrolls that still move the page.
+        page_ends: usize,
     }
 
     impl Host for Fake {
@@ -1284,6 +1305,10 @@ mod tests {
         }
         fn act(&mut self, step: &Step, _: &Observation) -> Result<(), String> {
             self.acted.push(step.clone());
+            if matches!(step, Step::Scroll(_)) && self.page_ends > 0 {
+                self.page_ends -= 1;
+                self.screen.elements[0].rect[1] -= 10;
+            }
             Ok(())
         }
         fn stopped(&mut self) -> bool {
@@ -1296,7 +1321,7 @@ mod tests {
     }
 
     fn fake(replies: Vec<&'static str>) -> Fake {
-        Fake { replies, acted: Vec::new(), stop_after: usize::MAX, reported: 0, screen: obs() }
+        Fake { replies, acted: Vec::new(), stop_after: usize::MAX, reported: 0, screen: obs(), page_ends: 0 }
     }
 
     #[test]
@@ -1319,6 +1344,17 @@ mod tests {
         let mut f = fake(vec!["Action: click(1)"; 5]);
         assert_eq!(run_task("x", &mut f), End::Failed("it kept repeating the same step".into()));
         assert_eq!(f.acted.len(), 3);
+
+        // A long page: each scroll shows something new, so the same step again is no loop.
+        let mut f = fake([vec!["Action: scroll(\"down\")"; 6], vec!["Action: done(\"found it\")"]].concat());
+        f.page_ends = 6;
+        assert_eq!(run_task("x", &mut f), End::Done("found it".into()));
+        assert_eq!(f.acted.len(), 6);
+        // At its end the screen stays the same, so the task stops.
+        let mut f = fake(vec!["Action: scroll(\"down\")"; MAX_STEPS]);
+        f.page_ends = 5;
+        assert_eq!(run_task("x", &mut f), End::Failed("it kept repeating the same step".into()));
+        assert_eq!(f.acted.len(), 7);
 
         // Esc after the first step: nothing more happens.
         let mut f = fake(vec!["Action: click(1)", "Action: click(2)", "Action: click(1)"]);

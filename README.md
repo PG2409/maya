@@ -147,7 +147,7 @@ $env:SRI_SMTP_USER = "<sender>@gmail.com"; $env:SRI_SMTP_PASS = "<Gmail app pass
   - **Download**: type a huggingface.co repository, choose one of its `.gguf` models, see the size, then press Download. A model in several parts arrives as one, each part is checked, a dropped connection is tried again while data still arrives, and a stopped download goes on where it was. It is not in the list until it is complete. **Delete** works only for models Maya downloaded, and asks for the name.
   - **Other apps** can use every installed model at `http://127.0.0.1:<port>/v1` (`/v1/models` lists them). `"model": "maya"` means the one in use; another installed name switches to it, and the reply names the model that answered. Where office accounts exist, apps can't switch.
   - In a terminal: `sri list`, and `sri pull <owner/name> [variant]`, which shows the size and asks first.
-- **Leave a goal with a bigger model** (in Goals): choose the model and a start time. Maya loads it, works alone and offline for at most 8 hours, puts the earlier model back, and shows **Goals (1 ready)**. Meanwhile other questions are told that the big model is working; **Pause** on the goal stops it. Nothing is applied, sent or posted.
+- **Leave a goal with a bigger model** (in Goals): choose the model and a start time. Maya loads it, works alone and offline for at most 8 hours, puts the earlier model back (or frees the memory if none was in use), and shows **Goals (1 ready)**. Meanwhile other questions are told that the big model is working; **Pause** on the goal stops it. Nothing is applied, sent or posted.
 - **Models that come as `.gguf` files** ([src/local_model.rs](src/local_model.rs)): Maya runs them through [llama.cpp](https://github.com/ggml-org/llama.cpp), which you install yourself. Choose its `llama-server.exe` in Settings, under Models folder, Python and speech; the models then appear in the list like the others. llama.cpp listens only on this computer, wants a key only Maya knows, restarts automatically if the child process exits unexpectedly, and ends with Maya. A `mmproj-*.gguf` file beside the model lets it see pictures.
   - UI-TARS 1.5 7B fits an 8 GB card and is the quickest choice for pictures.
   - DeepSeek V4.1 Flash is read from disk while it answers: about one token a second here.
@@ -252,7 +252,7 @@ sri evolve --promote doc-reader                                           # need
 
 ## What Is This Project? (Executive Deep-Dive)
 
-> **Design notes.** This section and everything below it describe the full vision. They include components that are planned or prototyped but not part of the built product: Whisper/Kokoro voice, a ModernBERT intent router, a System-1 drafter, and models above 30B. The **Built vs Designed** table above is the source of truth for what runs today.
+> **Design notes.** This section and everything below it describe the full vision. They include components that are planned or prototyped but not part of the built product: Whisper/Kokoro voice, a ModernBERT intent router, a System-1 drafter, and models above 30B. The **Built vs Designed** table above is the source of truth for what runs today. The prototype code for this part (EDME, BSM, Schur/EFPE, speculative decoding, prefix KV, triage, looping) was removed on 2026-12-24 because Maya never used it; it is in the git history up to commit `2d66221`.
 
 ### 1. Plain-Language Summary
 `sri` (`baseairouting`) is an ultra-fast, 100% offline AI inference engine. Most cutting-edge AI models (like DeepSeek-V3, Mixtral-8x7B, or 500B+ MoEs) require multiple high-end server GPUs ($10,000–$40,000+) because their weights are too large to fit into consumer memory. 
@@ -623,8 +623,7 @@ When an input query enters `sri`, it traverses a deterministic 12-step execution
 c:\onep\new\baseairouting\
 ├── Cargo.toml                            # Workspace root manifest (members: [".", "crates/sri-hal"])
 ├── IMPLEMENTATION_PLAN.md                # Verified Phase 0 summary & complete Phase 1A -> Phase 6 roadmap
-├── sweep.json                            # Configuration candidate search space for combinatorial sweep
-├── results.csv                           # Resumable empirical telemetry results from 9-axis sweep
+├── results.csv                           # Old results of the removed 9-axis sweep
 ├── crates/
 │   └── sri-hal/                          # Layer 1-5 HAL traits, SpinBarrier, PinnedBufferSlice<'a>, phase0 bench
 │       ├── src/lib.rs                    # Patched HAL traits, RAII AlignedPageBuffer, 64B IndirectDeviceDescriptor
@@ -647,40 +646,25 @@ c:\onep\new\baseairouting\
 │   ├── budget_and_ap_enforcement.rs      # AP-01 floor matrix, AP-04 STAGE caps, --vram-cap-mb / --ram-cap-mb E2E
 │   ├── direct_io_adversarial.rs          # DirectIoReader FILE_FLAG_NO_BUFFERING & 4096-byte tail read tests
 │   ├── kernels_ptx_parity.rs             # src/kernels.ptx GPU vs CPU f32 parity suite
-│   ├── hf_reference_check.py             # Python script generating Hugging Face reference logits & greedy tokens
-│   ├── ref_outputs.json                  # Bit-exact golden logits and greedy token targets for 3 prompts
 │   └── wikitext_sample.txt               # Perplexity evaluation corpus
 └── src/
     ├── main.rs                           # CLI command routing (doctor, phase0, plan, can-run, generate, serve...)
-    ├── lib.rs                            # Crate root, module exports, cascade router, and IPC interfaces
-    ├── model.rs                          # Standalone causal LM forward pass (RMSNorm, RoPE, Attention, MoE, LM Head)
-    ├── bsm.rs                            # Budgeted Streaming MoE: AP-04 dynamic RunConfig, 4-tier cache manager
-    ├── sweep.rs                          # 3-stage combinatorial sweep optimizer, CSV logger, Pareto frontier generator
-    ├── convert.rs                        # Offline converter: safetensors -> 4096-byte page-aligned .tefq shards + manifest
-    ├── triage.rs                         # Request-level System-1 / System-2 triage classifier and benchmark runner
-    ├── sparse.rs                         # Q4_0, Q4_K, Q6_K, IQ2_XXS, Q8_0 formats, butterfly reductions, mmap matrices
-    ├── cuda_sparse.rs                    # GPU CUDA driver bindings, kernel loaders, stream orchestrators
-    ├── kernels.ptx                       # Hand-crafted PTX assembly: fused SwiGLU, butterfly reductions, probes
-    ├── budget.rs                         # Direct-GPU vs 4-tier streaming planner, AP-04 STAGE cap, Lyapunov controller
-    ├── doctor.rs                         # Live OS/CUDA/IoRing probe engine, WDDM margins, AP-01 floor checks
-    ├── inspect.rs                        # Zero-weight metadata inspector (<1.2 ms header parsing for Safetensors & GGUF)
-    ├── kv_cache.rs                       # Pythagorean pooling, SnapKV heavy-hitters, KIVI Q4/Q2, MLA latent attention
-    ├── prefix_kv.rs                      # Paged RadixAttention tree, CoW physical pages, SSD-backed HNSW prefix cache
-    ├── speculative.rs                    # Submodular cache-biased router, Tier-Split Verification (TSV)
-    ├── os_prefetch.rs                    # Page-aligned Direct I/O (FILE_FLAG_NO_BUFFERING) and zero-dep OS prefetch FFI
-    ├── guardrail.rs                      # Pushdown automaton grammar masker, Shannon entropy keyframe anchors
-    ├── stability.rs                      # Pythagorean activation variance restoration, long-sequence RMS stabilizers
-    ├── semantic.rs                       # CPU embedding vector encoder, HNSW memory index, online SGD learned gate
-    ├── adaptive.rs                       # Kompact core-pinned actor router, dynamic cascade pair selector
-    ├── bench.rs                          # Benchmark harnesses, speculative union metrics, Colibrì comparative runner
-    ├── server.rs                         # Mission Control 2.0 dashboard, Prometheus metrics, Model Context Protocol
-    ├── ngram_memory.rs                   # xxHash64 open-addressed N-gram store for Pass-0 preview priming
-    └── edme/                             # Eigen-Direction Guided MoE Execution Subsystems:
-        ├── mod.rs                        # EDME pipeline orchestration coordinator
-        ├── cognitive.rs                  # 5D Cognitive Intent Appraiser, Tool Bypass Router, LayerSkip controller
-        ├── spectral.rs                   # Graph Laplacian L_sym topological clustering, trace matrices R
-        ├── residency.rs                  # 4-tier memory residency manager with AP-04 bounded Stage Ring
-        ├── prefetch.rs                   # Cost-aware prefetch scheduler, margin hesitation triggers (Δg < 0.08)
-        ├── guard.rs                      # Authoritative fallback guard, precision/recall/waste telemetry
-        └── timesfm_forecaster.rs         # Legacy trajectory module (Phase 3 migrates to <50µs, <1MB E-core [16..=27] Markov/MLP predictor)
+    ├── lib.rs                            # Module exports and the Ollama router commands (route, solve, cascade)
+    ├── maya/                             # The Maya app: accounts, goals, chat, Drive, desktop actions, models
+    ├── local_model.rs                    # One interface for both engines; runs llama.cpp for .gguf models
+    ├── server.rs                         # The local OpenAI-style API and the listener for the Maya page
+    ├── tefq_engine.rs                    # The engine for converted (.tefq) models
+    ├── tefq_store.rs                     # Keeps experts on the card, in memory or on disk
+    ├── gpu_runtime.rs                    # Loads and runs the graphics card kernels
+    ├── kernels.ptx                       # The kernels the engine uses
+    ├── quant.rs                          # Q4_K, Q5_K, Q6_K, Q8_0, F16 and BF16 weights on the CPU
+    ├── kv_cache.rs                       # The CPU chat memory of one layer
+    ├── convert.rs                        # .gguf -> 4096-byte page-aligned .tefq packs + manifest
+    ├── os_prefetch.rs                    # Page-aligned Direct I/O (FILE_FLAG_NO_BUFFERING)
+    ├── budget.rs                         # Whether and how a model fits: Direct-GPU vs 4-tier streaming, AP-04 STAGE cap
+    ├── doctor.rs                         # Live OS/CUDA/IoRing probe, WDDM margins, AP-01 floor checks
+    ├── inspect.rs                        # Reads what a model is from its header (Safetensors and GGUF)
+    ├── semantic.rs                       # Ollama router: embeddings, saved memories, learned gate
+    ├── adaptive.rs                       # Ollama router: picks the models
+    └── guardrail.rs                      # Ollama router: checks names and numbers in a drafted answer
 ```

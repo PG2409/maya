@@ -79,7 +79,15 @@ enum Start {
 /// The goal a bigger model was loaded for, and the model to put back after it.
 pub(super) struct BigRun {
     goal: String,
-    back: Option<(PathBuf, String)>,
+    back: Back,
+}
+
+enum Back {
+    /// The goal's model was already the one in use.
+    Same,
+    Earlier(PathBuf, String),
+    /// No model was in use before.
+    Nothing,
 }
 
 pub(super) type GoalRuns = Arc<Mutex<HashMap<String, GoalRun>>>;
@@ -956,9 +964,13 @@ fn put_model_back(app: &AppState, engine: &Engine) {
         return;
     }
     let Ok(mut st) = acquire_engine(&app.engine_queue, Some(&app.waiting), engine, |_| true) else { return };
-    if let Some((dir, id)) = &run.back {
-        // Its own message is in the log; the big model then stays in use.
-        let _ = switch_held(app, &mut st, dir, id);
+    match &run.back {
+        Back::Same => {}
+        Back::Earlier(dir, id) => {
+            // Its own message is in the log; the big model then stays in use.
+            let _ = switch_held(app, &mut st, dir, id);
+        }
+        Back::Nothing => app.free_memory(&mut st),
     }
     app.engine_queue.keep_for(None);
     *big = None;
@@ -978,7 +990,11 @@ fn start_big(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, goal: &str, mod
         let mut big = locked(&app.big)?;
         let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), engine, |_| true).map_err(internal)?;
         let same = st.has_model() && models::same_folder(st.model_dir(), &dir);
-        let back = (st.has_model() && !same).then(|| (st.model_dir().to_path_buf(), st.model_id.clone()));
+        let back = match (same, st.has_model()) {
+            (true, _) => Back::Same,
+            (_, true) => Back::Earlier(st.model_dir().to_path_buf(), st.model_id.clone()),
+            _ => Back::Nothing,
+        };
         if !same {
             switch_held(app, &mut st, &dir, model)?;
         }

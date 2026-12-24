@@ -39,11 +39,11 @@ const STAGE_SLOTS: usize = 8;
 const INITIAL_GPU_KV_TOKENS: usize = 256;
 /// Element type the budget reserves for `GpuKvCache`.
 const GPU_KV_DTYPE: crate::budget::KvDtype = crate::budget::KvDtype::F16;
-/// Start of the error for a prompt that fills the whole context.
 /// The chat memory grows as it is needed, taking graphics memory from the experts: at this length
 /// Qwen3-30B holds about 3 GB of it in F16.
 const MAX_CONTEXT: usize = 32_768;
 const ENCODER_BYTES: usize = 3_500 << 20;
+/// Start of the error for a prompt that fills the whole context.
 pub const PROMPT_TOO_LONG: &str = "Prompt is too long";
 
 /// Build a `tokenizers::Tokenizer` directly from GGUF KV tokenizer metadata.
@@ -274,7 +274,6 @@ pub fn dequantize_embedding_row(
 pub struct TefqLoadOptions {
     pub vram_cap_mb: Option<usize>,
     pub ram_cap_mb: Option<usize>,
-    pub is_looped: bool,
     pub force_cpu: bool,
 }
 
@@ -1001,13 +1000,6 @@ impl TefqMoeEngine {
             .map_err(|e| format!("Failed to read manifest.json: {e}"))?;
         let manifest: StreamingManifest = serde_json::from_str(&manifest_raw)
             .map_err(|e| format!("Failed to parse manifest.json: {e}"))?;
-
-        if opts.is_looped {
-            return Err(format!(
-                "Looped Recurrent-Depth (--looped) is disallowed on '{}' (only permitted on tinymoe / weight-tied checkpoints)",
-                manifest.model_type
-            ));
-        }
 
         let spec = spec_from_manifest(&manifest);
 
@@ -3487,45 +3479,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_olmoe_non_looped_guard() {
-        let dir = std::env::temp_dir().join("sri_olmoe_loop_guard");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let manifest = StreamingManifest {
-            model_name: "synthetic_olmoe".into(),
-            model_type: "olmoe".into(),
-            hidden_size: 256,
-            intermediate_size: 256,
-            num_layers: 1,
-            num_experts: 2,
-            top_k: 1,
-            page_alignment_bytes: 4096,
-            shards: Vec::new(),
-            learned_pinned_experts: Vec::new(),
-            gguf_arch: None,
-            tokenizer: None,
-            base_weights_file: Some("base_weights.bin".into()),
-            base_weights: Vec::new(),
-        };
-        std::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_string(&manifest).unwrap(),
-        )
-        .unwrap();
-        let err = TefqMoeEngine::load(
-            &dir,
-            TefqLoadOptions {
-                is_looped: true,
-                ..Default::default()
-            },
-        )
-        .err()
-        .expect("OLMoE must reject --looped");
-        assert!(err.contains("disallowed") || err.contains("Looped"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn test_gpu_errors_become_reasons_the_user_can_act_on() {
         assert!(gpu_hint(r#"DriverError(CUDA_ERROR_NO_DEVICE, "no CUDA-capable device is detected")"#).contains("Restart the laptop"));
         assert!(gpu_hint(r#"Unable to dynamically load the "cuda" shared library - searched for library names: ["nvcuda.dll"]"#).contains("driver"));
@@ -3538,7 +3491,7 @@ pub(crate) mod tests {
     fn test_prompt_and_answer_stay_inside_the_context() {
         let dir = std::env::temp_dir().join(format!("sri_synth_context_{}", std::process::id()));
         write_synthetic_pack(&dir, 32);
-        let opts = TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), is_looped: false, force_cpu: true };
+        let opts = TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), force_cpu: true };
         let mut g = TefqMoeEngine::load(&dir, opts).unwrap();
         let cfg = TefqGenerateConfig { max_tokens: 50, greedy: true, temperature: 0.0, seed: 1 };
         let err = g.generate(&"a".repeat(32), &cfg).expect_err("a full context leaves no room to answer");
@@ -3910,7 +3863,6 @@ pub(crate) mod tests {
             TefqLoadOptions {
                 vram_cap_mb: Some(1),
                 ram_cap_mb: Some(1),
-                is_looped: false,
                 force_cpu: true,
             },
         )
@@ -3965,7 +3917,7 @@ pub(crate) mod tests {
         let picture = MmPrompt { ids: tokens.clone(), pos, sections: [4, 2, 2], slots };
         picture.validate(256, 2, 16).expect("valid test prompt");
         for cap in [Some(1), None] {
-            let opts = TefqLoadOptions { vram_cap_mb: cap, ram_cap_mb: cap, is_looped: false, force_cpu: false };
+            let opts = TefqLoadOptions { vram_cap_mb: cap, ram_cap_mb: cap, force_cpu: false };
             let Ok(mut g) = TefqMoeEngine::load(&dir, opts) else { break };
             if g.gpu.is_none() {
                 break;

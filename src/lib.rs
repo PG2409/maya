@@ -11,38 +11,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub mod adaptive;
-#[cfg(any(test, feature = "research"))]
-pub mod bench;
-pub mod bsm;
 pub mod budget;
 pub mod convert;
-#[cfg(any(test, feature = "research"))]
-pub mod cuda_sparse;
 pub mod doctor;
-pub mod edme;
 pub mod gpu_runtime;
 pub mod guardrail;
-#[cfg(any(test, feature = "research"))]
-pub mod import;
 pub mod inspect;
 pub mod kv_cache;
 pub mod local_model;
-#[cfg(any(test, feature = "research"))]
-pub mod model;
-pub mod ngram_memory;
 pub mod os_prefetch;
-pub mod prefix_kv;
 pub mod quant;
 pub mod semantic;
-#[cfg(any(test, feature = "research"))]
-pub mod sparse;
-pub mod speculative;
-pub mod stability;
-#[cfg(any(test, feature = "research"))]
-pub mod sweep;
 pub mod tefq_engine;
 pub mod tefq_store;
-pub mod triage;
 pub mod server;
 pub mod maya;
 
@@ -676,52 +657,3 @@ pub fn load_config(path: &Path) -> Result<RouterConfig, String> {
     }
     Ok(config)
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::guardrail::SymbolGuardrail;
-    use crate::sparse::{create_demo_ncm, NcmHierarchy, SparseModel};
-
-    #[test]
-    fn test_ncm_coarse_to_fine_and_guardrail() {
-        let test_dir = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join("test-fixtures")
-            .join(format!("sri-ncm-int-{}", std::process::id()));
-
-        // 1. Create NCM demo model
-        let manifest_path = create_demo_ncm(&test_dir).unwrap();
-        let model = SparseModel::load(&manifest_path).unwrap();
-        let hierarchy = NcmHierarchy::default_4level(32);
-
-        // 2. Coarse Level 1 (2 tokens)
-        let codes_l1 = vec![3, 7];
-        let latent_l1 = hierarchy.reconstruct_level(0, &codes_l1, None).unwrap();
-        let coarse_out = model.cpu_forward_ncm_level(&latent_l1, 2, true).unwrap();
-        assert_eq!(coarse_out.len(), 2 * 32);
-        assert!(coarse_out.iter().all(|x| x.is_finite()));
-
-        // 3. Fine Level 4 (16 tokens) with batched block matrix operations
-        let codes_l4 = (0..16).map(|i| (i * 3) % 64).collect::<Vec<_>>();
-        let latent_l4 = hierarchy.reconstruct_level(3, &codes_l4, Some(&latent_l1)).unwrap();
-        let fine_out = model.cpu_forward_ncm_level(&latent_l4, 16, false).unwrap();
-        assert_eq!(fine_out.len(), 16 * 32);
-        assert!(fine_out.iter().all(|x| x.is_finite()));
-
-        // 4. Test Neuro-Symbolic Literal Guardrail verification & auto-patching
-        let prompt = "Deploy on port 11434 with threshold 1e-4 and invoke sparse_run";
-        let blueprint = r#"{"port": "11434", "fn_name": "sparse_run"}"#;
-        let symbol_table = SymbolGuardrail::extract_symbols(prompt, Some(blueprint));
-
-        // Simulated drafted text with identifier drift ("sparse_runn") and unclosed brackets
-        let raw_draft = "Connecting on port 11434 to run sparse_runn(tolerance=1e-4) { let x = [1, 2;";
-        let guardrail_report = SymbolGuardrail::verify_and_patch(raw_draft, &symbol_table);
-
-        assert!(guardrail_report.is_valid);
-        assert!(guardrail_report.output_text.contains("sparse_run("));
-        assert!(guardrail_report.output_text.ends_with("]}"));
-        assert!(!guardrail_report.patched_spans.is_empty());
-    }
-}
-

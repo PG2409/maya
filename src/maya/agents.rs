@@ -67,7 +67,7 @@ fn clock(words: &[&str], evening: bool) -> Option<(u16, usize)> {
         "am" | "pm" | "" => h,
         _ => return None,
     };
-    (h < 24 && m < 60).then_some((h * 60 + m, used))
+    (h < 24 && m < 60).then(|| (h * 60 + m, used))
 }
 
 /// Takes "every morning at 8" out of a sentence.

@@ -39,7 +39,9 @@ fn classify(word: &str) -> Option<&'static str> {
     {
         return Some("PATH");
     }
-    let parts: Vec<&str> = core.split('.').collect();
+    // 10.0.0.12:8080 and 10.0.0.0/24 name a computer or a network too.
+    let host = core.split_once([':', '/']).map_or(core, |(h, rest)| if rest.bytes().all(|b| b.is_ascii_digit()) { h } else { core });
+    let parts: Vec<&str> = host.split('.').collect();
     if parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok()) {
         return Some("IP");
     }
@@ -101,6 +103,13 @@ pub fn scrub(text: &str, terms: &[String]) -> Scrubbed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_an_ip_address_with_a_port_or_a_range_is_hidden_too() {
+        let s = scrub("ping 10.0.0.12:8080, 10.0.0.0/24 and 10.0.0.12; version 1.2.3.4x stays", &[]);
+        assert_eq!(s.text, "ping IP_1, IP_2 and IP_3; version 1.2.3.4x stays");
+        assert_eq!(s.restore("IP_1"), "10.0.0.12:8080");
+    }
 
     #[test]
     fn test_scrub_and_restore() {

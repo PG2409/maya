@@ -67,7 +67,6 @@ fn test_olmoe_tefq_3x64_direct_and_capped_parity() {
         TefqLoadOptions {
             vram_cap_mb: None,
             ram_cap_mb: None,
-            is_looped: false,
             force_cpu: false,
         },
     )
@@ -122,7 +121,6 @@ fn test_olmoe_tefq_3x64_direct_and_capped_parity() {
         TefqLoadOptions {
             vram_cap_mb: Some(1536),
             ram_cap_mb: Some(1024),
-            is_looped: false,
             force_cpu: false,
         },
     )
@@ -179,7 +177,6 @@ fn test_qwen3_tefq_3x32_parity() {
         TefqLoadOptions {
             vram_cap_mb: Some(5632),
             ram_cap_mb: Some(9216),
-            is_looped: false,
             force_cpu: false,
         },
     )

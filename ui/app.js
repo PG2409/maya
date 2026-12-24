@@ -42,10 +42,13 @@ function auth(extra) {
   return Object.assign({ Authorization: "Bearer " + token }, extra || {});
 }
 
+const UNREACHABLE = "Can't reach Maya. Check that it is still running, then try again.";
 async function api(method, url, body) {
   const opts = { method, headers: auth({ "Content-Type": "application/json" }) };
   if (body !== undefined) opts.body = JSON.stringify(body);
-  const res = await fetch(url, opts);
+  let res;
+  // Never throws: a button must say what went wrong, not stay on "Opening…" for ever.
+  try { res = await fetch(url, opts); } catch (_) { return { ok: false, status: 0, data: { error: UNREACHABLE } }; }
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && url !== "/api/login" && url !== "/api/setup") signedOut("Your session ended. Sign in again.");
   return { ok: res.ok, status: res.status, data };
@@ -185,13 +188,10 @@ const alertModal = (message, title) => showDialog({ title: title || "Notice", me
 
 // ---------- sign in / out ----------
 
-// A sign-in request that can't reach Maya must say so instead of doing nothing.
-const reach = (url, body) => api("POST", url, body).catch(() => ({ ok: false, data: { error: "Can't reach Maya. Check that it is still running, then try again." } }));
-
 $("setup-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("setup-error").textContent = "";
-  const r = await reach("/api/setup", {
+  const r = await api("POST", "/api/setup", {
     name: $("setup-name").value,
     password: $("setup-pass").value,
     kind: $("setup-kind").value,
@@ -206,7 +206,7 @@ $("setup-form").addEventListener("submit", async (ev) => {
 $("login-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("login-error").textContent = "";
-  const r = await reach("/api/login", { name: $("login-name").value, password: $("login-pass").value });
+  const r = await api("POST", "/api/login", { name: $("login-name").value, password: $("login-pass").value });
   $("login-pass").value = "";
   if (!r.ok) { $("login-error").textContent = r.data.error || "Sign-in failed"; return; }
   await signedIn(r.data);
@@ -251,7 +251,7 @@ function resendCooldown(secs) {
 
 $("otp-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const r = await reach("/api/login/otp", { ticket: otpTicket, code: $("otp-code").value.trim() });
+  const r = await api("POST", "/api/login/otp", { ticket: otpTicket, code: $("otp-code").value.trim() });
   if (!r.ok) {
     $("otp-error").textContent = r.data.error || "That code did not work";
     $("otp-code").select();
@@ -402,6 +402,11 @@ function setStatusLine(ahead) {
 function showFlag(reason) {
   $("flag").hidden = !reason;
   $("flag").textContent = reason ? "This session is flagged and can no longer send anything outside this laptop: " + reason : "";
+}
+
+async function recheckFlag() {
+  const m = await api("GET", "/api/me");
+  if (m.ok) showFlag(m.data.flagged);
 }
 
 // Answers on the processor are many times slower, so say why instead of looking broken.
@@ -687,12 +692,7 @@ function watch(id, handlers) {
 async function poll(id) {
   const w = watched.get(id);
   if (!w || !token) return;
-  let r;
-  try {
-    r = await api("GET", "/api/jobs/" + id + "?after=" + w.next);
-  } catch (_) {
-    r = { ok: false, status: 0, data: {} };
-  }
+  const r = await api("GET", "/api/jobs/" + id + "?after=" + w.next);
   if (!r.ok) {
     if (r.status === 401 || r.status === 404) { watched.delete(id); return; }
     w.tries = (w.tries || 0) + 1;
@@ -725,12 +725,7 @@ let lastGoals = [];
 let jobsTries = 0;
 async function refreshJobs() {
   clearTimeout(jobsTimer);
-  let r;
-  try {
-    r = await api("GET", "/api/jobs");
-  } catch (_) {
-    r = { ok: false, status: 0, data: {} };
-  }
+  const r = await api("GET", "/api/jobs");
   if (!r.ok) {
     if (r.status === 401) return;
     jobsTries += 1;
@@ -909,7 +904,7 @@ function desktopCard(parent, d, onAnswer) {
     // "What's on my screen?": once allowed, ask the same question again so Maya answers from what she read.
     if (r.ok && r.data.answer && onAnswer) onAnswer();
     if (r.ok && r.data.control) runControl(parent, d.proposal);
-    if (/flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+    if (/flagged/.test(note.textContent)) recheckFlag();
   };
   if (d.auto) {
     const note = el("span", "Opening\u2026", "muted small");
@@ -944,7 +939,7 @@ function desktopCard(parent, d, onAnswer) {
     card.settle(r.ok ? r.data.message : r.data.error || "Could not do that", r.ok && r.data.status === "done");
     if (r.ok && r.data.answer && onAnswer) onAnswer();
     if (r.ok && r.data.control) runControl(parent, d.proposal);
-    if (/flagged/.test(note.textContent)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+    if (/flagged/.test(note.textContent)) recheckFlag();
   };
   // Only a real click or key press on this laptop approves; a script-made click does nothing.
   yes.addEventListener("click", (e) => { if (e.isTrusted) decide(true); });
@@ -991,7 +986,7 @@ async function runControl(bot, proposal) {
       bot.classList.toggle("error", e.status === "blocked" || e.status === "failed");
       speak(e.text);
       if (e.can_continue) continueButton(bot);
-      if (e.status === "blocked") api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+      if (e.status === "blocked") recheckFlag();
     }
     if (e.error) { status.textContent = e.error; bot.classList.add("error"); }
   }, mine.signal);
@@ -1377,7 +1372,7 @@ async function sendChat(text, fromVoice, again, kept) {
         clearSlow();
         body.textContent = e.error;
         bot.classList.add("error");
-        if (/flagged/.test(e.error)) api("GET", "/api/me").then((m) => showFlag(m.data.flagged));
+        if (/flagged/.test(e.error)) recheckFlag();
       }
       if (atBottom) log.scrollTop = log.scrollHeight;
     }, mine.signal);
@@ -1445,15 +1440,25 @@ $("ide-folder").addEventListener("keydown", (e) => { if (e.key === "Enter") open
 
 async function openProject() {
   const root = $("ide-root").value === "folder" ? $("ide-folder").value.trim() : $("ide-root").value;
-  if (!root) return;
+  if (!root) return false;
+  if (ide.tabs.some((t) => t.text !== t.saved) && !(await confirmModal("Open this project? Changes you have not saved are lost."))) {
+    const inDrive = ide.root.startsWith("drive:");
+    $("ide-root").value = inDrive ? ide.root : "folder";
+    $("ide-folder").hidden = inDrive;
+    if (!inDrive) $("ide-folder").value = ide.root;
+    return false;
+  }
   const r = await api("GET", "/api/project/tree?root=" + encodeURIComponent(root));
-  if (!r.ok) { $("ide-project").textContent = r.data.error || "Could not open"; return; }
-  Object.assign(ide, { root, files: r.data.files, tabs: [], active: null, search: null });
+  if (!r.ok) { $("ide-project").textContent = r.data.error || "Could not open"; return false; }
+  // A fix belongs to the project it was made in.
+  Object.assign(ide, { root, files: r.data.files, tabs: [], active: null, search: null, fix: null, pending: null });
+  $("ide-apply").hidden = $("ide-undo").hidden = $("plan-run").hidden = true;
   $("ide-search").value = "";
   countFiles();
   renderFiles();
   renderTabs();
   showEditor(null);
+  return true;
 }
 
 function countFiles() {
@@ -1955,25 +1960,40 @@ function codeEvent(ev) {
   speak("The fix is ready" + where + ".");
 }
 
+// Puts a fix, or the code before it, where it belongs. False when what is there now stays.
+async function placeFix(f, text, was) {
+  // The file may have been closed, or closed and opened again, since the fix was asked for.
+  if (f.tab) f.tab = ide.tabs.find((t) => t.path === f.tab.path) || f.tab;
+  const now = f.tab ? f.tab.text : ide.active ? was : $("ide-editor").value;
+  if (now !== was && !(await confirmModal("This code was changed since. Replace it and lose those changes?"))) return false;
+  if (f.tab) {
+    if (!(await writeFile(f.tab, text))) return false;
+    if (!ide.tabs.includes(f.tab)) ide.tabs.push(f.tab);
+  }
+  ide.active = f.tab ? f.tab.path : null;
+  renderTabs();
+  showEditor(f.tab);
+  if (!f.tab) {
+    $("ide-editor").value = text;
+    $("ide-save").disabled = !text.trim();
+    updateGutter();
+  }
+  return true;
+}
+
 $("ide-apply").addEventListener("click", async () => {
   const f = ide.fix;
   if (!f || !f.best) return;
   const before = f.original.split("\n").length, after = f.best.split("\n").length;
   // A small model can return only part of a file; never replace a file with a fragment silently.
   if (after < before * 0.6 && !(await confirmModal("The fix has " + after + " lines and your code has " + before + ". It may be only part of the file. Apply anyway?"))) return;
+  if (!(await placeFix(f, f.best, f.original))) return;
   if (f.tab) {
-    if (!(await writeFile(f.tab, f.best))) return;
-    ide.active = f.tab.path;
-    renderTabs();
-    showEditor(f.tab);
     $("code-status").textContent = "Applied to " + f.tab.path + ". Undo puts your version back.";
     renderWalk({ Status: "Applied to " + f.tab.path + " and saved." });
   } else {
-    $("ide-editor").value = f.best;
-    updateGutter();
     $("code-status").textContent = "Applied to the editor. Save to keep it as a file.";
     renderWalk({ Status: "Applied to the editor (not saved yet)." });
-    $("ide-save").disabled = false;
   }
   $("ide-apply").hidden = true;
   $("ide-undo").hidden = false;
@@ -1981,15 +2001,7 @@ $("ide-apply").addEventListener("click", async () => {
 
 $("ide-undo").addEventListener("click", async () => {
   const f = ide.fix;
-  if (!f) return;
-  if (f.tab) {
-    if (!(await writeFile(f.tab, f.original))) return;
-    showEditor(f.tab);
-    renderTabs();
-  } else {
-    $("ide-editor").value = f.original;
-    updateGutter();
-  }
+  if (!f || !(await placeFix(f, f.original, f.best))) return;
   $("code-status").textContent = "Your version is back.";
   renderWalk({ Status: "Undone. Your version is back." });
   $("ide-undo").hidden = true;
@@ -2170,23 +2182,25 @@ async function previewFile(e, row, fullPath) {
   document.querySelectorAll("#drive-list tr").forEach((tr) => tr.removeAttribute("aria-selected"));
   row.setAttribute("aria-selected", "true");
   const path = fullPath || joinPath(drive.path, e.name);
-  drive.file = { path, name: e.name, text: null };
+  const file = drive.file = { path, name: e.name, text: null };
   $("drive-preview").hidden = false;
   $("preview-name").textContent = e.name;
   $("preview-answer").hidden = true;
   const r = await api("GET", driveUrl("/file", path));
+  if (drive.file !== file) return; // another file was chosen meanwhile
   const text = r.ok && !r.data.binary ? r.data.text : null;
   const conf = r.data.confidential;
   const blocked = drive.area === "team" && conf === true && !me.admin;
-  Object.assign(drive.file, { text, saved: text, extracted: !!r.data.extracted, confidential: conf === true });
+  Object.assign(file, { text, saved: text, extracted: !!r.data.extracted, confidential: conf === true });
   stopEditing();
   const isImg = IMAGE_EXT.test(e.name);
   const isPdf = /\.pdf$/i.test(e.name);
   $("preview-text").hidden = false;
   if (isImg || (isPdf && text === null && !blocked)) {
-    const mediaRes = await fetch(driveUrl("/preview", path), { headers: auth() });
-    if (mediaRes.ok) {
-      const url = URL.createObjectURL(await mediaRes.blob());
+    const media = await fetch(driveUrl("/preview", path), { headers: auth() }).then((res) => (res.ok ? res.blob() : null)).catch(() => null);
+    if (drive.file !== file) return;
+    if (media) {
+      const url = URL.createObjectURL(media);
       drive.previewUrl = url;
       if (isImg) { $("preview-img").src = url; $("preview-img").hidden = false; $("preview-text").hidden = true; }
       else { $("preview-pdf").src = url; $("preview-pdf").hidden = false; $("preview-text").hidden = true; }
@@ -2272,13 +2286,12 @@ $("preview-ide").addEventListener("click", async () => {
   show(me.kind === "office" ? "ide" : "code");
   $("ide-root").value = drive.area === "team" ? "drive:team" : "drive:my";
   $("ide-folder").hidden = true;
-  await openProject();
-  openFile(path);
+  if (await openProject()) openFile(path);
 });
 
 async function downloadFile(path, name) {
-  const res = await fetch(driveUrl("/raw", path), { headers: auth() });
-  if (!res.ok) { $("drive-status").textContent = "Could not download"; return; }
+  const res = await fetch(driveUrl("/raw", path), { headers: auth() }).catch(() => null);
+  if (!res || !res.ok) { $("drive-status").textContent = "Could not download"; return; }
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement("a");
   a.href = url;
@@ -2289,13 +2302,15 @@ async function downloadFile(path, name) {
 
 async function uploadFiles(files) {
   let ok = 0;
+  const said = [];
   for (const f of files) {
-    if (f.size > MAX_UPLOAD) { $("drive-status").textContent = f.name + " is over 1 MB; files up to 1 MB for now."; continue; }
-    const res = await fetch(driveUrl("/upload") + "&name=" + encodeURIComponent(f.name), { method: "POST", headers: auth({ "Content-Type": "application/octet-stream" }), body: f });
-    if (res.ok) ok++;
-    else $("drive-status").textContent = (await res.json().catch(() => ({}))).error || "Upload failed";
+    if (f.size > MAX_UPLOAD) { said.push(f.name + " is over 1 MB; files up to 1 MB for now."); continue; }
+    const res = await fetch(driveUrl("/upload") + "&name=" + encodeURIComponent(f.name), { method: "POST", headers: auth({ "Content-Type": "application/octet-stream" }), body: f }).catch(() => null);
+    if (res && res.ok) ok++;
+    else said.push(f.name + ": " + (res ? (await res.json().catch(() => ({}))).error || "Upload failed" : UNREACHABLE));
   }
-  if (ok) $("drive-status").textContent = "Uploaded " + ok + (ok === 1 ? " file." : " files.");
+  if (ok) said.unshift("Uploaded " + ok + (ok === 1 ? " file." : " files."));
+  $("drive-status").textContent = said.join(" ");
   loadDrive();
 }
 
@@ -2423,9 +2438,9 @@ function renderCsvChart(text, isCsv) {
   const looksCsv = isCsv || (rows.length > 2 && rows.every((r) => r.length === rows[0].length && r.length > 1));
   $("chart-wrap").hidden = true;
   csvRows = null;
-  if (!looksCsv) return;
+  if (!looksCsv || rows.length < 2) return;
   const header = rows[0];
-  const numeric = header.map((_, c) => rows.slice(1).every((r) => r[c] !== "" && !isNaN(Number(r[c].replace(/[%$,]/g, "")))));
+  const numeric = header.map((_, c) => rows.slice(1).every((r) => r[c] && !isNaN(Number(r[c].replace(/[%$,]/g, "")))));
   const cols = header.map((h, c) => [h, c]).filter(([, c]) => numeric[c]);
   if (!cols.length) return;
   csvRows = rows;
@@ -2720,7 +2735,10 @@ async function loadChannels() {
 async function loadMessages() {
   clearTimeout(hubTimer);
   if (current !== "hub" || !token) return;
-  const r = await api("GET", "/api/hub/messages?channel=" + encodeURIComponent(channel) + "&after=" + lastMsg).catch(() => ({ ok: false, status: 0 }));
+  const from = channel, after = lastMsg;
+  const r = await api("GET", "/api/hub/messages?channel=" + encodeURIComponent(from) + "&after=" + after);
+  // Another channel was opened, or a second look got here first; that one looks again.
+  if (from !== channel || after !== lastMsg) return;
   if (!r.ok && !r.status) $("conn-banner").hidden = false;
   if (r.ok) {
     $("conn-banner").hidden = true;
@@ -2735,6 +2753,7 @@ async function loadMessages() {
     }
     if (r.data.messages.length) $("message-list").scrollTop = $("message-list").scrollHeight;
   }
+  clearTimeout(hubTimer);
   hubTimer = setTimeout(loadMessages, 3000);
 }
 
@@ -3239,9 +3258,9 @@ $("agent-form").addEventListener("submit", async (ev) => {
 async function openGoal(id) {
   clearTimeout(goalTimer);
   if (id !== goalId) $("goal-sent").hidden = true;
-  const r = await api("GET", "/api/goals/" + id).catch(() => ({ ok: false, lost: true }));
+  const r = await api("GET", "/api/goals/" + id);
   // Without this, one lost request would leave a running goal frozen on the page.
-  if (r.lost) goalTimer = setTimeout(() => openGoal(id), 3000);
+  if (!r.status) goalTimer = setTimeout(() => openGoal(id), 3000);
   if (!r.ok) return;
   showGoal(r.data);
   if (r.data.state === "running") goalTimer = setTimeout(() => openGoal(id), 1500);
@@ -3739,15 +3758,20 @@ syncMicSwitch();
 if ($("mic-switch")) $("mic-switch").addEventListener("click", () => {
   const next = !micEnabled();
   try { localStorage.setItem("maya_mic", next ? "on" : "off"); } catch (_) {}
+  micSwitched();
+});
+function micSwitched() {
   syncMicSwitch();
-  if (!next) {
+  if (!micEnabled()) {
     voiceRun++;
     stopListening();
     if (voiceState === "listening" || voiceState === "transcribing") setVoice("idle");
   } else if (voiceState === "idle" && $("voice-state").textContent === "Mic is off") {
     $("voice-state").textContent = "";
   }
-});
+}
+// Switched in Maya's other window. The key is null when all of the storage was cleared.
+addEventListener("storage", (e) => { if (e.key === "maya_mic" || e.key === null) micSwitched(); }, { signal: bound.signal });
 
 document.querySelectorAll(".orb").forEach((o) => o.addEventListener("click", toggleMic));
 $("converse").addEventListener("change", () => {

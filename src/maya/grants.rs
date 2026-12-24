@@ -44,11 +44,9 @@ pub fn label(a: &Action) -> Option<String> {
     }
 }
 
-fn path(space: &Path) -> PathBufBuf {
+fn path(space: &Path) -> std::path::PathBuf {
     space.join("allowed.json")
 }
-
-type PathBufBuf = std::path::PathBuf;
 
 pub fn load(space: &Path) -> Vec<Grant> {
     std::fs::read(path(space))

@@ -26,10 +26,24 @@
 - Task 13: a Models page (In use, Installed, Download, Use Maya from other apps), and `model = "maya"` in `deskdive.example.toml`. Opened in a real browser, also at 420 pixels: no sideways scrolling, no script errors.
 - Task 14: a goal can be left with a bigger model, now or at a time, for at most 8 hours and 30 calls, on this computer only. Live with DeepSeek: 12 minutes from its loading to the result, the answer was right, and OLMoE was in use again 11 s later.
   - Ruling: no `later_back.json`; `setup.json` keeps the owner's model all the time, so a restart brings it back. Cost if wrong: none seen.
-  - Ruling: if no model was in use before, the big one stays in use. Cost if wrong: it holds memory until the owner changes it.
+  - Ruling (replaced on the same day, see below): if no model was in use before, the big one stays in use. Cost if wrong: it holds memory until the owner changes it.
   - Ruling: any unfinished goal of one's own can be left, in an office only by an administrator. Pause ends a step in the middle. The result is never applied by itself. Cost if wrong: one more press.
   - Ruling: while a big model works, nobody can delete a model, so the earlier one is there afterwards. Cost if wrong: deleting waits.
 - Task 15: `sri list` and `sri pull <owner/name> [variant]`, README, STATUS, gates (`docs/audits/gates-2026-12-24/`). Step 5 (the owner watching) is open.
   - Ruling: `sri pull` is refused if any account has "No internet at all". Cost if wrong: that setting has to be changed first.
 - Final review: self-review (the harness starts other agents only when the owner asks). Findings: `docs/audits/AUDIT_2026-12-24_BLUEPRINT.md`.
 - Gates on the final code: 525 passed, 0 failed, 4 ignored, with the three `SRI_REQUIRE_*` settings; both clippy runs clean; `ui/app.js` and 41 `ui_shell.js` checks ok.
+
+## Fixes after the audit (Claude Code, at the owner's request, nothing committed)
+
+- Every open bug of the audit and 12 new ones: section 9 of `docs/audits/AUDIT_2026-12-24_BLUEPRINT.md`, each with its test.
+- Ruling: after a big model's goal its memory is freed when no model was in use before. The model stays chosen and loads again at the next question. Cost if wrong: that question waits for the loading.
+- Ruling: Delete waits for a running answer to end before it removes a model. Cost if wrong: deleting takes longer.
+- Ruling: Maya deletes its own llama.cpp logs from the temporary folder after a day. Cost if wrong: an old log is gone.
+- `sri pull` ends quietly when its output is closed, long scrolling goes on, and the old research code is gone (the owner asked for all three).
+- Ruling: scrolling counts as a loop only when the screen stays the same. Cost if wrong: on a page with a moving picture Maya scrolls on, up to the 15 steps of a task.
+- Ruling: the Ollama router commands (`sri route`, `solve`, `remember`, `teach` ...) stay. They work and save the user's own notes, so they are no research code. Cost if wrong: about 1,500 lines and two packages more than needed.
+- Ruling: `results.csv`, `docs/PARETO_SIMULATED.md`, `demo-moe-schur/`, `sri-prefix-storage/` and `data/` stay: they are results and data, not code. Cost if wrong: a few old files.
+- Ruling: Task 11 C to E not run with 4.6 GB of memory free and the owner's programs open. Cost if wrong: DeepSeek may be slower than it could be.
+- Final review: self-review.
+- Gates: 428 passed (535 before the research code and its 108 tests went), 0 failed, 4 ignored, with the three `SRI_REQUIRE_*` settings; both clippy runs clean; `ui/app.js` and 50 `ui_shell.js` checks ok.

@@ -218,7 +218,7 @@ pub fn time_budget(text: &str) -> Option<u32> {
         let unit = if rest.is_empty() { words.get(i + 1).copied().unwrap_or("") } else { rest };
         let unit = unit.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
         if unit.starts_with("hour") || matches!(unit, "h" | "hr" | "hrs") {
-            return Some((n * 60).clamp(10, 600));
+            return Some(n.saturating_mul(60).clamp(10, 600));
         }
         if unit.starts_with("min") {
             return Some(n.clamp(10, 600));
@@ -285,6 +285,11 @@ pub fn parse_playlist(reply: &str, max_minutes: u32) -> Vec<PlaylistItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_an_absurd_time_budget_is_only_the_longest_one() {
+        assert_eq!(time_budget("videos for 71582789 hours"), Some(600));
+    }
 
     #[test]
     fn test_questions_are_chat_and_requests_are_jobs() {

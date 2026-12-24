@@ -3,10 +3,8 @@
 //!
 //! Uses ONLY currently public `sri`, `sri_hal`, and CLI binary (`CARGO_BIN_EXE_sri`) APIs.
 
-use sri::bsm::RunConfig;
 use sri::budget::{ConstraintStrategyPlanner, HardwareInfo};
 use sri::doctor::DoctorEngine;
-use sri::edme::residency::AdaptiveResidencyManager;
 use sri::inspect::{ArchitectureFamily, AttentionType, ModelMetadata};
 use sri_hal::{HardwareProfile, MemoryTopology, SimdIsa, STORAGE_PAGE_ALIGN};
 use std::process::Command;
@@ -199,33 +197,6 @@ fn test_constraint_planner_no_128mb_floor_override_and_no_640mb_hardcode() {
         looped.vram_required_bytes <= 600 * 1024 * 1024,
         "tefq_looped_moe_bsm hardcoded 640 MiB STAGE ring (vram_req={} bytes > 600 MiB)",
         looped.vram_required_bytes
-    );
-}
-
-#[test]
-fn test_no_640mb_hardcode_in_bsm_and_residency_manager() {
-    // RunConfig defaults must not hardcode 640 MB stage_ring_mb
-    let exact = RunConfig::default_exact();
-    let fast = RunConfig::default_fast();
-    assert_ne!(
-        exact.stage_ring_mb, 640,
-        "RunConfig::default_exact must not hardcode stage_ring_mb = 640"
-    );
-    assert_ne!(
-        fast.stage_ring_mb, 640,
-        "RunConfig::default_fast must not hardcode stage_ring_mb = 640"
-    );
-    assert!(fast.stage_ring_mb <= 512);
-
-    // AdaptiveResidencyManager with 8 GiB VRAM and 4 GiB RAM must enforce AP-04 (<= 256 MiB STAGE ring, never 640 MiB)
-    let mgr = AdaptiveResidencyManager::new(8 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
-        .expect("AdaptiveResidencyManager::new");
-    let total_stage_bytes =
-        mgr.stage_ring.buffer_a_capacity_bytes + mgr.stage_ring.buffer_b_capacity_bytes;
-    assert!(
-        total_stage_bytes <= 256 * 1024 * 1024,
-        "AdaptiveResidencyManager STAGE ring violated AP-04 / hardcoded 640 MiB: got {} MiB",
-        total_stage_bytes / (1024 * 1024)
     );
 }
 

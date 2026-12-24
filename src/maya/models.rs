@@ -511,7 +511,7 @@ mod tests {
     #[ignore = "needs a real model pack"]
     fn test_health_score_of_a_real_pack() {
         let Ok(dir) = std::env::var("SRI_TEST_PACK") else { return };
-        let opts = crate::tefq_engine::TefqLoadOptions { vram_cap_mb: None, ram_cap_mb: None, is_looped: false, force_cpu: false };
+        let opts = crate::tefq_engine::TefqLoadOptions { vram_cap_mb: None, ram_cap_mb: None, force_cpu: false };
         let mut engine = TefqMoeEngine::load(dir, opts).unwrap();
         println!("health score: {:?}", health(&mut engine));
     }

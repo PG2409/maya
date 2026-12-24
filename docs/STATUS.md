@@ -103,6 +103,8 @@ Definition: on the live CLI or daemon path **and** backed by tests that execute 
 
 Definition: implemented with unit or synthetic tests, but not on the primary inference or serving loop.
 
+> **Removed on 2026-12-24, at the owner's request:** `model`, `bsm`, `sweep`, `sparse`, `cuda_sparse`, `import`, `prefix_kv`, `speculative`, `stability`, `edme/*`, `triage`, `ngram_memory` and `bench`; the unused parts of `kv_cache`, `guardrail`, `budget`, `quant`, `os_prefetch`, `convert`, `server` and `kernels.ptx`; the `research` feature and the `sri` commands that needed them. The decisions for them below, and in §1.5, are history; the code is in git up to `2d66221`. Kept: the Ollama router (`semantic`, `adaptive`, `lib.rs`, and `SymbolGuardrail`, which `hybrid-solve` uses).
+
 | Module | Key symbols | Tests | Why isolated | Decision |
 |---|---|---|---|---|
 | `src/model.rs` | `CausalMoEModel`, `TransformerBlock::forward_with_loop`, `generate_looped`, `eval_perplexity` | 7 (HF parity on TinyMoE skips if fixtures are absent) | f32 safetensors, TinyMoE only. Used by `generate` (non-tefq), `chat`, `eval-ppl`, `sweep`, `bsm`. | Becomes the **test-only reference oracle** (Phase 1) |
@@ -187,7 +189,7 @@ Import cycles to break in Phase 1 (from the graph report): `model.rs ↔ olmoe.r
 - **Free memory** (`src/maya/setup.rs`, `src/maya/models.rs`): by hand, or after some minutes without a question. The next question loads the model again.
 - **Downloads** (`src/maya/download.rs`): repository, then variant with its size and where it would run. Room is checked first and each part after. A stopped download goes on where it was, and a dropped connection is tried again while data still arrives.
 - **Models page** (`ui/index.html`, `ui/app.js`) with the speed of the last long enough answer (`speeds.json`: numbers only).
-- **Leave a goal with a bigger model** (`src/maya/app/goals.rs`, `src/maya/later.rs`): now or at a time, at most 8 hours, on this computer only. The earlier model comes back afterwards.
+- **Leave a goal with a bigger model** (`src/maya/app/goals.rs`, `src/maya/later.rs`): now or at a time, at most 8 hours, on this computer only. The earlier model comes back afterwards; if none was in use, the memory is freed.
 - **Command line** (`src/main.rs`): `sri list`, `sri pull <owner/name> [variant]`.
 
 **Measured:** switching from OLMoE to Qwen3-30B 15 s; unloading Qwen3-30B took the card from 6,492 to 92 MiB, and loading it again took 9 s; DeepSeek V4.1 Flash loads in 25 to 44 s, and a goal of two steps took it 12 minutes. The settings tried for DeepSeek are in `docs/PARETO.md`.

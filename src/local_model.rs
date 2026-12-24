@@ -257,6 +257,19 @@ fn launch_args(bytes: u64, vram: u64, force_cpu: bool, has_reader: bool) -> Vec<
     args.into_iter().map(str::to_string).collect()
 }
 
+/// A log stays behind when Maya is stopped the hard way. After a day without a new line nobody
+/// needs it: it only explains a start that failed.
+fn clear_old_logs(dir: &Path) {
+    let day = Duration::from_secs(86_400);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let old = || e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d > day);
+        if name.starts_with("maya-llama-") && name.ends_with(".log") && old() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 impl LlamaServer {
     fn start(files: &Gguf, force_cpu: bool) -> Result<Self, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -268,6 +281,7 @@ impl LlamaServer {
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let key = hex(&random_bytes(16)?);
         let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        clear_old_logs(&std::env::temp_dir());
         let log = std::env::temp_dir().join(format!("maya-llama-{}-{seq}.log", std::process::id()));
         let out = std::fs::File::create(&log).map_err(|e| format!("no log for llama.cpp: {e}"))?;
         let mut cmd = Command::new(&program);
@@ -423,11 +437,27 @@ fn read_events(stream: TcpStream, tx: &std::sync::mpsc::Sender<Result<Value, Str
     }
 }
 
+/// Messages in a row from one side become one: some models' templates (Gemma, Mistral) refuse a chat
+/// where a question was left without an answer, and would then refuse every question after it.
+fn in_turns<'a>(msgs: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<Value> {
+    let mut out: Vec<(&str, String)> = Vec::new();
+    for (role, content) in msgs {
+        match out.last_mut() {
+            Some((r, text)) if *r == role => {
+                text.push_str("\n\n");
+                text.push_str(content);
+            }
+            _ => out.push((role, content.to_string())),
+        }
+    }
+    out.into_iter().map(|(role, content)| json!({ "role": role, "content": content })).collect()
+}
+
 fn request(msgs: &[OpenAiChatMessage], seen: Option<&Seen>, cfg: &TefqGenerateConfig) -> Result<Value, String> {
     let messages: Vec<Value> = match seen {
-        None => msgs.iter().map(|m| json!({ "role": m.role, "content": m.content })).collect(),
+        None => in_turns(msgs.iter().map(|m| (m.role.as_str(), m.content.as_str()))),
         Some(Seen::Files { turns, images, audio }) => {
-            let mut all: Vec<Value> = turns.iter().map(|(r, c)| json!({ "role": r, "content": c })).collect();
+            let mut all = in_turns(turns.iter().map(|(r, c)| (r.as_str(), c.as_str())));
             let last = all.last_mut().ok_or("no message")?;
             let b64 = crate::maya::omni::base64_std::encode;
             let mut parts: Vec<Value> = images.iter().map(|i| json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", b64(i)) } })).collect();
@@ -615,6 +645,40 @@ pub(crate) mod tests {
         assert_eq!((r.text.as_str(), got.as_str(), r.generated_count, r.telemetry.prefill_tokens), ("Héllo", "Héllo", 2, 12));
         let asked = t.join().unwrap();
         assert!(asked.contains("Authorization: Bearer k1") && asked.contains("data:image/png;base64,UElD"), "{asked}");
+    }
+
+    /// The templates of Gemma and Mistral refuse a chat with two messages in a row from one side.
+    #[test]
+    fn test_messages_in_a_row_from_one_side_are_sent_as_one() {
+        let turn = |r: &str, c: &str| (r.to_string(), c.to_string());
+        let turns = [turn("system", "a"), turn("system", "b"), turn("user", "unanswered"), turn("user", "again"), turn("assistant", "yes"), turn("user", "ok")];
+        let msgs: Vec<OpenAiChatMessage> = turns.iter().map(|(role, content)| OpenAiChatMessage { role: role.clone(), content: content.clone() }).collect();
+        let cfg = TefqGenerateConfig::default();
+        let want = json!([
+            { "role": "system", "content": "a\n\nb" }, { "role": "user", "content": "unanswered\n\nagain" },
+            { "role": "assistant", "content": "yes" }, { "role": "user", "content": "ok" },
+        ]);
+        assert_eq!(request(&msgs, None, &cfg).unwrap()["messages"], want);
+        let seen = Seen::Files { turns: turns[..4].to_vec(), images: vec![b"PIC".to_vec()], audio: vec![] };
+        let sent = request(&[], Some(&seen), &cfg).unwrap()["messages"].clone();
+        assert_eq!((sent.as_array().unwrap().len(), &sent[1]["content"][1]["text"]), (2, &json!("unanswered\n\nagain")), "{sent}");
+    }
+
+    #[test]
+    fn test_only_old_llama_cpp_logs_are_cleared_away() {
+        let d = temp("old_logs");
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 86_400);
+        for (name, aged) in [("maya-llama-1-0.log", true), ("maya-llama-2-0.log", false), ("other.log", true), ("maya-llama-notes.txt", true)] {
+            let f = std::fs::File::create(d.join(name)).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+        }
+        clear_old_logs(&d);
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["maya-llama-2-0.log", "maya-llama-notes.txt", "other.log"]);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

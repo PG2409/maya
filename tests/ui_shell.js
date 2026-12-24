@@ -5,7 +5,7 @@ const src = ui("app.js");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function world(meExtra = {}, search = "") {
-  const els = new Map(), docL = {}, log = { fetches: [], chats: [], openMics: 0 };
+  const els = new Map(), docL = {}, winL = {}, log = { fetches: [], chats: [], openMics: 0 };
   let voiceReply = null, chatReply = null, workletPort = null;
   function mk(id) {
     const L = {};
@@ -31,7 +31,7 @@ function world(meExtra = {}, search = "") {
   Object.defineProperty(shell, "innerHTML", { get: () => html, set(v) { html = v; for (const k of [...els.keys()]) if (!outside.has(k)) els.delete(k); } });
   const document = {
     getElementById: get, createElement: mk, querySelectorAll: () => [], querySelector: () => null, activeElement: null,
-    createElementNS: (_, t) => mk(t), documentElement: mk("html"), body: mk("body"), title: "", addEventListener(t, f, o) { (docL[t] = docL[t] || []).push((e) => { if (!(o && o.signal && o.signal.aborted)) f(e); }); },
+    createTextNode: (t) => ({ textContent: t }), createElementNS: (_, t) => mk(t), documentElement: mk("html"), body: mk("body"), title: "", addEventListener(t, f, o) { (docL[t] = docL[t] || []).push((e) => { if (!(o && o.signal && o.signal.aborted)) f(e); }); },
   };
   const store = { maya_token: "t1" };
   const storage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; }, removeItem: (k) => { delete store[k]; } };
@@ -41,7 +41,7 @@ function world(meExtra = {}, search = "") {
     console: { log: console.log, assert() {}, error() {}, warn() {} }, document, sessionStorage: storage, localStorage: storage,
     location: { search, hostname: "127.0.0.1", port: "1", origin: "http://127.0.0.1:1" }, URLSearchParams, URL, TextDecoder, AbortController, Blob,
     setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame() {}, Float32Array, Uint8Array, ArrayBuffer, DataView, Promise,
-    BroadcastChannel: class { postMessage() {} }, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
+    BroadcastChannel: class { postMessage() {} }, addEventListener(t, f, o) { (winL[t] = winL[t] || []).push((e) => { if (!(o && o.signal && o.signal.aborted)) f(e); }); }, matchMedia: () => ({ matches: false, addEventListener() {} }),
     speechSynthesis: { cancel() {}, speak() {}, getVoices: () => [], speaking: false }, SpeechSynthesisUtterance: class {},
     navigator: { mediaDevices: { getUserMedia: async () => { await sleep(ctx.micDelay || 0); log.openMics++; let on = true; return { getTracks: () => [{ stop() { if (on) { on = false; log.openMics--; } } }] }; } } },
     AudioContext: class { constructor() { this.state = "running"; this.sampleRate = 48000; this.audioWorklet = { addModule: async () => {} }; } createMediaStreamSource() { return { connect() {}, disconnect() {} }; } createAnalyser() { return { getByteTimeDomainData() {} }; } close() {} },
@@ -64,9 +64,13 @@ function world(meExtra = {}, search = "") {
   };
   ctx.window = ctx; ctx.globalThis = ctx;
   vm.createContext(ctx);
-  vm.runInContext(src, ctx, { filename: "app.js" });
+  // A way in for tests: the page itself keeps everything private.
+  const open = src.replace("const confirmModal =", "let confirmModal =").replace("  shellEnter = enter;", "  shellEnter = enter; globalThis.inside = (code) => eval(code);");
+  vm.runInContext(open, ctx, { filename: "app.js" });
   return {
     ctx, log, get, setVoiceReply: (f) => { voiceReply = f; }, setChatReply: (f) => { chatReply = f; }, json,
+    run: (code) => ctx.inside(code),
+    win: (type, e) => { for (const f of winL[type] || []) f(e); },
     key: (e) => { for (const f of docL.keydown || []) f(Object.assign({ preventDefault() {}, stopPropagation() {}, key: "", ctrlKey: false, altKey: false }, e)); },
     talk: () => { const loud = () => workletPort && workletPort.onmessage && workletPort.onmessage({ data: new Float32Array(4096).fill(0.3) }); loud(); loud(); loud(); },
   };
@@ -848,6 +852,131 @@ const tests = {
     await mic(w);
     assert.equal(w.log.openMics, 0);
     assert.equal(w.get("voice-state").textContent, "Mic is off");
+  },
+  async "switching the mic off in the other window closes it here too"() {
+    const w = await open();
+    await mic(w);
+    assert.equal(w.log.openMics, 1);
+    w.ctx.localStorage.setItem("maya_mic", "off");
+    w.win("storage", { key: "maya_mic" });
+    assert.equal(w.log.openMics, 0);
+    assert.equal(w.get("mic-switch").textContent, "Mic off");
+    assert.equal(w.ctx.document.body.dataset.voice, "idle");
+    w.ctx.localStorage.setItem("maya_mic", "on");
+    w.win("storage", { key: "maya_mic" });
+    assert.equal(w.get("mic-switch").textContent, "Mic on");
+    assert.equal(w.log.openMics, 0, "switching on never opens the microphone by itself");
+  },
+  async "a desktop action says so when Maya can't be reached"() {
+    for (const auto of [true, false]) {
+      const w = await open();
+      const real = w.ctx.fetch;
+      w.ctx.fetch = async (url, o) => {
+        if (url === "/api/dispatch") return w.json({ desktop: { proposal: "p1", summary: "Open Downloads", expires_in: 60, auto } });
+        if (url === "/api/desktop/decide") throw new TypeError("Failed to fetch");
+        return real(url, o);
+      };
+      w.get("chat-input").value = "open downloads";
+      w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(50);
+      const card = () => all(w.get("chat-log").children.at(-1));
+      if (!auto) { card().find((e) => /^Allow/.test(e.textContent)).L.click[0]({ isTrusted: true }); await sleep(30); }
+      assert.ok(card().some((e) => /Can't reach Maya/.test(e.textContent)), "auto " + auto);
+    }
+  },
+  async "one file that could not be uploaded is named even when others were"() {
+    const w = await open();
+    const real = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (url.includes("name=bad")) return w.json({ error: "That name can't be used" }, 400);
+      if (url.includes("name=lost")) throw new TypeError("Failed to fetch");
+      if (url.includes("/upload")) return w.json({});
+      if (url.startsWith("/api/drive")) return w.json({ entries: [] });
+      return real(url, o);
+    };
+    w.ctx.document.querySelector = () => ({});
+    w.get("drive-upload").files = [{ name: "bad.txt", size: 1 }, { name: "lost.txt", size: 1 }, { name: "good.txt", size: 1 }];
+    w.get("drive-upload").L.change[0](); await sleep(50);
+    const said = w.get("drive-status").textContent;
+    assert.match(said, /Uploaded 1 file\./);
+    assert.match(said, /bad\.txt: That name can't be used/);
+    assert.match(said, /lost\.txt: Can't reach Maya/);
+  },
+  async "messages of a channel that was left never show in the next one"() {
+    const w = await open({ kind: "office", features: ["hub"] });
+    const real = w.ctx.fetch;
+    let late;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/hub/channels") return w.json({ channels: ["general", "sales"], latest: {} });
+      if (url.startsWith("/api/hub/messages?channel=general")) { await new Promise((go) => { late = go; }); return w.json({ messages: [{ id: 9, author: "a", text: "for general", unix_time: 1 }] }); }
+      if (url.startsWith("/api/hub/messages")) return w.json({ messages: url.endsWith("after=0") ? [{ id: 2, author: "a", text: "for sales", unix_time: 1 }] : [] });
+      return real(url, o);
+    };
+    w.run('show("hub"); loadChannels();'); await sleep(30);
+    w.get("channel-list").children[1].children[0].L.click[0](); await sleep(30);
+    late(); await sleep(30);
+    const said = all(w.get("message-list")).map((e) => e.textContent).join(" ");
+    assert.equal(w.get("message-list").children.length, 1, said);
+    assert.equal(w.run("lastMsg"), 2);
+  },
+  async "a slow preview never lands under the next file's name"() {
+    const w = await open();
+    const real = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (url.includes("path=slow.txt")) { await sleep(60); return w.json({ text: "slow text" }); }
+      if (url.includes("path=quick.txt")) return w.json({ text: "quick text" });
+      return real(url, o);
+    };
+    w.run('previewFile({ name: "slow.txt" }, el("tr")); previewFile({ name: "quick.txt" }, el("tr"));'); await sleep(100);
+    assert.equal(w.get("preview-name").textContent, "quick.txt");
+    assert.equal(w.get("preview-text").textContent, "quick text");
+    assert.equal(w.run("drive.file.saved"), "quick text");
+  },
+  async "a table with a short row still opens, with a chart of the full columns"() {
+    const w = await open();
+    w.run('renderCsvChart("city,n\\nPune,4\\nDelhi", true)');
+    assert.equal(w.get("chart-wrap").hidden, true);
+    w.run('renderCsvChart("", true)');
+    assert.equal(w.get("chart-wrap").hidden, true);
+    w.run('renderCsvChart("city,n\\nPune,4\\nDelhi,5", true)');
+    assert.equal(w.get("chart-wrap").hidden, false);
+  },
+  async "opening another project asks before it drops unsaved code"() {
+    const w = await open();
+    const real = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => (url.startsWith("/api/project/tree") ? w.json({ files: ["b.py"] }) : real(url, o));
+    w.run('ide.root = "drive:my"; ide.tabs = [{ path: "a.py", text: "new", saved: "old" }]; ide.active = "a.py"; confirmModal = async () => false;');
+    w.get("ide-root").value = "drive:team";
+    w.get("ide-root").L.change[0](); await sleep(30);
+    assert.equal(w.run("ide.tabs.length"), 1);
+    assert.equal(w.run("ide.root"), "drive:my");
+    assert.equal(w.get("ide-root").value, "drive:my");
+    w.run("confirmModal = async () => true;");
+    w.get("ide-root").value = "drive:team";
+    w.get("ide-root").L.change[0](); await sleep(30);
+    assert.equal(w.run("ide.tabs.length"), 0);
+    assert.equal(w.run("ide.root"), "drive:team");
+  },
+  async "a fix never replaces code that was changed after it was asked for without asking"() {
+    const w = await open();
+    let writes = 0;
+    const real = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => { if (url === "/api/project/write") { writes++; return w.json({}); } return real(url, o); };
+    w.run('ide.tabs = [{ path: "a.py", text: "typed since", saved: "old" }]; ide.active = "a.py"; ide.fix = { tab: ide.tabs[0], original: "old", best: "fixed", path: "a.py" }; confirmModal = async () => false;');
+    await w.get("ide-apply").L.click[0]();
+    assert.equal(writes, 0);
+    assert.equal(w.run("ide.tabs[0].text"), "typed since");
+    w.run("confirmModal = async () => true;");
+    await w.get("ide-apply").L.click[0]();
+    assert.equal(writes, 1);
+    assert.equal(w.run("ide.tabs[0].text"), "fixed");
+  },
+  async "a fix for pasted code never lands in a file that was opened since"() {
+    const w = await open();
+    w.run('ide.tabs = [{ path: "a.py", text: "file", saved: "file" }]; ide.active = "a.py"; showEditor(ide.tabs[0]); ide.fix = { tab: null, original: "pasted", best: "fixed", path: "" }; confirmModal = async () => true;');
+    await w.get("ide-apply").L.click[0]();
+    assert.equal(w.get("ide-editor").value, "fixed");
+    assert.equal(w.run("ide.active"), null, "the editor shows no file now");
+    assert.equal(w.run("ide.tabs[0].text"), "file");
   },
 };
 

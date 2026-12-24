@@ -91,7 +91,8 @@ const FILE_EXTS: [&str; 24] = [
 const MAX_QUERY: usize = 200;
 
 /// Turns the first " then " or " and then " into " and " when an opener starts the step
-/// and no " and ", "search", "find" or "play" stands between them.
+/// and no " and " or search word stands between them. After a search word the opener is
+/// part of what to look for ("search the web for how to open a zip file then extract it").
 fn join_steps(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut opener_end = None;
@@ -117,8 +118,9 @@ fn join_steps(text: &str) -> String {
         .filter_map(|(pat, len)| after.find(pat).map(|pos| (pos, len)))
         .min_by_key(|(pos, _)| *pos);
     let Some((rel, len)) = sep else { return text.to_string() };
-    let between = &after[..rel];
-    if between.contains(" and ") || ["search", "find", "play"].iter().any(|w| between.contains(w)) {
+    // Whole words: "open media player" has no "play" in it.
+    let has = |part: &str, words: &[&str]| words.iter().any(|w| format!(" {part} ").contains(&format!(" {w} ")));
+    if has(&lower[..start], &["search", "find", "play", "google", "look up"]) || has(&after[..rel], &["and", "search", "find", "play"]) {
         return text.to_string();
     }
     let abs = start + rel;
@@ -681,6 +683,16 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
     fn test_then_inside_a_search_or_a_sentence_is_left_alone() {
         assert_eq!(parse("open edge and search for if then else"), Some(Action::Search("if then else".into())));
         assert_eq!(parse("what happens if I open a file then close it"), None);
+        for q in ["how to open a zip file then extract it", "how to start a car then stop it"] {
+            assert_eq!(parse(&format!("search the web for {q}")), Some(Action::Search(q.into())));
+            assert_eq!(parse(&format!("google {q}")), Some(Action::Search(q.into())));
+        }
+    }
+
+    #[test]
+    fn test_a_search_word_inside_an_app_name_does_not_stop_the_join() {
+        assert_eq!(parse("open media player then type hello"), Some(Action::Control("open media player and type hello".into())));
+        assert_eq!(parse("open google then search for cats"), Some(Action::Search("cats".into())));
     }
 
     #[test]

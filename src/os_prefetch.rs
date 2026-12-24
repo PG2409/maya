@@ -1,76 +1,4 @@
-//! OS-level asynchronous memory prefetching for memory-mapped model weights.
-//!
-//! Provides zero-dependency asynchronous prefetch via `PrefetchVirtualMemory` on Windows (kernel32.dll)
-//! and `posix_madvise` on Unix, eliminating NVMe synchronous page fault stalls (Solves R6).
-
-#[cfg(target_os = "windows")]
-pub fn prefetch_mmap_slice(slice: &[u8]) {
-    if slice.is_empty() {
-        return;
-    }
-
-    #[repr(C)]
-    struct Win32MemoryRangeEntry {
-        virtual_address: *const core::ffi::c_void,
-        number_of_bytes: usize,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut core::ffi::c_void;
-        fn PrefetchVirtualMemory(
-            h_process: *mut core::ffi::c_void,
-            number_of_entries: usize,
-            virtual_addresses: *const Win32MemoryRangeEntry,
-            flags: u32,
-        ) -> i32;
-    }
-
-    let entry = Win32MemoryRangeEntry {
-        virtual_address: slice.as_ptr() as *const _,
-        number_of_bytes: slice.len(),
-    };
-
-    unsafe {
-        let _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
-    }
-}
-
-#[cfg(unix)]
-pub fn prefetch_mmap_slice(slice: &[u8]) {
-    if slice.is_empty() {
-        return;
-    }
-
-    #[link(name = "c")]
-    extern "C" {
-        fn posix_madvise(
-            addr: *mut core::ffi::c_void,
-            len: usize,
-            advice: core::ffi::c_int,
-        ) -> core::ffi::c_int;
-    }
-
-    const POSIX_MADV_WILLNEED: core::ffi::c_int = 3;
-
-    unsafe {
-        let _ = posix_madvise(slice.as_ptr() as *mut _, slice.len(), POSIX_MADV_WILLNEED);
-    }
-}
-
-#[cfg(not(any(target_os = "windows", unix)))]
-pub fn prefetch_mmap_slice(_slice: &[u8]) {
-    // No-op fallback on unsupported OS
-}
-
-/// Convenience alias for `prefetch_mmap_slice`.
-pub fn prefetch_slice(slice: &[u8]) {
-    prefetch_mmap_slice(slice);
-}
-
-// ---------------------------------------------------------------------------
-// Page-Aligned Direct I/O (Bypasses OS Page Cache to Eliminate Double Buffering)
-// ---------------------------------------------------------------------------
+//! Page-aligned reads that bypass the Windows file cache.
 
 pub const PAGE_SECTOR_ALIGNMENT: usize = 4096;
 
@@ -229,19 +157,6 @@ impl DirectIoReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_prefetch_slice_lifecycle() {
-        // Test empty slice
-        prefetch_mmap_slice(&[]);
-
-        // Test normal allocated buffer
-        let data = vec![42u8; 64 * 1024];
-        prefetch_mmap_slice(&data);
-
-        // Test slice subset
-        prefetch_mmap_slice(&data[1024..4096]);
-    }
 
     #[test]
     fn test_aligned_buffer_and_direct_io() {

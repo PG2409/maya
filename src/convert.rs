@@ -1,14 +1,10 @@
 //! Offline Shard Converter and Learned Pinning Profiler.
 //!
-//! Implements Safetensors and Direct-I/O GGUF conversion into 4096-byte
+//! Implements Direct-I/O GGUF conversion into 4096-byte
 //! page-aligned contiguous `.tefq` expert packs (`[W1, W3, W2]`) and
 //! `base_weights.bin` + `manifest.json` with zero lossy re-quantization.
 
-#[cfg(any(test, feature = "research"))]
-use crate::model::CausalMoEModel;
 use crate::os_prefetch::{AlignedBuffer, DirectIoReader, PAGE_SECTOR_ALIGNMENT};
-#[cfg(any(test, feature = "research"))]
-use crate::quant::{quantize_iq2_xxs_slice, quantize_q4_k_slice};
 use serde::{Deserialize, Serialize};
 use sri_hal::{KvStrategy, ModelAdapter, ModelSpec, QuantKind, RoutingFunc, StorageBackend};
 use std::collections::{BTreeMap, HashMap};
@@ -279,14 +275,11 @@ pub fn pad_to_4096_page_boundary(data: &mut Vec<u8>) {
     }
 }
 
-/// Converts a local Safetensors model directory or `.gguf` file into 4096-byte
+/// Converts a `.gguf` file into 4096-byte
 /// page-aligned `.tefq` expert packs + `manifest.json`.
-// The early `return` is needed when `research` is on (more code follows) but is the tail otherwise.
-#[allow(clippy::needless_return)]
 pub fn convert_model_to_tefq_shards<P: AsRef<Path>, Q: AsRef<Path>>(
     model_path: P,
     out_dir: Q,
-    calibration_prompts: &[&str],
 ) -> Result<StreamingManifest, String> {
     let model_path = model_path.as_ref();
     let out_dir = out_dir.as_ref();
@@ -302,155 +295,7 @@ pub fn convert_model_to_tefq_shards<P: AsRef<Path>, Q: AsRef<Path>>(
         return convert_gguf_to_tefq_shards(model_path, out_dir);
     }
 
-    #[cfg(not(any(test, feature = "research")))]
-    {
-        let _ = calibration_prompts;
-        return Err(
-            "Safetensors CausalMoEModel conversion requires the 'research' feature; pass a .gguf file"
-                .to_string(),
-        );
-    }
-
-    #[cfg(any(test, feature = "research"))]
-    {
-        println!("Loading source model from {}...", model_path.display());
-        let model = CausalMoEModel::load_from_dir(model_path)?;
-
-    let num_layers = model.layers.len();
-    let num_experts = model.config.num_local_experts;
-    let mut shards = Vec::new();
-
-    println!(
-        "Converting {} layers ({} experts/layer) into page-aligned TEFQ shards...",
-        num_layers, num_experts
-    );
-
-    for l in 0..num_layers {
-        let layer = &model.layers[l];
-        for e in 0..num_experts {
-            let expert = &layer.moe.experts[e];
-
-            // Shard 0: W1 (Gate/Inter) in Q4_K
-            let mut w1_bytes =
-                quantize_q4_k_slice(&expert.w1.weights, expert.w1.rows, expert.w1.cols);
-            pad_to_4096_page_boundary(&mut w1_bytes);
-            let w1_filename = format!("layer_{}_expert_{}_w1_q4k.tefq", l, e);
-            let w1_sha256 = write_atomic_shard(out_dir, &w1_filename, &w1_bytes)?;
-            shards.push(ShardDescriptor {
-                layer: l,
-                expert: e,
-                tensor_name: "w1".into(),
-                filename: w1_filename,
-                format: "Q4_K".into(),
-                offset: 0,
-                size_bytes: w1_bytes.len(),
-                sha256: w1_sha256,
-                w1_dtype: Some("Q4_K".into()),
-                w1_offset: Some(0),
-                w1_bytes: Some(w1_bytes.len()),
-                w3_dtype: None,
-                w3_offset: None,
-                w3_bytes: None,
-                w2_dtype: None,
-                w2_offset: None,
-                w2_bytes: None,
-            });
-
-            // Shard 1: W2 (Down) in Q4_K
-            let mut w2_bytes =
-                quantize_q4_k_slice(&expert.w2.weights, expert.w2.rows, expert.w2.cols);
-            pad_to_4096_page_boundary(&mut w2_bytes);
-            let w2_filename = format!("layer_{}_expert_{}_w2_q4k.tefq", l, e);
-            let w2_sha256 = write_atomic_shard(out_dir, &w2_filename, &w2_bytes)?;
-            shards.push(ShardDescriptor {
-                layer: l,
-                expert: e,
-                tensor_name: "w2".into(),
-                filename: w2_filename,
-                format: "Q4_K".into(),
-                offset: 0,
-                size_bytes: w2_bytes.len(),
-                sha256: w2_sha256,
-                w1_dtype: None,
-                w1_offset: None,
-                w1_bytes: None,
-                w3_dtype: None,
-                w3_offset: None,
-                w3_bytes: None,
-                w2_dtype: Some("Q4_K".into()),
-                w2_offset: Some(0),
-                w2_bytes: Some(w2_bytes.len()),
-            });
-
-            // Shard 2: W3 (Up) in IQ2_XXS
-            let mut w3_bytes =
-                quantize_iq2_xxs_slice(&expert.w3.weights, expert.w3.rows, expert.w3.cols);
-            pad_to_4096_page_boundary(&mut w3_bytes);
-            let w3_filename = format!("layer_{}_expert_{}_w3_iq2.tefq", l, e);
-            let w3_sha256 = write_atomic_shard(out_dir, &w3_filename, &w3_bytes)?;
-            shards.push(ShardDescriptor {
-                layer: l,
-                expert: e,
-                tensor_name: "w3".into(),
-                filename: w3_filename,
-                format: "IQ2_XXS".into(),
-                offset: 0,
-                size_bytes: w3_bytes.len(),
-                sha256: w3_sha256,
-                w1_dtype: None,
-                w1_offset: None,
-                w1_bytes: None,
-                w3_dtype: Some("IQ2_XXS".into()),
-                w3_offset: Some(0),
-                w3_bytes: Some(w3_bytes.len()),
-                w2_dtype: None,
-                w2_offset: None,
-                w2_bytes: None,
-            });
-        }
-    }
-
-    // 2. Profile usage over calibration prompts to find learned pin set
-    println!(
-        "Running calibration profiling over {} prompts...",
-        calibration_prompts.len()
-    );
-    let learned_pinned_experts = profile_expert_usage(&model, calibration_prompts, 2)?;
-    println!(
-        "Learned pin set (top-2 hot experts per layer): {:?}",
-        learned_pinned_experts
-    );
-
-    // 3. Write manifest.json
-    let manifest = StreamingManifest {
-        model_name: model_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tinymoe")
-            .into(),
-        model_type: model.config.model_type.clone(),
-        hidden_size: model.config.hidden_size,
-        intermediate_size: model.config.intermediate_size,
-        num_layers,
-        num_experts,
-        top_k: model.config.num_experts_per_tok,
-        page_alignment_bytes: PAGE_SECTOR_ALIGNMENT,
-        shards,
-        learned_pinned_experts,
-        gguf_arch: None,
-        tokenizer: None,
-        base_weights_file: None,
-        base_weights: Vec::new(),
-    };
-
-    write_manifest(out_dir, &manifest)?;
-        println!(
-            "Successfully converted model to streaming TEFQ format at {}",
-            out_dir.display()
-        );
-
-        Ok(manifest)
-    }
+    Err("Only .gguf files can be converted".into())
 }
 
 fn write_manifest(out_dir: &Path, manifest: &StreamingManifest) -> Result<(), String> {
@@ -1192,75 +1037,6 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
     Ok(manifest)
 }
 
-#[cfg(any(test, feature = "research"))]
-fn write_atomic_shard(dir: &Path, filename: &str, data: &[u8]) -> Result<String, String> {
-    let tmp_path = dir.join(format!("{}.tmp", filename));
-    let final_path = dir.join(filename);
-
-    let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
-    file.write_all(data).map_err(|e| e.to_string())?;
-    file.flush().map_err(|e| e.to_string())?;
-    drop(file);
-
-    fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
-    Ok(sha256_digest(data))
-}
-
-/// Profiles expert activations over calibration prompts and returns top-N experts per layer.
-#[cfg(any(test, feature = "research"))]
-pub fn profile_expert_usage(
-    model: &CausalMoEModel,
-    prompts: &[&str],
-    top_n_per_layer: usize,
-) -> Result<Vec<(usize, usize)>, String> {
-    let num_layers = model.layers.len();
-    let num_experts = model.config.num_local_experts;
-    let mut counts: HashMap<(usize, usize), u64> = HashMap::new();
-
-    for &prompt in prompts {
-        let enc = model
-            .tokenizer
-            .encode(prompt, true)
-            .map_err(|e| e.to_string())?;
-        let tokens = enc.get_ids();
-
-        for &tok in tokens {
-            let embed_offset = (tok as usize) * model.config.hidden_size;
-            if embed_offset + model.config.hidden_size > model.embed_tokens.len() {
-                continue;
-            }
-            let x = &model.embed_tokens[embed_offset..embed_offset + model.config.hidden_size];
-
-            for l in 0..num_layers {
-                let layer = &model.layers[l];
-                let mut logits = vec![0.0f32; num_experts];
-                layer.moe.gate.matvec(x, &mut logits);
-
-                let mut indexed: Vec<(usize, f32)> = logits.into_iter().enumerate().collect();
-                indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-                for &(exp_idx, _) in indexed.iter().take(layer.moe.top_k) {
-                    *counts.entry((l, exp_idx)).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-
-    let mut pinned = Vec::new();
-    for l in 0..num_layers {
-        let mut layer_experts: Vec<(usize, u64)> = (0..num_experts)
-            .map(|e| (e, *counts.get(&(l, e)).unwrap_or(&0)))
-            .collect();
-        layer_experts.sort_by_key(|e| std::cmp::Reverse(e.1));
-
-        for &(e, _) in layer_experts.iter().take(top_n_per_layer) {
-            pinned.push((l, e));
-        }
-    }
-
-    Ok(pinned)
-}
-
 fn dtype_block_layout(dtype: &str) -> Option<(usize, usize)> {
     match dtype.to_ascii_uppercase().as_str() {
         "F32" => Some((1, 4)),
@@ -1485,10 +1261,10 @@ impl ModelAdapter for GgufMoeAdapter {
         src_path: &Path,
         out_tefq_dir: &Path,
         _storage: &dyn StorageBackend,
-        calib_prompts: &[&str],
+        _calib_prompts: &[&str],
         _quant_policy: &[QuantKind],
     ) -> Result<(), String> {
-        convert_model_to_tefq_shards(src_path, out_tefq_dir, calib_prompts).map(|_| ())
+        convert_model_to_tefq_shards(src_path, out_tefq_dir).map(|_| ())
     }
 }
 
@@ -1506,43 +1282,6 @@ mod tests {
         let mut buf2 = vec![1u8; 4096];
         pad_to_4096_page_boundary(&mut buf2);
         assert_eq!(buf2.len(), 4096);
-    }
-
-    #[test]
-    fn test_offline_conversion_tinymoe() {
-        let model_dir = Path::new("models/tinymoe");
-        if !model_dir.exists() {
-            return;
-        }
-
-        let out_dir =
-            std::env::temp_dir().join(format!("sri-convert-test-{}", std::process::id()));
-        let calibration = [
-            "Hello world",
-            "The future of artificial intelligence is",
-            "Rust is a systems programming language",
-        ];
-
-        let manifest = convert_model_to_tefq_shards(model_dir, &out_dir, &calibration)
-            .expect("Conversion succeeds");
-
-        assert_eq!(manifest.num_layers, 10);
-        assert_eq!(manifest.num_experts, 8);
-        assert_eq!(manifest.page_alignment_bytes, 4096);
-        assert!(!manifest.shards.is_empty());
-        assert!(!manifest.learned_pinned_experts.is_empty());
-
-        for shard in &manifest.shards {
-            assert_eq!(
-                shard.size_bytes % 4096,
-                0,
-                "Shard {} not page-aligned",
-                shard.filename
-            );
-            assert_eq!(shard.sha256.len(), 64);
-        }
-
-        let _ = fs::remove_dir_all(&out_dir);
     }
 
     #[test]
@@ -1618,7 +1357,7 @@ mod tests {
 
         fs::write(&gguf_path, &buf).unwrap();
 
-        let manifest = convert_model_to_tefq_shards(&gguf_path, &out_dir, &[]).unwrap();
+        let manifest = convert_model_to_tefq_shards(&gguf_path, &out_dir).unwrap();
         assert_eq!(manifest.model_type, "olmoe");
         assert_eq!(manifest.num_layers, 1);
         assert_eq!(manifest.num_experts, 2);
@@ -1756,7 +1495,7 @@ mod tests {
         buf.extend(vec![0u8; 1024 + 73728 + 73728 + 107520]);
         fs::write(&gguf_path, &buf).unwrap();
 
-        let mut manifest = convert_model_to_tefq_shards(&gguf_path, &out_dir, &[]).unwrap();
+        let mut manifest = convert_model_to_tefq_shards(&gguf_path, &out_dir).unwrap();
         assert_eq!(manifest.intermediate_size, 256);
         assert_eq!(spec_from_manifest(&manifest).expert_ffn_dim, 256);
 

@@ -367,7 +367,7 @@ impl AppState {
     pub(crate) fn look(&self, turns: Vec<(String, String)>, images: Vec<Vec<u8>>, audio: Vec<Vec<u8>>, keep_going: &mut dyn FnMut() -> bool) -> Result<Look, String> {
         match self.encoders() {
             Some(enc) => omni::Omni::prepare_watched(&enc, turns, images, audio, keep_going).map(|mm| Look { seen: Seen::Rows(mm), by: Some(enc) }),
-            None if !audio.is_empty() => Err("This model can't hear sound clips".into()),
+            None if !audio.is_empty() => Err(NO_EARS.into()),
             None => Ok(Look { seen: Seen::Files { turns, images, audio }, by: None }),
         }
     }
@@ -939,7 +939,7 @@ pub fn handle<W: Write>(
         ("GET", "/api/models") => Ok(model_list(app, engine, &ctx)),
         ("POST", "/api/models/unload") => unload_model(app, engine, &ctx),
         ("POST", "/api/models/idle") => set_idle(app, &ctx, body),
-        ("POST", "/api/models/delete") => delete_model(app, &ctx, body),
+        ("POST", "/api/models/delete") => delete_model(app, engine, &ctx, body),
         ("POST", "/api/models/use") => use_model(app, engine, &ctx, body),
         ("POST", "/api/models/add") => add_model(app, &ctx, body),
         ("POST", "/api/models/remove") => remove_model(app, &ctx, body),
@@ -1701,7 +1701,7 @@ struct DeleteModel {
     name_again: String,
 }
 
-fn delete_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+fn delete_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     may_change_models(app, ctx)?;
     if !app.local_files {
         return Err(refuse("403 Forbidden", "Models can be deleted only on the computer Maya runs on"));
@@ -1713,6 +1713,9 @@ fn delete_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal
     if lock(&app.downloads).map_err(|e| refuse("500 Internal Server Error", &e))?.running {
         return Err(busy());
     }
+    // Held until the files are gone, so nobody can start using the model in between.
+    let _held = engine.map(|e| acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true)).transpose().map_err(|e| refuse("503 Service Unavailable", &e))?;
+    kept(app)?;
     let current = app.current_model.lock().ok().and_then(|c| c.clone());
     models::delete(&app.root, app.models_dir().as_deref(), &req.id, &req.name_again, current.as_deref())
         .map(|()| json!({ "ok": true }))
@@ -1925,7 +1928,7 @@ fn convert_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusa
     let (state, root, listed_by_itself) = (app.downloads.clone(), app.root.clone(), app.models_dir().is_some());
     std::thread::spawn(move || {
         // A conversion that panics on a damaged file must not leave the state "running".
-        let res = std::panic::catch_unwind(|| crate::convert::convert_model_to_tefq_shards(&source, &out, &[]))
+        let res = std::panic::catch_unwind(|| crate::convert::convert_model_to_tefq_shards(&source, &out))
             .unwrap_or_else(|_| Err("the converter stopped on this file".into()))
             .and_then(|_| {
                 if listed_by_itself {
@@ -1974,6 +1977,7 @@ struct ChatReq {
 }
 
 pub(crate) const MAX_CHAT_IMAGES: usize = 2;
+pub(crate) const NO_EARS: &str = "This model can't hear sound clips";
 const MAX_VIDEO_FRAMES: usize = 8;
 
 /// Standard or URL-safe base64, optionally as a data: URL.
@@ -2197,7 +2201,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         }
         match app.look(turns, images, audio, &mut || sse_keepalive(w)) {
             Ok(r) => Some(r),
-            Err(e) if e == "This model can't hear sound clips" => {
+            Err(e) if e == NO_EARS => {
                 sse(w, &json!({ "error": e }));
                 return Ok(());
             }
@@ -3580,7 +3584,10 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
     if req.allow && ctx.kind == AccountKind::Personal && ctx.flagged.is_none() && outcome["status"] == "done" {
         if let (Some(grant_key), Some(name)) = (grants::key(&p.action), grants::label(&p.action)) {
             let at = i64::try_from(now_unix()).unwrap_or(i64::MAX);
-            let _ = grants::add(&ctx.space, grants::Grant { key: grant_key, name, at });
+            // It was opened all the same; Maya only asks again next time.
+            if let Err(e) = grants::add(&ctx.space, grants::Grant { key: grant_key, name, at }) {
+                crate::maya::log::error(&format!("an allowed action could not be remembered: {e}"));
+            }
         }
     }
     audit_action(ctx, &req.proposal, &p.summary, &outcome);
@@ -4993,7 +5000,7 @@ mod tests {
         }
         app.use_setup(Setup { models_dir: Some(packs.clone()), ..Setup::default() });
         app.set_model_dir(&packs.join("first"));
-        let opts = crate::tefq_engine::TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), is_looped: false, force_cpu: true };
+        let opts = crate::tefq_engine::TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), force_cpu: true };
         let state = TefqServerState::load(&packs.join("first"), opts).unwrap();
         app.use_speeds(state.speeds());
         (app, Arc::new(Mutex::new(state)), packs)
@@ -5040,6 +5047,54 @@ mod tests {
         assert!(r.contains("couldn't be loaded again"), "{r}");
         std::fs::rename(packs.join("moved"), packs.join("first")).unwrap();
         assert!(ask("POST", "/api/chat", r#"{"message":"a"}"#).contains("\"done\":true"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_deleting_a_model_waits_for_a_change_of_model_that_is_under_way() {
+        let (app, engine, packs) = two_models("delete_race");
+        let kept = json!({ "repo": "org/second", "variant": "second", "files": ["config.json"] });
+        std::fs::write(packs.join("second").join("maya-download.json"), kept.to_string()).unwrap();
+        let asha = sign_in(&app, "asha", "correct horse");
+        let before = std::fs::read_dir(packs.join("second")).unwrap().count();
+        let mut held = acquire_engine(&app.engine_queue, None, &engine, |_| true).unwrap();
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| {
+                let (mut out, auth) = (Vec::new(), format!("Bearer {asha}"));
+                handle(&app, Some(&engine), "POST", "/api/models/delete", Some(&auth), br#"{"id":"second","name_again":"second"}"#, &mut out).unwrap();
+                String::from_utf8(out).unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            switch_held(&app, &mut held, &packs.join("second"), "second").unwrap();
+            drop(held);
+            let r = asked.join().unwrap();
+            assert!(r.starts_with("HTTP/1.1 409") && r.contains("in use"), "{r}");
+        });
+        assert_eq!(std::fs::read_dir(packs.join("second")).unwrap().count(), before, "nothing was deleted");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a_big_model_gives_its_memory_back_when_no_other_was_loaded_before() {
+        let (app, _, _) = two_models("big_alone");
+        let opts = crate::tefq_engine::TefqLoadOptions { force_cpu: true, ..Default::default() };
+        let engine: Engine = Arc::new(Mutex::new(TefqServerState::empty(opts)));
+        let asha = sign_in(&app, "asha", "correct horse");
+        let id = new_goal(&app, &asha, &json!({ "text": "When is the launch?", "material": "The launch is on 3 May." }));
+        assert!(call(&app, "POST", &format!("/api/goals/{id}/later"), Some(&asha), r#"{"model":"second"}"#).starts_with("HTTP/1.1 200"));
+        app.run_waiting_goals(&engine);
+        assert_eq!(engine.lock().unwrap().model_id, "second");
+        for _ in 0..6_000 {
+            if !app.goals.lock().unwrap().get(&id).is_some_and(|r| r.running) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.run_waiting_goals(&engine);
+        let st = engine.lock().unwrap();
+        assert!(st.engine().is_err() && st.has_model(), "its memory is free, and the next answer loads it again");
+        drop(st);
+        assert!(app.engine_queue.open_to(None).is_ok());
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
@@ -7022,7 +7077,7 @@ mod tests {
         assert!(app.still_in_use(&first).is_ok());
 
         // Someone else is using the model: the picture is read (here: fails) without waiting for it.
-        let opts = crate::tefq_engine::TefqLoadOptions { vram_cap_mb: None, ram_cap_mb: None, is_looped: false, force_cpu: true };
+        let opts = crate::tefq_engine::TefqLoadOptions { vram_cap_mb: None, ram_cap_mb: None, force_cpu: true };
         let engine: Engine = Arc::new(Mutex::new(TefqServerState::empty(opts)));
         let busy = engine.lock().unwrap();
         let tok = sign_in(&app, "asha", "correct horse");
