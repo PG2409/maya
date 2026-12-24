@@ -48,13 +48,38 @@ const MAX_BLOCKS: usize = 300;
 #[derive(Default)]
 pub(super) struct GoalRun {
     user_id: String,
-    running: bool,
+    pub(super) running: bool,
     stop: Arc<AtomicBool>,
     /// Why it stopped, when the board alone doesn't say.
     note: String,
     started: Option<Instant>,
     /// The user cancelled it: the goal is removed once it stops.
     discard: bool,
+    /// It runs alone on a model that was loaded for it.
+    big: bool,
+}
+
+#[cfg(test)]
+impl GoalRun {
+    pub(super) fn running_for(user_id: &str) -> Self {
+        Self { user_id: user_id.into(), running: true, ..Self::default() }
+    }
+}
+
+/// How a goal starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    ByUser,
+    /// Nobody is there to ask, so nothing leaves this computer.
+    Alone,
+    /// Alone, on a bigger model that was loaded for it.
+    BigModel,
+}
+
+/// The goal a bigger model was loaded for, and the model to put back after it.
+pub(super) struct BigRun {
+    goal: String,
+    back: Option<(PathBuf, String)>,
 }
 
 pub(super) type GoalRuns = Arc<Mutex<HashMap<String, GoalRun>>>;
@@ -87,6 +112,8 @@ struct AppThinker {
     node: Option<PathBuf>,
     /// The folder of a goal that works on a project.
     base: Option<PathBuf>,
+    /// Ends a step in the middle: on a big model one step can take many minutes.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl AppThinker {
@@ -110,6 +137,7 @@ impl AppThinker {
             checkers: app.checkers.clone(),
             node: app.node.clone(),
             base,
+            stop: None,
         }
     }
 
@@ -161,7 +189,7 @@ impl AppThinker {
             };
         }
         let engine = self.engine.as_ref().ok_or_else(|| ThinkError::Refused("No model is loaded".into()))?;
-        let mut st = acquire_engine(&self.queue, None, engine, |_| true).map_err(ThinkError::Refused)?;
+        let mut st = acquire_for_answer(&self.queue, None, engine, Some(&self.goal), |_| true).map_err(ThinkError::Refused)?;
         // The model may have been changed since this work was planned, and its record is its own.
         if let Thinking::ThisComputer { model } = to {
             let loaded = st.model_dir().file_name().map(|n| n.to_string_lossy().into_owned());
@@ -170,7 +198,9 @@ impl AppThinker {
             }
         }
         let model = st.engine_mut().map_err(ThinkError::Refused)?;
-        EngineAgent::new(model, 0.0).complete(system, user, max).map_err(ThinkError::Refused)
+        let mut agent = EngineAgent::new(model, 0.0);
+        agent.stop.clone_from(&self.stop);
+        agent.complete(system, user, max).map_err(ThinkError::Refused)
     }
 
     /// The system and user messages for a model on this computer.
@@ -331,7 +361,7 @@ fn videos_key(dir: &std::path::Path, settings: &RunSettings) -> Result<KeyInfo, 
 fn choices(app: &AppState, ctx: &Ctx, engine: Option<&Engine>) -> Vec<(String, String, Thinking)> {
     let mut out = Vec::new();
     // A model that is busy or loading is there; only a free one can be missing.
-    if engine.is_some_and(|e| e.try_lock().map_or(true, |st| st.engine().is_ok())) {
+    if engine.is_some_and(|e| e.try_lock().map_or(true, |st| st.has_model())) {
         let dir = app.current_model.lock().ok().and_then(|m| m.clone());
         let model = dir.and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "this computer".into());
         out.push(("here".to_string(), "this computer".to_string(), Thinking::ThisComputer { model }));
@@ -735,11 +765,11 @@ pub(super) fn start(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str
     if req.placements.values().any(|p| !p.is_empty() && !all.iter().any(|c| &c.0 == p)) {
         return Err(refuse("400 Bad Request", "No such model to run a step on"));
     }
-    launch(app, ctx, engine, id, &req.placements, false)
+    launch(app, ctx, engine, id, &req.placements, Start::ByUser)
 }
 
-/// `alone`: nobody is there to ask, so nothing leaves this computer.
-fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placements: &BTreeMap<String, String>, alone: bool) -> Result<Value, Refusal> {
+fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placements: &BTreeMap<String, String>, how: Start) -> Result<Value, Refusal> {
+    let (alone, big) = (how != Start::ByUser, how == Start::BigModel);
     let mut runs = locked(&app.goals)?;
     if runs.values().any(|r| r.running && r.user_id == ctx.user_id) {
         return Err(refuse("409 Conflict", "One of your goals is already running"));
@@ -760,23 +790,28 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
         places.mode = RunMode::Offline;
         places.away.clear();
         places.picks.retain(|_, t| trust::key(t).is_some());
+        if big {
+            places.here.retain(|t| matches!(t, Thinking::ThisComputer { .. }));
+            places.picks.clear();
+        }
         if places.here.is_empty() {
             return Err(refuse("503 Service Unavailable", "There was no model on this computer to run it with"));
         }
     }
     later::remove(&ctx.space, id).map_err(internal)?;
     let stop = Arc::new(AtomicBool::new(false));
-    runs.insert(id.to_string(), GoalRun { user_id: ctx.user_id.clone(), running: true, stop: stop.clone(), started: Some(Instant::now()), ..GoalRun::default() });
+    runs.insert(id.to_string(), GoalRun { user_id: ctx.user_id.clone(), running: true, stop: stop.clone(), started: Some(Instant::now()), big, ..GoalRun::default() });
     drop(runs);
     let mut thinker = AppThinker::new(app, ctx, engine, id, base.clone());
     if alone {
         thinker.settings.mode = RunMode::Offline;
     }
+    thinker.stop = big.then(|| stop.clone());
     let writer = places.choose("write", Role::Coder, 0, &[]).ok().and_then(|t| trust::key(&t));
     let had_answer = swarm::answer(store.board()).is_some();
     let (goals, id, root, own_space) = (app.goals.clone(), id.to_string(), app.root.clone(), ctx.space.clone());
     std::thread::spawn(move || {
-        let limits = Limits::default();
+        let limits = if big { Limits::overnight() } else { Limits::default() };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| swarm::run(&mut store, &places, &mut thinker, &stop, &limits)))
             .unwrap_or_else(|_| Err("The goal stopped unexpectedly".into()));
         let done = outcome == Ok(Outcome::Done);
@@ -790,7 +825,9 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
             }
         };
         if !had_answer && !thinker.flagged.load(Ordering::SeqCst) {
-            match settle(&mut store, &root, &own_space, writer.as_deref(), base.as_deref(), done) {
+            // What a bigger model made while nobody looked always waits for the user.
+            let base = base.as_deref().filter(|_| !big);
+            match settle(&mut store, &root, &own_space, writer.as_deref(), base, done) {
                 Ok(why) if !why.is_empty() => note = why,
                 Ok(_) => {}
                 Err(e) => crate::maya::log::error(&format!("trust not saved: {e}")),
@@ -798,6 +835,11 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
         }
         if let Ok(mut runs) = goals.lock() {
             if let Some(r) = runs.get_mut(&id) {
+                if big && !r.discard {
+                    if let Err(e) = later::finish(&own_space, &id) {
+                        crate::maya::log::error(&e);
+                    }
+                }
                 r.running = false;
                 r.note = note;
                 // A result that was finished before the cancel arrived is kept.
@@ -853,11 +895,20 @@ fn can_run_alone(ctx: &Ctx, b: &Board) -> bool {
     ctx.kind == AccountKind::Office && is_mine(b, &ctx.user_id) && swarm::project_root(b).is_some() && !swarm::tests_of(b).is_empty() && swarm::answer(b).is_none()
 }
 
+/// Any goal of one's own that isn't finished. It thinks on this computer only, and what it makes
+/// waits for the user.
+fn can_leave(app: &AppState, ctx: &Ctx, b: &Board) -> bool {
+    may_change_models(app, ctx).is_ok() && is_mine(b, &ctx.user_id) && waits_for(b).is_empty() && swarm::answer(b).is_none()
+}
+
 #[derive(Deserialize)]
 struct RunLater {
     /// Minutes after midnight; as soon as possible when missing.
     #[serde(default)]
     at: Option<u16>,
+    /// The bigger model to leave it with.
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     off: bool,
 }
@@ -872,8 +923,18 @@ pub(super) fn run_later(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: 
     if ctx.flagged.is_some() {
         return Err(refuse("403 Forbidden", "This session is flagged, so nothing can be left to run by itself"));
     }
-    if !can_run_alone(ctx, &b) {
-        return Err(refuse("409 Conflict", "Only an office code goal with a project folder and tests can run without you"));
+    match &req.model {
+        Some(model) => {
+            may_change_models(app, ctx)?;
+            if !can_leave(app, ctx, &b) {
+                return Err(refuse("409 Conflict", "Only an unfinished goal of your own can be left with a bigger model"));
+            }
+            find_model(app, model)?;
+        }
+        None if !can_run_alone(ctx, &b) => {
+            return Err(refuse("409 Conflict", "Only an office code goal with a project folder and tests can run without you"));
+        }
+        None => {}
     }
     if req.at.is_some_and(|m| m >= 1_440) {
         return Err(refuse("400 Bad Request", "No such time"));
@@ -882,30 +943,86 @@ pub(super) fn run_later(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: 
         return Err(refuse("409 Conflict", "This goal is already running"));
     }
     let now = i64::try_from(now_unix()).unwrap_or(0);
-    later::put(&ctx.space, id, later::next(req.at, now, utc_offset())).map_err(|e| refuse("409 Conflict", &e))?;
+    later::put(&ctx.space, id, later::next(req.at, now, utc_offset()), req.model).map_err(|e| refuse("409 Conflict", &e))?;
     Ok(view(app, ctx, engine, id, &b))
 }
 
-/// Starts each office account's next waiting goal, one at a time per person. Whoever set it may be
+/// Once the goal it was loaded for has ended, the bigger model makes way for the one used before.
+fn put_model_back(app: &AppState, engine: &Engine) {
+    let Ok(mut big) = app.big.lock() else { return };
+    let Some(run) = big.as_ref() else { return };
+    // A lock that can't be read counts as running: the model stays.
+    if app.goals.lock().map_or(true, |r| r.get(&run.goal).is_some_and(|r| r.running)) {
+        return;
+    }
+    let Ok(mut st) = acquire_engine(&app.engine_queue, Some(&app.waiting), engine, |_| true) else { return };
+    if let Some((dir, id)) = &run.back {
+        // Its own message is in the log; the big model then stays in use.
+        let _ = switch_held(app, &mut st, dir, id);
+    }
+    app.engine_queue.keep_for(None);
+    *big = None;
+}
+
+/// Loads the goal's bigger model, keeps it for that goal, and starts the goal.
+fn start_big(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, goal: &str, model: &str) -> Result<Value, Refusal> {
+    let (_, b) = find(app, ctx, goal)?;
+    may_change_models(app, ctx)?;
+    if !can_leave(app, ctx, &b) {
+        return Err(refuse("409 Conflict", "It can't run without you any more"));
+    }
+    company_ok(app, ctx, &all_text(&b))?;
+    let dir = find_model(app, model)?;
+    let engine = engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?;
+    {
+        let mut big = locked(&app.big)?;
+        let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), engine, |_| true).map_err(internal)?;
+        let same = st.has_model() && models::same_folder(st.model_dir(), &dir);
+        let back = (st.has_model() && !same).then(|| (st.model_dir().to_path_buf(), st.model_id.clone()));
+        if !same {
+            switch_held(app, &mut st, &dir, model)?;
+        }
+        app.engine_queue.keep_for(Some(goal.to_string()));
+        *big = Some(BigRun { goal: goal.to_string(), back });
+    }
+    let started = launch(app, ctx, Some(engine), goal, &BTreeMap::new(), Start::BigModel);
+    if started.is_err() {
+        put_model_back(app, engine);
+    }
+    started
+}
+
+/// Starts each account's next waiting goal, one at a time per person. Whoever set it may be
 /// signed out, so the company's rules are asked again for this moment.
 pub(super) fn run_due(app: &AppState, engine: Option<&Engine>) {
+    if let Some(engine) = engine {
+        put_model_back(app, engine);
+    }
     app.sync_accounts_from_disk();
-    let people: Vec<(String, String)> = app
-        .accounts
-        .lock()
-        .map(|a| a.accounts.iter().filter(|a| a.kind == AccountKind::Office).map(|a| (a.id.clone(), a.name.clone())).collect())
-        .unwrap_or_default();
+    let people: Vec<(String, String, AccountKind)> =
+        app.accounts.lock().map(|a| a.accounts.iter().map(|a| (a.id.clone(), a.name.clone(), a.kind)).collect()).unwrap_or_default();
     let now = i64::try_from(now_unix()).unwrap_or(0);
-    for (user_id, name) in people {
-        let space = space_dir(&app.root, AccountKind::Office, &user_id);
+    for (user_id, name, kind) in people {
+        // A big model has one goal at a time, and nothing else runs beside it.
+        if app.engine_queue.open_to(None).is_err() {
+            return;
+        }
+        let space = space_dir(&app.root, kind, &user_id);
         let next = later::due(&space, now).unwrap_or_else(|e| {
             crate::maya::log::error(&e);
             None
         });
-        let busy = app.goals.lock().is_ok_and(|r| r.values().any(|r| r.running && r.user_id == user_id));
-        let Some(next) = next.filter(|_| !busy) else { continue };
-        let ctx = Ctx { token: String::new(), user_id, kind: AccountKind::Office, name, flagged: None, space };
-        if let Err((_, v)) = start_alone(app, &ctx, engine, &next.goal) {
+        let Some(next) = next else { continue };
+        // Changing the model would end other people's running goals, so a big one waits for all of them.
+        if app.goals.lock().is_ok_and(|r| r.values().any(|r| r.running && (next.model.is_some() || r.user_id == user_id))) {
+            continue;
+        }
+        let ctx = Ctx { token: String::new(), user_id, kind, name, flagged: None, space };
+        let started = match &next.model {
+            Some(model) => start_big(app, &ctx, engine, &next.goal, model),
+            None => start_alone(app, &ctx, engine, &next.goal),
+        };
+        if let Err((_, v)) = started {
             let why = v["error"].as_str().unwrap_or("It couldn't start");
             if let Err(e) = later::fail(&ctx.space, &next.goal, why) {
                 crate::maya::log::error(&e);
@@ -914,18 +1031,23 @@ pub(super) fn run_due(app: &AppState, engine: Option<&Engine>) {
     }
 }
 
+/// The goal's own words and everything attached to it, for the company's rules.
+fn all_text(b: &Board) -> String {
+    let mut text = b.goal.as_ref().map(|g| g.text.clone()).unwrap_or_default();
+    for n in b.contexts.values().filter(|n| matches!(n.kind, ContextKind::Symbol | ContextKind::ToolOutput | ContextKind::DocSection)) {
+        text.push('\n');
+        text.push_str(&n.text);
+    }
+    text
+}
+
 fn start_alone(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str) -> Result<Value, Refusal> {
     let (_, b) = find(app, ctx, id)?;
     if !can_run_alone(ctx, &b) {
         return Err(refuse("409 Conflict", "It can't run without you any more"));
     }
-    let mut text = b.goal.as_ref().map(|g| g.text.clone()).unwrap_or_default();
-    for n in b.contexts.values().filter(|n| matches!(n.kind, ContextKind::Symbol | ContextKind::ToolOutput)) {
-        text.push('\n');
-        text.push_str(&n.text);
-    }
-    company_ok(app, ctx, &text)?;
-    launch(app, ctx, engine, id, &BTreeMap::new(), true)
+    company_ok(app, ctx, &all_text(&b))?;
+    launch(app, ctx, engine, id, &BTreeMap::new(), Start::Alone)
 }
 
 // ---------- earned trust ----------
@@ -1046,6 +1168,10 @@ fn running_and_note(app: &AppState, id: &str) -> (bool, String) {
     runs.and_then(|r| r.get(id).map(|r| (r.running, r.note.clone()))).unwrap_or_default()
 }
 
+fn runs_big(app: &AppState, id: &str) -> bool {
+    app.goals.lock().is_ok_and(|r| r.get(id).is_some_and(|r| r.big))
+}
+
 fn seconds(app: &AppState, id: &str) -> u64 {
     let runs = app.goals.lock().ok();
     runs.and_then(|r| r.get(id)?.started.map(|s| s.elapsed().as_secs())).unwrap_or(0)
@@ -1054,7 +1180,12 @@ fn seconds(app: &AppState, id: &str) -> u64 {
 /// When this goal starts by itself, or why it couldn't.
 fn waiting(ctx: &Ctx, id: &str) -> Option<Value> {
     let l = later::load(&ctx.space).ok()?.into_iter().find(|l| l.goal == id)?;
-    Some(json!({ "at": later::clock(l.at, utc_offset()), "problem": l.problem }))
+    (!l.ready).then(|| json!({ "at": later::clock(l.at, utc_offset()), "problem": l.problem, "model": l.model }))
+}
+
+/// Goals that ran on a bigger model and weren't opened since.
+pub(super) fn ready_goals(ctx: &Ctx) -> usize {
+    later::load(&ctx.space).map_or(0, |all| all.iter().filter(|l| l.ready).count())
 }
 
 fn state(running: bool, b: &Board) -> &'static str {
@@ -1200,6 +1331,7 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
         "notes": b.contexts.values().filter(input).count(),
         "change": swarm::answer(b).and_then(|_| swarm::change(b)).map(|c| json!({ "path": c.path, "old": c.old, "new": c.new, "applied": swarm::is_applied(b), "by_itself": swarm::applied_itself(b) })),
         "can_run_alone": !running && can_run_alone(ctx, b),
+        "can_leave": !running && can_leave(app, ctx, b),
         "later": waiting(ctx, id),
         "steps": steps,
         "answer": answer.as_deref().map(words),
@@ -1211,7 +1343,7 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
         "all_notes": notes.len(),
         "all_tokens": notes.iter().map(|n| n.tokens).sum::<usize>(),
         "seconds": running.then(|| seconds(app, id)),
-        "limit_seconds": Limits::default().time.as_secs(),
+        "limit_seconds": if running && runs_big(app, id) { Limits::overnight() } else { Limits::default() }.time.as_secs(),
         "tests_passed": if swarm::answer(b).is_some() { tests } else { 0 },
         // A model agreeing with itself is weak proof, and the page says so.
         "same_model_check": swarm::answer(b).is_some()
@@ -1224,10 +1356,14 @@ pub(super) fn show(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str)
     // and the page asks again. The other way round it would show an old board as the end.
     let now = running_and_note(app, id);
     let (_, board) = find(app, ctx, id)?;
+    if !now.0 {
+        later::seen(&ctx.space, id).map_err(internal)?;
+    }
     Ok(view_as(app, ctx, engine, id, &board, now))
 }
 
 pub(super) fn list(app: &AppState, ctx: &Ctx) -> Value {
+    let ready: Vec<String> = later::load(&ctx.space).unwrap_or_default().into_iter().filter(|l| l.ready).map(|l| l.goal).collect();
     let mut spaces = vec![ctx.space.clone()];
     if ctx.kind == AccountKind::Office {
         spaces.push(app.org_dir());
@@ -1244,6 +1380,7 @@ pub(super) fn list(app: &AppState, ctx: &Ctx) -> Value {
             let text: String = g.text.chars().take(100).collect();
             Some((g.unix_time, json!({ "id": id, "text": text, "state": state(running, &b),
                 "later": waiting(ctx, &id),
+                "ready": ready.contains(&id),
                 "to_apply": swarm::answer(&b).is_some() && swarm::change(&b).is_some() && !swarm::is_touched(&b) })))
         })
         .collect();

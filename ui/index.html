@@ -338,12 +338,61 @@
           </form>
         </section>
 
+        <!-- Models (both): what answers on this computer -->
+        <section id="view-models" class="view narrow" data-title="Models" hidden>
+          <section class="card" aria-labelledby="models-title">
+            <h2 id="models-title">In use</h2>
+            <p class="muted small">The model that answers on this computer. Changing it pauses answers while it loads.</p>
+            <ul id="models-current" class="plain"></ul>
+            <span id="models-status" class="muted small" role="status"></span>
+            <form id="idle-form" class="row" hidden>
+              <label for="idle-minutes">Free its memory after this many minutes without a question (0: never)</label>
+              <input id="idle-minutes" type="number" min="0" max="1440" required>
+              <button type="submit" class="ghost">Save</button>
+            </form>
+          </section>
+          <section class="card" aria-labelledby="installed-title">
+            <h2 id="installed-title">Installed</h2>
+            <ul id="models-list" class="plain"></ul>
+            <form id="models-form">
+              <label for="models-path">Add models (folder path)</label>
+              <input id="models-path" autocomplete="off" spellcheck="false" placeholder="C:\models\my_model" aria-describedby="models-path-help" required>
+              <p id="models-path-help" class="muted small">The folder of one model, or a folder that holds several.</p>
+              <button type="submit" class="ghost">Add model</button>
+            </form>
+            <form id="convert-form">
+              <button type="submit" class="ghost" id="convert-go">Convert a GGUF file</button>
+            </form>
+          </section>
+          <section class="card" id="dl-card" aria-labelledby="dl-title">
+            <h2 id="dl-title">Download a model</h2>
+            <p class="muted small">From huggingface.co. The size is shown first, and nothing downloads until you press Download.</p>
+            <form id="dl-form">
+              <label for="dl-repo">Repository</label>
+              <input id="dl-repo" autocomplete="off" spellcheck="false" placeholder="owner/name" required>
+              <button type="submit" class="ghost">Show its models</button>
+            </form>
+            <ul id="dl-variants" class="plain"></ul>
+            <button type="button" id="dl-start" class="ghost" hidden>Download</button>
+            <button type="button" id="dl-stop" class="ghost" hidden>Stop</button>
+            <span id="dl-status" class="muted small" role="status"></span>
+          </section>
+          <section class="card" id="apps-card" aria-labelledby="apps-title" hidden>
+            <h2 id="apps-title">Use Maya from other apps</h2>
+            <p class="muted small">Any app on this computer that can talk to an OpenAI address can use these models.</p>
+            <ul class="plain">
+              <li>Address: <code id="api-address"></code></li>
+              <li>Model: <code>model = "maya"</code> for whichever model is in use, or a name from the list above. Where office accounts exist, apps can't change the model.</li>
+              <li>Key: none is needed. To require one, set <code>SRI_API_KEY</code> in Windows before Maya starts, and give the app the same key.</li>
+            </ul>
+          </section>
+        </section>
+
         <!-- Settings (both): account, password, personal preferences, office team & rules -->
         <section id="view-settings" class="view narrow" data-title="Settings" hidden>
           <nav class="jump" aria-label="Settings sections">
             <a href="#mode-title">Where AI runs</a>
             <a href="#settings-pc-slot">Models folder, Python and speech</a>
-            <a href="#models-title">Models</a>
             <a href="#doctor-title">This computer</a>
             <a href="#taste-title">What Maya has learned</a>
             <a href="#account-card-title">Account</a>
@@ -440,33 +489,6 @@
             <ul id="doctor-advice" class="plain"></ul>
           </section>
           <div id="settings-pc-slot"></div>
-          <section class="card" aria-labelledby="models-title">
-            <h2 id="models-title">AI model</h2>
-            <p class="muted small">The model that answers on this computer. Changing it pauses answers while it loads.</p>
-            <ul id="models-list" class="plain"></ul>
-            <form id="models-form">
-              <label for="models-path">Add models (folder path)</label>
-              <input id="models-path" autocomplete="off" spellcheck="false" placeholder="C:\models\my_model" aria-describedby="models-path-help" required>
-              <p id="models-path-help" class="muted small">The folder of one converted model, or a folder that holds several.</p>
-              <button type="submit" class="ghost">Add model</button>
-            </form>
-            <span id="models-status" class="muted small" role="status"></span>
-            <form id="convert-form">
-              <button type="submit" class="ghost" id="convert-go">Convert a GGUF file</button>
-            </form>
-            <h3>Download a model</h3>
-            <p class="muted small">From huggingface.co. The size is shown first, and nothing downloads until you press Download.</p>
-            <form id="dl-form">
-              <label for="dl-repo">Repository</label>
-              <input id="dl-repo" autocomplete="off" placeholder="owner/name" required>
-              <label for="dl-file">File</label>
-              <input id="dl-file" autocomplete="off" placeholder="model.Q4_K_M.gguf" required>
-              <button type="submit" class="ghost">Check size</button>
-            </form>
-            <button type="button" id="dl-start" class="ghost" hidden>Download</button>
-            <button type="button" id="dl-stop" class="ghost" hidden>Stop</button>
-            <span id="dl-status" class="muted small" role="status"></span>
-          </section>
           <form id="pw-form" class="card">
             <h2>Change password</h2>
             <label for="pw-current">Current password</label>
@@ -663,6 +685,18 @@
                 <input id="goal-at" type="time">
                 <button type="button" id="goal-later" class="ghost">Run it by itself</button>
               </div>
+            </div>
+            <div id="goal-leave" hidden>
+              <h3>Leave this with a bigger model</h3>
+              <p class="muted small">For when nobody waits for the answer. Maya must stay open, and other questions wait until it is done. It thinks only on this computer, for at most 8 hours. The result waits for you: nothing is applied, sent or posted.</p>
+              <div class="row">
+                <label for="goal-big">Model</label>
+                <select id="goal-big"></select>
+                <label for="goal-big-at">Start at (empty: as soon as possible)</label>
+                <input id="goal-big-at" type="time">
+                <button type="button" id="goal-big-go" class="ghost">Leave it</button>
+              </div>
+              <p id="goal-big-speed" class="muted small"></p>
             </div>
             <div id="goal-waiting" class="row" hidden>
               <span id="goal-waiting-text"></span>

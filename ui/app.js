@@ -24,6 +24,7 @@ const VIEWS = {
   ide: { label: "Code", view: "code" },
   hub: { label: "Team", view: "hub" },
   agents: { label: "Agent team", view: "agents" },
+  models: { label: "Models", view: "models" },
   settings: { label: "Settings", view: "settings" },
   setup: { label: "Set up Maya", view: "setup" },
 };
@@ -425,6 +426,10 @@ $("gpu-retry").addEventListener("click", async () => {
 // ---------- navigation ----------
 
 let current = null;
+let goalsLabel = null;
+
+// Goals that ran on a bigger model while nobody looked.
+const markReady = (n) => { if (goalsLabel) goalsLabel.textContent = VIEWS.goals.label + (n ? " (" + n + " ready)" : ""); };
 
 function buildNav() {
   const nav = $("nav");
@@ -432,11 +437,14 @@ function buildNav() {
     const b = el("button");
     b.type = "button";
     b.dataset.feature = f;
-    b.append(el("span", VIEWS[f].label));
+    const label = el("span", VIEWS[f].label);
+    if (f === "goals") goalsLabel = label;
+    b.append(label);
     if (i < 9) b.title = VIEWS[f].label + " (Alt+" + (i + 1) + ")";
     b.addEventListener("click", () => show(f));
     return b;
   }));
+  markReady(me.ready_goals);
 }
 
 function show(feature) {
@@ -458,7 +466,7 @@ function show(feature) {
   }
   if (view === "settings" && me.kind === "office") loadOrg();
   if (view === "settings") { loadActions(); loadGrants(); }
-  if (view === "settings") loadModels();
+  if (view === "models") { loadModels(); watchDownload(); }
   if (view === "settings" || view === "setup") {
     $(view === "setup" ? "pc-key-slot" : "mode-key-slot").append($("key-box"));
     $(view === "setup" ? "pc-slot" : "settings-pc-slot").append($("pc-box"));
@@ -467,7 +475,6 @@ function show(feature) {
   }
   if (view === "settings") loadHardware();
   if (view === "settings") loadTaste();
-  if (view === "settings") watchDownload();
   if (view === "settings" && me.admin) loadPeople();
   if (document.documentElement.getAttribute("data-rail") === "overlay") {
     setRailMode("closed");
@@ -2811,29 +2818,48 @@ async function loadGrants() {
 
 // ---------- models ----------
 
+const RUNS = { card: "Runs on the graphics card", memory: "Uses the card and memory", disk: "Reads from the disk while it answers: expect minutes, not seconds" };
+const runsText = (m) => m.fit === "Won't fit" ? "This computer can't run it" : RUNS[m.runs_from] || "";
+const speedText = (m) => m.speed ? "Last answer here: " + m.speed.toFixed(1) + " tokens a second" : "";
+const modelText = (m) => [m.id, gb(m.bytes), runsText(m), speedText(m)].filter(Boolean).join(" · ");
+
 async function loadModels() {
   const r = await api("GET", "/api/models").catch(() => ({ ok: false }));
   if (!r.ok) return;
   const can = r.data.can_change;
-  $("models-form").hidden = !can;
+  for (const id of ["models-form", "convert-form", "idle-form"]) $(id).hidden = !can;
+  $("dl-card").hidden = !(can && r.data.can_download);
+  $("idle-minutes").value = r.data.idle_minutes || 0;
+  $("apps-card").hidden = !r.data.address;
+  $("api-address").textContent = r.data.address || "";
   const button = (text, run) => {
     const b = el("button", text, "ghost");
     b.type = "button";
     b.addEventListener("click", run);
     return b;
   };
-  const rows = () => (r.data.models || []).map((m) => {
+  const models = r.data.models || [];
+  const row = (m) => {
     const li = el("li", "", "row");
-    li.append(el("span", m.id + " · " + (m.bytes / 1e9).toFixed(1) + " GB" + (m.fit ? " · " + m.fit : "")));
-    if (m.in_use) li.append(el("strong", "In use"));
-    else if (can) li.append(button("Use", () => changeModel("use", { id: m.id }, "Loading the model…")));
-    if (can && m.added && !m.in_use) li.append(button("Remove from list", () => changeModel("remove", { id: m.id }, "Removing…")));
+    li.append(el("span", modelText(m)));
+    if (m.in_use && !m.loaded) li.append(el("span", "Its memory is free. The next question loads it again.", "muted small"));
+    if (!can) return li;
+    if (m.in_use && m.loaded) li.append(button("Free the memory", () => changeModel("unload", {}, "Freeing the memory…")));
+    if (m.in_use) return li;
+    li.append(button("Use", () => changeModel("use", { id: m.id }, "Loading the model…")));
+    if (m.added) li.append(button("Remove from list", () => changeModel("remove", { id: m.id }, "Removing…")));
+    if (m.downloaded && r.data.can_download) li.append(button("Delete", () => deleteModel(m)));
     return li;
-  });
-  for (const id of ["models-list", "pc-models-list"]) {
-    const list = rows();
-    $(id).replaceChildren(...(list.length ? list : [el("li", id === "models-list" ? "No models found yet. Add one below, or download one: its size is shown first." : "No models found yet. Choose your models folder above, or download a model later in Settings.")]));
-  }
+  };
+  const fill = (id, list, none) => $(id).replaceChildren(...(list.length ? list.map(row) : [el("li", none)]));
+  fill("models-current", models.filter((m) => m.in_use), "No model is in use. Choose one below.");
+  fill("models-list", models.filter((m) => !m.in_use), models.length ? "No other models." : "No models found yet. Add a folder, or download one: its size is shown first.");
+  fill("pc-models-list", models, "No models found yet. Choose your models folder above, or download one later on the Models page.");
+}
+
+async function deleteModel(m) {
+  const name = await askModal("Delete this model?", "", "This removes the " + gb(m.bytes) + " Maya downloaded from the disk. To delete it, type its name: " + m.id);
+  if (name) await changeModel("delete", { id: m.id, name_again: name }, "Deleting…");
 }
 
 async function changeModel(action, body, waiting) {
@@ -2844,6 +2870,11 @@ async function changeModel(action, body, waiting) {
   if (r.ok && action === "add") $("models-path").value = "";
   await loadModels();
 }
+
+$("idle-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  changeModel("idle", { minutes: Number($("idle-minutes").value) }, "Saving…");
+});
 
 $("models-form").addEventListener("submit", (ev) => {
   ev.preventDefault();
@@ -2920,15 +2951,16 @@ function goalTrust(g) {
   const rules = { picture: "Its numbers were found in the document. ", meeting: "Its numbers and the people named for actions were found in the transcript. " }[g.kind] || "";
   const partly = g.partly_read ? " The checker could read only part of the original." : "";
   if (g.tests_passed) return "Passed your tests (" + g.tests_passed + "). Only what they cover is proven.";
-  if (g.state === "not checked") return rules + (rules ? "The rest is not checked. " : "Not checked. ") + "The model in use approves wrong answers too, so this may be wrong. Choose a bigger model in Settings, under Models.";
+  if (g.state === "not checked") return rules + (rules ? "The rest is not checked. " : "Not checked. ") + "The model in use approves wrong answers too, so this may be wrong. Choose a bigger model on the Models page.";
   return (rules || "Not tested. ") + (g.same_model_check ? "The same model wrote and checked this" : "Only a model checked " + (rules ? "the rest" : "this")) + ", so it can be wrong." + partly;
 }
 
 async function loadGoals() {
   const r = await api("GET", "/api/goals").catch(() => ({ ok: false }));
   if (!r.ok) return;
+  markReady((r.data.goals || []).filter((g) => g.ready).length);
   $("goal-list").replaceChildren(...(r.data.goals || []).map((g) => {
-    const more = g.state === "running" ? "" : g.later ? " · " + laterText(g.later) : g.to_apply ? " · waiting for you to apply it" : "";
+    const more = g.state === "running" ? "" : g.ready ? " · ready for you to read" : g.later ? " · " + laterText(g.later) : g.to_apply ? " · waiting for you to apply it" : "";
     const b = el("button", g.text + " · " + g.state + more, "ghost");
     b.type = "button";
     b.addEventListener("click", () => openGoal(g.id));
@@ -3044,7 +3076,23 @@ function goalGraph(g) {
   });
 }
 
-const laterText = (l) => l.problem ? "It didn't start by itself: " + l.problem : "Starts by itself at " + l.at + ", if Maya is open";
+const laterText = (l) => l.problem ? "It didn't start by itself: " + l.problem : "Starts by itself at " + l.at + (l.model ? " with " + l.model : "") + ", if Maya is open";
+
+let bigModels = [], leaveFor = null;
+const showBigSpeed = () => {
+  const m = bigModels.find((m) => m.id === $("goal-big").value);
+  $("goal-big-speed").textContent = m ? [runsText(m), speedText(m) || "It has not answered here yet, so its speed is not known"].join(". ") + "." : "There is no other model on this computer.";
+};
+
+async function loadBigModels() {
+  const r = await api("GET", "/api/models").catch(() => ({ ok: false }));
+  if (!r.ok) { leaveFor = null; return; }
+  bigModels = (r.data.models || []).filter((m) => !m.in_use && m.fit !== "Won't fit").sort((a, b) => b.bytes - a.bytes);
+  $("goal-big").replaceChildren(...bigModels.map((m) => { const o = el("option", m.id + " · " + gb(m.bytes)); o.value = m.id; return o; }));
+  $("goal-big").value = bigModels.length ? bigModels[0].id : "";
+  $("goal-big-go").disabled = !bigModels.length;
+  showBigSpeed();
+}
 
 function showGoal(g) {
   if (g.id !== goalId) goalPicks = {};
@@ -3073,6 +3121,8 @@ function showGoal(g) {
   $("goal-new").textContent = c ? c.new : "";
   if (c && c.by_itself && !g.note) $("goal-note").textContent = "A trusted agent put this into your file. Undo takes it back.";
   $("goal-alone").hidden = !g.can_run_alone || !!g.later;
+  $("goal-leave").hidden = !g.can_leave || !!g.later;
+  if (g.can_leave && leaveFor !== g.id) { leaveFor = g.id; loadBigModels(); }
   $("goal-waiting").hidden = !g.later || g.state === "running";
   $("goal-waiting-text").textContent = g.later ? laterText(g.later) : "";
   $("goal-apply").hidden = !c || c.applied;
@@ -3250,6 +3300,13 @@ $("goal-later").addEventListener("click", async () => {
   const [h, m] = $("goal-at").value.split(":").map(Number);
   if (await changeGoal("later", $("goal-at").value ? { at: h * 60 + m } : {}, "Could not set that")) await openGoal(goalId);
 });
+$("goal-big").addEventListener("change", showBigSpeed);
+$("goal-big-go").addEventListener("click", async () => {
+  const [h, m] = $("goal-big-at").value.split(":").map(Number);
+  const body = { model: $("goal-big").value };
+  if ($("goal-big-at").value) body.at = h * 60 + m;
+  if (await changeGoal("later", body, "Could not set that")) await openGoal(goalId);
+});
 $("goal-later-off").addEventListener("click", async () => {
   if (await changeGoal("later", { off: true }, "Could not change that")) await openGoal(goalId);
 });
@@ -3291,17 +3348,38 @@ $("dl-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   offer = null;
   $("dl-start").hidden = true;
+  $("dl-variants").replaceChildren();
+  $("dl-status").textContent = "Looking…";
+  const repo = $("dl-repo").value.trim();
+  const r = await api("POST", "/api/models/download/check", { repo }).catch(() => ({ ok: false, data: {} }));
+  const found = (r.ok && r.data.variants) || [];
+  $("dl-status").textContent = !r.ok ? (r.data.error || "Could not look that up") : found.length ? "Choose one. Smaller ones are faster, bigger ones are more exact." : "There is no .gguf model in that repository.";
+  $("dl-variants").replaceChildren(...found.map((v) => {
+    const li = el("li", "", "row");
+    const b = el("button", "Choose", "ghost");
+    b.type = "button";
+    b.setAttribute("aria-label", "Choose " + v.name);
+    b.addEventListener("click", () => checkDownload(repo, v.name));
+    li.append(el("span", v.name + " · " + gb(v.bytes) + " · " + RUNS[v.runs_from]), b);
+    return li;
+  }));
+});
+
+async function checkDownload(repo, variant) {
+  offer = null;
+  $("dl-start").hidden = true;
   $("dl-status").textContent = "Checking the size…";
-  const r = await api("POST", "/api/models/download/check", { repo: $("dl-repo").value.trim(), file: $("dl-file").value.trim() }).catch(() => ({ ok: false, data: {} }));
+  const r = await api("POST", "/api/models/download/check", { repo, variant }).catch(() => ({ ok: false, data: {} }));
   if (!r.ok) {
-    $("dl-status").textContent = r.data.error || "Could not check that file";
+    $("dl-status").textContent = r.data.error || "Could not check that model";
     return;
   }
   offer = r.data;
+  const rest = offer.needed < offer.bytes ? " " + gb(offer.needed) + " of it is still to come." : "";
   const warn = offer.checkable ? "" : " The site gives no check value, so a damaged download can't be detected.";
-  $("dl-status").textContent = "This file is " + gb(offer.bytes) + " (" + gb(offer.free_bytes) + " free)." + warn;
+  $("dl-status").textContent = variant + " is " + gb(offer.bytes) + " (" + gb(offer.free_bytes) + " free)." + rest + " " + RUNS[offer.runs_from] + "." + warn;
   $("dl-start").hidden = false;
-});
+}
 
 $("dl-start").addEventListener("click", async () => {
   if (!offer) return;
@@ -3441,7 +3519,7 @@ const modeInputs = () => [...document.querySelectorAll("input[name=pc-mode]")];
 function showComputer(d) {
   $("pc-form").hidden = !d.can_change;
   $("pc-locked").hidden = d.can_change;
-  $("pc-models-list").hidden = current === "settings"; // Settings lists the models right below
+  $("pc-models-list").hidden = current === "settings"; // the Models page has them
   if (!d.can_change) return;
   const options = (list) => list.map((p) => { const o = el("option"); o.value = p; return o; });
   $("pc-models").value = d.models_dir || "";

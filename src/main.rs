@@ -2527,8 +2527,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    if command == "list" || command == "pull" {
+        return models_command(command == "pull", &raw_args);
+    }
+
     if command == "deskdive-config" {
-        let mut model_id = "olmoe_tefq".to_string();
+        let mut model_id = "maya".to_string();
         let mut port = 11435u16;
         let mut whisper = false;
         let mut i = 0;
@@ -2550,7 +2554,7 @@ fn run() -> Result<(), String> {
         }
         let speech = if whisper { "sri_whisper" } else { "disabled" };
         println!("[routing]\nbrain = \"sri_local\"\nspeech = \"{speech}\"\nmotor = \"direct\"\nverify = \"os\"\n");
-        println!("[profiles.sri_local]\nadapter = \"openai-compat\"\nmodel = \"{model_id}\"\nendpoint = \"http://127.0.0.1:{port}/v1\"\n");
+        println!("[profiles.sri_local]\nadapter = \"openai-compat\"\nmodel = \"{model_id}\" # whichever model is in use\nendpoint = \"http://127.0.0.1:{port}/v1\"\n");
         if whisper {
             println!("[profiles.sri_whisper]\nadapter = \"openai-transcribe\"\nmodel = \"whisper-large-v3-turbo\"\nendpoint = \"http://127.0.0.1:{port}/v1\"");
         }
@@ -2700,6 +2704,7 @@ fn run() -> Result<(), String> {
                 if app.account_count() == 0 {
                     println!("No accounts yet. Create one with: sri user add --kind personal --name <name>");
                 }
+                app.use_speeds(loaded.speeds());
                 app.set_gpu_error(gpu_error);
                 app.set_context(loaded_context);
                 if let Some(d) = &model_dir {
@@ -3473,10 +3478,79 @@ fn run() -> Result<(), String> {
             }
         }
         _ => return Err(
-            "Usage: sri [chat|generate|bench-looped|eval-ppl|sweep|convert|bench-triage|doctor|inspect|can-run|plan|serve|mcp|bench-colibri|interactive|models|route|solve|cascade|hybrid-solve|activity|remember|teach|bench|bench-local|bench-sparse|kv-bench|prefix-bench|spec-bench|audit|efpe-demo|efpe-run|sparse-demo|sparse-demo-q8|sparse-demo-ncm|sparse-run|compress-svd|decompose-layer|import-mixtral|build-schur|schur-demo|schur-run]"
+            "Usage: sri [chat|generate|bench-looped|eval-ppl|sweep|convert|bench-triage|doctor|inspect|can-run|plan|serve|mcp|bench-colibri|interactive|models|list|pull|route|solve|cascade|hybrid-solve|activity|remember|teach|bench|bench-local|bench-sparse|kv-bench|prefix-bench|spec-bench|audit|efpe-demo|efpe-run|sparse-demo|sparse-demo-q8|sparse-demo-ncm|sparse-run|compress-svd|decompose-layer|import-mixtral|build-schur|schur-demo|schur-run]"
                 .into(),
         ),
     }
+    Ok(())
+}
+
+/// `sri list` and `sri pull <owner/name> [variant]`: the Models page without the page.
+fn models_command(pull: bool, args: &[String]) -> Result<(), String> {
+    use sri::maya::{download, models};
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+    let root = sri::maya::app::AppState::default_root();
+    let saved = sri::maya::setup::load(&root);
+    let folder = saved.models_folder(&root, saved.model.as_deref());
+    if !pull {
+        let mut speeds = models::Speeds::default();
+        speeds.open(&root);
+        let mut found = models::discover(&root, folder.as_deref());
+        models::add_fit(&mut found);
+        for (m, dir) in &found {
+            let speed = speeds.of(dir).map(|s| format!(", last answer here: {s:.1} tokens a second")).unwrap_or_default();
+            println!("{}  {}  {}{speed}", m.id, gb(m.bytes), m.runs_from.map_or("", models::RunsFrom::text));
+        }
+        if found.is_empty() {
+            println!("No models found. Choose the models folder in Maya, or download one: sri pull <owner/name>");
+        }
+        return Ok(());
+    }
+
+    let repo = args.first().ok_or("Usage: sri pull <owner/name> [variant]   (shows the size and asks before it downloads)")?;
+    if sri::maya::run_mode::cut_off(&root)? {
+        return Err("\"No internet at all\" is on for an account here, so nothing can be downloaded".into());
+    }
+    let site = sri::maya::online::WinHttp;
+    let found = download::list(&site, repo)?;
+    let one = if found.len() == 1 { found.first() } else { None };
+    let Some(variant) = args.get(1).map_or(one, |name| found.iter().find(|v| &v.name == name)) else {
+        println!("{repo} has:");
+        for v in &found {
+            println!("  {}  {}  {}", v.name, gb(v.bytes), models::runs_from_here(v.bytes).text());
+        }
+        return Err(format!("Choose one: sri pull {repo} <name>"));
+    };
+    let home = folder.unwrap_or_else(|| root.join("models"));
+    std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+    let dir = home.join(variant.folder());
+    let needed = download::still_needed(repo, variant, &dir)?;
+    download::check_room(download::free_bytes(&home), needed)?;
+    let place = models::runs_from_here(variant.bytes).text();
+    println!("{} is {}, {} still to come. {place}.\nIt goes to {}", variant.name, gb(variant.bytes), gb(needed), dir.display());
+    if !variant.checkable() {
+        println!("The site gives no check value, so a damaged download can't be detected.");
+    }
+    print!("Download it? Type yes: ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    if !line.trim().eq_ignore_ascii_case("yes") {
+        println!("Nothing was downloaded.");
+        return Ok(());
+    }
+    let (stop, done) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicU64::new(0));
+    std::thread::scope(|s| {
+        let work = s.spawn(|| download::download_all(&site, repo, variant, &dir, &stop, &done));
+        while !work.is_finished() {
+            print!("\r{} of {}   ", gb(done.load(std::sync::atomic::Ordering::Relaxed)), gb(variant.bytes));
+            let _ = io::stdout().flush();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        println!();
+        work.join().map_err(|_| "The download stopped unexpectedly. Run the same command to go on.".to_string())?
+    })?;
+    println!("Downloaded and checked. It is on Maya's Models page.");
     Ok(())
 }
 

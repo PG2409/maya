@@ -16,6 +16,16 @@ pub struct Setup {
     pub llama: Option<PathBuf>,
     /// The model used last, loaded at the next start.
     pub model: Option<PathBuf>,
+    /// The model gives its memory back after this many minutes without use; 0 means never.
+    pub idle_minutes: u32,
+}
+
+impl Setup {
+    /// Where the models are. Without a chosen folder: beside the start model, or where downloads went.
+    pub fn models_folder(&self, root: &Path, start_model: Option<&Path>) -> Option<PathBuf> {
+        let beside_start = || start_model.and_then(Path::parent).map(Path::to_path_buf);
+        self.models_dir.clone().or_else(beside_start).or_else(|| Some(root.join("models")).filter(|d| d.is_dir()))
+    }
 }
 
 /// What the chosen Python can do for Maya.

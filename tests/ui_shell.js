@@ -175,47 +175,123 @@ const tests = {
     const cpu = await open({ gpu_error: "Maya was started with --cpu, so it uses the processor only." });
     assert.equal(cpu.get("gpu-retry").hidden, true, "--cpu is a choice, there is nothing to retry");
   },
-  async "a model can be chosen or added from Settings"() {
-    const w = await open();
+  async "the Models page lists, frees, uses and deletes models"() {
+    const w = await open({ features: ["chat", "models"] });
     const sent = [];
     const plain = w.ctx.fetch;
+    let list = {
+      can_change: true, can_download: true, idle_minutes: 5, address: "http://127.0.0.1:1/v1",
+      models: [
+        { id: "olmoe", bytes: 4.2e9, fit: "Fits", in_use: true, loaded: true, runs_from: "card", speed: 81.24 },
+        { id: "mine", bytes: 2e9, fit: "Slow", added: true, runs_from: "memory", speed: null },
+        { id: "deep", bytes: 72e9, fit: "Slow", downloaded: true, runs_from: "disk", speed: 1.2 },
+      ],
+    };
     w.ctx.fetch = async (url, o) => {
-      if (url === "/api/models") return w.json({ can_change: true, models: [{ id: "olmoe", bytes: 4.2e9, fit: "Fits", in_use: true }, { id: "mine", bytes: 2e9, fit: "Slow", added: true }] });
-      if (url.startsWith("/api/models/")) { sent.push([url, JSON.parse(o.body)]); return w.json({ error: "No model was found there." }, 400); }
+      if (url === "/api/models") return w.json(list);
+      if (url === "/api/models/add") { sent.push([url, JSON.parse(o.body)]); return w.json({ error: "No model was found there." }, 400); }
+      if (url.startsWith("/api/models/") && o.method === "POST") { sent.push([url, JSON.parse(o.body)]); return w.json({ ok: true }); }
       return plain(url, o);
     };
+    const last = () => JSON.parse(JSON.stringify(sent[sent.length - 1]));
+    const button = (li, text) => all(li).find((e) => e.tag === "button" && e.textContent === text) || all(li).find((e) => e.textContent === text && e.L && e.L.click);
+    w.get("nav").children[1].L.click[0]();
+    await sleep(30);
+    const [now, others] = [w.get("models-current").children, w.get("models-list").children];
+    assert.deepEqual([now.length, others.length], [1, 2]);
+    assert.equal(now[0].children[0].textContent, "olmoe · 4.2 GB · Runs on the graphics card · Last answer here: 81.2 tokens a second");
+    assert.equal(others[0].children[0].textContent, "mine · 2.0 GB · Uses the card and memory", "no number for a model that never ran");
+    assert.match(others[1].children[0].textContent, /expect minutes, not seconds · Last answer here: 1\.2 tokens/);
+    assert.ok(!button(others[0], "Delete") && !button(now[0], "Delete"), "only what Maya downloaded, and not the one in use");
+    assert.equal(w.get("api-address").textContent, "http://127.0.0.1:1/v1");
+    button(now[0], "Free the memory").L.click[0](); await sleep(30);
+    assert.deepEqual(last(), ["/api/models/unload", {}]);
+    button(others[0], "Use").L.click[0](); await sleep(30);
+    assert.deepEqual(last(), ["/api/models/use", { id: "mine" }]);
+    const before = sent.length;
+    button(others[1], "Delete").L.click[0](); await sleep(10);
+    assert.equal(sent.length, before, "nothing is deleted before the name is typed");
+    w.get("modal-input").value = "deep";
+    w.get("modal-form").L.submit.at(-1)({ preventDefault() {} }); await sleep(30);
+    assert.deepEqual(last(), ["/api/models/delete", { id: "deep", name_again: "deep" }]);
+    w.get("idle-minutes").value = "10";
+    w.get("idle-form").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.deepEqual(last(), ["/api/models/idle", { minutes: 10 }]);
     w.get("models-path").value = "C:\\models\\x";
-    w.get("models-form").L.submit[0]({ preventDefault() {} });
-    await sleep(30);
-    assert.deepEqual(JSON.parse(JSON.stringify(sent[0])), ["/api/models/add", { path: "C:\\models\\x" }]);
+    w.get("models-form").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.deepEqual(last(), ["/api/models/add", { path: "C:\\models\\x" }]);
     assert.equal(w.get("models-status").textContent, "No model was found there.");
-    const rows = w.get("models-list").children;
-    assert.equal(rows.length, 2);
-    rows[1].children[1].L.click[0]();
-    await sleep(30);
-    assert.deepEqual(JSON.parse(JSON.stringify(sent[1])), ["/api/models/use", { id: "mine" }]);
+
+    // Office staff who are not administrators see the list, and nothing to press.
+    list = { ...list, can_change: false };
+    w.get("nav").children[1].L.click[0](); await sleep(30);
+    assert.equal(w.get("models-list").children.length, 2);
+    for (const id of ["models-current", "models-list"]) for (const li of w.get(id).children) assert.ok(!all(li).some((e) => e.L && e.L.click));
+    for (const id of ["models-form", "convert-form", "idle-form", "dl-card"]) assert.equal(w.get(id).hidden, true, id);
   },
   async "the size is shown before a download"() {
     const w = await open();
     const sent = [];
     const plain = w.ctx.fetch;
+    let state = {};
     w.ctx.fetch = async (url, o) => {
+      if (url === "/api/models/download") return w.json(state);
       if (url.startsWith("/api/models/download/")) sent.push([url, o.body && JSON.parse(o.body)]);
-      if (url === "/api/models/download/check") return w.json({ bytes: 2.5e9, free_bytes: 9e10, checkable: true, token: "tk" });
+      if (url === "/api/models/download/check") {
+        if (!JSON.parse(o.body).variant) return w.json({ variants: [{ name: "m-Q4", bytes: 2.5e9, runs_from: "card" }, { name: "m-F16", bytes: 72e9, runs_from: "disk" }] });
+        return w.json({ bytes: 2.5e9, needed: 1e9, free_bytes: 9e10, checkable: true, runs_from: "card", token: "tk" });
+      }
       return plain(url, o);
     };
     w.get("dl-start").hidden = true;
     assert.match(ui("index.html"), /id="dl-start"[^>]*hidden/);
     w.get("dl-repo").value = "org/m";
-    w.get("dl-file").value = "m.gguf";
     w.get("dl-form").L.submit[0]({ preventDefault() {} });
     await sleep(30);
-    assert.equal(sent.length, 1, "checking must not start anything");
-    assert.match(w.get("dl-status").textContent, /2\.5 GB/);
+    const rows = w.get("dl-variants").children;
+    assert.deepEqual([...rows].map((r) => r.children[0].textContent), ["m-Q4 · 2.5 GB · Runs on the graphics card", "m-F16 · 72.0 GB · Reads from the disk while it answers: expect minutes, not seconds"]);
+    assert.equal(w.get("dl-start").hidden, true);
+    rows[0].children[1].L.click[0]();
+    await sleep(30);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)), [["/api/models/download/check", { repo: "org/m" }], ["/api/models/download/check", { repo: "org/m", variant: "m-Q4" }]], "checking must not start anything");
+    assert.match(w.get("dl-status").textContent, /2\.5 GB.*1\.0 GB of it is still to come/);
     assert.equal(w.get("dl-start").hidden, false);
+    state = { running: true, total: 2e9, done: 5e8, message: "Downloading m-Q4" };
     w.get("dl-start").L.click[0]();
     await sleep(30);
-    assert.deepEqual(JSON.parse(JSON.stringify(sent[1])), ["/api/models/download/start", { token: "tk", unchecked_ok: false }]);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent[2])), ["/api/models/download/start", { token: "tk", unchecked_ok: false }]);
+    assert.match(w.get("dl-status").textContent, /25% of 2\.0 GB/);
+    assert.equal(w.get("dl-stop").hidden, false);
+    state = {};
+    w.get("dl-stop").L.click[0]();
+    await sleep(10);
+    assert.equal(sent[3][0], "/api/models/download/stop");
+  },
+  async "a goal can be left with a bigger model, and says when it is ready"() {
+    const w = await open({ features: ["chat", "goals"], ready_goals: 1 });
+    const nav = w.get("nav").children[1];
+    assert.equal(nav.children[0].textContent, "Goals (1 ready)");
+    const sent = [];
+    const plain = w.ctx.fetch;
+    let goal = { id: "g1", text: "Compare them", state: "planned", note: "", steps: [], can_leave: true };
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/models") return w.json({ models: [{ id: "small", bytes: 4e9, in_use: true, runs_from: "card" }, { id: "mid", bytes: 18e9, runs_from: "memory", speed: 9.51 }, { id: "deep", bytes: 72e9, runs_from: "disk", speed: 1.2 }] });
+      if (url === "/api/goals") return w.json({ goals: [{ id: "g1", text: goal.text, state: goal.state, later: goal.later }] });
+      if (url === "/api/goals/g1/later") { sent.push(JSON.parse(o.body)); goal = { ...goal, can_leave: true, later: { at: "23:30", problem: "", model: "deep" } }; return w.json(goal); }
+      if (url === "/api/goals/g1") return w.json(goal);
+      return plain(url, o);
+    };
+    nav.L.click[0](); await sleep(30);
+    assert.equal(nav.children[0].textContent, "Goals", "nothing is ready any more");
+    all(w.get("goal-list")).find((e) => e.L && e.L.click).L.click[0](); await sleep(50);
+    assert.equal(w.get("goal-leave").hidden, false);
+    assert.deepEqual([...w.get("goal-big").children].map((o) => o.value), ["deep", "mid"], "the biggest first, never the one in use");
+    assert.match(w.get("goal-big-speed").textContent, /expect minutes, not seconds\. Last answer here: 1\.2 tokens a second/);
+    w.get("goal-big-at").value = "23:30";
+    w.get("goal-big-go").L.click[0](); await sleep(50);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ model: "deep", at: 1410 }]);
+    assert.equal(w.get("goal-leave").hidden, true);
+    assert.equal(w.get("goal-waiting-text").textContent, "Starts by itself at 23:30 with deep, if Maya is open");
   },
   async "where AI runs is chosen in Settings and the key leaves the box at once"() {
     const w = await open({ run_mode: "offline", cloud: null });

@@ -1,0 +1,3 @@
+    Checking sri-hal v0.1.0 (C:\onep\new\baseairouting\crates\sri-hal)
+    Checking sri v0.1.0 (C:\onep\new\baseairouting)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.16s

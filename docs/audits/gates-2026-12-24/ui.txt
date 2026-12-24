@@ -1,0 +1,42 @@
+node --check ui/app.js: ok
+ok   Esc closes the microphone
+ok   Esc and the shortcuts work after signing in again
+ok   Esc while speech is being written down sends nothing
+ok   Esc while the microphone opens leaves it closed
+ok   signing out while the microphone opens leaves it closed
+ok   a lost connection during voice input says so
+ok   an ended session during voice input asks for sign-in
+ok   Stop still works for a second message sent during the first
+ok   Try again sends the pictures again
+ok   a missing graphics card is explained and can be tried again
+ok   the Models page lists, frees, uses and deletes models
+ok   the size is shown before a download
+ok   a goal can be left with a bigger model, and says when it is ready
+ok   where AI runs is chosen in Settings and the key leaves the box at once
+ok   a project fix is shown before and after, and changes the file only on Apply
+ok   an answer nobody could check says so and offers no second start
+ok   a goal shows its plan first and starts only when asked
+ok   a model chosen for a step is sent with Start, and the most it could cost is shown
+ok   a learning plan asked for in chat shows real videos and links only to YouTube
+ok   meeting notes are posted only when the user presses Post
+ok   an agent runs by saying its words to Maya, so actions still ask first
+ok   a goal is drawn as a graph with its places, the share each step read, and its cost
+ok   a running goal can be paused from the side panel, and Cancel asks first
+ok   only an administrator is offered Approve
+ok   Settings holds the models folder, Python and speech, and says who may change them
+ok   a long step on the computer shows that it is still working
+ok   without speech the microphone stays, and leads to where it is set up
+ok   a chat that fails doesn't leave Maya thinking
+ok   a saved key shows only its last 4 characters
+ok   the first run asks once where AI runs, and going online needs a key
+ok   replies are read by a voice of the language that was spoken, or not at all
+ok   Maya greets once after signing in, Esc stops it, and switching voice off lasts
+ok   a code goal can be left to run by itself, and says when or why not
+ok   a stopped computer task offers Continue, which only asks again
+ok   trust is shown as it is, and can only be used once earned
+ok   a running goal keeps updating after one lost request
+ok   sign-in says so when Maya can't be reached
+ok   the page follows its own security policy, and Ask Maya is black
+ok   a remembered action runs without an Allow button, and a fresh one asks
+ok   Learn page is gone and Ask Maya greeting is clean
+ok   mic switch stops listening, blocks mic and stays off across sign-in and speaking

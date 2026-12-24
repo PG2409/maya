@@ -1,0 +1,84 @@
+   Compiling sri v0.1.0 (C:\onep\new\baseairouting)
+    Finished `release` profile [optimized] target(s) in 6.30s
+     Running tests\budget_and_ap_enforcement.rs (target\release\deps\budget_and_ap_enforcement-aa0acaae30e4a56c.exe)
+
+running 5 tests
+test test_ap04_pinned_stage_cap_across_ram_tiers_and_unified ... ok
+test test_constraint_planner_no_128mb_floor_override_and_no_640mb_hardcode ... ok
+test test_ap01_hardware_floor_matrix_and_doctor_consistency ... ok
+test test_no_640mb_hardcode_in_bsm_and_residency_manager ... ok
+test test_cli_vram_and_ram_caps_e2e ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.68s
+
+     Running tests\budget_resolve.rs (target\release\deps\budget_resolve-dc30db2b1689d2e6.exe)
+
+running 5 tests
+test test_explicit_cli_cap_overrides_no_double_reserve ... ok
+test test_resolved_budget_gpu_ram_matrix ... ok
+test test_reference_machine_envelope_olmoe_and_qwen3 ... ok
+test test_kv_bytes_metadata_accuracy ... ok
+test test_constrained_free_memory_clamping ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\direct_io_adversarial.rs (target\release\deps\direct_io_adversarial-bc1b377637c2761f.exe)
+
+running 2 tests
+test test_aligned_buffer_zero_and_non_multiple_sizes ... ok
+test test_direct_io_reader_5000b_tail_and_unaligned_offsets ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests\kernels_ptx_parity.rs (target\release\deps\kernels_ptx_parity-9d32378a0b8c5961.exe)
+
+running 11 tests
+test test_kernels_ptx_fused_swiglu_olmoe_q4k_q6k_parity ... ok
+test test_kernels_ptx_matvec_q4_indirect_vs_mapped_q4_matrix ... ok
+test test_kernels_ptx_fused_swiglu_matvec_q4_parity ... ok
+test test_matvec_q5_k_ggml_warp_parity ... ok
+test test_kernels_ptx_fused_swiglu_matvec_iq2_tefq_parity ... ok
+test test_kernels_ptx_matvec_q4_k_and_q6_k_ggml_parity ... ok
+test test_attn_decode_gqa_f16_ptx_parity ... ok
+test test_matvec_q8_0_ggml_warp_parity ... ok
+test test_picture_positions_rotate_like_the_cpu ... ok
+test test_rms_norm_and_rope_neox_ptx_parity ... ok
+test test_olmoe_gpu_runtime_warp_kernels_and_axpy_parity ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+
+     Running tests\requirements.rs (target\release\deps\requirements-22551ccd5d29496e.exe)
+
+running 1 test
+Python 3.14.0
+test test_required_graphics_card_and_python_are_present ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+
+     Running tests\startup.rs (target\release\deps\startup-b6bca9ded3ac8002.exe)
+
+running 1 test
+test test_a_second_start_stops_before_loading_the_model ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests\tefq_store_tiering.rs (target\release\deps\tefq_store_tiering-7711ec1a4fe31635.exe)
+
+running 7 tests
+test test_exclusive_tiering_zero_redundant_cold_reads ... ok
+test test_ologn_lru_eviction_order ... ok
+test test_reading_ahead_gives_the_same_packs_as_reading_directly ... ok
+test test_shrink_to_evicts_lowest_priority_first ... ok
+test test_the_experts_used_most_before_are_ready_at_the_start ... ok
+test test_demoted_pack_byte_equal_to_cold_pack ... ok
+test test_mixed_size_gpu_pool_reuse_preserves_demoted_size ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+
+     Running tests\ui.rs (target\release\deps\ui-b6fc1073333992f3.exe)
+
+running 1 test
+test test_page_shortcuts_voice_and_stop ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.58s
+

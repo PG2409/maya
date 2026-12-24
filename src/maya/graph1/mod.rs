@@ -43,6 +43,8 @@ pub struct EngineAgent<'a> {
     /// Research/demo only: also apply vectors that failed a Shree gate (still bounded by their
     /// measured safe strengths). Off by default.
     pub allow_unverified: bool,
+    /// Ends an answer in the middle once it is set.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<'a> EngineAgent<'a> {
@@ -53,6 +55,7 @@ impl<'a> EngineAgent<'a> {
             total_tokens: 0,
             profile: None,
             allow_unverified: false,
+            stop: None,
         }
     }
 
@@ -105,7 +108,18 @@ impl Agent for EngineAgent<'_> {
             temperature: self.temperature.max(0.0),
             seed: 42,
         };
-        let res = self.engine.chat(&msgs, None, &cfg, None)?;
+        let res = match &self.stop {
+            None => self.engine.chat(&msgs, None, &cfg, None)?,
+            Some(stop) => {
+                let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+                let res = self.engine.chat(&msgs, None, &cfg, Some(&mut |_: &str| !stopped()));
+                if stopped() {
+                    // Half an answer must not count as one.
+                    return Err("Stopped. Start it again to carry on.".into());
+                }
+                res?
+            }
+        };
         self.total_tokens += res.generated_count;
         Ok(res.text)
     }

@@ -15,6 +15,12 @@ pub struct Later {
     /// Why it couldn't start. It isn't tried again until the user sets it again.
     #[serde(default)]
     pub problem: String,
+    /// The bigger model it was left with; it is loaded for this goal only.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// It ran, and the user hasn't looked at it yet.
+    #[serde(default)]
+    pub ready: bool,
 }
 
 /// The next time this computer's clock shows `minutes` after midnight; now when there is none.
@@ -49,13 +55,22 @@ fn change(space: &Path, f: impl FnOnce(&mut Vec<Later>) -> Result<(), String>) -
     super::save_file(&space.join("later.json"), text).map_err(|e| format!("Couldn't save: {e}"))
 }
 
-pub fn put(space: &Path, goal: &str, at: i64) -> Result<(), String> {
+pub fn put(space: &Path, goal: &str, at: i64, model: Option<String>) -> Result<(), String> {
     change(space, |all| {
         all.retain(|l| l.goal != goal);
-        if all.len() >= MAX {
+        if all.iter().filter(|l| !l.ready).count() >= MAX {
             return Err(format!("{MAX} goals are already waiting"));
         }
-        all.push(Later { goal: goal.into(), at, problem: String::new() });
+        all.push(Later { goal: goal.into(), at, problem: String::new(), model, ready: false });
+        Ok(())
+    })
+}
+
+/// A goal left with a bigger model has ended. It is announced until the user opens it.
+pub fn finish(space: &Path, goal: &str) -> Result<(), String> {
+    change(space, |all| {
+        all.retain(|l| l.goal != goal);
+        all.push(Later { goal: goal.into(), at: 0, problem: String::new(), model: None, ready: true });
         Ok(())
     })
 }
@@ -70,6 +85,14 @@ pub fn remove(space: &Path, goal: &str) -> Result<(), String> {
     })
 }
 
+/// The user has opened a goal, so it is no longer announced. One that still waits stays.
+pub fn seen(space: &Path, goal: &str) -> Result<(), String> {
+    if !load(space)?.iter().any(|l| l.goal == goal && l.ready) {
+        return Ok(());
+    }
+    remove(space, goal)
+}
+
 pub fn fail(space: &Path, goal: &str, why: &str) -> Result<(), String> {
     change(space, |all| {
         all.iter_mut().filter(|l| l.goal == goal).for_each(|l| l.problem = why.into());
@@ -79,7 +102,7 @@ pub fn fail(space: &Path, goal: &str, why: &str) -> Result<(), String> {
 
 /// The one that has waited longest.
 pub fn due(space: &Path, now: i64) -> Result<Option<Later>, String> {
-    Ok(load(space)?.into_iter().filter(|l| l.problem.is_empty() && l.at <= now).min_by_key(|l| l.at))
+    Ok(load(space)?.into_iter().filter(|l| !l.ready && l.problem.is_empty() && l.at <= now).min_by_key(|l| l.at))
 }
 
 #[cfg(test)]
@@ -98,16 +121,22 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("maya_later_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        put(&dir, "b", 20).unwrap();
-        put(&dir, "a", 10).unwrap();
+        put(&dir, "b", 20, None).unwrap();
+        put(&dir, "a", 10, Some("big".into())).unwrap();
+        assert_eq!(due(&dir, 30).unwrap().unwrap().model.as_deref(), Some("big"));
         assert_eq!(due(&dir, 5), Ok(None));
         assert_eq!(due(&dir, 30).unwrap().unwrap().goal, "a");
         fail(&dir, "a", "no model").unwrap();
         assert_eq!(due(&dir, 30).unwrap().unwrap().goal, "b", "a problem doesn't block the rest");
-        put(&dir, "a", 15).unwrap();
+        put(&dir, "a", 15, None).unwrap();
         assert_eq!(due(&dir, 30).unwrap().unwrap().goal, "a", "set again");
+        finish(&dir, "a").unwrap();
+        assert_eq!(due(&dir, 30).unwrap().unwrap().goal, "b", "one that ran doesn't start again");
         remove(&dir, "a").unwrap();
         remove(&dir, "b").unwrap();
+        std::fs::write(dir.join("later.json"), r#"[{"goal":"old","at":5}]"#).unwrap();
+        assert_eq!(due(&dir, 30).unwrap().unwrap().model, None, "a list from an earlier Maya");
+        remove(&dir, "old").unwrap();
         assert_eq!(load(&dir), Ok(Vec::new()));
         let _ = std::fs::remove_dir_all(dir);
     }

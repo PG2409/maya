@@ -2,7 +2,7 @@
 
 use crate::maya::board::extract::RoutingEnvelope;
 use crate::maya::board::Thinking;
-use crate::maya::download::{self, Fetch, FileInfo};
+use crate::maya::download::{self, Fetch};
 use crate::maya::gateway::{self, EgressEntry, FlagReason, Outbound};
 use crate::maya::keys;
 use crate::maya::run_mode::{self, RunSettings};
@@ -268,17 +268,6 @@ mod http {
             Ok(u16::try_from(status).unwrap_or(0))
         }
 
-        pub fn header(&self, name: &str) -> Option<String> {
-            let name = wide(name);
-            let mut buf = [0u16; 512];
-            let mut size = 1024u32;
-            // SAFETY: `size` is the buffer's length in bytes; the name is NUL-terminated.
-            let ok = unsafe {
-                w::WinHttpQueryHeaders(self.request.0, w::WINHTTP_QUERY_CUSTOM, name.as_ptr(), buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut())
-            };
-            (ok != 0).then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).min(512)]))
-        }
-
         pub fn read(&self, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
             let mut chunk = vec![0u8; 64 * 1024];
             loop {
@@ -325,22 +314,6 @@ impl Transport for WinHttp {
 
 #[cfg(windows)]
 impl Fetch for WinHttp {
-    fn head(&self, url: &str) -> Result<FileInfo, String> {
-        const UNKNOWN: &str = "That file wasn't found, or the site didn't say how large it is.";
-        // The model host puts the true size and hash on its first answer, before redirecting.
-        let first = http::request("HEAD", url, "", &[], false)?;
-        let sha256 = first.header("X-Linked-ETag").and_then(|e| download::sha256_of_etag(&e));
-        if let Some(bytes) = first.header("X-Linked-Size").and_then(|s| s.trim().parse().ok()) {
-            return Ok(FileInfo { bytes, sha256 });
-        }
-        let last = http::request("HEAD", url, "", &[], true)?;
-        let bytes = last.header("Content-Length").and_then(|s| s.trim().parse().ok()).filter(|b| *b > 0);
-        match (last.status()?, bytes) {
-            (200, Some(bytes)) => Ok(FileInfo { bytes, sha256 }),
-            _ => Err(UNKNOWN.into()),
-        }
-    }
-
     fn get(&self, url: &str, from: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
         let range = if from > 0 { format!("Range: bytes={from}-") } else { String::new() };
         let response = http::request("GET", url, &range, &[], true)?;
@@ -361,9 +334,6 @@ impl Transport for WinHttp {
 
 #[cfg(not(windows))]
 impl Fetch for WinHttp {
-    fn head(&self, _url: &str) -> Result<FileInfo, String> {
-        Err("Downloads need Windows".into())
-    }
     fn get(&self, _url: &str, _from: u64, _sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
         Err("Downloads need Windows".into())
     }
@@ -501,24 +471,21 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&s.dir);
     }
     /// Needs the internet, so it runs only when asked: `cargo test -- --ignored real_site`.
-    /// Reads sizes, a hash and a small text file; no model.
+    /// Reads a list of models and a small text file; no model.
     #[test]
     #[ignore = "uses the internet"]
     fn test_the_real_site_gives_size_hash_and_parts() {
-        let big = download::hf_url("openai/whisper-tiny", "model.safetensors").unwrap();
-        let info = WinHttp.head(&big).unwrap();
-        println!("model.safetensors: {info:?}");
-        assert!(info.bytes > 1_000_000 && info.sha256.is_some());
+        let found = download::list(&WinHttp, "unsloth/Qwen3-0.6B-GGUF").unwrap();
+        found.iter().for_each(|v| println!("{} {} {}", v.name, v.bytes, v.parts.len()));
+        assert!(found.len() > 3 && found[0].bytes > 100_000_000 && found.iter().all(download::Variant::checkable));
         let small = download::hf_url("openai/whisper-tiny", "config.json").unwrap();
-        let info = WinHttp.head(&small).unwrap();
-        println!("config.json: {info:?}");
         let mut all = Vec::new();
         WinHttp.get(&small, 0, &mut |c| {
             all.extend_from_slice(c);
             Ok(())
         })
         .unwrap();
-        assert_eq!(all.len() as u64, info.bytes);
+        assert!(all.starts_with(b"{"));
         let mut rest = Vec::new();
         WinHttp.get(&small, 10, &mut |c| {
             rest.extend_from_slice(c);

@@ -139,6 +139,10 @@ pub struct AppState {
     /// The folder of the model Maya started with, and of the one answering now.
     start_model: Option<PathBuf>,
     current_model: Mutex<Option<PathBuf>>,
+    /// The goal a bigger model was loaded for, until the earlier model is back.
+    big: Mutex<Option<goals::BigRun>>,
+    /// How fast each model answered last.
+    speeds: Arc<Mutex<models::Speeds>>,
 }
 
 /// Pictures and sound ready for the model, and the encoders that read them, if any did.
@@ -238,6 +242,8 @@ impl AppState {
             gpu_error: Mutex::new(None),
             start_model: None,
             current_model: Mutex::new(None),
+            speeds: Arc::default(),
+            big: Mutex::default(),
             context: AtomicUsize::new(CONTEXT_TOKENS),
         })
     }
@@ -247,6 +253,14 @@ impl AppState {
         if let Ok(mut g) = self.gpu_error.lock() {
             *g = reason;
         }
+    }
+
+    /// Shares the loaded model's record of speeds, and keeps it in Maya's data folder.
+    pub fn use_speeds(&mut self, speeds: Arc<Mutex<models::Speeds>>) {
+        if let Ok(mut s) = speeds.lock() {
+            s.open(&self.root);
+        }
+        self.speeds = speeds;
     }
 
     pub fn set_context(&self, tokens: usize) {
@@ -275,7 +289,54 @@ impl AppState {
     }
 
     fn models_dir(&self) -> Option<PathBuf> {
-        self.setup().models_dir.or_else(|| self.start_model.as_deref().and_then(Path::parent).map(Path::to_path_buf))
+        self.setup().models_folder(&self.root, self.start_model.as_deref())
+    }
+
+    /// The names other apps can ask for.
+    pub(crate) fn model_ids(&self) -> Vec<String> {
+        models::discover(&self.root, self.models_dir().as_deref()).into_iter().map(|(e, _)| e.id).collect()
+    }
+
+    pub(crate) fn id_of(&self, dir: &Path) -> Option<String> {
+        let found = models::discover(&self.root, self.models_dir().as_deref()).into_iter().find(|(_, d)| models::same_folder(d, dir));
+        found.map(|(e, _)| e.id)
+    }
+
+    /// What the page shows of the model, readable while it is busy.
+    fn note_engine(&self, st: &TefqServerState) {
+        if let Ok(engine) = st.engine() {
+            self.set_context(engine.context_len());
+            self.set_gpu_error(engine.gpu_error().map(str::to_string));
+        }
+    }
+
+    /// Unloads a model nobody used for the time chosen in Settings. Called every few seconds.
+    pub fn unload_if_idle(&self, engine: &Engine, now: Instant) {
+        let minutes = self.setup().idle_minutes;
+        // A busy model is in use. One that was loaded again since is noted here.
+        let Ok(mut st) = engine.try_lock() else { return };
+        self.note_engine(&st);
+        let limit = Duration::from_secs(u64::from(minutes) * 60);
+        if minutes > 0 && self.engine_queue.idle_for(now).is_some_and(|idle| idle >= limit) && st.engine().is_ok() {
+            self.free_memory(&mut st);
+            crate::maya::log::note("the model was unloaded after a time without use");
+        }
+    }
+
+    fn free_memory(&self, st: &mut TefqServerState) {
+        st.unload();
+        // The picture and sound encoders hold memory too. They load again when needed.
+        let resting = self.omni.lock().is_ok_and(|mut o| {
+            // Someone else holding them is reading a picture right now.
+            let free = o.as_ref().is_some_and(|e| Arc::strong_count(e) == 1);
+            if free {
+                *o = None;
+            }
+            free
+        });
+        if resting {
+            self.match_encoders();
+        }
     }
 
     /// Takes over new settings at once. The speech model loads on first use.
@@ -545,7 +606,7 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
 }
 
 /// A refusal: HTTP status and JSON body.
-type Refusal = (&'static str, Value);
+pub(crate) type Refusal = (&'static str, Value);
 
 fn refuse(status: &'static str, msg: &str) -> Refusal {
     (status, json!({ "error": msg }))
@@ -598,6 +659,38 @@ pub(crate) struct EngineQueue {
     inner: Mutex<VecDeque<u64>>,
     cv: Condvar,
     next_id: AtomicU64,
+    /// When the model was last let go.
+    last_used: Mutex<Option<Instant>>,
+    /// The goal a bigger model was loaded for. Until it ends, only that goal gets answers.
+    kept_for: Mutex<Option<String>>,
+}
+
+pub(crate) const BIG_MODEL_BUSY: &str = "The big model is working until it is done. Stop its goal on the Goals page to use Maya now.";
+
+impl EngineQueue {
+    /// `None` while someone waits for the model or a goal has it to itself.
+    fn idle_for(&self, now: Instant) -> Option<Duration> {
+        if !self.inner.lock().ok()?.is_empty() || self.kept_for.lock().ok()?.is_some() {
+            return None;
+        }
+        // Never used: counted from the first time this is asked.
+        let last = *self.last_used.lock().ok()?.get_or_insert(now);
+        Some(now.saturating_duration_since(last))
+    }
+
+    /// Refuses everyone but the goal the model is kept for.
+    pub(crate) fn open_to(&self, goal: Option<&str>) -> Result<(), String> {
+        match self.kept_for.lock() {
+            Ok(k) if k.is_none() || k.as_deref() == goal => Ok(()),
+            _ => Err(BIG_MODEL_BUSY.into()),
+        }
+    }
+
+    fn keep_for(&self, goal: Option<String>) {
+        if let Ok(mut k) = self.kept_for.lock() {
+            *k = goal;
+        }
+    }
 }
 
 pub(crate) struct QueueGuard<'a, T> {
@@ -624,6 +717,9 @@ impl<T> std::ops::DerefMut for QueueGuard<'_, T> {
 impl<T> Drop for QueueGuard<'_, T> {
     fn drop(&mut self) {
         drop(self.guard.take());
+        if let Ok(mut last) = self.queue.last_used.lock() {
+            *last = Some(Instant::now());
+        }
         if let Ok(mut q) = self.queue.inner.lock() {
             if let Some(pos) = q.iter().position(|&t| t == self.ticket) {
                 q.remove(pos);
@@ -703,6 +799,22 @@ pub(crate) fn acquire_engine<'a>(
     acquire_engine_with(queue, waiting, || Ok(crate::server::lock_model(engine)), tick)
 }
 
+/// The model for one answer: loaded again if it gave its memory back. `goal` is the goal that asks.
+fn acquire_for_answer<'a>(
+    queue: &'a EngineQueue,
+    waiting: Option<&AtomicUsize>,
+    engine: &'a Engine,
+    goal: Option<&str>,
+    tick: impl FnMut(Option<usize>) -> bool,
+) -> Result<EngineGuard<'a>, String> {
+    queue.open_to(goal)?;
+    let mut guard = acquire_engine(queue, waiting, engine, tick)?;
+    // It may have been kept for a goal while this one waited.
+    queue.open_to(goal)?;
+    guard.ensure_loaded()?;
+    Ok(guard)
+}
+
 /// Waits for the one model on the GPU, telling the client its place in line.
 fn lock_engine<'a, W: Write>(
     app: &'a AppState,
@@ -710,7 +822,7 @@ fn lock_engine<'a, W: Write>(
     w: &mut W,
 ) -> Result<EngineGuard<'a>, String> {
     let e = engine.ok_or("No model is loaded")?;
-    acquire_engine(&app.engine_queue, Some(&app.waiting), e, |ev| match ev {
+    acquire_for_answer(&app.engine_queue, Some(&app.waiting), e, None, |ev| match ev {
         Some(ahead) => sse(w, &json!({ "queue": ahead })),
         None => sse_keepalive(w),
     })
@@ -824,7 +936,10 @@ pub fn handle<W: Write>(
         ("DELETE", _) if p.starts_with("/api/agents/") => {
             agents::remove(&ctx.space, &p["/api/agents/".len()..]).map_err(|e| refuse("404 Not Found", &e)).and_then(|()| agents_view(&ctx))
         }
-        ("GET", "/api/models") => Ok(model_list(app, &ctx)),
+        ("GET", "/api/models") => Ok(model_list(app, engine, &ctx)),
+        ("POST", "/api/models/unload") => unload_model(app, engine, &ctx),
+        ("POST", "/api/models/idle") => set_idle(app, &ctx, body),
+        ("POST", "/api/models/delete") => delete_model(app, &ctx, body),
         ("POST", "/api/models/use") => use_model(app, engine, &ctx, body),
         ("POST", "/api/models/add") => add_model(app, &ctx, body),
         ("POST", "/api/models/remove") => remove_model(app, &ctx, body),
@@ -1312,8 +1427,8 @@ fn is_team(uri: &str) -> bool {
 
 fn me(app: &AppState, ctx: &Ctx) -> Value {
     let features: &[&str] = match ctx.kind {
-        AccountKind::Office => &["goals", "chat", "drive", "ide", "canvas", "hub"],
-        AccountKind::Personal => &["chat", "goals", "code", "drive"],
+        AccountKind::Office => &["goals", "chat", "drive", "ide", "canvas", "hub", "models"],
+        AccountKind::Personal => &["chat", "goals", "code", "drive", "models"],
     };
     json!({
         "name": ctx.name,
@@ -1326,6 +1441,7 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
         "can_set_up": may_set_up(app, ctx).is_ok(),
         "first_run": may_change_online(app, ctx).is_ok() && !run_mode::chosen(&app.root, ctx.kind, &ctx.space),
         "pictures": app.pictures(),
+        "ready_goals": goals::ready_goals(ctx),
         "local_files": app.local_files,
         "admin": is_admin(app, ctx),
         "cloud": online_key(app, ctx).map(|k| k.label),
@@ -1345,10 +1461,8 @@ fn retry_gpu(app: &AppState, engine: Option<&Engine>, ctx: &Ctx) -> Result<Value
     let e = engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?;
     // Waits its turn: answers already running finish first.
     let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse("503 Service Unavailable", &e))?;
-    let res = st.retry_gpu();
-    if let Ok(engine) = st.engine() {
-        app.set_gpu_error(engine.gpu_error().map(str::to_string));
-    }
+    let res = st.ensure_loaded().and_then(|()| st.retry_gpu());
+    app.note_engine(&st);
     drop(st);
     res.map(|()| json!({ "ok": true })).map_err(|e| refuse("409 Conflict", &e))
 }
@@ -1373,19 +1487,30 @@ fn may_change_models(app: &AppState, ctx: &Ctx) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn model_list(app: &AppState, ctx: &Ctx) -> Value {
+fn model_list(app: &AppState, engine: Option<&Engine>, ctx: &Ctx) -> Value {
     let mut list = models::discover(&app.root, app.models_dir().as_deref());
     models::add_fit(&mut list);
     let current = app.current_model.lock().ok().and_then(|c| c.clone());
+    // A busy model is loaded.
+    let loaded = engine.is_some_and(|e| e.try_lock().map_or(true, |st| st.engine().is_ok()));
     let rows: Vec<Value> = list
         .iter()
         .map(|(e, dir)| {
             let mut row = json!(e);
-            row["in_use"] = json!(current.as_deref() == Some(dir.as_path()));
+            let in_use = current.as_deref().is_some_and(|c| models::same_folder(c, dir));
+            row["in_use"] = json!(in_use);
+            row["loaded"] = json!(in_use && loaded);
+            row["speed"] = json!(app.speeds.lock().ok().and_then(|s| s.of(dir)));
             row
         })
         .collect();
-    json!({ "models": rows, "can_change": may_change_models(app, ctx).is_ok() })
+    json!({
+        "models": rows,
+        "can_change": may_change_models(app, ctx).is_ok(),
+        "can_download": app.local_files,
+        "idle_minutes": app.setup().idle_minutes,
+        "address": app.origin.as_ref().map(|o| format!("{o}/v1")),
+    })
 }
 
 /// Maya starts with this model next time.
@@ -1464,31 +1589,35 @@ fn save_setup(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> 
             return Err(bad("Speech needs a Python that has the packages torch, transformers and numpy. Maya installs nothing by itself".into()));
         }
     }
-    let new = Setup { python, models_dir, voice, llama, model: setup::load(&app.root).model };
+    let new = Setup { python, models_dir, voice, llama, ..setup::load(&app.root) };
     setup::save(&app.root, &new).map_err(|e| refuse("500 Internal Server Error", &e))?;
     app.use_setup(new);
     Ok(setup_view(app, ctx))
 }
 
-fn use_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
-    may_change_models(app, ctx)?;
-    let req: ModelId = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+fn find_model(app: &AppState, id: &str) -> Result<PathBuf, Refusal> {
     let (_, dir) = models::discover(&app.root, app.models_dir().as_deref())
         .into_iter()
-        .find(|(e, _)| e.id == req.id)
+        .find(|(e, _)| e.id == id)
         .ok_or_else(|| refuse("404 Not Found", "No such model"))?;
     // Said before the model in use is given up for one that can't start.
     if !crate::tefq_engine::TefqMoeEngine::is_tefq_pack_dir(&dir) && crate::local_model::program().is_none() {
         return Err(refuse("409 Conflict", crate::local_model::NO_PROGRAM));
     }
-    let e = engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?;
-    // Waits its turn: answers already running finish first.
-    let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse("503 Service Unavailable", &e))?;
-    let res = st.switch_model(&dir, |engine| engine.check());
-    if let Ok(engine) = st.engine() {
-        app.set_context(engine.context_len());
-        app.set_gpu_error(engine.gpu_error().map(str::to_string));
+    Ok(dir)
+}
+
+fn kept(app: &AppState) -> Result<(), Refusal> {
+    app.engine_queue.open_to(None).map_err(|e| refuse("409 Conflict", &e))
+}
+
+/// Puts another model in use. The caller holds the model, so running answers have finished.
+fn switch_held(app: &AppState, st: &mut TefqServerState, dir: &Path, id: &str) -> Result<(), Refusal> {
+    let res = st.switch_model(dir, |engine| engine.check());
+    if res.is_ok() {
+        st.rename(id);
     }
+    app.note_engine(st);
     if let Ok(mut current) = app.current_model.lock() {
         *current = st.engine().is_ok().then(|| st.model_dir().to_path_buf());
     }
@@ -1498,15 +1627,96 @@ fn use_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) ->
         h.set_promoted_off(app.model_changed());
     }
     let has_model = st.engine().is_ok();
-    drop(st);
-    if res.is_ok() {
-        remember_model(app, &dir);
-    }
-    res.map(|()| json!({ "ok": true })).map_err(|e| {
+    res.map_err(|e| {
         crate::maya::log::error(&format!("model switch failed: {e}"));
         let now = if has_model { "so the earlier one is still in place" } else { "and no other model is loaded" };
         refuse("409 Conflict", &format!("That model couldn't be used, {now}. See the log for details."))
     })
+}
+
+/// Another app asked for a model by name. The owner's choice for the next start stays as it is.
+pub(crate) fn switch_for_api(app: &AppState, st: &mut TefqServerState, id: &str) -> Result<(), Refusal> {
+    // The API has no accounts, and in an office only an administrator changes the model.
+    if app.accounts.lock().map_or(true, |a| a.accounts.iter().any(|a| a.kind == AccountKind::Office)) {
+        return Err(refuse("403 Forbidden", "On an office computer only an administrator changes the model, in Maya. Ask for the model \"maya\" to use the one that is loaded"));
+    }
+    kept(app)?;
+    // A goal thinks in several steps and stops when its model is gone.
+    if app.goals.lock().map_or(true, |g| g.values().any(|r| r.running)) {
+        return Err(refuse("409 Conflict", "A goal is working with the model in use. Ask for the model \"maya\" to use that one, or try again when the goal is done"));
+    }
+    switch_held(app, st, &find_model(app, id)?, id)
+}
+
+fn use_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    let req: ModelId = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let dir = find_model(app, &req.id)?;
+    kept(app)?;
+    let e = engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?;
+    // Waits its turn: answers already running finish first.
+    let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse("503 Service Unavailable", &e))?;
+    kept(app)?;
+    switch_held(app, &mut st, &dir, &req.id)?;
+    drop(st);
+    remember_model(app, &dir);
+    Ok(json!({ "ok": true }))
+}
+
+/// Gives the model's memory back. The next answer loads it again.
+fn unload_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    kept(app)?;
+    let e = engine.ok_or_else(|| refuse("503 Service Unavailable", "No model is loaded"))?;
+    let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse("503 Service Unavailable", &e))?;
+    kept(app)?;
+    app.free_memory(&mut st);
+    Ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct Idle {
+    minutes: u32,
+}
+
+fn set_idle(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    let req: Idle = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if req.minutes > 1_440 {
+        return Err(refuse("400 Bad Request", "Choose at most a day"));
+    }
+    let mut saved = setup::load(&app.root);
+    saved.idle_minutes = req.minutes;
+    setup::save(&app.root, &saved).map_err(|e| refuse("500 Internal Server Error", &e))?;
+    if let Ok(mut now) = app.setup.lock() {
+        now.idle_minutes = req.minutes;
+    }
+    Ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct DeleteModel {
+    id: String,
+    /// Typed by the user to confirm.
+    name_again: String,
+}
+
+fn delete_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    may_change_models(app, ctx)?;
+    if !app.local_files {
+        return Err(refuse("403 Forbidden", "Models can be deleted only on the computer Maya runs on"));
+    }
+    let req: DeleteModel = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    // The model used before a big one has to be there afterwards.
+    kept(app)?;
+    // A conversion may be reading it.
+    if lock(&app.downloads).map_err(|e| refuse("500 Internal Server Error", &e))?.running {
+        return Err(busy());
+    }
+    let current = app.current_model.lock().ok().and_then(|c| c.clone());
+    models::delete(&app.root, app.models_dir().as_deref(), &req.id, &req.name_again, current.as_deref())
+        .map(|()| json!({ "ok": true }))
+        .map_err(|e| refuse("409 Conflict", &e))
 }
 
 fn add_model(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
@@ -1569,25 +1779,34 @@ fn busy() -> Refusal {
 }
 
 #[derive(Deserialize)]
-struct WantedFile {
+struct Wanted {
     repo: String,
-    file: String,
+    /// Empty: only show what the repository has.
+    #[serde(default)]
+    variant: String,
 }
 
-/// Asks the site how large the file is. Nothing is downloaded until the user agrees to that.
+/// Asks the site which models a repository holds and how large they are. Nothing is downloaded
+/// until the user agrees to one of them.
 fn download_check(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     may_download(app, ctx)?;
-    let req: WantedFile = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
-    let url = download::hf_url(&req.repo, &req.file).map_err(|e| refuse("400 Bad Request", &e))?;
-    let info = app.fetch.head(&url).map_err(|e| refuse("502 Bad Gateway", &e))?;
+    let req: Wanted = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let repo = req.repo.trim();
+    let found = download::list(&*app.fetch, repo).map_err(|e| refuse("502 Bad Gateway", &e))?;
+    if req.variant.is_empty() {
+        let rows: Vec<Value> = found.iter().map(|v| json!({ "name": v.name, "bytes": v.bytes, "runs_from": models::runs_from_here(v.bytes) })).collect();
+        return Ok(json!({ "variants": rows }));
+    }
+    let variant = found.into_iter().find(|v| v.name == req.variant).ok_or_else(|| refuse("404 Not Found", "That repository has no such model"))?;
     let home = model_home(app);
     std::fs::create_dir_all(&home).map_err(|e| refuse("500 Internal Server Error", &e.to_string()))?;
     let free = download::free_bytes(&home);
-    download::check_room(free, info.bytes).map_err(|e| refuse("409 Conflict", &e))?;
+    let needed = download::still_needed(repo, &variant, &home.join(variant.folder())).map_err(|e| refuse("409 Conflict", &e))?;
+    download::check_room(free, needed).map_err(|e| refuse("409 Conflict", &e))?;
     let token = hex(&random_bytes(16).map_err(|e| refuse("500 Internal Server Error", &e))?);
-    let answer = json!({ "bytes": info.bytes, "free_bytes": free, "checkable": info.sha256.is_some(), "token": token });
+    let answer = json!({ "bytes": variant.bytes, "needed": needed, "free_bytes": free, "checkable": variant.checkable(), "runs_from": models::runs_from_here(variant.bytes), "token": token });
     let mut d = lock(&app.downloads).map_err(|e| refuse("500 Internal Server Error", &e))?;
-    d.offer = Some(Offer { token, url, file: req.file, info });
+    d.offer = Some(Offer { token, repo: repo.into(), variant });
     Ok(answer)
 }
 
@@ -1613,29 +1832,29 @@ fn download_start(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
             return Err(refuse("409 Conflict", "Check the size first, then start the download"));
         }
     };
-    if offer.info.sha256.is_none() && !yes.unchecked_ok {
+    if !offer.variant.checkable() && !yes.unchecked_ok {
         d.offer = Some(offer);
-        return Err(refuse("409 Conflict", "This file can't be checked after downloading. Confirm to take it anyway."));
+        return Err(refuse("409 Conflict", "This model can't be checked after downloading. Confirm to take it anyway."));
     }
-    let dest = model_home(app).join("downloads").join(&offer.file);
+    let dir = model_home(app).join(offer.variant.folder());
     d.running = true;
     d.ready = None;
-    d.total = offer.info.bytes;
+    d.total = offer.variant.bytes;
     d.done.store(0, Ordering::Relaxed);
     d.stop.store(false, Ordering::Relaxed);
-    d.message = format!("Downloading {}", offer.file);
+    d.message = format!("Downloading {}", offer.variant.name);
     let (stop, done) = (d.stop.clone(), d.done.clone());
     drop(d);
     let (fetch, state) = (app.fetch.clone(), app.downloads.clone());
     std::thread::spawn(move || {
-        let res = download::download(&*fetch, &offer.url, &dest, &offer.info, &stop, &done);
+        let res = download::download_all(&*fetch, &offer.repo, &offer.variant, &dir, &stop, &done);
         let Ok(mut d) = state.lock() else { return };
         d.running = false;
         d.message = match res {
             Ok(()) => {
-                let gguf = dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-                d.ready = gguf.then_some(dest);
-                if gguf { "Downloaded. Convert it to use it.".into() } else { "Downloaded.".into() }
+                // The converter reads one file.
+                d.ready = crate::local_model::Gguf::find(&dir).map(|g| g.model).filter(|_| offer.variant.is_one_file());
+                "Downloaded. It is in the list; press Use.".into()
             }
             Err(e) => {
                 crate::maya::log::error(&format!("model download failed: {e}"));
@@ -1832,7 +2051,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     };
     let has_media = !images.is_empty() || !audio.is_empty();
     if has_media && !app.pictures() {
-        return json_err(w, "400 Bad Request", "The model running now can't see pictures or hear sound clips. Choose UI-TARS (pictures) or Qwen3-Omni (both) in Settings, under Models, to use them.");
+        return json_err(w, "400 Bad Request", "The model running now can't see pictures or hear sound clips. Choose UI-TARS (pictures) or Qwen3-Omni (both) on the Models page, to use them.");
     }
     let settings = run_mode::load(&app.root, ctx.kind, &ctx.space);
     let key = online_key(app, ctx);
@@ -2925,7 +3144,7 @@ impl Agent for Tap<'_, '_> {
 
 fn run_job(jc: &JobCtx, engine: &Engine, req: &JobReq) -> Result<(), String> {
     let emit = |v: Value| jc.emit(v);
-    let mut guard = acquire_engine(&jc.engine_queue, None, engine, |ev| match ev {
+    let mut guard = acquire_for_answer(&jc.engine_queue, None, engine, None, |ev| match ev {
         Some(ahead) => emit(json!({ "status": "waiting for the model", "ahead": ahead })),
         None => true,
     })?;
@@ -3450,7 +3669,7 @@ fn run_on_desk<W: Write>(_: &AppState, _: &Engine, _: &str, _: &mut Vec<String>,
 /// What the user sees while the model chooses the next step.
 #[cfg(windows)]
 fn waiting_text(secs: u64) -> String {
-    let slow = if secs >= 45 { " This model is slow for this job: one marked Fits in Settings, under Models, is faster." } else { "" };
+    let slow = if secs >= 45 { " This model is slow for this job: one marked \"Runs on the graphics card\" on the Models page is faster." } else { "" };
     format!("Reading the screen and choosing the next step, {}:{:02} \u{b7} Esc to stop.{slow}", secs / 60, secs % 60)
 }
 
@@ -3505,7 +3724,7 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
             }
             None => None,
         };
-        let mut guard = acquire_engine(&self.app.engine_queue, Some(&self.app.waiting), self.engine, |_| on_text(""))?;
+        let mut guard = acquire_for_answer(&self.app.engine_queue, Some(&self.app.waiting), self.engine, None, |_| on_text(""))?;
         let st = &mut *guard;
         st.engine_mut()?.set_steering(Vec::new())?;
         if let Some(look) = &look {
@@ -4764,6 +4983,139 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
+    /// Maya with the tiny models `first` (in use) and `second`.
+    fn two_models(tag: &str) -> (AppState, Engine, PathBuf) {
+        let mut app = app(tag);
+        app.local_files = true;
+        let packs = app.root.join("packs");
+        for name in ["first", "second"] {
+            crate::tefq_engine::tests::write_synthetic_pack(&packs.join(name), 8192);
+        }
+        app.use_setup(Setup { models_dir: Some(packs.clone()), ..Setup::default() });
+        app.set_model_dir(&packs.join("first"));
+        let opts = crate::tefq_engine::TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), is_looped: false, force_cpu: true };
+        let state = TefqServerState::load(&packs.join("first"), opts).unwrap();
+        app.use_speeds(state.speeds());
+        (app, Arc::new(Mutex::new(state)), packs)
+    }
+
+    #[test]
+    fn test_a_model_gives_its_memory_back_and_comes_back_for_the_next_answer() {
+        let (app, engine, packs) = two_models("unload");
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ask = |method: &str, uri: &str, body: &str| {
+            let mut out = Vec::new();
+            handle(&app, Some(&engine), method, uri, Some(&format!("Bearer {asha}")), body.as_bytes(), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let row = |i: usize| body_of(&ask("GET", "/api/models", ""))["models"][i].clone();
+        let loaded = || engine.lock().unwrap().engine().is_ok();
+        assert_eq!((row(0)["in_use"].as_bool(), row(0)["loaded"].as_bool(), row(0)["speed"].is_null()), (Some(true), Some(true), true));
+        assert!(ask("POST", "/api/models/unload", "").starts_with("HTTP/1.1 200") && !loaded());
+        assert_eq!((row(0)["in_use"].as_bool(), row(0)["loaded"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(body_of(&ask("GET", "/api/placement", ""))["places"][0]["id"], "here", "goals can still use it");
+        let r = ask("POST", "/api/chat", r#"{"message":"a"}"#);
+        assert!(r.contains("\"done\":true") && loaded(), "{r}");
+        engine.lock().unwrap().speeds().lock().unwrap().note(&packs.join("first"), 20, 1.5);
+        assert_eq!((row(0)["speed"].as_f64(), row(1)["speed"].is_null()), (Some(1.5), true));
+
+        // Idle: off by default, then after a minute without use, and never while someone has the model.
+        let later = |secs: u64| Instant::now() + Duration::from_secs(secs);
+        app.unload_if_idle(&engine, later(9_999));
+        assert!(loaded());
+        assert!(ask("POST", "/api/models/idle", r#"{"minutes":1}"#).starts_with("HTTP/1.1 200"));
+        assert_eq!(setup::load(&app.root).idle_minutes, 1);
+        app.unload_if_idle(&engine, later(50));
+        assert!(loaded());
+        let busy = acquire_engine(&app.engine_queue, None, &engine, |_| true).unwrap();
+        app.unload_if_idle(&engine, later(9_999));
+        drop(busy);
+        assert!(loaded(), "an answer is running");
+        app.unload_if_idle(&engine, later(70));
+        assert!(!loaded());
+
+        // A model that is gone when it is needed again says so, and works once it is back.
+        std::fs::rename(packs.join("first"), packs.join("moved")).unwrap();
+        let r = ask("POST", "/api/chat", r#"{"message":"a"}"#);
+        assert!(r.contains("couldn't be loaded again"), "{r}");
+        std::fs::rename(packs.join("moved"), packs.join("first")).unwrap();
+        assert!(ask("POST", "/api/chat", r#"{"message":"a"}"#).contains("\"done\":true"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a_goal_left_with_a_bigger_model_runs_on_it_and_the_earlier_one_comes_back() {
+        let (app, engine, packs) = two_models("big_later");
+        app.accounts.lock().unwrap().add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let ask_as = |tok: &str, method: &str, uri: &str, body: &str| {
+            let mut out = Vec::new();
+            handle(&app, Some(&engine), method, uri, Some(&format!("Bearer {tok}")), body.as_bytes(), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let ask = |method: &str, uri: &str, body: &str| ask_as(&asha, method, uri, body);
+        let new = |tok: &str| body_of(&ask_as(tok, "POST", "/api/goals", r#"{"text":"When is the launch?","material":"The launch is on 3 May."}"#))["id"].as_str().unwrap().to_string();
+        let model = || engine.lock().unwrap().model_id.clone();
+        let wait = |id: &str| {
+            for _ in 0..6_000 {
+                if !app.goals.lock().unwrap().get(id).is_some_and(|r| r.running) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("still running");
+        };
+        let id = new(&asha);
+        let later = |id: &str, body: &str| ask("POST", &format!("/api/goals/{id}/later"), body);
+        assert!(later(&id, "{}").starts_with("HTTP/1.1 409"), "without a model only office code goals run alone");
+        assert!(later(&id, r#"{"model":"nope"}"#).starts_with("HTTP/1.1 404"));
+        let office = new(&ravi);
+        assert!(ask_as(&ravi, "POST", &format!("/api/goals/{office}/later"), r#"{"model":"second"}"#).starts_with("HTTP/1.1 403"), "not an administrator");
+
+        assert_eq!(body_of(&later(&id, r#"{"model":"second"}"#))["later"]["model"], "second");
+        app.run_waiting_goals(&engine);
+        assert_eq!(model(), "second");
+        // Nobody else gets the model until it is back, and nobody can change it.
+        assert!(ask("POST", "/api/chat", r#"{"message":"a"}"#).contains("The big model is working"));
+        for (uri, body) in [("/api/models/use", r#"{"id":"first"}"#), ("/api/models/unload", ""), ("/api/models/delete", r#"{"id":"first","name_again":"first"}"#)] {
+            let r = ask("POST", uri, body);
+            assert!(r.starts_with("HTTP/1.1 409") && r.contains("The big model is working"), "{uri}: {r}");
+        }
+        wait(&id);
+        assert_eq!(body_of(&ask("GET", "/api/me", ""))["ready_goals"], 1);
+        assert_eq!(setup::load(&app.root).model, None, "the next start still uses the owner's own choice");
+        app.run_waiting_goals(&engine);
+        assert_eq!((model().as_str(), engine.lock().unwrap().model_dir().to_path_buf()), ("first", packs.join("first")));
+        assert!(ask("POST", "/api/chat", r#"{"message":"a"}"#).contains("\"done\":true"));
+        let goals = body_of(&ask("GET", "/api/goals", ""));
+        assert_eq!(goals["goals"][0]["ready"], true, "{goals}");
+        ask("GET", &format!("/api/goals/{id}"), "");
+        assert_eq!(body_of(&ask("GET", "/api/me", ""))["ready_goals"], 0, "it was opened");
+
+        // Another goal is running: the model isn't taken away from it.
+        let id = new(&asha);
+        later(&id, r#"{"model":"second"}"#);
+        app.goals.lock().unwrap().insert("other".into(), goals::GoalRun::running_for("someone"));
+        app.run_waiting_goals(&engine);
+        assert_eq!(model(), "first");
+        // Another app can't take it either. In an office it never can.
+        app.accounts.lock().unwrap().accounts.retain(|a| a.kind == AccountKind::Personal);
+        let r = switch_for_api(&app, &mut engine.lock().unwrap(), "second").unwrap_err();
+        assert!(r.0.starts_with("409") && r.1.to_string().contains("A goal is working"), "{r:?}");
+        app.goals.lock().unwrap().remove("other");
+        // A model that can't be loaded leaves the earlier one, and says why.
+        for f in std::fs::read_dir(packs.join("second")).unwrap().flatten().filter(|f| f.path().extension().is_none_or(|e| e != "json")) {
+            std::fs::write(f.path(), b"broken").unwrap();
+        }
+        app.run_waiting_goals(&engine);
+        assert_eq!(model(), "first");
+        let g = body_of(&ask("GET", &format!("/api/goals/{id}"), ""));
+        assert!(g["later"]["problem"].as_str().is_some_and(|p| p.contains("earlier one is still in place")), "{g}");
+        assert!(ask("POST", "/api/chat", r#"{"message":"a"}"#).contains("\"done\":true"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
     #[test]
     fn test_the_graph_shows_order_share_and_cost_and_cancel_removes_only_unfinished_goals() {
         let mut app = online_office("graph", Helper::new(&[]));
@@ -5350,15 +5702,16 @@ mod tests {
         }
     }
 
-    /// A model host with one small file, counting how often it is fetched.
+    /// A model host with one small model in two parts, counting how often a part is fetched.
     #[derive(Default)]
     struct Host(std::sync::atomic::AtomicUsize);
 
     impl download::Fetch for Host {
-        fn head(&self, _url: &str) -> Result<download::FileInfo, String> {
-            Ok(download::FileInfo { bytes: 4, sha256: None })
-        }
-        fn get(&self, _url: &str, _from: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+        fn get(&self, url: &str, _from: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+            if url.contains("/tree/main") {
+                let part = |n: u8| json!({ "type": "file", "path": format!("m-0000{n}-of-00002.gguf"), "size": 4 });
+                return sink(json!([part(1), part(2)]).to_string().as_bytes());
+            }
             self.0.fetch_add(1, Ordering::SeqCst);
             sink(b"data")
         }
@@ -5376,8 +5729,11 @@ mod tests {
 
         let r = post("/api/models/download/start", r#"{"token":"guess"}"#);
         assert!(r.starts_with("HTTP/1.1 409"), "{r}");
-        let shown = body_of(&post("/api/models/download/check", r#"{"repo":"org/m","file":"m.bin"}"#));
-        assert_eq!((shown["bytes"].as_u64(), shown["checkable"].as_bool()), (Some(4), Some(false)));
+        let list = body_of(&post("/api/models/download/check", r#"{"repo":"org/m"}"#));
+        assert_eq!((list["variants"][0]["name"].as_str(), list["variants"][0]["runs_from"].as_str().is_some()), (Some("m"), true), "{list}");
+        assert!(post("/api/models/download/check", r#"{"repo":"org/m","variant":"x"}"#).starts_with("HTTP/1.1 404"));
+        let shown = body_of(&post("/api/models/download/check", r#"{"repo":"org/m","variant":"m"}"#));
+        assert_eq!((shown["bytes"].as_u64(), shown["checkable"].as_bool()), (Some(8), Some(false)));
         let token = shown["token"].as_str().unwrap().to_string();
         let r = post("/api/models/download/start", &json!({ "token": token }).to_string());
         assert!(r.starts_with("HTTP/1.1 409"), "no check value, so ask again: {r}");
@@ -5391,12 +5747,17 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(std::fs::read(app.root.join("models/downloads/m.bin")).unwrap(), b"data");
+        assert_eq!(std::fs::read(app.root.join("models/m/m-00002-of-00002.gguf")).unwrap(), b"data");
         assert!(post("/api/models/download/start", &yes).starts_with("HTTP/1.1 409"), "a yes works once");
-        assert_eq!(fetched(), 1);
+        assert_eq!(fetched(), 2);
+        let row = body_of(&call(&app, "GET", "/api/models", Some(&asha), ""))["models"][0].clone();
+        assert_eq!((row["id"].as_str(), row["downloaded"].as_bool()), (Some("m"), Some(true)), "{row}");
+        assert!(post("/api/models/delete", r#"{"id":"m","name_again":"no"}"#).starts_with("HTTP/1.1 409"));
+        assert!(post("/api/models/delete", r#"{"id":"m","name_again":"m"}"#).starts_with("HTTP/1.1 200"));
+        assert!(!app.root.join("models/m").exists());
 
         assert!(post("/api/run-mode", r#"{"mode":"offline","no_internet":true}"#).starts_with("HTTP/1.1 200"));
-        let r = post("/api/models/download/check", r#"{"repo":"org/m","file":"m.bin"}"#);
+        let r = post("/api/models/download/check", r#"{"repo":"org/m"}"#);
         assert!(r.starts_with("HTTP/1.1 409"), "no internet: {r}");
         let _ = std::fs::remove_dir_all(&app.root);
     }

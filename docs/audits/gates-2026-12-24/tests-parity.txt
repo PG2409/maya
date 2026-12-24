@@ -1,0 +1,10 @@
+   Compiling sri v0.1.0 (C:\onep\new\baseairouting)
+    Finished `release` profile [optimized] target(s) in 2.33s
+     Running tests\tefq_engine_parity.rs (target\release\deps\tefq_engine_parity-7eaff7833cb09f43.exe)
+
+running 2 tests
+test test_olmoe_tefq_3x64_direct_and_capped_parity ... ok
+test test_qwen3_tefq_3x32_parity ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 37.84s
+

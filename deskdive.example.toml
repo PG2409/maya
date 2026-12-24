@@ -15,7 +15,7 @@ verify = "os"
 
 [profiles.sri_local]
 adapter = "openai-compat"
-model = "olmoe_tefq" # or "qwen3_30b_tefq" when serving qwen3_30b_tefq
+model = "maya" # whichever model is in use
 endpoint = "http://127.0.0.1:11435/v1"
 # api_key_env = "SRI_API_KEY" # required only if sri was started with --host 0.0.0.0
 

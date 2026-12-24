@@ -66,6 +66,38 @@ impl LocalModel for TefqMoeEngine {
     }
 }
 
+/// A model that leaves the speed of each long enough answer behind.
+pub struct Timed {
+    pub inner: Box<dyn LocalModel>,
+    pub dir: PathBuf,
+    pub speeds: std::sync::Arc<std::sync::Mutex<crate::maya::models::Speeds>>,
+}
+
+impl LocalModel for Timed {
+    fn model_type(&self) -> &str {
+        self.inner.model_type()
+    }
+    fn gpu_error(&self) -> Option<&str> {
+        self.inner.gpu_error()
+    }
+    fn context_len(&self) -> usize {
+        self.inner.context_len()
+    }
+    fn set_steering(&mut self, steering: Vec<SteeringDelta>) -> Result<(), String> {
+        self.inner.set_steering(steering)
+    }
+    fn check(&mut self) -> Result<(), String> {
+        self.inner.check()
+    }
+    fn chat(&mut self, msgs: &[OpenAiChatMessage], seen: Option<&Seen>, cfg: &TefqGenerateConfig, on_text: OnText) -> Result<TefqGenerateResult, String> {
+        let r = self.inner.chat(msgs, seen, cfg, on_text)?;
+        if let Ok(mut s) = self.speeds.lock() {
+            s.note(&self.dir, r.generated_count, r.telemetry.decode_tok_per_sec);
+        }
+        Ok(r)
+    }
+}
+
 pub fn load(dir: &Path, opts: &crate::tefq_engine::TefqLoadOptions) -> Result<Box<dyn LocalModel>, String> {
     match Gguf::find(dir) {
         Some(files) if !TefqMoeEngine::is_tefq_pack_dir(dir) => Ok(Box::new(LlamaServer::start(&files, opts.force_cpu)?)),
@@ -199,15 +231,39 @@ pub struct LlamaServer {
     source: Option<(Gguf, bool)>,
 }
 
+/// Leaves a gigabyte for the screen and the chat's memory.
+fn on_card(bytes: u64, vram: u64, force_cpu: bool) -> bool {
+    !force_cpu && bytes + (1 << 30) < vram
+}
+
+/// How much text a model reads at once: less when it doesn't fit on the card.
+fn context_for(on_card: bool) -> usize {
+    if on_card { 16_384 } else { 8_192 }
+}
+
+/// Everything llama.cpp is started with, except the port, the key and the files.
+fn launch_args(bytes: u64, vram: u64, force_cpu: bool, has_reader: bool) -> Vec<String> {
+    let on_card = on_card(bytes, vram, force_cpu);
+    let context = context_for(on_card).to_string();
+    let mut args = vec!["-c", &context, "-np", "1", "--cache-ram", "0", "--offline", "--no-ui", "--reasoning-budget", "0"];
+    if has_reader {
+        // Qwen's own advice is at least 1,024 per picture; a model read from disk would need minutes for that.
+        let (least, most) = if on_card { ("1024", "2048") } else { ("256", "1024") };
+        args.extend(["--image-min-tokens", least, "--image-max-tokens", most]);
+    }
+    if force_cpu {
+        args.extend(["-ngl", "0", "--no-mmproj-offload"]);
+    }
+    args.into_iter().map(str::to_string).collect()
+}
+
 impl LlamaServer {
     fn start(files: &Gguf, force_cpu: bool) -> Result<Self, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
         let program = program().ok_or(NO_PROGRAM)?;
         let vram = crate::doctor::DoctorEngine::probe().memory.total_vram_bytes as u64;
-        // Leaves a gigabyte for the screen and the chat's memory.
-        let on_card = !force_cpu && files.bytes + (1 << 30) < vram;
-        let context = if on_card { 16_384 } else { 8_192 };
+        let context = context_for(on_card(files.bytes, vram, force_cpu));
         // The port is free now and taken again at once; if another program is quicker, the start fails.
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let key = hex(&random_bytes(16)?);
@@ -217,15 +273,9 @@ impl LlamaServer {
         let mut cmd = Command::new(&program);
         cmd.arg("-m").arg(&files.model);
         if let Some(r) = &files.reader {
-            // Qwen's own advice is at least 1,024 per picture; a model read from disk would need minutes for that.
-            let (least, most) = if on_card { ("1024", "2048") } else { ("256", "1024") };
-            cmd.arg("-mm").arg(r).args(["--image-min-tokens", least, "--image-max-tokens", most]);
+            cmd.arg("-mm").arg(r);
         }
-        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string(), "-c", &context.to_string()])
-            .args(["-np", "1", "--cache-ram", "0", "--offline", "--no-ui", "--reasoning-budget", "0"]);
-        if force_cpu {
-            cmd.args(["-ngl", "0", "--no-mmproj-offload"]);
-        }
+        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]).args(launch_args(files.bytes, vram, force_cpu, files.reader.is_some()));
         // The key goes in the environment: command lines can be read by other programs.
         cmd.env("LLAMA_API_KEY", &key).stdin(Stdio::null()).stdout(Stdio::null()).stderr(out);
         #[cfg(windows)]
@@ -565,6 +615,47 @@ pub(crate) mod tests {
         assert_eq!((r.text.as_str(), got.as_str(), r.generated_count, r.telemetry.prefill_tokens), ("Héllo", "Héllo", 2, 12));
         let asked = t.join().unwrap();
         assert!(asked.contains("Authorization: Bearer k1") && asked.contains("data:image/png;base64,UElD"), "{asked}");
+    }
+
+    #[test]
+    fn test_a_stopped_agent_ends_in_the_middle_and_half_an_answer_is_none() {
+        use crate::maya::graph1::{Agent, EngineAgent};
+        let events: &[&str] = &[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ];
+        for stopped in [false, true] {
+            let (mut m, _t) = stand_in(OK, events, Duration::ZERO);
+            let mut agent = EngineAgent::new(&mut m, 0.0);
+            agent.stop = Some(std::sync::Arc::new(stopped.into()));
+            let r = agent.complete("s", "u", 50);
+            assert_eq!(r.is_err(), stopped, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn test_what_llama_cpp_is_started_with() {
+        let args = |gb: u64, cpu, reader| launch_args(gb << 30, 8 << 30, cpu, reader).join(" ");
+        let same = "-np 1 --cache-ram 0 --offline --no-ui --reasoning-budget 0";
+        assert_eq!(args(4, false, true), format!("-c 16384 {same} --image-min-tokens 1024 --image-max-tokens 2048"));
+        assert_eq!(args(4, false, false), format!("-c 16384 {same}"));
+        assert_eq!(args(68, false, true), format!("-c 8192 {same} --image-min-tokens 256 --image-max-tokens 1024"));
+        assert_eq!(args(4, true, false), format!("-c 8192 {same} -ngl 0 --no-mmproj-offload"));
+    }
+
+    #[test]
+    fn test_a_long_enough_answer_leaves_its_speed() {
+        let msgs = [OpenAiChatMessage { role: "user".into(), content: "hi".into() }];
+        let short: &[&str] = &["data: {\"choices\":[],\"timings\":{\"predicted_n\":15,\"predicted_per_second\":9.5}}\n\ndata: [DONE]\n\n"];
+        let long: &[&str] = &["data: {\"choices\":[],\"timings\":{\"predicted_n\":20,\"predicted_per_second\":3.5}}\n\ndata: [DONE]\n\n"];
+        let speeds = std::sync::Arc::<std::sync::Mutex<crate::maya::models::Speeds>>::default();
+        let dir = PathBuf::from("no-such-model");
+        for (events, want) in [(short, None), (long, Some(3.5)), (short, Some(3.5))] {
+            let (m, _t) = stand_in(OK, events, Duration::ZERO);
+            let mut m = Timed { inner: Box::new(m), dir: dir.clone(), speeds: speeds.clone() };
+            m.chat(&msgs, None, &TefqGenerateConfig::default(), None).unwrap();
+            assert_eq!(speeds.lock().unwrap().of(&dir), want);
+        }
     }
 
     #[test]

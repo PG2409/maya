@@ -34,6 +34,22 @@ Measured with two ~620-token questions on the same notes (`max_tokens = 64`, `te
 "Started again" is a best case: it asked the same questions, so the experts Maya loaded at the start were
 the right ones. Loading then takes about 7 s instead of 1 to 3 s.
 
+### Settings tried for DeepSeek V4.1 Flash (182.7 GB, 2026-12-24)
+
+llama.cpp build 12806. One warm-up question, then three short questions of 21 or 22 tokens with 32 tokens of answer. The middle of the three counts.
+
+| Run | Change | Reads | Writes | Card | Result |
+|---|---|---|---|---|---|
+| A | none (what Maya uses) | 0.71 tok/s | **0.84 tok/s** | 6,138 MiB | kept |
+| B | `--cpu-moe --moe-cache-mib 4096` | 0.44 tok/s | 0.40 tok/s | 7,846 MiB | half the speed, rejected |
+| C | `-t 8` (performance cores only) | - | - | 6,229 MiB | **not finished**: only the warm-up (0.50 / 0.50; A's was 0.84 / 1.18) |
+| D | `--spec-type ngram-simple` | - | - | - | **not run** |
+| E | `-c 4096` | - | - | - | **not run** |
+
+C was stopped because the computer ran low on memory, so D and E were not started. Other work ran beside C, so its warm-up
+proves nothing. To finish them, close everything else first: the model needs all the memory it can get.
+UI-TARS still writes 23.4 to 23.5 tok/s: small models are unchanged.
+
 ## What made the 30B model faster
 
 The build before this one, with the same questions: 7.7 tok/s, then 12.5 tok/s (2 GB RAM: 5.4, then 8.5).

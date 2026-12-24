@@ -23,7 +23,8 @@ use crate::stability::KeyframeAnchorPolicy;
 
 use crate::maya::taste::RuntimeProfile;
 use crate::maya::shree::ShreeProfile;
-use crate::local_model::{self, LocalModel};
+use crate::local_model::{self, LocalModel, Timed};
+use crate::maya::models::Speeds;
 use crate::tefq_engine::{TefqGenerateConfig, TefqLoadOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2497,6 +2498,9 @@ pub struct TefqServerState {
     /// Where and how the model was loaded, so it can be loaded again.
     model_dir: std::path::PathBuf,
     opts: TefqLoadOptions,
+    /// The model gave its memory back and is loaded again for the next answer.
+    asleep: bool,
+    speeds: Arc<Mutex<Speeds>>,
 }
 
 impl TefqServerState {
@@ -2512,11 +2516,14 @@ impl TefqServerState {
             shree: None,
             model_dir: Default::default(),
             opts,
+            asleep: false,
+            speeds: Arc::default(),
         }
     }
 
     pub fn load(model_dir: &std::path::Path, opts: TefqLoadOptions) -> Result<Self, String> {
-        let engine = local_model::load(model_dir, &opts)?;
+        let speeds = Arc::default();
+        let engine = open_model(model_dir, &opts, &speeds)?;
         let model_type = engine.model_type().to_string();
         let model_id = model_name(model_dir);
         Ok(Self {
@@ -2529,7 +2536,47 @@ impl TefqServerState {
             shree: None,
             model_dir: model_dir.to_path_buf(),
             opts,
+            asleep: false,
+            speeds,
         })
+    }
+
+    /// Gives the model's memory back. The next answer loads it again.
+    pub fn unload(&mut self) {
+        if self.engine.take().is_some() {
+            self.asleep = true;
+        }
+    }
+
+    /// Called before every answer: loads the model again if it gave its memory back.
+    pub fn ensure_loaded(&mut self) -> Result<(), String> {
+        if self.asleep {
+            let engine = open_model(&self.model_dir, &self.opts, &self.speeds).map_err(|e| {
+                crate::maya::log::error(&format!("the model could not be loaded again: {e}"));
+                "The model couldn't be loaded again. See the log for details."
+            })?;
+            self.engine = Some(engine);
+            self.asleep = false;
+        }
+        self.engine().map(drop)
+    }
+
+    /// Whether an answer can be given, now or after loading the model again.
+    pub fn has_model(&self) -> bool {
+        self.engine.is_some() || self.asleep
+    }
+
+    /// The name other apps use for this model.
+    pub fn rename(&mut self, id: &str) {
+        self.model_id = id.to_string();
+        if let Ok(mut n) = self.name.lock() {
+            n.clone_from(&self.model_id);
+        }
+    }
+
+    /// How fast each model answered last, shared with the model list.
+    pub fn speeds(&self) -> Arc<Mutex<Speeds>> {
+        Arc::clone(&self.speeds)
     }
 
     /// Loads the same model again so it can use a graphics card that was missing when Maya started.
@@ -2543,7 +2590,7 @@ impl TefqServerState {
         }
         // A card that is still missing fails here in milliseconds, before a full reload.
         drop(crate::gpu_runtime::TefqGpuRuntime::new().map_err(|e| crate::tefq_engine::gpu_hint(&e))?);
-        let engine = local_model::load(&self.model_dir, &self.opts)?;
+        let engine = open_model(&self.model_dir, &self.opts, &self.speeds)?;
         if let Some(e) = engine.gpu_error() {
             return Err(e.to_string());
         }
@@ -2575,16 +2622,14 @@ impl TefqServerState {
         accept: impl FnOnce(&mut dyn LocalModel) -> Result<(), String>,
     ) -> Result<(), String> {
         self.engine = None;
-        let loaded = local_model::load(dir, &self.opts).and_then(|mut e| accept(e.as_mut()).map(|()| e));
+        self.asleep = false;
+        let loaded = open_model(dir, &self.opts, &self.speeds).and_then(|mut e| accept(e.as_mut()).map(|()| e));
         match loaded {
             Ok(engine) => {
                 self.model_type = engine.model_type().to_string();
-                self.model_id = model_name(dir);
                 self.model_dir = dir.to_path_buf();
                 self.engine = Some(engine);
-                if let Ok(mut n) = self.name.lock() {
-                    n.clone_from(&self.model_id);
-                }
+                self.rename(&model_name(dir));
                 // Emotion vectors are measured on one model type and mean nothing on another.
                 let profile = self.shree.take().or_else(|| self.shree_aside.take());
                 match profile {
@@ -2594,7 +2639,7 @@ impl TefqServerState {
                 Ok(())
             }
             Err(why) if self.model_dir.as_os_str().is_empty() => Err(why),
-            Err(why) => match local_model::load(&self.model_dir, &self.opts) {
+            Err(why) => match open_model(&self.model_dir, &self.opts, &self.speeds) {
                 Ok(old) => {
                     self.engine = Some(old);
                     Err(why)
@@ -2605,7 +2650,32 @@ impl TefqServerState {
     }
 }
 
-const NO_MODEL: &str = "No model is loaded. Choose one in Settings, under Models.";
+const NO_MODEL: &str = "No model is loaded. Choose one on the Models page.";
+
+/// Every model Maya answers with is opened here, so each long enough answer leaves its speed.
+fn open_model(dir: &std::path::Path, opts: &TefqLoadOptions, speeds: &Arc<Mutex<Speeds>>) -> Result<Box<dyn LocalModel>, String> {
+    Ok(Box::new(Timed { inner: local_model::load(dir, opts)?, dir: dir.to_path_buf(), speeds: Arc::clone(speeds) }))
+}
+
+/// Which model a request is for.
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// Whichever is in use.
+    Any,
+    /// This one, by its name in the model list.
+    Model(String),
+    Unknown,
+}
+
+fn asked_model(asked: Option<&str>, current: &str, installed: &[String]) -> Asked {
+    let Some(name) = asked.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("maya")) else {
+        return Asked::Any;
+    };
+    if name.eq_ignore_ascii_case(current) {
+        return Asked::Model(current.to_string());
+    }
+    installed.iter().find(|i| i.eq_ignore_ascii_case(name)).map_or(Asked::Unknown, |i| Asked::Model(i.clone()))
+}
 
 fn model_name(dir: &std::path::Path) -> String {
     dir.file_name()
@@ -2637,7 +2707,10 @@ pub struct ApiState {
 impl ApiState {
     pub fn new(engine: Arc<Mutex<TefqServerState>>, app: Option<&crate::maya::app::AppState>) -> Self {
         let (model_id, api_key) = {
-            let st = lock_model(&engine);
+            let mut st = lock_model(&engine);
+            if let Some(id) = app.and_then(|a| a.id_of(st.model_dir())) {
+                st.rename(&id);
+            }
             (Arc::clone(&st.name), st.api_key.clone())
         };
         Self { engine, model_id, api_key, queue: app.map(|a| Arc::clone(&a.engine_queue)).unwrap_or_default() }
@@ -2645,6 +2718,11 @@ impl ApiState {
 
     fn model(&self) -> String {
         self.model_id.lock().map(|n| n.clone()).unwrap_or_default()
+    }
+
+    /// Whether the model is in memory. One that is busy is.
+    fn is_loaded(&self) -> bool {
+        self.engine.try_lock().map_or(true, |st| st.engine().is_ok())
     }
 }
 
@@ -2837,12 +2915,15 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
     }
 
     if method == "GET" && uri.starts_with("/v1/models") {
-        let loaded = Some(api.model()).filter(|m| !m.is_empty());
-        let payload = json!({
-            "object": "list",
-            "data": loaded.map(|m| json!({ "id": m, "object": "model", "owned_by": "sri" })).into_iter().collect::<Vec<_>>()
-        })
-        .to_string();
+        let current = api.model();
+        let mut ids = app.map(|a| a.model_ids()).unwrap_or_default();
+        // The model in use may be outside the models folder.
+        if !current.is_empty() && !ids.contains(&current) {
+            ids.insert(0, current.clone());
+        }
+        let loaded = api.is_loaded();
+        let data: Vec<Value> = ids.iter().map(|id| json!({ "id": id, "object": "model", "owned_by": "sri", "loaded": loaded && *id == current })).collect();
+        let payload = json!({ "object": "list", "data": data }).to_string();
         return write_http_json(&mut writer, "200 OK", &payload);
     }
 
@@ -2873,13 +2954,32 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let model_id = req.model.clone().unwrap_or_else(|| api.model());
+        let refused = |(status, body): crate::maya::app::Refusal| (status, body.to_string());
+        let current = api.model();
+        let named = match asked_model(req.model.as_deref(), &current, &[]) {
+            Asked::Any => None,
+            Asked::Model(id) => Some(id),
+            Asked::Unknown => {
+                let ids = app.map(|a| a.model_ids()).unwrap_or_default();
+                let Asked::Model(id) = asked_model(req.model.as_deref(), &current, &ids) else {
+                    return write_http_json(&mut writer, "404 Not Found", r#"{"error":"No such model. GET /v1/models lists the ones on this computer; \"maya\" means the one in use"}"#);
+                };
+                Some(id)
+            }
+        };
+        // Loads the model this request names, if another one is in use. The caller holds the model.
+        let bring = |st: &mut TefqServerState| match (&named, app) {
+            (Some(id), Some(app)) if *id != api.model() => crate::maya::app::switch_for_api(app, st, id).map_err(refused),
+            (Some(id), None) if *id != api.model() => Err(("409 Conflict", r#"{"error":"The model was changed"}"#.to_string())),
+            _ => Ok(()),
+        };
+        let answered = std::cell::RefCell::new(current);
         let chunk = |delta: Value, finish: Value| {
             json!({
                 "id": format!("chatcmpl-sri-{created}"),
                 "object": "chat.completion.chunk",
                 "created": created,
-                "model": model_id,
+                "model": *answered.borrow(),
                 "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
             })
         };
@@ -2899,6 +2999,16 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             });
         }
         effective_msgs.extend(req.messages.iter().cloned());
+        // Which model answers decides who reads the pictures and sound clips.
+        let has_media = !last_message_images(&body).is_empty() || !last_message_audio(&body).is_empty();
+        if has_media && named.as_ref().is_some_and(|id| *id != api.model()) {
+            let Ok(mut guard) = crate::maya::app::acquire_engine(&api.queue, None, &api.engine, |_| !writer.gone()) else {
+                return Ok(());
+            };
+            if let Err((status, body)) = bring(&mut guard) {
+                return write_http_json(&mut writer, status, &body);
+            }
+        }
         // Pictures and sound clips are read before the model is taken, so others can use it meanwhile.
         let eyes = app.filter(|a| a.pictures());
         let urls = if eyes.is_some() { last_message_images(&body) } else { Vec::new() };
@@ -2940,13 +3050,25 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             }
             _ => None,
         };
+        let kept = || api.queue.open_to(None).map_err(|e| json!({ "error": e }).to_string());
+        if let Err(body) = kept() {
+            return write_http_json(&mut writer, "503 Service Unavailable", &body);
+        }
         let (res, context_len) = {
             let Ok(mut guard) = crate::maya::app::acquire_engine(&api.queue, None, &api.engine, |_| !writer.gone()) else {
                 return Ok(()); // the caller left while waiting
             };
-            if let Err(e) = guard.engine() {
+            // It may have been kept for a goal while this request waited.
+            if let Err(body) = kept() {
+                return write_http_json(&mut writer, "503 Service Unavailable", &body);
+            }
+            if let Err((status, body)) = bring(&mut guard) {
+                return write_http_json(&mut writer, status, &body);
+            }
+            if let Err(e) = guard.ensure_loaded() {
                 return write_http_json(&mut writer, "503 Service Unavailable", &json!({ "error": e }).to_string());
             }
+            answered.replace(api.model());
             let eff_temp = req.temperature.unwrap_or(profile.temperature).max(0.0);
             let cfg = TefqGenerateConfig {
                 max_tokens,
@@ -3066,7 +3188,7 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             "id": format!("chatcmpl-sri-{created}"),
             "object": "chat.completion",
             "created": created,
-            "model": model_id,
+            "model": *answered.borrow(),
             "choices": [{
                 "index": 0,
                 "message": { "role": "assistant", "content": reply_text },
@@ -3139,6 +3261,7 @@ pub fn serve_tefq(
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(15));
             app.run_waiting_goals(&engine);
+            app.unload_if_idle(&engine, std::time::Instant::now());
         });
     }
 
@@ -3502,6 +3625,65 @@ mod tefq_server_tests {
             let r = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or_default();
             assert!(r.starts_with("HTTP/1.1 200"), "{uri} waited for the model: {r}");
         }
+    }
+
+    #[test]
+    fn test_which_model_an_app_asks_for() {
+        let have = ["olmoe_tefq".to_string(), "qwen3_30b_tefq".to_string()];
+        let ask = |name| asked_model(name, "olmoe_tefq", &have);
+        for any in [None, Some(""), Some("maya"), Some("Maya")] {
+            assert_eq!(ask(any), Asked::Any, "{any:?}");
+        }
+        assert_eq!(ask(Some("OLMoE_tefq")), Asked::Model("olmoe_tefq".into()));
+        assert_eq!(ask(Some("qwen3_30b_tefq")), Asked::Model("qwen3_30b_tefq".into()));
+        assert_eq!(ask(Some("gpt-9")), Asked::Unknown);
+    }
+
+    #[test]
+    fn test_an_app_gets_the_model_it_names_and_is_told_which_one_answered() {
+        use crate::maya::accounts::AccountKind;
+        let root = std::env::temp_dir().join(format!("sri_api_names_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // `api_with` loads sri_api_named_<pid>; the second model lies beside it.
+        let first = std::env::temp_dir().join(format!("sri_api_named_{}", std::process::id()));
+        let own = root.join("own").join("second");
+        crate::tefq_engine::tests::write_synthetic_pack(&own, 1024);
+        let mut app = crate::maya::app::AppState::open(root.clone()).unwrap();
+        crate::maya::models::add(&root, None, &own.display().to_string()).unwrap();
+        app.use_setup(crate::maya::setup::Setup { models_dir: Some(root.join("none")), ..Default::default() });
+        app.set_model_dir(&first);
+        let app = Arc::new(app);
+        let (state, port) = api_with("named", 1024, Some(Arc::clone(&app)));
+        let first = first.file_name().unwrap().to_str().unwrap().to_string();
+        let listed = || json_of(&ask(port, "GET", "/v1/models", b""))["data"].as_array().unwrap().iter().map(|m| (m["id"].as_str().unwrap().to_string(), m["loaded"] == true)).collect::<Vec<_>>();
+        assert_eq!(listed(), [(first.clone(), true), ("second".into(), false)]);
+        let answered = |name: &str, stream: bool| {
+            let r = chat(port, "a", json!({ "model": name, "stream": stream }));
+            let body = r.lines().find_map(|l| l.strip_prefix("data: ")).map(str::to_string);
+            body.map_or_else(|| json_of(&r), |b| serde_json::from_str(&b).unwrap())["model"].as_str().unwrap_or(&r).to_string()
+        };
+        assert_eq!(answered("maya", false), first, "the name it asked with is not repeated");
+        assert_eq!((answered("second", false), answered("maya", true)), ("second".into(), "second".into()));
+        assert!(listed().contains(&("second".into(), true)));
+        let r = chat(port, "a", json!({ "model": "gpt-9" }));
+        assert!(r.starts_with("HTTP/1.1 404") && r.contains("/v1/models"), "{r}");
+        assert_eq!(crate::maya::setup::load(&root).model, None, "the owner's choice for the next start stays");
+
+        state.lock().unwrap().unload();
+        assert!(ask(port, "GET", "/health", b"").starts_with("HTTP/1.1 200"));
+        assert!(listed().iter().all(|(_, loaded)| !loaded));
+        assert_eq!(answered("SECOND", false), "second", "loaded again for the answer");
+
+        // In an office only an administrator changes the model.
+        let mut accounts = crate::maya::accounts::AccountStore::load(&crate::maya::app::AppState::accounts_path(&root)).unwrap();
+        accounts.add("ravi", AccountKind::Office, "battery staple", 1_000).unwrap();
+        accounts.save(&crate::maya::app::AppState::accounts_path(&root)).unwrap();
+        app.account_count(); // reads the accounts again
+        crate::tefq_engine::tests::write_synthetic_pack(&root.join("own").join("third"), 1024);
+        crate::maya::models::add(&root, None, &root.join("own").join("third").display().to_string()).unwrap();
+        assert!(chat(port, "a", json!({ "model": "third" })).starts_with("HTTP/1.1 403"));
+        assert_eq!(answered("second", false), "second");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

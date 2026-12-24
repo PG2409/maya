@@ -5,8 +5,10 @@ use crate::budget::{ConstraintStrategyPlanner, HardwareInfo};
 use crate::doctor::DoctorEngine;
 use crate::inspect::SafetensorsInspector;
 use crate::local_model::Gguf;
+use crate::maya::download;
 use crate::tefq_engine::TefqMoeEngine;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Plain English text every working model finds fairly predictable.
@@ -24,6 +26,75 @@ pub enum Fit {
     WontFit,
 }
 
+/// Where a model is read from while it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunsFrom {
+    Card,
+    Memory,
+    Disk,
+}
+
+/// `card` and `ram` are what is left of each after the system's share.
+pub fn runs_from(bytes: u64, card: u64, ram: u64) -> RunsFrom {
+    if bytes <= card {
+        RunsFrom::Card
+    } else if bytes <= card.saturating_add(ram) {
+        RunsFrom::Memory
+    } else {
+        RunsFrom::Disk
+    }
+}
+
+/// Where a model of this size would run on this computer.
+pub fn runs_from_here(bytes: u64) -> RunsFrom {
+    place(bytes, &HardwareInfo::from(&DoctorEngine::probe()))
+}
+
+fn place(bytes: u64, hw: &HardwareInfo) -> RunsFrom {
+    let card = hw.vram_total_bytes.saturating_sub(hw.wddm_reserve_bytes);
+    let ram = hw.ram_total_bytes.saturating_sub(hw.os_ram_reserve_bytes);
+    runs_from(bytes, card as u64, ram as u64)
+}
+
+/// A shorter answer says little about speed.
+const SPEED_TOKENS: usize = 16;
+
+/// Tokens a second in each model's last long enough answer, by folder. No text is kept.
+#[derive(Default)]
+pub struct Speeds {
+    file: Option<PathBuf>,
+    by_folder: BTreeMap<PathBuf, f32>,
+}
+
+impl Speeds {
+    /// Keeps the speeds in Maya's data folder from now on. A damaged file counts as empty.
+    pub fn open(&mut self, root: &Path) {
+        let file = root.join("speeds.json");
+        self.by_folder = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        self.file = Some(file);
+    }
+
+    pub fn note(&mut self, dir: &Path, tokens: usize, per_second: f64) {
+        if tokens < SPEED_TOKENS || !per_second.is_finite() || per_second <= 0.0 {
+            return;
+        }
+        self.by_folder.insert(real(dir), per_second as f32);
+        let (Some(file), Ok(text)) = (&self.file, serde_json::to_string(&self.by_folder)) else { return };
+        if let Err(e) = super::save_file(file, text) {
+            crate::maya::log::error(&format!("speed not saved: {e}"));
+        }
+    }
+
+    pub fn of(&self, dir: &Path) -> Option<f32> {
+        self.by_folder.get(&real(dir)).copied()
+    }
+}
+
+fn real(dir: &Path) -> PathBuf {
+    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelEntry {
     pub id: String,
@@ -31,7 +102,20 @@ pub struct ModelEntry {
     pub model_type: String,
     /// The user added this folder, so it can be taken off the list again.
     pub added: bool,
+    /// Maya downloaded it, so Maya can delete it.
+    pub downloaded: bool,
     pub fit: Option<Fit>,
+    pub runs_from: Option<RunsFrom>,
+}
+
+impl RunsFrom {
+    pub fn text(self) -> &'static str {
+        match self {
+            RunsFrom::Card => "Runs on the graphics card",
+            RunsFrom::Memory => "Uses the card and memory",
+            RunsFrom::Disk => "Reads from the disk while it answers: expect minutes, not seconds",
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -57,7 +141,7 @@ fn save(root: &Path, s: &Saved) -> Result<(), String> {
     super::save_file(&saved_path(root), text).map_err(|e| format!("Couldn't save the model list: {e}"))
 }
 
-/// All usable packs, as `(entry, folder)`. `fit` is left empty; see [`add_fit`].
+/// All usable packs, as `(entry, folder)`. `fit` and `runs_from` are left empty; see [`add_fit`].
 pub fn discover(root: &Path, models_dir: Option<&Path>) -> Vec<(ModelEntry, PathBuf)> {
     let mut near: Vec<PathBuf> = models_dir
         .and_then(|d| std::fs::read_dir(d).ok())
@@ -65,6 +149,7 @@ pub fn discover(root: &Path, models_dir: Option<&Path>) -> Vec<(ModelEntry, Path
         .flatten()
         .flatten()
         .map(|e| e.path())
+        .filter(|d| !d.extension().is_some_and(|x| x == download::UNFINISHED))
         // Downloaded GGUF models often sit one folder deeper, in a folder named after their size.
         .flat_map(|d| {
             let deeper = if is_model(&d) { None } else { std::fs::read_dir(&d).ok() };
@@ -89,17 +174,14 @@ pub fn discover(root: &Path, models_dir: Option<&Path>) -> Vec<(ModelEntry, Path
             id = format!("{name}-{n}");
             n += 1;
         }
-        let entry = ModelEntry { id, bytes: size_of(&dir), model_type: if is_pack(&dir) { head(&dir).model_type } else { "llama.cpp".into() }, added: is_added, fit: None };
+        let entry = ModelEntry { id, bytes: size_of(&dir), model_type: if is_pack(&dir) { head(&dir).model_type } else { "llama.cpp".into() }, added: is_added, downloaded: download::Kept::load(&dir).is_some(), fit: None, runs_from: None };
         out.push((entry, dir));
     }
     out
 }
 
-fn same_folder(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    real(a) == real(b)
 }
 
 fn is_pack(dir: &Path) -> bool {
@@ -152,6 +234,7 @@ fn judge_fit(list: &mut [(ModelEntry, PathBuf)], mut hw: HardwareInfo) {
     hw.vram_free_bytes = hw.vram_total_bytes;
     hw.ram_free_bytes = hw.ram_total_bytes;
     for (entry, dir) in list {
+        entry.runs_from = Some(place(entry.bytes, &hw));
         if !is_pack(dir) {
             // llama.cpp reads what doesn't fit from the disk, so any size runs, however slowly.
             let room = hw.vram_total_bytes.saturating_sub(hw.wddm_reserve_bytes) as u64;
@@ -231,6 +314,24 @@ pub fn forget(root: &Path, models_dir: Option<&Path>, id: &str) -> Result<(), St
     save(root, &s)
 }
 
+/// Deletes a model that Maya downloaded, and only the files Maya wrote. `name_again` is what the
+/// user typed to confirm.
+pub fn delete(root: &Path, models_dir: Option<&Path>, id: &str, name_again: &str, in_use: Option<&Path>) -> Result<(), String> {
+    let (entry, dir) = discover(root, models_dir).into_iter().find(|(e, _)| e.id == id).ok_or("No such model")?;
+    let home = models_dir.ok_or("There is no models folder")?;
+    if entry.added || !dir.parent().is_some_and(|p| same_folder(p, home)) || real(&dir).parent() != Some(real(home).as_path()) {
+        return Err("Only a model in Maya's own models folder can be deleted here".into());
+    }
+    let kept = download::Kept::load(&dir).ok_or("Maya didn't download this model, so it won't delete it. You can delete its folder yourself")?;
+    if in_use.is_some_and(|d| same_folder(d, &dir)) {
+        return Err("This model is in use. Use another one first".into());
+    }
+    if name_again.trim() != id {
+        return Err("Type the model's name exactly as it is shown".into());
+    }
+    kept.remove(&dir)
+}
+
 /// Refuses a model whose answers would be noise (a broken download or conversion).
 pub fn health(engine: &mut TefqMoeEngine) -> Result<f32, String> {
     let sample: String = HEALTH_SAMPLE.chars().take(HEALTH_CHARS).collect();
@@ -272,6 +373,27 @@ mod tests {
         judge_fit(&mut list, hw);
         let got: Vec<_> = list.iter().map(|(e, _)| (e.id.as_str(), e.bytes, e.fit)).collect();
         assert_eq!(got, [("deep-IQ2", 9_000, Some(Fit::Slow)), ("tars", 7, Some(Fit::Fits))]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_where_a_model_runs_and_which_speeds_are_kept() {
+        const GB: u64 = 1 << 30;
+        let at = |gb: u64| runs_from(gb * GB, 7 * GB, 12 * GB);
+        assert_eq!([at(4), at(7), at(18), at(72)], [RunsFrom::Card, RunsFrom::Card, RunsFrom::Memory, RunsFrom::Disk]);
+        let root = temp("speeds");
+        let mut s = Speeds::default();
+        s.open(&root);
+        s.note(&root, 15, 9.0);
+        s.note(&root, 16, f64::NAN);
+        assert_eq!(s.of(&root), None, "too short, or no number");
+        s.note(&root, 16, 1.25);
+        let mut again = Speeds::default();
+        again.open(&root);
+        assert_eq!(again.of(&root.join(".")), Some(1.25), "kept for the next start");
+        std::fs::write(root.join("speeds.json"), "{").unwrap();
+        again.open(&root);
+        assert_eq!(again.of(&root), None);
         let _ = std::fs::remove_dir_all(root);
     }
 

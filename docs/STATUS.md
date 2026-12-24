@@ -177,3 +177,19 @@ Import cycles to break in Phase 1 (from the graph report): `model.rs ↔ olmoe.r
 **Not checked / awaiting owner:**
 - Live `/v1/chat/completions` `input_audio` end-to-end on real Qwen3-Omni encoders (checked via unit/integration tests and UI-TARS `no-ears` 400 path).
 - Task 8 Step 2 live walkthrough with the owner watching on the real Maya app.
+
+---
+
+## Blueprint Phase 2: one place for every model (2026-12-24)
+
+**Built (Tasks 9–15, not committed yet):**
+- **One address for every model** (`src/server.rs`): `/v1/models` lists the installed models, `/v1/chat/completions` answers with the model it names, and `maya` means whichever is in use. An unknown name gets 404, an office account that is not an administrator can't switch (403), and nobody can switch while a goal is working (409).
+- **Free memory** (`src/maya/setup.rs`, `src/maya/models.rs`): by hand, or after some minutes without a question. The next question loads the model again.
+- **Downloads** (`src/maya/download.rs`): repository, then variant with its size and where it would run. Room is checked first and each part after. A stopped download goes on where it was, and a dropped connection is tried again while data still arrives.
+- **Models page** (`ui/index.html`, `ui/app.js`) with the speed of the last long enough answer (`speeds.json`: numbers only).
+- **Leave a goal with a bigger model** (`src/maya/app/goals.rs`, `src/maya/later.rs`): now or at a time, at most 8 hours, on this computer only. The earlier model comes back afterwards.
+- **Command line** (`src/main.rs`): `sri list`, `sri pull <owner/name> [variant]`.
+
+**Measured:** switching from OLMoE to Qwen3-30B 15 s; unloading Qwen3-30B took the card from 6,492 to 92 MiB, and loading it again took 9 s; DeepSeek V4.1 Flash loads in 25 to 44 s, and a goal of two steps took it 12 minutes. The settings tried for DeepSeek are in `docs/PARETO.md`.
+
+**Not checked / awaiting owner:** a walk through the Models page with the owner watching (Task 15 Step 5), a download larger than 0.2 GB, and three of the five DeepSeek settings (C, D and E: the computer ran low on memory). The audit is in `docs/audits/AUDIT_2026-12-24_BLUEPRINT.md`.

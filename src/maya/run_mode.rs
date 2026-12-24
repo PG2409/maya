@@ -1,7 +1,7 @@
 //! Offline, online or hybrid: where a model call may run. Chosen per personal account, and once for
 //! the whole office by an administrator.
 
-use crate::maya::accounts::AccountKind;
+use crate::maya::accounts::{space_dir, AccountKind, AccountStore};
 use crate::maya::board::Thinking;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -63,6 +63,13 @@ pub fn save(root: &Path, kind: AccountKind, space: &Path, s: &RunSettings) -> Re
     super::save_file(&p, text).map_err(|e| format!("Couldn't save the setting: {e}"))
 }
 
+/// Whether any account on this computer chose "No internet at all". The command line has no account
+/// of its own, so it keeps to the strictest one.
+pub fn cut_off(root: &Path) -> Result<bool, String> {
+    let all = AccountStore::load(&root.join("accounts.json"))?.accounts;
+    Ok(all.iter().any(|a| load(root, a.kind, &space_dir(root, a.kind, &a.id)).no_internet))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +93,27 @@ mod tests {
             let cut: Vec<bool> = places[2..].iter().map(|p| allows(&RunSettings { mode, no_internet: true }, p).is_ok()).collect();
             assert_eq!(cut, [false, false], "{mode:?} with no internet");
         }
+    }
+
+    #[test]
+    fn test_one_account_without_internet_is_enough() {
+        let root = std::env::temp_dir().join(format!("maya_cut_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(cut_off(&root), Ok(false));
+        let mut accounts = AccountStore::default();
+        for name in ["asha", "mina"] {
+            accounts.add(name, AccountKind::Personal, "correct horse", 1_000).unwrap();
+        }
+        accounts.save(&root.join("accounts.json")).unwrap();
+        assert_eq!(cut_off(&root), Ok(false));
+        let id = accounts.find("mina").unwrap().id.clone();
+        let space = space_dir(&root, AccountKind::Personal, &id);
+        std::fs::create_dir_all(&space).unwrap();
+        save(&root, AccountKind::Personal, &space, &RunSettings { no_internet: true, ..RunSettings::default() }).unwrap();
+        assert_eq!(cut_off(&root), Ok(true));
+        std::fs::write(root.join("accounts.json"), "{").unwrap();
+        assert!(cut_off(&root).is_err(), "an unreadable list is not a yes");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

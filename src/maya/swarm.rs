@@ -550,7 +550,7 @@ impl Places {
         };
         found.ok_or_else(|| {
             match self.mode {
-                RunMode::Offline => "No model is loaded. Choose one in Settings, under Models.",
+                RunMode::Offline => "No model is loaded. Choose one on the Models page.",
                 RunMode::Online => "Maya is set to work online but has no key yet. Add one in Settings.",
                 RunMode::Hybrid => "No model is available",
             }
@@ -566,6 +566,13 @@ pub struct Limits {
     pub calls: u32,
     /// Checked between calls: a call that is running is not cut off.
     pub time: Duration,
+}
+
+impl Limits {
+    /// For a goal left alone with a model that may write one token a second.
+    pub fn overnight() -> Self {
+        Self { calls: 30, time: Duration::from_secs(8 * 3600) }
+    }
 }
 
 impl Default for Limits {
