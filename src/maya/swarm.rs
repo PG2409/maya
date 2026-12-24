@@ -3,14 +3,15 @@
 
 use crate::maya::board::extract::{extract, View};
 use crate::maya::board::store::BoardStore;
-use crate::maya::board::{Board, ContextKind, ContextNode, Edge, EdgeKind, Event, Role, TaskStatus, Thinking};
+use crate::maya::board::{Action, Board, ContextKind, ContextNode, Edge, EdgeKind, Event, Role, TaskStatus, Thinking, WorkerNode, YOU};
 use crate::maya::graph1::code_team::TestOutcome;
 use crate::maya::graph1::graph::TaskNode;
 use crate::maya::{project, recipes};
 use crate::maya::run_mode::RunMode;
+use crate::maya::supervise::Control;
+use crate::maya::tools::{self, Decision, Tool};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// One step's context on this computer (the small model reads 4k tokens in all).
@@ -41,6 +42,15 @@ const WRITE_SHAPE: &str = "Reply with the changed code note in full and nothing 
 pub const SUGGEST_SHAPE: &str = "Reply with 2 to 4 lines and nothing else. Each line calls the code with plain values and gives the right result, like: add(2, 2) == 4";
 /// The note that holds the user's tests.
 const TESTS: &str = "tests";
+
+/// How a patch is refused that was made from something older than the board.
+const STALE: &str = "stale:";
+
+const PICK_SHAPE: &str = r#"Choose the files to read, the most useful first, at most 4. Reply with one line of JSON with paths copied from the list: {"read":["a path","another path"]}"#;
+/// Files found, files read, and how much of them all the writer and the checker get.
+const MAX_FOUND: usize = 12;
+const MAX_READ: usize = 4;
+const FILE_TOKENS: usize = 1_200;
 
 const CHECK_SHAPE: &str = r#"Check the result against the objective. Reply with one line of JSON: {"pass":true or false,"why":"short reason"}"#;
 
@@ -141,7 +151,7 @@ pub fn create_as(space: &Path, text: &str, ask: &str, material: &str, space_kind
     create_from(space, text, &parts, steps, space_kind, user_id)
 }
 
-fn create_from(space: &Path, text: &str, parts: &[String], steps: Vec<(TaskNode, Vec<usize>)>, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
+pub(crate) fn create_from(space: &Path, text: &str, parts: &[String], steps: Vec<(TaskNode, Vec<usize>)>, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
     let code = steps.iter().any(|(t, _)| t.role == Some(Role::Coder));
     let kind = if code { ContextKind::Symbol } else { ContextKind::DocSection };
     let mut store = BoardStore::create(space, text, space_kind, user_id)?;
@@ -261,7 +271,7 @@ fn check(b: &Board, p: &Patch) -> Result<Vec<Event>, String> {
         return Err("the step isn't running".into());
     }
     if let Some(old) = p.read.iter().find(|id| b.newest(id).map(|n| &n.id) != Some(*id)) {
-        return Err(format!("stale: '{old}' changed while the step ran"));
+        return Err(format!("{STALE} '{old}' changed while the step ran"));
     }
     let auditor = task.role == Some(Role::Auditor);
     let mine = |id: &str| b.edges.iter().any(|e| e.kind == EdgeKind::ProducedBy && e.from == id && e.to == p.task);
@@ -354,16 +364,16 @@ pub struct Change {
     pub new: String,
 }
 
+/// The part of the project that the writer was given to change.
+fn block_to_change(b: &Board) -> Option<&ContextNode> {
+    project_root(b)?;
+    let given = b.edges.iter().rev().filter(|e| e.kind == EdgeKind::RequiresContext && e.from == "write");
+    given.filter_map(|e| b.contexts.get(&e.to)).find(|n| n.kind == ContextKind::Symbol)
+}
+
 /// The change this goal proposes to the project, as last written.
 pub fn change(b: &Board) -> Option<Change> {
-    project_root(b)?;
-    let block = b
-        .edges
-        .iter()
-        .rev()
-        .filter(|e| e.kind == EdgeKind::RequiresContext && e.from == "write")
-        .filter_map(|e| b.contexts.get(&e.to))
-        .find(|n| n.kind == ContextKind::Symbol)?;
+    let block = block_to_change(b)?;
     let new = project::fit(&block.text, &code_of(&output(b, "write")?.text));
     Some(Change { path: block.source.clone(), old: block.text.clone(), new })
 }
@@ -485,6 +495,25 @@ pub trait Thinker {
         None
     }
 
+    /// Keeps this project file for the goal, or says who has it.
+    fn lease(&mut self, _path: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Files that may matter for this request, best first, and whether each is confidential.
+    fn find_files(&mut self, _request: &str, _most: usize) -> Result<Vec<(String, bool)>, String> {
+        Err("No folder is open".into())
+    }
+
+    fn read_file(&mut self, _path: &str) -> Result<Block, String> {
+        Err("No folder is open".into())
+    }
+
+    /// Sends or saves the finished text. Called only after the user's OK for exactly this.
+    fn carry_out(&mut self, _then: &recipes::Then, _text: &str) -> Result<String, String> {
+        Err("This can't be done here".into())
+    }
+
     /// The project file as it would be with this change. Nothing is written.
     fn patched(&mut self, _change: &Change) -> Result<String, String> {
         Err("No project is open".into())
@@ -588,12 +617,109 @@ pub enum Outcome {
     /// The check kept failing, or a model couldn't answer. Says why.
     NeedsYou(String),
     Stopped,
+    /// Everything that is left waits for a step the user paused.
+    Paused,
 }
 
 fn set(store: &mut BoardStore, task: &str, to: TaskStatus) -> Result<(), String> {
     let from = store.board().tasks.get(task).ok_or("no such step")?.status;
     if from != to {
         store.append(Event::Status { task: task.into(), from, to })?;
+    }
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Puts a new worker on a step: who it works for, which tools it has, and until when.
+fn begin(store: &mut BoardStore, ctl: &Control, id: &str, limits: &Limits) -> Result<String, String> {
+    let b = store.board();
+    let (role, goal) = (b.tasks.get(id).ok_or("no such step")?.role.unwrap_or(Role::Coder), b.goal.as_ref());
+    let (allow, ask) = tools::for_role(role);
+    let worker = WorkerNode {
+        agent_id: format!("{id}#{}", b.workers.values().filter(|w| w.task == id).count() + 1),
+        owner_user_id: goal.map(|g| g.user_id.clone()).unwrap_or_default(),
+        workspace_kind: goal.map(|g| g.space.clone()).unwrap_or_default(),
+        role,
+        task: id.into(),
+        allow,
+        ask,
+        // A last answer may still be on its way when the goal's own time is over.
+        expires_at: unix_now() + 2 * limits.time.as_secs() + 60,
+    };
+    let name = worker.agent_id.clone();
+    store.append(Event::Worker(worker))?;
+    set(store, id, TaskStatus::Running)?;
+    ctl.begin(id);
+    Ok(name)
+}
+
+/// Writes down one use of a tool.
+pub fn log(store: &mut BoardStore, worker: &str, task: &str, tool: Tool, target: &str, decision: Decision, detail: &str) -> Result<(), String> {
+    let short = |s: &str| s.chars().take(300).collect::<String>();
+    let a = Action { worker: worker.into(), task: task.into(), tool, target: short(target), decision, key: String::new(), detail: short(detail) };
+    store.append(Event::Action(a)).map(drop)
+}
+
+/// The steps that build on this one, directly or not.
+pub fn after(b: &Board, step: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    // Each round finds at least one more, so this ends.
+    while let Some(t) = b.tasks.values().find(|t| !found.contains(&t.id) && t.deps.iter().any(|d| d == step || found.contains(d))) {
+        found.push(t.id.clone());
+    }
+    found
+}
+
+/// A step's result as the user may change it: its text and version.
+pub fn editable<'a>(b: &'a Board, step: &str) -> Option<&'a ContextNode> {
+    let role = b.tasks.get(step)?.role;
+    if matches!(role, Some(Role::Auditor | Role::Action | Role::Retriever)) || b.tasks[step].actual == Some(Thinking::None) {
+        return None;
+    }
+    output(b, step)
+}
+
+/// Puts the user's text in place of a step's result, as a new version. What was built on the old one
+/// is done again.
+pub fn edit(store: &mut BoardStore, step: &str, text: &str, version: u32) -> Result<(), String> {
+    let old = editable(store.board(), step).ok_or("There is nothing to change in this step")?;
+    if old.version != version {
+        return Err("This changed since you opened it. Open it again first.".into());
+    }
+    if text.trim().is_empty() {
+        return Err("The text is empty".into());
+    }
+    let n = version + 1;
+    let new = ContextNode { confidential: old.confidential, ..node(format!("{step}.v{n}"), old.kind, &old.source, text.trim(), n) };
+    let (old, id) = (old.id.clone(), new.id.clone());
+    store.append(Event::Context(new))?;
+    store.append(edge(EdgeKind::ProducedBy, &id, step))?;
+    store.append(edge(EdgeKind::Supersedes, &id, &old))?;
+    log(store, YOU, step, Tool::Edit, &id, Decision::Done, "")?;
+    if store.board().tasks.get(step).is_some_and(|t| t.status == TaskStatus::Running) {
+        // Its agent is writing the next version now: it starts again from this one.
+        require(store, step, &id)?;
+    } else {
+        set(store, step, TaskStatus::Verified)?;
+    }
+    for t in after(store.board(), step) {
+        // One that runs notices by itself that what it read is old.
+        if store.board().tasks.get(&t).is_some_and(|t| t.status != TaskStatus::Running) {
+            set(store, &t, TaskStatus::Pending)?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts in what the user changed while the goal ran.
+pub fn take_edits(store: &mut BoardStore, ctl: &Control) -> Result<(), String> {
+    for e in ctl.take_edits() {
+        if let Err(why) = edit(store, &e.step, &e.text, e.version) {
+            store.append(Event::Rejected { task: e.step, reason: format!("Your change wasn't used: {why}") })?;
+        }
     }
     Ok(())
 }
@@ -685,7 +811,8 @@ pub fn unchecked(b: &Board) -> bool {
 pub fn shape_for(b: &Board, step: &str) -> &'static str {
     match (b.tasks.get(step).and_then(|t| t.role), project_root(b).is_some(), step) {
         (Some(Role::Auditor), ..) => CHECK_SHAPE,
-        (_, _, "write") if recipes::of(b).is_some_and(|r| !matches!(r, recipes::Recipe::Shared { .. })) => recipes::SHAPE,
+        (Some(Role::Retriever), ..) => PICK_SHAPE,
+        (_, _, "write") if recipes::of(b).is_some_and(|r| !matches!(r, recipes::Recipe::Shared { .. } | recipes::Recipe::Files { .. })) => recipes::SHAPE,
         (_, true, "find") => FIND_SHAPE,
         (_, true, "write") => WRITE_SHAPE,
         _ => PLAIN_SHAPE,
@@ -721,13 +848,15 @@ fn view_for(store: &mut BoardStore, id: &str, to: &Thinking) -> Result<View, Str
 }
 
 /// Runs every step that isn't finished. Safe to call again after a stop or a crash.
-pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, stop: &AtomicBool, limits: &Limits) -> Result<Outcome, String> {
+pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, ctl: &Control, limits: &Limits) -> Result<Outcome, String> {
     let checked = store.board().tasks.values().any(|t| t.role == Some(Role::Auditor) && t.deps.iter().any(|d| d == "write"));
     if !checked {
         return Err("A plan without a check step can't run".into());
     }
     let (started, mut calls) = (Instant::now(), 0u32);
     let mut down: Vec<Thinking> = Vec::new();
+    // Models that gave a step the same refused result again.
+    let mut stuck: HashMap<String, Vec<Thinking>> = HashMap::new();
     let interrupted: Vec<String> = store
         .board()
         .tasks
@@ -742,12 +871,13 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
         let graph = store.board().task_graph(WHOLE_GOAL)?;
         graph.topo_order.iter().map(|&i| graph.nodes[i].id.clone()).collect()
     };
-    loop {
-        if stop.load(Ordering::Relaxed) {
+    'steps: loop {
+        take_edits(store, ctl)?;
+        if ctl.stopped() {
             return Ok(Outcome::Stopped);
         }
         let b = store.board();
-        let ready: Vec<String> = order
+        let all: Vec<String> = order
             .iter()
             .filter(|id| {
                 b.tasks.get(*id).is_some_and(|t| {
@@ -756,8 +886,12 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
             })
             .cloned()
             .collect();
+        if let Some(id) = all.iter().find(|id| ctl.is_cancelled(id)) {
+            return give_up(store, id, "You cancelled this step. Start the goal again to do it after all.".into());
+        }
+        let ready: Vec<String> = all.iter().filter(|id| !ctl.is_held(id)).cloned().collect();
         let Some(id) = ready.first().cloned() else {
-            return Ok(Outcome::Done);
+            return Ok(if all.is_empty() { Outcome::Done } else { Outcome::Paused });
         };
         let left = if started.elapsed() < limits.time { limits.calls.saturating_sub(calls) } else { 0 };
         let group = beside(store.board(), places, &ready, &down, left as usize);
@@ -765,7 +899,7 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
             let forks: Vec<_> = group.iter().filter_map(|_| thinker.fork()).collect();
             if forks.len() == group.len() {
                 calls += u32::try_from(group.len()).unwrap_or(u32::MAX);
-                match run_beside(store, places, group.into_iter().zip(forks).collect(), &mut down)? {
+                match run_beside(store, places, group.into_iter().zip(forks).collect(), &mut down, ctl, limits)? {
                     Some(out) => return Ok(out),
                     None => continue,
                 }
@@ -775,6 +909,20 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
         let role = task.role.unwrap_or(Role::Coder);
         // The check tries again when the work does, so it counts the work's failures.
         let failed = failures(b, if role == Role::Auditor { "write" } else { &id });
+        let before = output(b, &id).map(|n| (n.id.clone(), n.hash.clone()));
+        if role == Role::Action {
+            match act(store, thinker, ctl, limits, &id)? {
+                Some(out) => return Ok(out),
+                None => continue,
+            }
+        }
+        if role == Role::Retriever {
+            match look(store, places, thinker, ctl, limits, &id, &mut down, &mut calls)? {
+                Some(out) => return Ok(out),
+                None => continue,
+            }
+        }
+        let avoid = |down: &[Thinking]| [down, stuck.get(&id).map_or(&[], Vec::as_slice)].concat();
         // Cheap checks first. When the user gave tests, they are the check: no model is asked.
         let judged = match role {
             Role::Auditor => match judge(store.board(), thinker) {
@@ -788,17 +936,21 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
         let (to, read, reply) = if let Some(done) = done {
             match done {
                 Ok(reply) => {
-                    set(store, &id, TaskStatus::Running)?;
+                    let worker = begin(store, ctl, &id, limits)?;
+                    log(store, &worker, &id, Tool::FindVideos, "YouTube", Decision::Done, "")?;
                     (Thinking::None, Vec::new(), reply)
                 }
                 Err(why) => return give_up(store, &id, why),
             }
         } else if let Some((pass, why)) = judged {
-            set(store, &id, TaskStatus::Running)?;
+            let worker = begin(store, ctl, &id, limits)?;
+            if !tests_of(store.board()).is_empty() {
+                log(store, &worker, &id, Tool::RunTests, "your tests", if pass { Decision::Done } else { Decision::Failed }, &why)?;
+            }
             let read = output(store.board(), "write").map(|n| n.id.clone()).into_iter().collect();
             (Thinking::None, read, serde_json::json!({ "pass": pass, "why": why }).to_string())
         } else {
-            let mut to = match places.choose(&id, role, failed, &down) {
+            let mut to = match places.choose(&id, role, failed, &avoid(&down)) {
                 Ok(to) => to,
                 Err(why) => return Ok(Outcome::NeedsYou(why)),
             };
@@ -816,7 +968,14 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
                     next = other;
                 }
             }
-            set(store, &id, TaskStatus::Running)?;
+            let worker = begin(store, ctl, &id, limits)?;
+            if let Some(path) = block_to_change(store.board()).filter(|_| id == "write").map(|n| n.source.clone()) {
+                if let Err(why) = thinker.lease(&path) {
+                    log(store, &worker, &id, Tool::LockFile, &path, Decision::Refused, &why)?;
+                    return give_up(store, &id, why);
+                }
+                log(store, &worker, &id, Tool::LockFile, &path, Decision::Allowed, "")?;
+            }
             let shape = shape_for(store.board(), &id);
             let (view, reply) = loop {
                 let view = match view_for(store, &id, &to) {
@@ -827,11 +986,18 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
                     return give_up(store, &id, "This goal reached its limit of work. Start it again to give it more.".into());
                 }
                 calls += 1;
-                match thinker.think(&to, &view, shape) {
+                let reply = thinker.think(&to, &view, shape);
+                if reply.is_err() && ctl.halted(&id) {
+                    // Cut off by the user: the step isn't at fault and waits for its next turn.
+                    set(store, &id, TaskStatus::Pending)?;
+                    ctl.end(&id);
+                    continue 'steps;
+                }
+                match reply {
                     Ok(reply) => break (view, reply),
                     Err(ThinkError::Unreachable(why)) => {
                         down.push(to.clone());
-                        let Ok(next) = places.choose(&id, role, failed, &down) else { return give_up(store, &id, why) };
+                        let Ok(next) = places.choose(&id, role, failed, &avoid(&down)) else { return give_up(store, &id, why) };
                         store.append(Event::Rejected { task: id.clone(), reason: format!("{why} Carrying on with another model.") })?;
                         to = next;
                     }
@@ -845,7 +1011,9 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
         };
         // Only an approval needs proof: a refusal costs a retry, a wrong approval costs the user.
         let trusted = role != Role::Auditor || to == Thinking::None || !parse_verdict(&reply).0 || thinker.can_check(&to);
-        store.append(Event::Placed { task: id.clone(), actual: to, read: read.clone() })?;
+        store.append(Event::Placed { task: id.clone(), actual: to.clone(), read: read.clone() })?;
+        ctl.end(&id);
+        take_edits(store, ctl)?;
 
         if role == Role::Auditor {
             let Some(target) = output(store.board(), "write").map(|n| n.id.clone()) else {
@@ -859,9 +1027,17 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
                 (false, _) => format!("Failed the check: {why}"),
             };
             let prefix = if pass { "passed" } else { "review" };
-            let review = node(format!("{prefix}{n}"), ContextKind::Review, "check", &text, n);
-            if let Err(why) = merge(store, &Patch { task: id.clone(), read, ops: vec![Op::Review { target, node: review.clone() }] }) {
-                return give_up(store, &id, why);
+            // After a change by the user the same check runs again, so its results are counted, not its refusals.
+            let count = u32::try_from(store.board().contexts.values().filter(|c| c.kind == ContextKind::Review).count()).unwrap_or(u32::MAX - 1) + 1;
+            let review = node(format!("{prefix}{count}"), ContextKind::Review, "check", &text, count);
+            match merge(store, &Patch { task: id.clone(), read, ops: vec![Op::Review { target, node: review.clone() }] }) {
+                Ok(()) => {}
+                // The user changed the result meanwhile: the new one is checked instead.
+                Err(why) if why.starts_with(STALE) => {
+                    set(store, &id, TaskStatus::Pending)?;
+                    continue;
+                }
+                Err(why) => return give_up(store, &id, why),
             }
             if pass {
                 set(store, &id, TaskStatus::Verified)?;
@@ -879,17 +1055,223 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, s
             continue;
         }
 
-        if let Some(out) = finish(store, &id, read, &reply, block)? {
+        // The same refused result again: more tries with this model only cost time.
+        if failed > 0 && before.as_ref().is_some_and(|(_, hash)| *hash == crate::convert::sha256_digest(reply.trim().as_bytes())) {
+            let used = stuck.entry(id.clone()).or_default();
+            used.push(to);
+            let skip = [down.as_slice(), used].concat();
+            if places.choose(&id, role, failed, &skip).is_err() {
+                let last = store.board().contexts.values().filter(|n| n.kind == ContextKind::Review).max_by_key(|n| n.version);
+                let why = last.map(|n| n.text.clone()).unwrap_or_default();
+                return give_up(store, &id, format!("It gave the same refused result again, so Maya stopped it. {why}. Say more exactly what you want, or choose another model for this step."));
+            }
+            store.append(Event::Rejected { task: id.clone(), reason: "It gave the same refused result again. Another model takes over.".into() })?;
+            set(store, &id, TaskStatus::Pending)?;
+            continue;
+        }
+        if let Some(out) = finish(store, &id, before.map(|(old, _)| old), read, &reply, block)? {
             return Ok(out);
         }
     }
+}
+
+/// The retriever's step. Code finds the files and reads them; the model only says which of the found
+/// ones look useful, and a path it makes up is refused.
+#[allow(clippy::too_many_arguments)]
+fn look(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, ctl: &Control, limits: &Limits, id: &str, down: &mut Vec<Thinking>, calls: &mut u32) -> Result<Option<Outcome>, String> {
+    let request = store.board().goal.as_ref().map(|g| g.text.clone()).unwrap_or_default();
+    let worker = begin(store, ctl, id, limits)?;
+    let found = match thinker.find_files(&request, MAX_FOUND) {
+        Ok(f) if !f.is_empty() => f,
+        Ok(_) => return give_up(store, id, "Nothing in this folder matches the request. Name a file, or a word that is in it.".into()).map(Some),
+        Err(why) => return give_up(store, id, why).map(Some),
+    };
+    log(store, &worker, id, Tool::FindFiles, &request, Decision::Done, &format!("{} files", found.len()))?;
+    let secret = found.iter().any(|(_, c)| *c);
+    let n = store.board().contexts.keys().filter(|k| k.starts_with("files")).count() + 1;
+    let list = found.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join("\n");
+    let list = ContextNode { confidential: secret, ..node(format!("files{n}"), ContextKind::ToolOutput, id, &list, 1) };
+    store.append(Event::Context(list.clone()))?;
+
+    // Two files need no choice. Names of confidential files are not for a model elsewhere.
+    let to = places.choose(id, Role::Retriever, 0, down).ok().filter(|to| found.len() > 2 && !(secret && leaves(to)) && *calls < limits.calls);
+    let (mut picked, mut actual, mut read): (Vec<String>, _, _) = (Vec::new(), Thinking::None, Vec::new());
+    if let Some(to) = to {
+        *calls += 1;
+        let objective = store.board().tasks.get(id).map(|t| t.goal.clone()).unwrap_or_default();
+        let view = View { task: id.into(), objective, nodes: vec![list.clone()], constraints: Vec::new(), left_out: 0 };
+        match thinker.think(&to, &view, PICK_SHAPE) {
+            Ok(reply) => {
+                for path in paths_in(&reply) {
+                    if !found.iter().any(|(p, _)| *p == path) {
+                        log(store, &worker, id, Tool::ReadFile, &path, Decision::Refused, "not one of the files that were found")?;
+                    } else if !picked.contains(&path) {
+                        picked.push(path);
+                    }
+                }
+                (actual, read) = (to, vec![list.id]);
+            }
+            Err(_) if ctl.halted(id) => {
+                set(store, id, TaskStatus::Pending)?;
+                ctl.end(id);
+                return Ok(None);
+            }
+            // The best matches do without a model.
+            Err(ThinkError::Unreachable(_)) => down.push(to),
+            Err(ThinkError::Refused(why)) => return give_up(store, id, why).map(Some),
+        }
+    }
+    picked.truncate(MAX_READ);
+    if picked.is_empty() {
+        picked = found.iter().take(MAX_READ - 1).map(|(p, _)| p.clone()).collect();
+    }
+    let share = FILE_TOKENS / picked.len();
+    let mut done = Vec::new();
+    for path in picked {
+        // A run that was cut off here has already read some.
+        if store.board().contexts.values().any(|c| c.kind == ContextKind::DocSection && c.source == path) {
+            done.push(path);
+            continue;
+        }
+        match thinker.read_file(&path) {
+            Ok(file) => {
+                log(store, &worker, id, Tool::ReadFile, &path, Decision::Done, "")?;
+                for part in best_parts(&file.text, &request, share) {
+                    let n = store.board().contexts.values().filter(|c| c.kind == ContextKind::DocSection).count() + 1;
+                    let part = node(format!("f{n}"), ContextKind::DocSection, &path, &format!("From {path}:\n{part}"), 1);
+                    let part = ContextNode { confidential: file.confidential, ..part };
+                    let made = part.id.clone();
+                    store.append(Event::Context(part))?;
+                    require(store, "write", &made)?;
+                    require(store, "check", &made)?;
+                }
+                done.push(path);
+            }
+            Err(why) => log(store, &worker, id, Tool::ReadFile, &path, Decision::Failed, &why)?,
+        }
+    }
+    if done.is_empty() {
+        return give_up(store, id, "None of the matching files could be read.".into()).map(Some);
+    }
+    store.append(Event::Placed { task: id.into(), actual, read })?;
+    ctl.end(id);
+    let before = output(store.board(), id).map(|n| n.id.clone());
+    finish(store, id, before, Vec::new(), &format!("Read: {}", done.join(", ")), None)
+}
+
+/// The paths a model chose. It may give them as JSON or, when it is small, as plain lines.
+fn paths_in(reply: &str) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Picks {
+        read: Vec<String>,
+    }
+    let json = reply.find('{').zip(reply.rfind('}')).filter(|(a, b)| a < b).map(|(a, b)| &reply[a..=b]);
+    json.and_then(|j| serde_json::from_str::<Picks>(j).ok()).map(|p| p.read).unwrap_or_default().into_iter().take(2 * MAX_READ).collect()
+}
+
+/// The parts of a file that share most words with the request, in the file's own order.
+fn best_parts(text: &str, request: &str, most: usize) -> Vec<String> {
+    let want = crate::maya::taste::words(request);
+    let all = sections(text);
+    let shared = |s: &str| crate::maya::taste::words(s).iter().filter(|w| w.len() > 2 && want.contains(w)).count();
+    let mut ranked: Vec<usize> = (0..all.len()).collect();
+    ranked.sort_by_key(|&i| std::cmp::Reverse(shared(&all[i])));
+    let mut used = 0;
+    let mut keep: Vec<usize> = ranked
+        .into_iter()
+        .filter(|&i| {
+            // The name of the file is added to each part.
+            let n = tokens(&all[i]) + 30;
+            let fits = used + n <= most;
+            used += if fits { n } else { 0 };
+            fits
+        })
+        .collect();
+    keep.sort_unstable();
+    keep.into_iter().map(|i| all[i].clone()).collect()
+}
+
+/// What waits for the user's OK, if anything does.
+pub fn asked(b: &Board) -> Option<&Action> {
+    let (_, last) = b.actions.iter().rev().find(|(_, a)| !a.key.is_empty())?;
+    let waits = last.decision == Decision::Asked && b.tasks.get(&last.task).is_some_and(|t| t.status != TaskStatus::Verified);
+    // An answer that was changed since is another answer: it will be asked about again.
+    (waits && answer(b).is_some_and(|text| last.key == key_of(last.tool, &last.target, &text))).then_some(last)
+}
+
+/// Names one exact action: this tool, this target, this text.
+fn key_of(tool: Tool, target: &str, text: &str) -> String {
+    crate::convert::sha256_digest(format!("{tool:?}\n{target}\n{text}").as_bytes())
+}
+
+/// The last step of some goals: it sends or saves the answer, and only after the user said yes to
+/// exactly this text. Every stage is written down first, so after a crash nothing happens twice.
+fn act(store: &mut BoardStore, thinker: &mut dyn Thinker, ctl: &Control, limits: &Limits, id: &str) -> Result<Option<Outcome>, String> {
+    let (Some(then), Some(text)) = (recipes::then(store.board()), answer(store.board())) else {
+        return give_up(store, id, "There is nothing to send or save".into()).map(Some);
+    };
+    let (tool, target) = then.tool();
+    let key = key_of(tool, &target, &text);
+    let last = store.board().actions.iter().rev().find(|(_, a)| a.task == id && a.key == key).map(|(_, a)| a.decision);
+    let worker = begin(store, ctl, id, limits)?;
+    ctl.end(id);
+    let write = |store: &mut BoardStore, decision: Decision, detail: &str| {
+        store.append(Event::Action(Action { worker: worker.clone(), task: id.into(), tool, target: target.clone(), decision, key: key.clone(), detail: detail.into() })).map(drop)
+    };
+    let may = store.board().workers.get(&worker).map_or(Decision::Refused, |w| tools::decide(w, tool, unix_now()));
+    let made = match last {
+        _ if may != Decision::Asked => {
+            write(store, Decision::Refused, "this agent has no such tool")?;
+            return give_up(store, id, "This agent may not do that".into()).map(Some);
+        }
+        Some(Decision::Approved) => {
+            write(store, Decision::Started, "")?;
+            match thinker.carry_out(&then, &text) {
+                Ok(done) => {
+                    write(store, Decision::Done, &done)?;
+                    done
+                }
+                Err(why) => {
+                    write(store, Decision::Failed, &why)?;
+                    return give_up(store, id, why).map(Some);
+                }
+            }
+        }
+        Some(Decision::Done) => "This was already done.".to_string(),
+        Some(Decision::Refused) => "Not done: you said no.".to_string(),
+        waiting => {
+            let detail = match waiting {
+                Some(Decision::Started) => "Maya closed while doing this, so it may already have happened. Look first.",
+                Some(Decision::Failed) => "It didn't work the last time.",
+                _ => "",
+            };
+            if waiting != Some(Decision::Asked) {
+                write(store, Decision::Asked, detail)?;
+            }
+            set(store, id, TaskStatus::Pending)?;
+            return Ok(Some(Outcome::NeedsYou("The answer is ready. The last step waits for your OK.".into())));
+        }
+    };
+    store.append(Event::Placed { task: id.into(), actual: Thinking::None, read: Vec::new() })?;
+    let before = output(store.board(), id).map(|n| n.id.clone());
+    finish(store, id, before, Vec::new(), &made, None)
+}
+
+/// Writes down the user's answer to what was asked. `key` is the one they were shown.
+pub fn decide(store: &mut BoardStore, step: &str, key: &str, allow: bool) -> Result<(), String> {
+    let waiting = asked(store.board()).filter(|a| a.task == step && a.key == key);
+    let mut a = waiting.cloned().ok_or("This changed since you opened it. Look at it again first.")?;
+    a.worker = YOU.into();
+    a.decision = if allow { Decision::Approved } else { Decision::Refused };
+    a.detail.clear();
+    store.append(Event::Action(a)).map(drop)
 }
 
 /// The ready steps that can run at the same time: this computer's one graphics card takes one of
 /// them, and up to `ONLINE_AT_ONCE` go elsewhere. Only reading steps ever wait for nothing together.
 fn beside(b: &Board, places: &Places, ready: &[String], down: &[Thinking], calls: usize) -> Vec<(String, Thinking)> {
     let (mut here, mut away) = (0, 0);
-    let steps = ready.iter().filter_map(|id| Some((id, b.tasks.get(id)?.role.filter(|r| *r == Role::Doc)?)));
+    let steps = ready.iter().filter_map(|id| Some((id, b.tasks.get(id)?.role.filter(|r| matches!(r, Role::Doc | Role::Researcher))?)));
     steps
         .filter_map(|(id, role)| Some((id.clone(), places.choose(id, role, failures(b, id), down).ok()?)))
         .filter(|(_, to)| {
@@ -903,7 +1285,7 @@ fn beside(b: &Board, places: &Places, ready: &[String], down: &[Thinking], calls
 
 /// Runs these steps at the same time. Each result is saved as it arrives, so one that fails takes
 /// nothing from the others.
-fn run_beside(store: &mut BoardStore, places: &Places, group: Vec<((String, Thinking), Box<dyn Thinker + Send>)>, down: &mut Vec<Thinking>) -> Result<Option<Outcome>, String> {
+fn run_beside(store: &mut BoardStore, places: &Places, group: Vec<((String, Thinking), Box<dyn Thinker + Send>)>, down: &mut Vec<Thinking>, ctl: &Control, limits: &Limits) -> Result<Option<Outcome>, String> {
     let mut work = Vec::new();
     for ((id, to), fork) in group {
         match view_for(store, &id, &to) {
@@ -911,8 +1293,10 @@ fn run_beside(store: &mut BoardStore, places: &Places, group: Vec<((String, Thin
             Err(why) => return give_up(store, &id, why).map(Some),
         }
     }
+    let mut before = HashMap::new();
     for (_, id, ..) in &work {
-        set(store, id, TaskStatus::Running)?;
+        begin(store, ctl, id, limits)?;
+        before.insert(id.clone(), output(store.board(), id).map(|n| n.id.clone()));
     }
     let mut missing: Vec<String> = work.iter().map(|w| w.1.clone()).collect();
     let mut stop: Option<(String, String)> = None;
@@ -930,14 +1314,18 @@ fn run_beside(store: &mut BoardStore, places: &Places, group: Vec<((String, Thin
         drop(tx);
         for (id, to, view, reply) in rx {
             missing.retain(|m| *m != id);
+            let halted = ctl.halted(&id);
+            ctl.end(&id);
+            take_edits(store, ctl)?;
             match reply {
                 Ok(reply) => {
                     let read: Vec<String> = view.nodes.iter().map(|n| n.id.clone()).collect();
                     store.append(Event::Placed { task: id.clone(), actual: to, read: read.clone() })?;
-                    if let Some(Outcome::NeedsYou(why)) = finish(store, &id, read, &reply, None)? {
+                    if let Some(Outcome::NeedsYou(why)) = finish(store, &id, before.remove(&id).flatten(), read, &reply, None)? {
                         stop.get_or_insert((id, why));
                     }
                 }
+                Err(_) if halted => set(store, &id, TaskStatus::Pending)?,
                 Err(ThinkError::Unreachable(why)) => {
                     if !down.contains(&to) {
                         down.push(to);
@@ -963,9 +1351,15 @@ fn run_beside(store: &mut BoardStore, places: &Places, group: Vec<((String, Thin
     stop.map(|(id, why)| give_up(store, &id, why)).transpose()
 }
 
-/// Saves what a working step produced. `Some` when the goal has to stop.
-fn finish(store: &mut BoardStore, id: &str, read: Vec<String>, reply: &str, block: Option<String>) -> Result<Option<Outcome>, String> {
+/// Saves what a working step produced. `Some` when the goal has to stop. `before` is the step's own
+/// result as it was when it started: if the user changed that since, their version stays and the
+/// step works on from it.
+fn finish(store: &mut BoardStore, id: &str, before: Option<String>, read: Vec<String>, reply: &str, block: Option<String>) -> Result<Option<Outcome>, String> {
     let old = output(store.board(), id).map(|n| (n.id.clone(), n.version));
+    if old.as_ref().map(|(o, _)| o) != before.as_ref() {
+        set(store, id, TaskStatus::Pending)?;
+        return Ok(None);
+    }
     let version = old.as_ref().map_or(1, |(_, v)| v + 1);
     // The coder's notes are its reasoning, which the checker must not read.
     let kind = if id == "find" { ContextKind::Reasoning } else { ContextKind::ToolOutput };
@@ -974,8 +1368,14 @@ fn finish(store: &mut BoardStore, id: &str, read: Vec<String>, reply: &str, bloc
         Some((old, _)) => Op::Supersede { old, node: made },
         None => Op::Add(made),
     };
-    if let Err(why) = merge(store, &Patch { task: id.to_string(), read: read.clone(), ops: vec![op] }) {
-        return give_up(store, id, why).map(Some);
+    match merge(store, &Patch { task: id.to_string(), read: read.clone(), ops: vec![op] }) {
+        Ok(()) => {}
+        // What it read has a newer version, so it reads that one and does its step again.
+        Err(why) if why.starts_with(STALE) => {
+            set(store, id, TaskStatus::Pending)?;
+            return Ok(None);
+        }
+        Err(why) => return give_up(store, id, why).map(Some),
     }
     recipes::after_step(store, id, &format!("{id}.v{version}"))?;
     set(store, id, TaskStatus::Verified)?;
@@ -1002,9 +1402,12 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     const PASS: &str = r#"{"pass":true,"why":"ok"}"#;
     const FAIL: &str = r#"{"pass":false,"why":"misses the date"}"#;
+
+    type Meanwhile = (usize, std::sync::Arc<Control>, fn(&Control));
 
     #[derive(Default)]
     struct Script {
@@ -1014,9 +1417,16 @@ mod tests {
         runs: VecDeque<TestOutcome>,
         weak: bool,
         file: String,
+        leases: Option<(crate::maya::supervise::Leases, String)>,
+        /// What the user does while the n-th answer is being written.
+        meanwhile: Option<Meanwhile>,
     }
 
     impl Thinker for Script {
+        fn lease(&mut self, path: &str) -> Result<(), String> {
+            self.leases.as_ref().map_or(Ok(()), |(l, goal)| l.take(Path::new(path), goal, Duration::from_secs(60)))
+        }
+
         fn can_check(&mut self, to: &Thinking) -> bool {
             !self.weak || leaves(to)
         }
@@ -1041,6 +1451,12 @@ mod tests {
                 _ => "here".into(),
             });
             self.seen.push((matches!(to, Thinking::ThisComputer { .. }), view.clone()));
+            if let Some((_, ctl, act)) = self.meanwhile.as_ref().filter(|(n, ..)| *n == self.seen.len()) {
+                act(ctl);
+                if ctl.halted(&view.task) && matches!(to, Thinking::ThisComputer { .. }) {
+                    return Err(ThinkError::Refused("Stopped.".into()));
+                }
+            }
             self.replies.pop_front().unwrap_or_else(|| Ok(PASS.into()))
         }
     }
@@ -1069,7 +1485,7 @@ mod tests {
     }
 
     fn go(store: &mut BoardStore, p: &Places, s: &mut Script) -> Outcome {
-        run(store, p, s, &AtomicBool::new(false), &Limits::default()).unwrap()
+        run(store, p, s, &Control::default(), &Limits::default()).unwrap()
     }
 
     fn goal(tag: &str, text: &str, material: &str) -> (PathBuf, BoardStore) {
@@ -1238,7 +1654,7 @@ mod tests {
 
         let (dir, mut store) = goal("beside", "sum it up", &long);
         assert!(reads(&store) > ONLINE_AT_ONCE);
-        let stop = AtomicBool::new(false);
+        let stop = Control::default();
         let mut c = Crowd::default();
         let online_only = places(RunMode::Online, false, true);
         assert_eq!(run(&mut store, &online_only, &mut c, &stop, &Limits::default()), Ok(Outcome::Done));
@@ -1335,7 +1751,8 @@ mod tests {
     #[test]
     fn test_a_goal_resumes_after_a_stop_or_a_crash() {
         let (dir, mut store) = goal("resume", "when", "");
-        let stop = AtomicBool::new(true);
+        let stop = Control::default();
+        stop.stop();
         let offline = places(RunMode::Offline, true, false);
         assert_eq!(run(&mut store, &offline, &mut Script::default(), &stop, &Limits::default()).unwrap(), Outcome::Stopped);
         set(&mut store, "write", TaskStatus::Running).unwrap();
@@ -1396,7 +1813,7 @@ mod tests {
     #[test]
     fn test_limits_stop_a_goal_and_a_plan_needs_a_check() {
         let p = places(RunMode::Offline, true, false);
-        let stop = AtomicBool::new(false);
+        let stop = Control::default();
         let (dir, mut store) = goal("limit", "when is the launch", "");
         let one = Limits { calls: 1, ..Default::default() };
         let mut s = script(&["May"]);
@@ -1414,6 +1831,277 @@ mod tests {
         let mut store = BoardStore::create(&dir, "x", "personal", "u").unwrap();
         store.append(Event::Task(step("write", Role::Researcher, "x".into(), &[]))).unwrap();
         assert!(run(&mut store, &p, &mut Script::default(), &stop, &Limits::default()).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn status(s: &BoardStore, id: &str) -> TaskStatus {
+        s.board().tasks[id].status
+    }
+
+    #[test]
+    fn test_two_goals_never_change_the_same_file_at_once() {
+        let leases = crate::maya::supervise::Leases::default();
+        let block = |path: &str| [Block { path: path.into(), text: "function f(t) {\n  return false;\n}\n".into(), confidential: false }];
+        let start = |tag: &str, path: &str| {
+            let dir = temp(tag);
+            let store = create_in_project(&dir, "fix f", "", "r", &block(path), "personal", "u").unwrap();
+            let s = Script { file: block(path)[0].text.clone(), leases: Some((leases.clone(), tag.into())), ..script(&["b1", "function f(t) {\n  return true;\n}"]) };
+            (dir, store, s)
+        };
+        let p = places(RunMode::Offline, true, false);
+        let (d1, mut one, mut s1) = start("lease1", "cart.js");
+        let (d2, mut two, mut s2) = start("lease2", "Cart.js");
+        let (d3, mut three, mut s3) = start("lease3", "menu.js");
+        assert_eq!(go(&mut one, &p, &mut s1), Outcome::Done);
+        let out = go(&mut two, &p, &mut s2);
+        assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("Another goal is changing Cart.js")), "{out:?}");
+        assert_eq!(s2.went.len(), 1, "it is refused before the writer thinks");
+        assert!(change(two.board()).is_none());
+        assert!(two.board().actions.iter().any(|(_, a)| a.tool == Tool::LockFile && a.decision == Decision::Refused));
+        assert_eq!(go(&mut three, &p, &mut s3), Outcome::Done, "another file is free");
+        leases.free("lease1");
+        assert_eq!(go(&mut two, &p, &mut s2), Outcome::Done, "and it carries on once the file is free");
+        // Every started step had a worker of its own, with its owner, tools and time.
+        let w = &two.board().workers;
+        assert_eq!(w.keys().map(String::as_str).collect::<Vec<_>>(), ["check#1", "find#1", "write#1", "write#2"]);
+        assert!(w.values().all(|w| w.owner_user_id == "u" && w.workspace_kind == "personal" && w.expires_at > unix_now()));
+        assert_eq!((w["write#2"].role, w["write#2"].ask.as_slice()), (Role::Coder, &[Tool::ChangeFile][..]));
+        for d in [d1, d2, d3] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn test_a_goal_that_fails_at_step_three_carries_on_from_there() {
+        let dir = temp("resume5");
+        let mut store = BoardStore::create(&dir, "five steps", "personal", "u").unwrap();
+        for (id, role, after) in [("a", Role::Researcher, ""), ("b", Role::Researcher, "a"), ("c", Role::Researcher, "b"), ("write", Role::Researcher, "c"), ("check", Role::Auditor, "write")] {
+            let deps: Vec<String> = Some(after.to_string()).filter(|d| !d.is_empty()).into_iter().collect();
+            store.append(Event::Task(step(id, role, format!("do {id}"), &deps))).unwrap();
+        }
+        let p = places(RunMode::Offline, true, false);
+        let mut s = script(&["one", "two"]);
+        s.replies.push_back(Err(ThinkError::Refused("It broke.".into())));
+        assert_eq!(go(&mut store, &p, &mut s), Outcome::NeedsYou("It broke.".into()));
+        let id = store.id().to_string();
+        let mut again = BoardStore::open(&dir, &id).unwrap();
+        let mut s = script(&["three", "all", PASS]);
+        assert_eq!(go(&mut again, &p, &mut s), Outcome::Done);
+        assert_eq!(s.seen.iter().map(|(_, v)| v.task.as_str()).collect::<Vec<_>>(), ["c", "write", "check"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_a_worker_that_repeats_itself_is_replaced_or_stopped() {
+        // Another model is there: it takes over at once, without a second check of the same text.
+        let (dir, mut store) = goal("loop", "when is the launch", "");
+        let mut s = script(&["soon", FAIL, "soon ", "3 May", PASS]);
+        assert_eq!(go(&mut store, &places(RunMode::Hybrid, true, true), &mut s), Outcome::Done);
+        assert_eq!(s.went, ["here", "here", "here", "k", "here"]);
+        assert_eq!(answer(store.board()).as_deref(), Some("3 May"));
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (dir, mut store) = goal("loopstop", "when is the launch", "");
+        let mut s = script(&["soon", FAIL, "soon"]);
+        let out = go(&mut store, &places(RunMode::Offline, true, false), &mut s);
+        assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("same refused result")), "{out:?}");
+        assert_eq!(s.went.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_pause_cancel_and_stop_reach_one_step_or_all() {
+        let long: String = (0..40).map(|i| format!("Paragraph {i} {}\n\n", "words ".repeat(150))).collect();
+        let (dir, mut store) = goal("pause", "sum it up", &long);
+        let reads: Vec<String> = store.board().tasks.keys().filter(|k| k.starts_with("read")).cloned().collect();
+        let (p, limits) = (places(RunMode::Offline, true, false), Limits::default());
+        let ctl = Control::default();
+        ctl.hold("read1");
+        assert_eq!(run(&mut store, &p, &mut Script::default(), &ctl, &limits), Ok(Outcome::Paused));
+        assert!(reads.iter().all(|r| status(&store, r) == if r == "read1" { TaskStatus::Pending } else { TaskStatus::Verified }));
+        ctl.cancel("read1");
+        assert!(matches!(run(&mut store, &p, &mut Script::default(), &ctl, &limits), Ok(Outcome::NeedsYou(w)) if w.contains("cancelled")));
+        assert_eq!(run(&mut store, &p, &mut Script::default(), &Control::default(), &limits), Ok(Outcome::Done));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // In the middle of an answer the step waits again; it has not failed.
+        for (act, end) in [((|c: &Control| c.stop()) as fn(&Control), Outcome::Stopped), (|c: &Control| c.hold("write"), Outcome::Paused)] {
+            let (dir, mut store) = goal("midway", "when is the launch", "");
+            let ctl = std::sync::Arc::new(Control::default());
+            let mut s = Script { meanwhile: Some((1, ctl.clone(), act)), ..Script::default() };
+            assert_eq!(run(&mut store, &p, &mut s, &ctl, &limits), Ok(end));
+            assert_eq!(status(&store, "write"), TaskStatus::Pending);
+            assert!(output(store.board(), "write").is_none());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn edit_of(step: &str, version: u32, touches: &[&str]) -> crate::maya::supervise::HumanEdit {
+        crate::maya::supervise::HumanEdit { step: step.into(), text: "the user's own words".into(), version, touches: touches.iter().map(|t| (*t).into()).collect() }
+    }
+
+    #[test]
+    fn test_a_change_by_the_user_sends_the_worker_back_to_the_new_version() {
+        let (p, limits) = (places(RunMode::Offline, true, false), Limits::default());
+        let away = places(RunMode::Online, false, true);
+        // Here the answer is cut off; online it arrives, and is refused because it read the old text.
+        for (p, asked) in [(&p, 5), (&away, 5)] {
+            let (dir, mut store) = goal("rebase", "fix f", "def f(t):\n    return False");
+            let ctl = std::sync::Arc::new(Control::default());
+            let mut s = Script { meanwhile: Some((2, ctl.clone(), |c| c.edit(edit_of("find", 1, &["find", "write", "check"])))), ..script(&["look at f"]) };
+            for r in if asked == 5 && p.here.is_empty() { vec!["from the old notes", "def f(t):\n    return True", PASS] } else { vec!["def f(t):\n    return True", PASS] } {
+                s.replies.push_back(Ok(r.into()));
+            }
+            assert_eq!(run(&mut store, p, &mut s, &ctl, &limits), Ok(Outcome::Done));
+            let b = store.board();
+            let find = output(b, "find").unwrap();
+            assert_eq!((find.id.as_str(), find.version, find.text.as_str()), ("find.v2", 2, "the user's own words"));
+            let last_write = s.seen.iter().rev().find(|(_, v)| v.task == "write").unwrap();
+            assert!(last_write.1.nodes.iter().any(|n| n.id == "find.v2") && last_write.1.nodes.iter().all(|n| n.id != "find.v1"));
+            assert_eq!(answer(b).as_deref(), Some("def f(t):\n    return True"), "nothing made from the old text is kept");
+            assert_eq!(b.contexts["find.v1"].text, "look at f", "the old version stays readable");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // The writer's own text is changed while it writes the next version: the user's stays and is worked on.
+        let (dir, mut store) = goal("own", "when is the launch", "");
+        let ctl = std::sync::Arc::new(Control::default());
+        let mut s = Script { meanwhile: Some((3, ctl.clone(), |c| c.edit(edit_of("write", 1, &["write", "check"])))), ..script(&["soon", FAIL, "later", "3 May", PASS]) };
+        assert_eq!(run(&mut store, &away, &mut s, &ctl, &limits), Ok(Outcome::Done));
+        assert_eq!(store.board().contexts["write.v2"].text, "the user's own words");
+        assert!(s.seen[3].1.nodes.iter().any(|n| n.id == "write.v2"));
+        assert_eq!(answer(store.board()).as_deref(), Some("3 May"));
+
+        // After the goal is done: a new version, checked again before it counts.
+        assert!(edit(&mut store, "write", "4 May", 2).unwrap_err().contains("changed since"));
+        assert!(edit(&mut store, "check", "fine", 1).is_err(), "nobody edits the check");
+        edit(&mut store, "write", "4 May", 3).unwrap();
+        assert!(answer(store.board()).is_none());
+        let mut s = script(&[PASS]);
+        assert_eq!(go(&mut store, &p, &mut s), Outcome::Done);
+        assert_eq!((answer(store.board()).as_deref(), s.went.len()), (Some("4 May"), 1), "only the check runs again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A folder in memory, and a record of what was really sent.
+    #[derive(Default)]
+    struct Folder {
+        script: Script,
+        files: Vec<(&'static str, &'static str, bool)>,
+        read: Vec<String>,
+        sent: Vec<String>,
+        breaks: bool,
+    }
+
+    impl Thinker for Folder {
+        fn think(&mut self, to: &Thinking, view: &View, shape: &str) -> Result<String, ThinkError> {
+            self.script.think(to, view, shape)
+        }
+        fn find_files(&mut self, _request: &str, most: usize) -> Result<Vec<(String, bool)>, String> {
+            Ok(self.files.iter().take(most).map(|(p, _, c)| ((*p).to_string(), *c)).collect())
+        }
+        fn read_file(&mut self, path: &str) -> Result<Block, String> {
+            self.read.push(path.into());
+            let (p, text, confidential) = *self.files.iter().find(|(p, ..)| *p == path).ok_or("File not found")?;
+            Ok(Block { path: p.into(), text: text.into(), confidential })
+        }
+        fn carry_out(&mut self, _then: &recipes::Then, text: &str) -> Result<String, String> {
+            assert!(!self.breaks, "Maya closed here");
+            self.sent.push(text.into());
+            Ok("Posted to #general".into())
+        }
+    }
+
+    const FILES: [(&str, &str, bool); 4] =
+        [("plan.md", "The launch is on 14 May.\n\nThe party is in June.", false), ("menu.md", "Soup and bread.", false), ("costs.md", "The launch costs 900 euros.", false), ("old.md", "An old launch note.", false)];
+
+    #[test]
+    fn test_the_retriever_reads_only_real_files_and_shows_only_what_fits_the_request() {
+        let dir = temp("files");
+        let mut store = recipes::files(&dir, "When is the launch and what does it cost?", "drive:my", None, "personal", "u").unwrap();
+        let picks = r#"{"read":["../secret.txt","costs.md","plan.md"]}"#;
+        // The first answer names a number that is in no file: refused by a rule, not by a model.
+        let mut f = Folder { files: FILES.to_vec(), script: script(&[picks, "On 23 May", "On 14 May for 900 euros", PASS]), ..Folder::default() };
+        assert_eq!(run(&mut store, &places(RunMode::Offline, true, false), &mut f, &Control::default(), &Limits::default()), Ok(Outcome::Done));
+        assert_eq!(f.read, ["costs.md", "plan.md"], "the made-up path was never opened");
+        let b = store.board();
+        assert!(b.actions.iter().any(|(_, a)| a.target == "../secret.txt" && a.decision == Decision::Refused));
+        assert_eq!(answer(b).as_deref(), Some("On 14 May for 900 euros"));
+        assert!(b.contexts["review1"].text.contains("23 is not in the files"));
+        let writer = &f.script.seen[1].1;
+        assert!(writer.nodes.iter().any(|n| n.text.starts_with("From plan.md:")) && writer.nodes.iter().all(|n| !n.text.contains("Soup")));
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A useless reply: the best matches are read instead.
+        let dir = temp("filesbad");
+        let mut store = recipes::files(&dir, "When is the launch?", "drive:my", None, "personal", "u").unwrap();
+        let mut f = Folder { files: FILES.to_vec(), script: script(&["all of them", "On 14 May", PASS]), ..Folder::default() };
+        assert_eq!(run(&mut store, &places(RunMode::Offline, true, false), &mut f, &Control::default(), &Limits::default()), Ok(Outcome::Done));
+        assert_eq!(f.read, ["plan.md", "menu.md", "costs.md"]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Confidential files: neither their names nor their words go to a model elsewhere.
+        let dir = temp("filessecret");
+        let mut store = recipes::files(&dir, "When is the launch?", "drive:team", None, "office", "u").unwrap();
+        let mut f = Folder { files: FILES.map(|(p, t, _)| (p, t, true)).to_vec(), ..Folder::default() };
+        let out = run(&mut store, &places(RunMode::Online, false, true), &mut f, &Control::default(), &Limits::default());
+        assert!(matches!(&out, Ok(Outcome::NeedsYou(w)) if w.contains("confidential")), "{out:?}");
+        assert!(f.script.seen.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_nothing_is_sent_without_an_ok_for_exactly_that_text() {
+        let p = places(RunMode::Offline, true, false);
+        let (dir, limits) = (temp("send"), Limits::default());
+        let new = || recipes::files(&dir, "When is the launch?", "drive:my", Some(recipes::Then::Post("general".into())), "office", "u").unwrap();
+        let folder = |replies: &[&str]| Folder { files: FILES[..2].to_vec(), script: script(replies), ..Folder::default() };
+        let go = |store: &mut BoardStore, f: &mut Folder| run(store, &p, f, &Control::default(), &limits).unwrap();
+        let key = |s: &BoardStore| asked(s.board()).map(|a| a.key.clone()).unwrap();
+
+        let mut store = new();
+        let mut f = folder(&["On 14 May", PASS]);
+        for _ in 0..2 {
+            assert!(matches!(go(&mut store, &mut f), Outcome::NeedsYou(w) if w.contains("your OK")));
+        }
+        assert!(f.sent.is_empty() && answer(store.board()).is_some(), "ready, but not sent, however often it is started");
+        let old = key(&store);
+        assert!(decide(&mut store, "send", "another", true).is_err());
+        // The text is changed after the OK: that OK no longer counts.
+        decide(&mut store, "send", &old, true).unwrap();
+        edit(&mut store, "write", "On 14 May, at noon", 1).unwrap();
+        assert!(matches!(go(&mut store, &mut f), Outcome::NeedsYou(_)) && f.sent.is_empty());
+        assert_ne!(key(&store), old);
+        assert!(decide(&mut store, "send", &old, true).is_err());
+        let now = key(&store);
+        decide(&mut store, "send", &now, true).unwrap();
+        assert!(asked(store.board()).is_none());
+        assert_eq!(go(&mut store, &mut f), Outcome::Done);
+        assert_eq!(go(&mut store, &mut f), Outcome::Done);
+        assert_eq!(f.sent, ["On 14 May, at noon"], "sent once");
+
+        // No means no.
+        let mut store = new();
+        let mut f = folder(&["On 14 May", PASS]);
+        go(&mut store, &mut f);
+        let k = key(&store);
+        decide(&mut store, "send", &k, false).unwrap();
+        assert_eq!(go(&mut store, &mut f), Outcome::Done);
+        assert!(f.sent.is_empty() && output(store.board(), "send").unwrap().text.contains("you said no"));
+
+        // Maya closes between the OK and the end: it asks again and doesn't repeat it by itself.
+        let mut store = new();
+        let mut f = Folder { breaks: true, ..folder(&["On 14 May", PASS]) };
+        go(&mut store, &mut f);
+        let k = key(&store);
+        decide(&mut store, "send", &k, true).unwrap();
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| go(&mut store, &mut f)));
+        assert!(crash.is_err());
+        f.breaks = false;
+        let id = store.id().to_string();
+        let mut store = BoardStore::open(&dir, &id).unwrap();
+        assert!(matches!(go(&mut store, &mut f), Outcome::NeedsYou(_)) && f.sent.is_empty());
+        assert!(asked(store.board()).unwrap().detail.contains("may already have happened"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

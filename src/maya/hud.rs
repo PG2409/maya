@@ -148,6 +148,17 @@ pub fn layout(phase: &str, text_w: f32, card_text_h: Option<f32>) -> Layout {
     Layout { w, h: PILL_H, stop: busy.then_some([w - 6.0 - STOP_W, 6.0, STOP_W, 32.0]), confirm: None, cancel: None }
 }
 
+/// The pill when it is shrunk to its mark.
+pub fn small() -> Layout {
+    Layout { w: PILL_H, h: PILL_H, stop: None, confirm: None, cancel: None }
+}
+
+/// What a click on the pill does: whether it is small afterwards, and whether chat opens or closes.
+/// Shrunk, one click brings it back; a double click shrinks it.
+pub fn pill_click(small: bool, double: bool) -> (bool, bool) {
+    (!small && double, !small && !double)
+}
+
 pub fn hit(r: &Option<Rect>, x: f32, y: f32) -> bool {
     r.is_some_and(|[rx, ry, rw, rh]| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
 }
@@ -190,7 +201,7 @@ pub fn accept(down: Option<Target>, up: Option<Target>, card_age: Duration) -> O
 pub mod overlay {
     //! Per-pixel transparent, always-on-top, never-focused window drawn with GDI+ (part of Windows),
     //! hidden from screen captures so Maya's own screen reading never sees it.
-    use super::{accept, label, layout, press_decide, press_stop, target, view, Layout, Target, View, PILL_H};
+    use super::{accept, label, layout, pill_click, press_decide, press_stop, small, target, view, Layout, Target, View, PILL_H};
     use std::cell::{Cell, RefCell};
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -199,10 +210,11 @@ pub mod overlay {
         BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HDC, LOGPIXELSX,
     };
     use windows_sys::Win32::Graphics::GdiPlus::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, SetTimer, SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow,
-        MA_NOACTIVATE, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER,
-        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, KillTimer, RegisterClassW, SetTimer, SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow,
+        MA_NOACTIVATE, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER,
+        CS_DBLCLKS, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     // DeskDive's palette (src/overlay/render.rs), as GDI+ ARGB.
@@ -216,6 +228,7 @@ pub mod overlay {
     // Darker see-through glass than DeskDive's 94% so the screen shows through (the user asked for it).
     const FACE: u32 = 0xB8141518;
     const CARD_FACE: u32 = 0xDC141518;
+    const FAINT: u32 = 0x18141518;
     const RIM: u32 = 0x99747477;
     const STOP_BG: u32 = 0x40D94E28;
     const PIXEL_FORMAT_32BPP_PARGB: i32 = 0xE200B;
@@ -236,6 +249,7 @@ pub mod overlay {
         static SHOWN: RefCell<Option<(Layout, View)>> = const { RefCell::new(None) };
         static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
         static DOWN: Cell<Option<Target>> = const { Cell::new(None) };
+        static SMALL: Cell<bool> = const { Cell::new(false) };
         /// The proposal on the card and when it first appeared.
         static CARD_SINCE: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
     }
@@ -259,6 +273,7 @@ pub mod overlay {
             SCALE.set(GetDeviceCaps(screen, LOGPIXELSX as i32) as f32 / 96.0);
             ReleaseDC(std::ptr::null_mut(), screen);
             let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.style = CS_DBLCLKS;
             wc.lpfnWndProc = Some(wndproc);
             wc.hInstance = hinst;
             wc.lpszClassName = class.as_ptr();
@@ -288,11 +303,15 @@ pub mod overlay {
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
+            WM_TIMER if wparam == CLICK => pill(hwnd, false),
             WM_TIMER => tick(hwnd),
+            // The second press of a double click on the pill. On a button it is one more press.
+            WM_LBUTTONDBLCLK if at(lparam) == Some(Target::Pill) => pill(hwnd, true),
+            WM_LBUTTONDBLCLK => DOWN.set(at(lparam)),
             // Clicking the pill must not take the keyboard from the app the user is in.
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_LBUTTONDOWN => DOWN.set(at(lparam)),
-            WM_LBUTTONUP => click(at(lparam)),
+            WM_LBUTTONUP => click(hwnd, at(lparam)),
             // SAFETY: forwarding the window's own message unchanged.
             _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
@@ -306,7 +325,22 @@ pub mod overlay {
         SHOWN.with_borrow(|shown| shown.as_ref().and_then(|(l, v)| target(l, v.confirm.is_some(), x, y)))
     }
 
-    fn click(up: Option<Target>) {
+    /// The timer that waits to see whether a click becomes a double click.
+    const CLICK: usize = 2;
+
+    fn pill(hwnd: HWND, double: bool) {
+        // SAFETY: hwnd is this thread's own window; ending a timer that isn't set does nothing.
+        unsafe { KillTimer(hwnd, CLICK) };
+        let (small, open) = pill_click(SMALL.get(), double);
+        SMALL.set(small);
+        // Drawn again at the next tick.
+        LAST.set((u64::MAX, u64::MAX));
+        if open {
+            crate::maya::desktop::toggle_quick();
+        }
+    }
+
+    fn click(hwnd: HWND, up: Option<Target>) {
         let age = CARD_SINCE.with_borrow(|c| c.as_ref().map_or(std::time::Duration::ZERO, |(_, t)| t.elapsed()));
         let Some(t) = accept(DOWN.take(), up, age) else { return };
         let id = SHOWN.with_borrow(|s| s.as_ref().and_then(|(_, v)| v.confirm.as_ref().map(|c| c.0.clone())));
@@ -314,7 +348,10 @@ pub mod overlay {
             (Target::Confirm, Some(id)) => press_decide(&id, true),
             (Target::Cancel, Some(id)) => press_decide(&id, false),
             (Target::Stop, _) => press_stop(),
-            (Target::Pill, _) => crate::maya::desktop::toggle_quick(),
+            // SAFETY: hwnd is this thread's own window.
+            (Target::Pill, _) => {
+                unsafe { SetTimer(hwnd, CLICK, GetDoubleClickTime(), None) };
+            }
             _ => {}
         }
     }
@@ -585,6 +622,15 @@ pub mod overlay {
             ink.text(&format!("Cancels in {secs}s"), false, 13.0, AMBER, [19.0, l.h - 18.0 - 36.0 + 1.0, 140.0, 36.0], false);
             return l;
         }
+        if SMALL.get() {
+            let l = small();
+            // Nearly clear, but not fully: Windows passes clicks through pixels that are.
+            ink.fill_round([1.0, 1.0, l.w, l.h], PILL_H / 2.0, FAINT);
+            let busy = matches!(v.phase.as_str(), "listening" | "thinking" | "speaking");
+            let (tw, _) = ink.measure("\u{221e}", true, 24.0, l.w, false);
+            ink.text("\u{221e}", true, 24.0, if busy { ACCENT } else { INK }, [1.0 + (l.w - tw) / 2.0, 1.0, tw + 2.0, l.h], false);
+            return l;
+        }
         let words = if v.caption.is_empty() { label(&v.phase).to_string() } else { v.caption.clone() };
         let (tw, _) = ink.measure(&words, true, 14.0, 340.0, false);
         let l = layout(&v.phase, tw.min(340.0), None);
@@ -634,6 +680,15 @@ mod tests {
         let (c, x) = (card.confirm.unwrap_or_default(), card.cancel.unwrap_or_default());
         assert!(x[0] + x[2] < c[0], "Cancel sits left of Confirm without overlap");
         assert_eq!(c[1] + c[3] + 18.0, card.h);
+    }
+
+    #[test]
+    fn test_a_double_click_shrinks_the_pill_and_a_click_brings_it_back() {
+        assert_eq!(pill_click(false, false), (false, true), "a click opens or closes chat, as before");
+        assert_eq!(pill_click(false, true), (true, false));
+        assert_eq!(pill_click(true, false), (false, false));
+        assert_eq!(pill_click(true, true), (false, false));
+        assert_eq!(target(&small(), false, 20.0, 20.0), Some(Target::Pill));
     }
 
     #[test]

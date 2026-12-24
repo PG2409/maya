@@ -2,7 +2,9 @@
 const assert = require("assert"), fs = require("fs"), path = require("path"), vm = require("vm");
 const ui = (f) => fs.readFileSync(path.join(__dirname, "../ui", f), "utf8");
 const src = ui("app.js");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+// On a busy computer the time can be up before the page had its turn, so it always gets some turns.
+const sleep = async (ms) => { await pause(ms); for (let i = 0; i < 10; i++) await pause(0); };
 
 function world(meExtra = {}, search = "") {
   const els = new Map(), docL = {}, winL = {}, log = { fetches: [], chats: [], openMics: 0 };
@@ -43,7 +45,7 @@ function world(meExtra = {}, search = "") {
     setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame() {}, Float32Array, Uint8Array, ArrayBuffer, DataView, Promise,
     BroadcastChannel: class { postMessage() {} }, addEventListener(t, f, o) { (winL[t] = winL[t] || []).push((e) => { if (!(o && o.signal && o.signal.aborted)) f(e); }); }, matchMedia: () => ({ matches: false, addEventListener() {} }),
     speechSynthesis: { cancel() {}, speak() {}, getVoices: () => [], speaking: false }, SpeechSynthesisUtterance: class {},
-    navigator: { mediaDevices: { getUserMedia: async () => { await sleep(ctx.micDelay || 0); log.openMics++; let on = true; return { getTracks: () => [{ stop() { if (on) { on = false; log.openMics--; } } }] }; } } },
+    navigator: { mediaDevices: { getUserMedia: async () => { await pause(ctx.micDelay || 0); log.openMics++; let on = true; return { getTracks: () => [{ stop() { if (on) { on = false; log.openMics--; } } }] }; } } },
     AudioContext: class { constructor() { this.state = "running"; this.sampleRate = 48000; this.audioWorklet = { addModule: async () => {} }; } createMediaStreamSource() { return { connect() {}, disconnect() {} }; } createAnalyser() { return { getByteTimeDomainData() {} }; } close() {} },
     AudioWorkletNode: class { constructor() { this.port = { onmessage: null }; workletPort = this.port; } connect() {} disconnect() {} },
     fetch: async (url, o) => {
@@ -274,7 +276,7 @@ const tests = {
   async "a goal can be left with a bigger model, and says when it is ready"() {
     const w = await open({ features: ["chat", "goals"], ready_goals: 1 });
     const nav = w.get("nav").children[1];
-    assert.equal(nav.children[0].textContent, "Goals (1 ready)");
+    assert.equal(nav.children[0].textContent, "Agent space (1 ready)");
     const sent = [];
     const plain = w.ctx.fetch;
     let goal = { id: "g1", text: "Compare them", state: "planned", note: "", steps: [], can_leave: true };
@@ -286,7 +288,7 @@ const tests = {
       return plain(url, o);
     };
     nav.L.click[0](); await sleep(30);
-    assert.equal(nav.children[0].textContent, "Goals", "nothing is ready any more");
+    assert.equal(nav.children[0].textContent, "Agent space", "nothing is ready any more");
     all(w.get("goal-list")).find((e) => e.L && e.L.click).L.click[0](); await sleep(50);
     assert.equal(w.get("goal-leave").hidden, false);
     assert.deepEqual([...w.get("goal-big").children].map((o) => o.value), ["deep", "mid"], "the biggest first, never the one in use");
@@ -342,6 +344,117 @@ const tests = {
     await sleep(30);
     assert.equal(sent.at(-1)[0], "/api/goals/g4/undo");
     assert.equal(w.get("goal-apply").hidden, false);
+  },
+  async "a running goal shows its agents live, and each step can be paused, resumed and changed"() {
+    const w = await open({ features: ["chat", "goals"] });
+    const plain = w.ctx.fetch, sent = [];
+    const step = (o) => ({ id: "write", agent: "Doc", goal: "x", status: "running", place: "this computer", read: 2, read_tokens: 40, after: [], version: null, paused: false, live: { seconds: 5, quiet: 0, words: 12, tail: "The plan" }, ...o });
+    const goal = (s, o) => ({ id: "g9", text: "do it", state: "running", note: "", mine: true, places: [], all_notes: 8, all_tokens: 100, seconds: 5, limit_seconds: 600, steps: [step(s)], log: [{ at: 1, who: "Retriever", tool: "ReadFile", target: "<b>x</b>.md", decision: "Refused", detail: "not one of the files" }], ...o });
+    let end, feed = [goal({}), goal({ live: { seconds: 31, quiet: 25, words: 40, tail: "The plan is" } })];
+    const over = new Promise((go) => { end = go; });
+    let finished = false;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/goals/g9/live") { assert.equal(o.headers.Authorization, "Bearer t1"); return sse(feed, over); }
+      if (url === "/api/goals") return w.json({ goals: [{ id: "g9", text: "do it", state: "running" }], plans: [] });
+      if (url === "/api/goals/g9/steps/write/pause") { sent.push("pause"); return w.json(goal({ paused: true, live: null })); }
+      if (url === "/api/goals/g9/steps/write/result") return w.json({ text: "Old text", version: 1, can_edit: true });
+      if (url === "/api/goals/g9/steps/write/edit") { sent.push(JSON.parse(o.body)); return w.json({ error: "It changed meanwhile" }, 409); }
+      if (url === "/api/goals/g9") return w.json(finished ? goal({ status: "verified", version: 1, live: null }, { state: "done", answer: "Old text" }) : goal({}));
+      return plain(url, o);
+    };
+    w.get("nav").children[1].L.click[0](); await sleep(30);
+    all(w.get("goal-list")).find((e) => e.L && e.L.click).L.click[0](); await sleep(50);
+    const steps = () => all(w.get("goal-steps")), button = (t) => steps().find((e) => e.textContent === t && e.L && e.L.click);
+    const card = steps().find((e) => e.className === "step");
+    assert.equal(steps().find((e) => e.className === "step-now small").textContent, "0:31, 40 words, nothing new for 0:25");
+    assert.equal(steps().find((e) => e.className === "step"), card, "a new time doesn't redraw the card, so no click is lost");
+    assert.match(w.get("goal-log").children[0].textContent, /File finder: read <b>x<\/b>\.md, refused/, "shown as text, never as markup");
+    button("Pause").L.click[0](); await sleep(20);
+    assert.ok(button("Resume") && !button("Pause") && steps().some((e) => e.textContent === "Paused"));
+    finished = true; end(); await sleep(50);
+    button("Result").L.click[0](); await sleep(20);
+    assert.equal(w.get("goal-result-text").value, "Old text");
+    w.get("goal-result-text").value = "My text";
+    w.get("goal-result-save").L.click[0](); await sleep(20);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)), ["pause", { text: "My text", version: 1 }]);
+    assert.deepEqual([w.get("goal-result-text").value, w.get("goal-result-status").textContent, w.get("goal-result").hidden], ["My text", "It changed meanwhile", false], "nothing typed is lost");
+  },
+  async "leaving the agent space closes its live feed"() {
+    const w = await open({ features: ["chat", "goals"] });
+    const plain = w.ctx.fetch;
+    let signal = null;
+    const goal = { id: "g9", text: "do it", state: "running", note: "", places: [], steps: [] };
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/goals/g9/live") { signal = o.signal; return endless({ signal }); }
+      if (url === "/api/goals") return w.json({ goals: [goal] });
+      if (url === "/api/goals/g9") return w.json(goal);
+      return plain(url, o);
+    };
+    w.get("nav").children[1].L.click[0](); await sleep(30);
+    all(w.get("goal-list")).find((e) => e.L && e.L.click).L.click[0](); await sleep(30);
+    assert.equal(signal.aborted, false);
+    w.get("nav").children[0].L.click[0](); await sleep(20);
+    assert.equal(signal.aborted, true);
+  },
+  async "an answer is posted only after an OK for the text on the page"() {
+    const w = await open();
+    const plain = w.ctx.fetch, sent = [];
+    const goal = { id: "g8", kind: "files", text: "launch?", state: "waiting for your OK", note: "", mine: true, places: [], answer: "On 14 May.", steps: [{ id: "send", agent: "Action", after: [], status: "pending", place: "", read: 0 }],
+      ask: { step: "send", key: "k1", tool: "PostMessage", target: "#general", detail: "", confidential: true } };
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/goals" && o.method === "POST") { sent.push(JSON.parse(o.body)); return w.json(goal); }
+      if (url === "/api/goals/g8/steps/send/decide") { sent.push(JSON.parse(o.body)); return w.json({}); }
+      if (url === "/api/goals/g8") return w.json({ ...goal, state: "done", ask: null, sent: "Posted to #general.", steps: [{ ...goal.steps[0], status: "verified" }] });
+      return plain(url, o);
+    };
+    w.get("goal-text").value = "launch?"; w.get("goal-source").value = "drive:team"; w.get("goal-then").value = "post"; w.get("goal-to").value = "general";
+    w.get("goal-form").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ kind: "files", text: "launch?", root: "drive:team", save_as: "", post_to: "general" }]);
+    assert.deepEqual([w.get("goal-ask").hidden, w.get("goal-answer").textContent, w.get("goal-start").hidden], [false, "On 14 May.", true]);
+    assert.match(w.get("goal-ask-title").textContent, /to #general\?$/);
+    assert.match(w.get("goal-ask-note").textContent, /confidential files, and everyone in #general will see it/);
+    w.get("goal-ask-yes").onclick(); await sleep(30);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent[1])), { key: "k1", allow: true });
+    assert.deepEqual([w.get("goal-ask").hidden, w.get("goal-done").textContent], [true, "Posted to #general."]);
+  },
+  async "the page says who planned, and a plan is kept only when the user asks"() {
+    const w = await open();
+    const plain = w.ctx.fetch, sent = [];
+    const goal = { id: "g5", text: "x", state: "done", note: "", answer: "y", places: [], steps: [], planned: { by: "standard", why: "the plan had 5 steps, not 1 to 4" } };
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/goals" && o.method === "POST") { sent.push(JSON.parse(o.body).plan); return w.json(goal); }
+      if (url === "/api/goals") return w.json({ goals: [], plans: [{ id: "p1", name: "Offers", used: 3, passed: 2, steps: ["a"] }] });
+      if (url === "/api/goals/g5/keep") { sent.push(JSON.parse(o.body)); return w.json({ ...goal, planned: { by: "model", can_keep: false } }); }
+      return plain(url, o);
+    };
+    w.get("goal-planner").value = "model";
+    w.get("goal-form").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.match(w.get("goal-planned").textContent, /standard plan, because the plan had 5 steps/);
+    assert.equal(w.get("goal-keep").hidden, true);
+    assert.match(w.get("goal-kept").children[0].children[0].textContent, /right the first time in 2 of 3/);
+    goal.planned = { by: "model", can_keep: true };
+    w.get("goal-form").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.equal(w.get("goal-keep").hidden, false);
+    w.get("goal-keep-name").value = "Mine";
+    w.get("goal-keep").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)), ["model", "model", { name: "Mine" }]);
+    assert.equal(w.get("goal-keep").hidden, true);
+  },
+  async "other apps are connected only on request, and their key is shown once"() {
+    const w = await open({ features: ["chat", "settings"] });
+    const plain = w.ctx.fetch;
+    let on = false;
+    w.ctx.fetch = async (url, o) => {
+      if (url !== "/api/connect") return plain(url, o);
+      if (o.method === "POST") on = JSON.parse(o.body).on;
+      return w.json({ available: true, on, since: 1, key: on && o.method === "POST" ? "abc" : null });
+    };
+    w.run("loadConnect()"); await sleep(20);
+    assert.deepEqual([w.get("connect-key-box").hidden, w.get("connect-off").hidden], [true, true]);
+    w.get("connect-on").L.click[0](); await sleep(20);
+    assert.deepEqual([w.get("connect-key").value, w.get("connect-address").value], ["abc", "http://127.0.0.1:1/mcp"]);
+    w.run("loadConnect()"); await sleep(20);
+    assert.deepEqual([w.get("connect-key").value, w.get("connect-key-box").hidden], ["", true]);
   },
   async "an answer nobody could check says so and offers no second start"() {
     const w = await open();

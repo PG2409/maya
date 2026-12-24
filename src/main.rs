@@ -1353,13 +1353,15 @@ fn run() -> Result<(), String> {
             if desktop {
                 let url = format!("http://localhost:{port}/");
                 // The port is already open, so the window's first request waits instead of failing.
+                let working = app.clone();
+                let stop_all = Box::new(move || working.iter().for_each(|a| a.stop_all(None)));
                 let server = std::thread::spawn(move || sri::server::serve_tefq(state, app, listener));
                 let root = sri::maya::app::AppState::default_root();
                 if let Err(e) = sri::maya::desktop::open_window(&url, &root) {
                     println!("{e}");
                 }
-                println!("Maya is in the tray. Press Ctrl+Shift+Space in any app to ask Maya; right-click the icon to quit.");
-                if let Err(e) = sri::maya::desktop::run_tray(url, root) {
+                println!("Maya is in the tray. Press Ctrl+Shift+Space in any app to ask Maya, and Ctrl+Alt+Esc to stop everything it does; right-click the icon to quit.");
+                if let Err(e) = sri::maya::desktop::run_tray(url, root, stop_all) {
                     println!("{e}");
                     return server.join().map_err(|_| "server thread panicked".to_string())?;
                 }

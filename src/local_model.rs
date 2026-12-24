@@ -169,7 +169,7 @@ const TICK: Duration = Duration::from_millis(500);
 /// Closing the last handle ends every program in the job, so a Maya that is killed or crashes
 /// leaves no model behind on the graphics card.
 #[cfg(windows)]
-struct Job(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct Job(windows_sys::Win32::Foundation::HANDLE);
 
 // SAFETY: a job handle may be used and closed from any thread.
 #[cfg(windows)]
@@ -177,25 +177,30 @@ unsafe impl Send for Job {}
 
 #[cfg(windows)]
 impl Job {
-    fn holding(child: &Child) -> Result<Self, String> {
+    /// `most`: how much memory, in bytes, the program and what it starts may use together.
+    pub(crate) fn holding(child: &Child, most: Option<usize>) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
         let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
         // SAFETY: null attributes and name are allowed; the handle is checked and owned by `Job`.
         let job = Self(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
         if job.0.is_null() {
-            return Err(failed("no job for llama.cpp"));
+            return Err(failed("no job for the program"));
         }
         // SAFETY: the structure is plain data, and its true size is passed.
         let ok = unsafe {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(most) = most {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.JobMemoryLimit = most;
+            }
             SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32) != 0
                 && AssignProcessToJobObject(job.0, child.as_raw_handle()) != 0
         };
-        if ok { Ok(job) } else { Err(failed("llama.cpp could not be tied to Maya")) }
+        if ok { Ok(job) } else { Err(failed("the program could not be tied to Maya")) }
     }
 }
 
@@ -301,7 +306,7 @@ impl LlamaServer {
         #[cfg(windows)]
         let run = {
             let mut run = Running { child, _job: None };
-            run._job = Some(Job::holding(&run.child)?);
+            run._job = Some(Job::holding(&run.child, None)?);
             run
         };
         #[cfg(not(windows))]
@@ -423,8 +428,11 @@ fn read_events(stream: TcpStream, tx: &std::sync::mpsc::Sender<Result<Value, Str
     let mut line = String::new();
     loop {
         line.clear();
-        if body.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            return Err("llama.cpp stopped in the middle of an answer".into());
+        // A program that crashes resets the connection instead of closing it.
+        match body.read_line(&mut line) {
+            Ok(0) => return Err("llama.cpp stopped in the middle of an answer".into()),
+            Err(e) => return Err(format!("llama.cpp stopped in the middle of an answer: {e}")),
+            Ok(_) => {}
         }
         let Some(data) = line.trim().strip_prefix("data: ") else { continue };
         if data == "[DONE]" {
@@ -691,7 +699,7 @@ pub(crate) mod tests {
         for stopped in [false, true] {
             let (mut m, _t) = stand_in(OK, events, Duration::ZERO);
             let mut agent = EngineAgent::new(&mut m, 0.0);
-            agent.stop = Some(std::sync::Arc::new(stopped.into()));
+            agent.watch = Some(std::sync::Arc::new(move |_| !stopped));
             let r = agent.complete("s", "u", 50);
             assert_eq!(r.is_err(), stopped, "{r:?}");
         }
@@ -733,7 +741,8 @@ pub(crate) mod tests {
         let (mut m, _t) = stand_in("400 Bad Request", &["{\"error\":{\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":9000,\"n_ctx\":8192}}"], Duration::ZERO);
         assert!(m.chat(&msgs, None, &cfg, None).unwrap_err().starts_with(PROMPT_TOO_LONG));
         let (mut m, _t) = stand_in(OK, &["data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"], Duration::ZERO);
-        assert!(m.chat(&msgs, None, &cfg, None).unwrap_err().contains("in the middle"), "a cut answer is not shown as a whole one");
+        let cut = m.chat(&msgs, None, &cfg, None).unwrap_err();
+        assert!(cut.contains("in the middle"), "a cut answer is not shown as a whole one: {cut}");
         assert!(m.chat(&msgs, Some(&Seen::Rows(MmPrompt::default())), &cfg, None).unwrap_err().contains("model was changed"));
     }
 

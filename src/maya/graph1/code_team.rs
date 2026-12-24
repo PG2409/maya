@@ -506,7 +506,11 @@ else:
 sys.stdout.write(json.dumps(out))
 "#;
 
-/// Runs a program with `stdin`, at most 5 s: (ended well, output, errors). With a `dir` it gets an empty environment.
+/// The most memory a checked program may use, with everything it starts.
+#[cfg(windows)]
+const MEMORY_LIMIT: usize = 768 << 20;
+
+/// Runs a program with `stdin`, at most 5 s and `MEMORY_LIMIT`: (ended well, output, errors). With a `dir` it gets an empty environment.
 pub(crate) fn run_program(program: &std::path::Path, args: &[&str], stdin: &str, dir: Option<&std::path::Path>) -> Option<(bool, String, String)> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
@@ -520,6 +524,17 @@ pub(crate) fn run_program(program: &std::path::Path, args: &[&str], stdin: &str,
         }
     }
     let mut child = cmd.spawn().ok()?;
+    // Ends everything the program started once this returns. Without the limit it doesn't run.
+    #[cfg(windows)]
+    let _job = match crate::local_model::Job::holding(&child, Some(MEMORY_LIMIT)) {
+        Ok(job) => job,
+        Err(e) => {
+            crate::maya::log::error(&e);
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
     // Each pipe has its own thread: a full pipe would stop the program until the time limit.
     let (mut input, code) = (child.stdin.take()?, stdin.to_string());
     std::thread::spawn(move || input.write_all(code.as_bytes()));
@@ -811,6 +826,8 @@ mod tests {
             assert_eq!(r["status"], "error", "{escape}: {r}");
         }
         assert_eq!(pc.run_program("while True:\n    pass").unwrap()["status"], "timeout");
+        #[cfg(windows)]
+        assert!(pc.run_program("x = bytearray(2_000_000_000)\nprint(len(x))").map_or(true, |r| r["status"] == "error"), "memory is limited");
     }
 
     #[test]

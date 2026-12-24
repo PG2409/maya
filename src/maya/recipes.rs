@@ -7,7 +7,9 @@ use crate::maya::board::{Board, ContextKind, ContextNode, Event, Role, TaskStatu
 use crate::maya::graph1::graph::TaskNode;
 use crate::maya::graph1::mood::{Mood, MoodEvent};
 use crate::maya::jobs::{self, PlaylistItem};
+use crate::maya::planner;
 use crate::maya::swarm::{node, output, require, step, tokens};
+use crate::maya::tools::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -40,6 +42,40 @@ pub enum Recipe {
     Picture { mode: String },
     Meeting,
     Shared { teams: Vec<Team> },
+    /// A question about the files in a folder. `then`: what to do with the finished answer.
+    Files {
+        root: String,
+        #[serde(default)]
+        then: Option<Then>,
+    },
+}
+
+/// Something that can't be taken back, so it waits for the user's OK.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Then {
+    /// To a channel of the office.
+    Post(String),
+    /// As a new file in the user's own Drive.
+    Save(String),
+}
+
+impl Then {
+    pub fn tool(&self) -> (Tool, String) {
+        match self {
+            Self::Post(channel) => (Tool::PostMessage, format!("#{channel}")),
+            Self::Save(path) => (Tool::SaveFile, path.clone()),
+        }
+    }
+}
+
+/// The folder of a question about files.
+pub fn folder(b: &Board) -> Option<String> {
+    if let Recipe::Files { root, .. } = of(b)? { Some(root) } else { None }
+}
+
+pub fn then(b: &Board) -> Option<Then> {
+    if let Recipe::Files { then, .. } = of(b)? { then } else { None }
 }
 
 pub fn of(b: &Board) -> Option<Recipe> {
@@ -57,7 +93,7 @@ pub fn may_share(task: &TaskNode, n: &ContextNode) -> bool {
 
 /// Bookkeeping of the recipe, not a note any agent reads.
 pub fn is_hidden(n: &ContextNode) -> bool {
-    [RECIPE, READY, POSTED].contains(&n.source.as_str())
+    [RECIPE, READY, POSTED, planner::NOTE].contains(&n.source.as_str())
 }
 
 fn hidden(id: String, source: &str, text: &str) -> Event {
@@ -128,6 +164,25 @@ pub fn meeting(space: &Path, title: &str, transcript: &str, space_kind: &str, us
     let ask = "Write exactly these sections, using only what the transcript says. Never invent an owner or a date; write \"not stated\" if it is missing:\nSummary: <two sentences>\nDecisions:\n- ...\nActions:\n- <owner or not stated>: <task> (<date or not stated>)";
     let mut store = crate::maya::swarm::create_as(space, title, ask, transcript, space_kind, user_id)?;
     store.append(hidden(RECIPE.into(), RECIPE, &serde_json::to_string(&Recipe::Meeting).map_err(|e| e.to_string())?))?;
+    Ok(store)
+}
+
+/// Find the files, answer from them, check the answer, and then send or save it if asked to.
+pub fn files(space: &Path, text: &str, root: &str, then: Option<Then>, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
+    let mut store = start(space, text, &Recipe::Files { root: root.into(), then: then.clone() }, space_kind, user_id)?;
+    let mut steps = vec![
+        step("look", Role::Retriever, format!("Find the files that answer this request: {text}"), &[]),
+        step("write", Role::Doc, format!("Answer this request from the files, and name the file each fact is from: {text}"), &["look".into()]),
+        step("check", Role::Auditor, format!("Check the result for this request: {text}"), &["write".into()]),
+    ];
+    if let Some(then) = then {
+        let (tool, target) = then.tool();
+        let what = if tool == Tool::PostMessage { "Post the answer to" } else { "Save the answer as" };
+        steps.push(TaskNode { irreversible: true, ..step("send", Role::Action, format!("{what} {target}, after your OK"), &["check".into()]) });
+    }
+    for s in steps {
+        store.append(Event::Task(s))?;
+    }
     Ok(store)
 }
 
@@ -461,6 +516,10 @@ pub fn judge(b: &Board, r: &Recipe) -> Option<(bool, String)> {
             Ok(_) => invented_number(&summary(made), &source(b)).and_then(|n| refuse(format!("{n} is not in the document"))),
         },
         Recipe::Meeting => meeting_problem(made, &source(b)).and_then(refuse),
+        Recipe::Files { .. } => {
+            let asked = b.goal.as_ref().map(|g| g.text.as_str()).unwrap_or_default();
+            invented_number(made, &with_sums(&format!("{}\n{asked}", source(b)))).and_then(|n| refuse(format!("{n} is not in the files that were read")))
+        }
         Recipe::Shared { .. } => invented_number(made, &with_sums(&team_source(b))).and_then(|n| refuse(format!("{n} is not in anyone's notes. Leave it out"))),
     }
 }

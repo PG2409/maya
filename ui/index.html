@@ -67,6 +67,7 @@
       <section class="live" aria-labelledby="live-title">
         <h2 id="live-title">Running now <span id="running" class="pill" hidden></span></h2>
         <ol id="live-agents" class="live-agents" aria-live="polite"></ol>
+        <button type="button" id="stop-everything" class="ghost small-btn" title="Works from any app: Ctrl+Alt+Esc" hidden>Stop all</button>
         <ol id="pending-approvals" class="live-agents approvals-list" aria-live="polite" hidden></ol>
       </section>
       <section class="workers" aria-labelledby="history-title">
@@ -407,6 +408,20 @@
             <p class="muted small">Folders, apps and websites you allowed Maya to open without asking again.</p>
             <ul id="grants-list" class="plain"></ul>
           </section>
+          <section class="card" id="connect-card" aria-labelledby="connect-title" hidden>
+            <h2 id="connect-title">Other apps on this computer</h2>
+            <p class="muted small">Lets an app that speaks MCP search and read the text files in My files. It can't change, send or delete anything, and never sees confidential or team files. The app may send what it reads to its own AI provider. Each use is listed under Computer actions.</p>
+            <p id="connect-state"></p>
+            <div id="connect-key-box" hidden>
+              <label for="connect-address">Address</label>
+              <input id="connect-address" class="mono" readonly>
+              <label for="connect-key">Key, shown only now. Give it to the app as a bearer token.</label>
+              <input id="connect-key" class="mono" readonly>
+            </div>
+            <button type="button" id="connect-on" class="ghost">Turn on</button>
+            <button type="button" id="connect-off" class="ghost" hidden>Turn off</button>
+            <span id="connect-status" class="muted small" role="status"></span>
+          </section>
           <form id="taste-form" class="card">
             <h2 id="taste-title">What Maya has learned about you</h2>
             <p class="muted small">Only topic words and what you set here, kept on this computer for your account. Nothing about feelings, and never your messages.</p>
@@ -620,12 +635,36 @@
           </div>
         </section>
 
-        <!-- Goals: a planned, checked task -->
-        <section id="view-goals" class="view narrow" data-title="Goals" hidden>
+        <!-- Agent space: planned, checked tasks and the agents working on them -->
+        <section id="view-goals" class="view narrow" data-title="Agent space" hidden>
           <form id="goal-form" class="card">
             <label for="goal-text">What do you want done?</label>
             <input id="goal-text" autocomplete="off" maxlength="4000" required placeholder="For example: fix the empty-token bug">
-            <details><summary>Add text, a project or tests</summary>
+            <details><summary>Add text, files, tests or a plan</summary>
+            <label for="goal-source">Answer it from</label>
+            <select id="goal-source">
+              <option value="">What I add below</option>
+              <option value="drive:my">My files</option>
+              <option value="drive:team" class="office-only">The team's files</option>
+            </select>
+            <div id="goal-from-files" hidden>
+              <p class="muted small">An agent finds up to 4 matching text files and reads only those. PDF and Word files are not read here.</p>
+              <label for="goal-then">When the answer is checked</label>
+              <select id="goal-then">
+                <option value="">Just show it</option>
+                <option value="save">Save it in my files, after my OK</option>
+                <option value="post" class="office-only">Post it to a channel, after my OK</option>
+              </select>
+              <div id="goal-save-box" hidden>
+                <label for="goal-save">Name of the new file</label>
+                <input id="goal-save" autocomplete="off" maxlength="200" placeholder="launch-notes.md">
+              </div>
+              <div id="goal-to-box" hidden>
+                <label for="goal-to">Channel</label>
+                <select id="goal-to"></select>
+              </div>
+            </div>
+            <div id="goal-from-text">
             <label for="goal-material">Text or code to work from (optional)</label>
             <textarea id="goal-material" rows="5"></textarea>
             <label for="goal-root">Or your project's folder (optional)</label>
@@ -634,6 +673,11 @@
             <label for="goal-tests">Tests the code must pass (optional, Python or JavaScript)</label>
             <textarea id="goal-tests" rows="3" maxlength="4000" placeholder="add(2, 2) == 4" aria-describedby="goal-tests-help"></textarea>
             <p id="goal-tests-help" class="muted small">One per line. Maya runs the new code on this computer to try them, and shows no answer until all pass.</p>
+            <label for="goal-planner">Who plans the steps</label>
+            <select id="goal-planner" aria-describedby="goal-planner-help"></select>
+            <p id="goal-planner-help" class="muted small">A model may only suggest steps that read or think. Maya checks the plan, always adds the final check, and uses its standard plan when the suggestion is no good. This does not apply to a project or to tests.</p>
+            <ul id="goal-kept" class="plain" aria-label="Plans you kept"></ul>
+            </div>
             </details>
             <button type="submit" class="primary">Plan it</button>
             <button type="button" id="goal-suggest" class="ghost">Suggest tests</button>
@@ -670,7 +714,18 @@
               <textarea id="goal-notes" rows="5"></textarea>
               <button type="submit" class="primary">Hand over my part</button>
             </form>
+            <p id="goal-planned" class="muted small" hidden></p>
             <div id="goal-steps" class="graph" role="group" aria-label="Steps of this goal"></div>
+            <section id="goal-result" aria-labelledby="goal-result-title" hidden>
+              <h3 id="goal-result-title"></h3>
+              <textarea id="goal-result-text" rows="8" aria-labelledby="goal-result-title"></textarea>
+              <p id="goal-result-help" class="muted small"></p>
+              <div class="row">
+                <button type="button" id="goal-result-save" class="primary">Save my version</button>
+                <button type="button" id="goal-result-close" class="ghost">Close</button>
+                <span id="goal-result-status" class="muted small" role="status"></span>
+              </div>
+            </section>
             <p id="goal-note" class="muted small" role="status"></p>
             <p id="goal-cost" class="muted small" hidden></p>
             <div id="goal-limits" class="limits" hidden></div>
@@ -704,6 +759,18 @@
             </div>
             <p id="goal-weak" role="status" hidden></p>
             <div id="goal-answer" class="answer quiet" hidden></div>
+            <section id="goal-ask" class="ask" aria-labelledby="goal-ask-title" hidden>
+              <h3 id="goal-ask-title"></h3>
+              <p id="goal-ask-note" class="muted small"></p>
+              <button type="button" id="goal-ask-yes" class="primary"></button>
+              <button type="button" id="goal-ask-no" class="ghost">Reject</button>
+            </section>
+            <p id="goal-done" class="muted small" hidden></p>
+            <form id="goal-keep" class="row" hidden>
+              <label for="goal-keep-name">This plan worked the first time. Keep it as</label>
+              <input id="goal-keep-name" autocomplete="off" maxlength="60" required placeholder="Compare two offers">
+              <button type="submit" class="ghost">Keep this plan</button>
+            </form>
             <ol id="goal-plan" class="playlist" hidden></ol>
             <p id="goal-plan-note" class="muted small" hidden></p>
             <button type="button" id="goal-picture" class="ghost" hidden>Show the picture</button>
@@ -722,6 +789,10 @@
               <button type="button" id="goal-undo" class="ghost">Undo</button>
             </div>
             <pre id="goal-sent" hidden></pre>
+            <details id="goal-log-box" hidden>
+              <summary>What the agents did</summary>
+              <ol id="goal-log" class="plain log"></ol>
+            </details>
           </section>
           <ul id="goal-list" class="plain-list"></ul>
         </section>

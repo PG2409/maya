@@ -43,8 +43,8 @@ pub fn may_see(role: Role, kind: ContextKind) -> bool {
         // Taste (a learning plan) and moods (a shared office goal) never go to a model elsewhere.
         Role::Researcher => matches!(kind, K::DocSection | K::ToolOutput | K::Review | K::Taste),
         Role::Doc => matches!(kind, K::DocSection | K::ToolOutput | K::Review | K::Mood),
-        Role::Desktop => matches!(kind, K::ToolOutput),
-        Role::Doctor => false,
+        Role::Desktop | Role::Retriever => matches!(kind, K::ToolOutput),
+        Role::Doctor | Role::Action => false,
     }
 }
 

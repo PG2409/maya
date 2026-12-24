@@ -9,7 +9,7 @@
 - Task 7 (`c002723`): Removed Learn view (`view-learn`, `VIEWS.learn`, `learn-form`, personal `"learn"` feature), pointed chat "Open the plan" button to Goals, set Ask Maya greeting to `"Ask me anything."`, and added persistent `#mic-switch` (`maya_mic` in `localStorage`); GATES passed (513 passed, 4 ignored, 0 failed; clippy clean; `ui/app.js` and 40 `ui_shell.js` ok).
 - Task 8 (`Phase 1 accepted`): Owner accepted Phase 1. Full GATES passed with `SRI_REQUIRE_GPU=1`, `SRI_REQUIRE_MODELS=1`, `SRI_REQUIRE_PYTHON=1` (`SRI_PYTHON=C:\Users\Parth\AppData\Local\Python\bin\python.exe`) — 513 passed, 4 ignored, 0 failed; clippy clean; `ui/app.js` and 40 `ui_shell.js` ok; rebuilt release `sri.exe`; updated `README.md`, `docs/STATUS.md`, and code graph.
 
-## Phase 2 (written by Claude Code at the owner's request, nothing committed)
+## Phase 2 (written by Claude Code at the owner's request)
 
 - Task 9: `GET /v1/models` lists every installed model with `loaded`; `/v1/chat/completions` answers with the model it names (`maya` = whichever is in use), an unknown name gets 404, and each answer says which model gave it. `POST /api/models/unload`, "Free its memory after this many minutes" and loading again at the next question. Live: OLMoE to Qwen3-30B in 15 s; the card went from 6492 MiB to 92 MiB after unloading; loaded again in 9 s; `gpt-9` gave 404.
   - Ruling: the plan's `Current/Other/Unknown` became `Any/Model/Unknown`, because "whichever is in use" may be none. Cost if wrong: names only.
@@ -34,7 +34,7 @@
 - Final review: self-review (the harness starts other agents only when the owner asks). Findings: `docs/audits/AUDIT_2026-12-24_BLUEPRINT.md`.
 - Gates on the final code: 525 passed, 0 failed, 4 ignored, with the three `SRI_REQUIRE_*` settings; both clippy runs clean; `ui/app.js` and 41 `ui_shell.js` checks ok.
 
-## Fixes after the audit (Claude Code, at the owner's request, nothing committed)
+## Fixes after the audit (Claude Code, at the owner's request)
 
 - Every open bug of the audit and 12 new ones: section 9 of `docs/audits/AUDIT_2026-12-24_BLUEPRINT.md`, each with its test.
 - Ruling: after a big model's goal its memory is freed when no model was in use before. The model stays chosen and loads again at the next question. Cost if wrong: that question waits for the loading.
@@ -47,3 +47,12 @@
 - Ruling: Task 11 C to E not run with 4.6 GB of memory free and the owner's programs open. Cost if wrong: DeepSeek may be slower than it could be.
 - Final review: self-review.
 - Gates: 428 passed (535 before the research code and its 108 tests went), 0 failed, 4 ignored, with the three `SRI_REQUIRE_*` settings; both clippy runs clean; `ui/app.js` and 50 `ui_shell.js` checks ok.
+
+## Agent space (Claude Code, at the owner's request)
+
+- Phases 0 to 7 of `2026-12-24-agent-space-plan.md` are built, each with its tests. Restore point from before: `refs/restore/before-agent-space`.
+- Ruling: MCP follows its current version (2026-07-28, no handshake) and also serves apps of the two versions before. Cost if wrong: about 20 lines.
+- Ruling: a request given up by Stop is charged at its maximum. Cost if wrong: the spending record is a little too high.
+- Fixed: page tests failed now and then on a busy computer, because they waited a fixed time. Under the same load 4 of 12 runs failed before and none after.
+- Open: `test_stopping_refusals_and_broken_answers` failed twice in full runs and never in 50 tries to repeat it. A crash of llama.cpp in the middle of an answer now gives the plain message, which may or may not have been the cause; the test prints the error if it comes back.
+- Gates: 445 passed, 0 failed, 4 ignored (`tefq_engine_parity` with the real models, run before the last change to the planning prompt); both clippy runs clean; `ui/app.js` and 55 `ui_shell.js` checks ok.

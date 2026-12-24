@@ -5,18 +5,24 @@ pub mod extract;
 pub mod store;
 
 use crate::maya::graph1::graph::{TaskGraph, TaskNode};
+use crate::maya::tools::{Decision, Tool};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
     Leader,
+    #[default]
     Coder,
     Auditor,
     Doctor,
     Researcher,
     Desktop,
     Doc,
+    /// Finds and reads files.
+    Retriever,
+    /// Sends or saves the finished result, after the user's OK.
+    Action,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +119,40 @@ pub struct GoalNode {
     pub unix_time: u64,
 }
 
+/// One agent at work on one step: for whom, as what, with which tools and until when.
+/// shortcut: a plain record, sign it when workers run outside Maya.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerNode {
+    pub agent_id: String,
+    pub owner_user_id: String,
+    pub workspace_kind: String,
+    pub role: Role,
+    pub task: String,
+    pub allow: Vec<Tool>,
+    /// Tools that need the user's OK each time.
+    pub ask: Vec<Tool>,
+    /// Unix time.
+    pub expires_at: u64,
+}
+
+/// The worker id of what the user did themselves.
+pub const YOU: &str = "you";
+
+/// One use of a tool and what became of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Action {
+    pub worker: String,
+    pub task: String,
+    pub tool: Tool,
+    pub target: String,
+    pub decision: Decision,
+    /// Names exactly what was asked for, so an OK never counts for something else.
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     Goal(GoalNode),
@@ -123,6 +163,8 @@ pub enum Event {
     Status { task: String, from: TaskStatus, to: TaskStatus },
     Placed { task: String, actual: Thinking, #[serde(default)] read: Vec<String> },
     Rejected { task: String, reason: String },
+    Worker(WorkerNode),
+    Action(Action),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,6 +181,9 @@ pub struct Board {
     pub contexts: BTreeMap<String, ContextNode>,
     pub policies: BTreeMap<String, PolicyNode>,
     pub edges: Vec<Edge>,
+    pub workers: BTreeMap<String, WorkerNode>,
+    /// With the time of each.
+    pub actions: Vec<(u64, Action)>,
     pub next_seq: u64,
 }
 
@@ -184,6 +229,18 @@ impl Board {
                 if !self.tasks.contains_key(task) {
                     return Err(format!("no step '{task}'"));
                 }
+            }
+            Event::Worker(w) => {
+                if !self.tasks.contains_key(&w.task) {
+                    return Err(format!("no step '{}'", w.task));
+                }
+                insert_new(&mut self.workers, &w.agent_id, w.clone())?;
+            }
+            Event::Action(a) => {
+                if !self.tasks.contains_key(&a.task) || (a.worker != YOU && !self.workers.contains_key(&a.worker)) {
+                    return Err(format!("nobody called '{}' works on '{}'", a.worker, a.task));
+                }
+                self.actions.push((r.unix_time, a.clone()));
             }
         }
         self.next_seq += 1;

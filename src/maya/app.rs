@@ -8,6 +8,7 @@ use crate::maya::keys::{self, KeyInfo, ProviderKind};
 use crate::maya::models;
 use crate::maya::online::{self, SendError};
 use crate::maya::run_mode::{self, RunMode, RunSettings};
+pub mod connect;
 mod goals;
 
 use crate::maya::accounts::{space_dir, Account, AccountKind, AccountStore, Sessions};
@@ -94,6 +95,12 @@ pub struct AppState {
     health: goals::Health,
     checkers: goals::Checkers,
     check_test: Arc<Mutex<goals::CheckTest>>,
+    /// How often everything was stopped with Ctrl+Alt+Esc: an answer that started before ends.
+    halts: std::sync::atomic::AtomicU64,
+    /// Models asked for a plan or for tests before there is a goal, and by whom.
+    asking: Mutex<Vec<(String, std::sync::Weak<crate::maya::supervise::Control>)>>,
+    /// Project files that running goals are changing.
+    leases: crate::maya::supervise::Leases,
     /// Computer tasks a person took over, by session, so "continue" can pick them up.
     paused: Mutex<std::collections::HashMap<String, Paused>>,
     waiting: AtomicUsize,
@@ -215,6 +222,9 @@ impl AppState {
             health: Arc::default(),
             checkers: Arc::default(),
             check_test: Arc::default(),
+            halts: Default::default(),
+            asking: Default::default(),
+            leases: Default::default(),
             paused: Mutex::default(),
             waiting: AtomicUsize::new(0),
             jobs: Arc::new(Mutex::new(Jobs::default())),
@@ -272,6 +282,23 @@ impl AppState {
         self.start_model = Some(dir.to_path_buf());
         self.current_model = Mutex::new(Some(dir.to_path_buf()));
         self.match_encoders();
+    }
+
+    /// Stops goals and jobs: one person's from their page, or everyone's with Ctrl+Alt+Esc, which
+    /// also ends chat answers. Computer control watches the pill's own Stop.
+    pub fn stop_all(&self, user_id: Option<&str>) {
+        if let Ok(runs) = self.goals.lock() {
+            runs.values().filter(|r| r.running && user_id.is_none_or(|u| u == r.user_id)).for_each(|r| r.ctl.stop());
+        }
+        if let Ok(asking) = self.asking.lock() {
+            asking.iter().filter(|(u, _)| user_id.is_none_or(|id| id == u)).filter_map(|(_, c)| c.upgrade()).for_each(|c| c.stop());
+        }
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.cancel_all(user_id);
+        }
+        if user_id.is_none() {
+            self.halts.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Starts the goals whose time has come. Called every few seconds while Maya is open.
@@ -665,7 +692,7 @@ pub(crate) struct EngineQueue {
     kept_for: Mutex<Option<String>>,
 }
 
-pub(crate) const BIG_MODEL_BUSY: &str = "The big model is working until it is done. Stop its goal on the Goals page to use Maya now.";
+pub(crate) const BIG_MODEL_BUSY: &str = "The big model is working until it is done. Stop its goal in the Agent space to use Maya now.";
 
 impl EngineQueue {
     /// `None` while someone waits for the model or a goal has it to itself.
@@ -913,7 +940,9 @@ pub fn handle<W: Write>(
         ("GET", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
             ["running"] => Ok(goals::running(app, &ctx)),
             [id] => goals::show(app, &ctx, engine, id),
+            [id, "live"] => return goals::live(app, &ctx, engine, id, w),
             [id, "steps", step, "sent"] => goals::sent(app, &ctx, id, step),
+            [id, "steps", step, "result"] => goals::result(app, &ctx, id, step),
             _ => Err(refuse("404 Not Found", "No such page")),
         },
         ("POST", _) if p.starts_with("/api/goals/") => match p["/api/goals/".len()..].split('/').collect::<Vec<_>>()[..] {
@@ -925,8 +954,22 @@ pub fn handle<W: Write>(
             [id, "undo"] => goals::apply(app, &ctx, engine, id, false),
             [id, "ready"] => goals::ready(app, &ctx, engine, id, body),
             [id, "post"] => goals::post(app, &ctx, engine, id, body),
+            [id, "keep"] => goals::keep_plan(app, &ctx, engine, id, body),
+            [id, "steps", step, "decide"] => goals::decide(app, &ctx, engine, id, step, body),
+            [id, "steps", step, "edit"] => goals::edit(app, &ctx, engine, id, step, body),
+            [id, "steps", step, what] => goals::steer(app, &ctx, engine, id, step, what, body),
             _ => Err(refuse("404 Not Found", "No such page")),
         },
+        ("DELETE", _) if p.starts_with("/api/plans/") => crate::maya::skills::remove(&ctx.space, &p["/api/plans/".len()..])
+            .map(|()| goals::list(app, &ctx))
+            .map_err(|e| refuse("404 Not Found", &e)),
+        ("POST", "/api/stop-all") => {
+            app.stop_all(Some(&ctx.user_id));
+            if app.local_files {
+                crate::maya::hud::press_stop();
+            }
+            Ok(json!({ "ok": true }))
+        }
         ("GET", "/api/agents") => agents_view(&ctx),
         ("POST", "/api/agents") => agents_add(&ctx, body),
         ("POST", _) if p.starts_with("/api/agents/") && p.ends_with("/run") => {
@@ -975,6 +1018,8 @@ pub fn handle<W: Write>(
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
         ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
         ("POST", "/api/desktop/decide") => desktop_decide(app, &ctx, body),
+        ("GET", "/api/connect") => connect::view(app, &ctx),
+        ("POST", "/api/connect") => connect::switch(app, &ctx, body),
         ("GET", "/api/grants") => Ok(json!({ "grants": grants::load(&ctx.space) })),
         ("POST", "/api/grants/forget") => {
             #[derive(Deserialize)]
@@ -1189,7 +1234,7 @@ pub fn handle<W: Write>(
                 project_base(app, &ctx, &arg(uri, "root")).map(|b| json!({ "hits": drive::search(&b, &q, 200) }))
             }
         }
-        ("POST", "/api/project/run") => project_run(app, body),
+        ("POST", "/api/project/run") => project_run(app, &ctx, body),
         _ => Err(refuse("404 Not Found", "Not found")),
     };
     respond(w, res)
@@ -2212,6 +2257,8 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             }
         }
     };
+    let halts = app.halts.load(Ordering::SeqCst);
+    let halted = || app.halts.load(Ordering::SeqCst) != halts;
     let mut guard = match lock_engine(app, engine, w) {
         Ok(g) => g,
         Err(e) => {
@@ -2234,11 +2281,8 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             app.still_in_use(look)?;
         }
         let mut on_text = |d: &str| {
-            if d.is_empty() {
-                sse_keepalive(w)
-            } else {
-                sse(w, &json!({ "delta": d }))
-            }
+            let there = if d.is_empty() { sse_keepalive(w) } else { sse(w, &json!({ "delta": d })) };
+            there && !halted()
         };
         engine.chat(&msgs, look.as_ref().map(|l| &l.seen), &cfg, Some(&mut on_text))
     });
@@ -2251,6 +2295,9 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             // Hit the length limit: the UI offers "Continue" instead of a silently cut answer.
             let truncated = r.generated_count >= max_tokens;
             sse(w, &json!({ "done": true, "text": r.text, "truncated": truncated, "tok_per_sec": r.telemetry.decode_tok_per_sec }));
+        }
+        Err(_) if halted() => {
+            sse(w, &json!({ "error": "Stopped with Ctrl+Alt+Esc" }));
         }
         Err(e) => {
             crate::maya::log::error(&format!("generation failed: {e}"));
@@ -3484,12 +3531,15 @@ fn supersede(app: &AppState, ctx: &Ctx) {
 
 /// One line per decision in this space (allowed, declined, stale, expired, blocked, failed). Stays on this laptop.
 fn audit_action(ctx: &Ctx, id: &str, summary: &str, outcome: &Value) {
-    let line = json!({ "unix_time": now_unix(), "proposal": id, "summary": summary, "status": outcome["status"] });
-    let path = ctx.space.join("actions.jsonl");
-    let res = std::fs::create_dir_all(&ctx.space).and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&path)).and_then(|mut f| writeln!(f, "{line}"));
-    if let Err(e) = res {
-        eprintln!("action log {}: {e}", path.display());
+    if let Err(e) = app_action(&ctx.space, id, summary, outcome["status"].as_str().unwrap_or_default()) {
+        eprintln!("action log {}: {e}", ctx.space.display());
     }
+}
+
+fn app_action(space: &Path, id: &str, summary: &str, status: &str) -> std::io::Result<()> {
+    let line = json!({ "unix_time": now_unix(), "proposal": id, "summary": summary, "status": status });
+    std::fs::create_dir_all(space)?;
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open(space.join("actions.jsonl"))?, "{line}")
 }
 
 #[derive(Deserialize)]
@@ -4053,7 +4103,10 @@ struct RunReq {
 
 /// Runs a Python program in the test sandbox (no files, network or other programs; 5 s). The user
 /// confirmed the run; the model never starts one.
-fn project_run(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+fn project_run(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    if !app.local_files && !is_admin(app, ctx) {
+        return Err(refuse("403 Forbidden", "Programs run only when Maya is open on this computer, or for an administrator"));
+    }
     let req: RunReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     if req.code.len() > drive::MAX_TEXT_BYTES as usize {
         return Err(refuse("400 Bad Request", "The program is too large to run here"));
@@ -4231,7 +4284,7 @@ fn scrub_preview(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusa
 mod tests {
     use super::*;
 
-    fn app(tag: &str) -> AppState {
+    pub(super) fn app(tag: &str) -> AppState {
         let root = std::env::temp_dir().join(format!("maya_app_test_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut store = AccountStore::default();
@@ -4241,18 +4294,18 @@ mod tests {
         AppState::open(root).unwrap()
     }
 
-    fn call(app: &AppState, method: &str, uri: &str, token: Option<&str>, body: &str) -> String {
+    pub(super) fn call(app: &AppState, method: &str, uri: &str, token: Option<&str>, body: &str) -> String {
         let auth = token.map(|t| format!("Bearer {t}"));
         let mut out = Vec::new();
         handle(app, None, method, uri, auth.as_deref(), body.as_bytes(), &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
-    fn body_of(r: &str) -> Value {
+    pub(super) fn body_of(r: &str) -> Value {
         serde_json::from_str(&r[r.find("\r\n\r\n").unwrap() + 4..]).unwrap()
     }
 
-    fn sign_in(app: &AppState, name: &str, pw: &str) -> String {
+    pub(super) fn sign_in(app: &AppState, name: &str, pw: &str) -> String {
         let r = call(app, "POST", "/api/login", None, &json!({ "name": name, "password": pw }).to_string());
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         body_of(&r)["token"].as_str().unwrap().to_string()
@@ -4311,6 +4364,24 @@ mod tests {
         }
         app.set_gpu_error(None);
         assert!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["gpu_error"].is_null());
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_only_this_computer_or_an_administrator_runs_code() {
+        let mut app = app("run_code");
+        {
+            let mut a = app.accounts.lock().unwrap();
+            a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+            a.find_mut("boss").unwrap().admin = true;
+        }
+        let [asha, boss] = [("asha", "correct horse"), ("boss", "battery staple")].map(|(n, p)| sign_in(&app, n, p));
+        let run = |app: &AppState, tok: &str| call(app, "POST", "/api/project/run", Some(tok), r#"{"code":"print(1)"}"#);
+        assert!(run(&app, &asha).starts_with("HTTP/1.1 403"), "someone elsewhere must not run programs here");
+        // Past the check there is no Python in this test.
+        assert!(run(&app, &boss).starts_with("HTTP/1.1 503"));
+        app.local_files = true;
+        assert!(run(&app, &asha).starts_with("HTTP/1.1 503"));
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
@@ -5247,6 +5318,182 @@ mod tests {
         ] {
             assert!(call(&app, "POST", "/api/goals", Some(&ravi), &body.to_string()).starts_with(&format!("HTTP/1.1 {status}")), "{body}");
         }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    /// Answers only once it is opened.
+    struct Gate(Arc<Helper>, AtomicBool);
+
+    impl online::Transport for Gate {
+        fn post(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String> {
+            while !self.1.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.0.post(url, key, body)
+        }
+        fn lookup(&self, url: &str, key: &str) -> Result<(u16, String), String> {
+            self.0.lookup(url, key)
+        }
+    }
+
+    #[test]
+    fn test_the_user_pauses_changes_and_stops_running_work() {
+        let gate = Arc::new(Gate(Helper::new(&[("Check the result", &[OK]), ("launch", &["In May."])]), AtomicBool::new(false)));
+        let mut app = online_office("steer", Helper::new(&[]));
+        app.transport = gate.clone();
+        let (ravi, mina) = (sign_in(&app, "ravi", "battery staple"), sign_in(&app, "mina", "battery staple"));
+        let post = |tok: &str, url: &str, body: &str| call(&app, "POST", url, Some(tok), body);
+        let see = |id: &str| body_of(&call(&app, "GET", &format!("/api/goals/{id}"), Some(&ravi), ""));
+        let busy = |id: &str| (0..300).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            see(id)["steps"][0]["status"] == "running"
+        });
+        let id = new_goal(&app, &ravi, &json!({ "text": "when is the launch" }));
+        let step = |s: &str, what: &str| format!("/api/goals/{id}/steps/{s}/{what}");
+        assert!(post(&ravi, &step("check", "pause"), "").starts_with("HTTP/1.1 409"), "nothing runs yet");
+        post(&ravi, &format!("/api/goals/{id}/start"), "");
+        assert!(busy(&id));
+        assert!(see(&id)["steps"][0]["live"]["seconds"].is_u64());
+        assert!(post(&mina, &step("check", "pause"), "").starts_with("HTTP/1.1 404"), "not hers");
+        assert!(post(&ravi, &step("check", "explode"), "").starts_with("HTTP/1.1 404"));
+        assert_eq!(body_of(&post(&ravi, &step("check", "pause"), ""))["steps"][1]["paused"], true);
+        gate.1.store(true, Ordering::SeqCst);
+        let v = finished_goal(&app, &ravi, &id);
+        assert!(v["state"] == "paused" && v["steps"][0]["status"] == "verified", "{v}");
+
+        let made = body_of(&call(&app, "GET", &step("write", "result"), Some(&ravi), ""));
+        assert_eq!(made, json!({ "text": "In May.", "version": 1, "can_edit": true }));
+        let edit = |version: u32| post(&ravi, &step("write", "edit"), &json!({ "text": "On 3 May.", "version": version }).to_string());
+        assert_eq!(body_of(&edit(1))["steps"][0]["version"], 2);
+        assert!(edit(1).starts_with("HTTP/1.1 409"), "someone who saw the old text can't overwrite the new one");
+        post(&ravi, &step("check", "resume"), "");
+        let v = finished_goal(&app, &ravi, &id);
+        assert_eq!((v["state"].as_str(), v["answer"].as_str()), (Some("done"), Some("On 3 May.")), "{v}");
+        assert!(v["log"][0]["tool"] == "Edit" && v["log"][0]["who"].is_null(), "{v}");
+        let live = call(&app, "GET", &format!("/api/goals/{id}/live"), Some(&ravi), "");
+        assert!(live.contains("text/event-stream") && live.matches("data: ").count() == 1, "a finished goal is sent once: {live}");
+        assert!(call(&app, "GET", &format!("/api/goals/{id}/live"), Some(&mina), "").starts_with("HTTP/1.1 404"));
+
+        // A model that is still planning is stopped too, and the standard plan is used.
+        gate.1.store(false, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let made = s.spawn(|| post(&ravi, "/api/goals", &json!({ "text": "when is the launch", "plan": "model" }).to_string()));
+            while app.asking.lock().unwrap().iter().all(|(_, c)| c.upgrade().is_none()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            post(&mina, "/api/stop-all", "");
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(!made.is_finished(), "mina stops only her own");
+            post(&ravi, "/api/stop-all", "");
+            let v = body_of(&made.join().unwrap());
+            assert!(v["planned"]["by"] == "standard" && v["planned"]["why"] == "you stopped the model", "{v}");
+        });
+        gate.1.store(true, Ordering::SeqCst);
+
+        keys::set_price(&app.org_dir(), &keys::list(&app.org_dir())[0].id, Some(1.0)).unwrap();
+        // Stop all reaches the person's own work, and Ctrl+Alt+Esc everyone's.
+        for everyone in [false, true] {
+            gate.1.store(false, Ordering::SeqCst);
+            let id = new_goal(&app, &ravi, &json!({ "text": "when is the launch" }));
+            post(&ravi, &format!("/api/goals/{id}/start"), "");
+            assert!(busy(&id));
+            post(&mina, "/api/stop-all", "");
+            assert!(!app.goals.lock().unwrap()[&id].ctl.stopped(), "mina stops only her own");
+            if everyone {
+                app.stop_all(None);
+            } else {
+                post(&ravi, "/api/stop-all", "");
+            }
+            // The provider still hasn't answered: stopping doesn't wait for it.
+            let v = finished_goal(&app, &ravi, &id);
+            assert!(v["state"] == "planned" && v["note"].as_str().unwrap().starts_with("Stopped."), "no step was finished: {v}");
+            assert!(v["spent_cents"].as_f64().unwrap() > 0.0, "it may still be billed, so it counts: {v}");
+            gate.1.store(true, Ordering::SeqCst);
+        }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_answers_from_files_are_posted_or_saved_only_after_an_ok() {
+        let picks = r#"{"read":["plan.md"]}"#;
+        let stub = Helper::new(&[("Check the result", &[OK]), ("Choose the files", &[picks]), ("from the files", &["The launch is on 14 May (plan.md)."])]);
+        let app = online_office("files", stub.clone());
+        let (ravi, mina) = (sign_in(&app, "ravi", "battery staple"), sign_in(&app, "mina", "battery staple"));
+        let folder = app.org_dir().join("drive");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, text, secret) in [("plan.md", "The launch is on 14 May.", false), ("launch-costs.md", "The launch costs SECRET-900.", true)] {
+            std::fs::write(folder.join(name), text).unwrap();
+            drive::set_confidential(&folder, name, secret).unwrap();
+        }
+        let post = |tok: &str, url: &str, body: &Value| call(&app, "POST", url, Some(tok), &body.to_string());
+        let ask = |extra: Value| {
+            let mut body = json!({ "kind": "files", "text": "When is the launch?", "root": "drive:team" });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body
+        };
+        for bad in [json!({ "post_to": "nowhere" }), json!({ "save_as": "../x.md" }), json!({ "save_as": "run.exe" }), json!({ "post_to": "general", "save_as": "a.md" }), json!({ "root": r"C:\Windows" })] {
+            let r = post(&ravi, "/api/goals", &ask(bad.clone()));
+            assert!(r.starts_with("HTTP/1.1 4"), "{bad}: {r}");
+        }
+        for (extra, allow) in [(json!({ "post_to": "general" }), true), (json!({ "save_as": "launch" }), true), (json!({ "post_to": "general" }), false)] {
+            let id = new_goal(&app, &ravi, &ask(extra));
+            call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&ravi), "");
+            let v = finished_goal(&app, &ravi, &id);
+            assert_eq!(v["state"], "waiting for your OK", "{v}");
+            assert_eq!(v["steps"][3]["place"], "fixed rules, on this computer", "no model sends anything");
+            assert_eq!(v["ask"]["confidential"], false);
+            let decide = |tok: &str, key: &Value| post(tok, &format!("/api/goals/{id}/steps/send/decide"), &json!({ "key": key, "allow": allow }));
+            assert!(decide(&mina, &v["ask"]["key"]).starts_with("HTTP/1.1 404"), "only the person whose goal it is");
+            assert!(decide(&ravi, &json!("made up")).starts_with("HTTP/1.1 409"));
+            assert!(decide(&ravi, &v["ask"]["key"]).starts_with("HTTP/1.1 200"));
+            let v = finished_goal(&app, &ravi, &id);
+            assert!(v["state"] == "done" && v["ask"].is_null(), "{v}");
+            assert!(decide(&ravi, &v["ask"]["key"]).starts_with("HTTP/1.1 4"), "once");
+        }
+        let posted = hub::messages(&app.org_dir(), "general", 0).unwrap();
+        assert!(posted.len() == 1 && posted[0].text.contains("14 May"), "{posted:?}");
+        let ravi_id = app.accounts.lock().unwrap().find("ravi").unwrap().id.clone();
+        let saved = space_dir(&app.root, AccountKind::Office, &ravi_id).join("drive").join("launch.md");
+        assert!(std::fs::read_to_string(saved).unwrap().contains("14 May"));
+        assert!(!stub.sent().iter().any(|s| s.contains("SECRET-900") || s.contains("launch-costs")), "a confidential file isn't even named");
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_a_models_plan_is_checked_and_kept_only_when_it_worked_and_the_user_says_so() {
+        let good = r#"{"steps":[{"id":"a","agent":"researcher","do":"find the date"},{"id":"b","agent":"researcher","do":"find the place"}]}"#;
+        let bad = r#"{"steps":[{"id":"a","agent":"terminal","do":"rm"}]}"#;
+        let stub = Helper::new(&[("Plan how a team", &[good, bad]), ("Check the result", &[OK]), ("find the", &["May."]), ("when is the launch", &["In May, in Pune."])]);
+        let app = online_office("planner", stub);
+        let ravi = sign_in(&app, "ravi", "battery staple");
+        let run = |plan: &str| {
+            let id = new_goal(&app, &ravi, &json!({ "text": "when is the launch", "plan": plan }));
+            call(&app, "POST", &format!("/api/goals/{id}/start"), Some(&ravi), "");
+            finished_goal(&app, &ravi, &id)
+        };
+        let keep = |id: &Value, name: &str| call(&app, "POST", &format!("/api/goals/{}/keep", id.as_str().unwrap()), Some(&ravi), &json!({ "name": name }).to_string());
+        let steps = |v: &Value| v["steps"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        let v = run("model");
+        assert_eq!((v["state"].as_str(), steps(&v)), (Some("done"), ["part1", "part2", "write", "check"].map(String::from).to_vec()), "{v}");
+        assert_eq!((v["planned"]["by"].as_str(), v["planned"]["can_keep"].as_bool()), (Some("model"), Some(true)));
+        assert!(keep(&v["id"], " ").starts_with("HTTP/1.1 409"));
+        assert_eq!(body_of(&keep(&v["id"], "Date and place"))["planned"]["can_keep"], false, "it is kept now");
+
+        // A plan that can't be used: the standard one runs instead, and the page says why.
+        let v = run("model");
+        assert_eq!((v["state"].as_str(), steps(&v)), (Some("done"), ["write", "check"].map(String::from).to_vec()), "{v}");
+        assert!(v["planned"]["by"] == "standard" && v["planned"]["why"].as_str().unwrap().contains("terminal"), "{v}");
+        assert!(keep(&v["id"], "Bad").starts_with("HTTP/1.1 409"));
+
+        let plans = || body_of(&call(&app, "GET", "/api/goals", Some(&ravi), ""))["plans"].clone();
+        let id = plans()[0]["id"].as_str().unwrap().to_string();
+        let v = run(&id);
+        assert!(v["state"] == "done" && v["planned"]["name"] == "Date and place" && steps(&v).len() == 4, "{v}");
+        assert_eq!((plans()[0]["used"].as_u64(), plans()[0]["passed"].as_u64()), (Some(1), Some(1)));
+        assert!(call(&app, "DELETE", &format!("/api/plans/{id}"), Some(&ravi), "").starts_with("HTTP/1.1 200"));
+        assert!(plans().as_array().unwrap().is_empty());
+        assert!(call(&app, "POST", "/api/goals", Some(&ravi), &json!({ "text": "x", "plan": id }).to_string()).starts_with("HTTP/1.1 404"));
         let _ = std::fs::remove_dir_all(&app.root);
     }
 

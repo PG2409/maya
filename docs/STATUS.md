@@ -184,7 +184,7 @@ Import cycles to break in Phase 1 (from the graph report): `model.rs ↔ olmoe.r
 
 ## Blueprint Phase 2: one place for every model (2026-12-24)
 
-**Built (Tasks 9–15, not committed yet):**
+**Built (Tasks 9–15):**
 - **One address for every model** (`src/server.rs`): `/v1/models` lists the installed models, `/v1/chat/completions` answers with the model it names, and `maya` means whichever is in use. An unknown name gets 404, an office account that is not an administrator can't switch (403), and nobody can switch while a goal is working (409).
 - **Free memory** (`src/maya/setup.rs`, `src/maya/models.rs`): by hand, or after some minutes without a question. The next question loads the model again.
 - **Downloads** (`src/maya/download.rs`): repository, then variant with its size and where it would run. Room is checked first and each part after. A stopped download goes on where it was, and a dropped connection is tried again while data still arrives.
@@ -195,3 +195,25 @@ Import cycles to break in Phase 1 (from the graph report): `model.rs ↔ olmoe.r
 **Measured:** switching from OLMoE to Qwen3-30B 15 s; unloading Qwen3-30B took the card from 6,492 to 92 MiB, and loading it again took 9 s; DeepSeek V4.1 Flash loads in 25 to 44 s, and a goal of two steps took it 12 minutes. The settings tried for DeepSeek are in `docs/PARETO.md`.
 
 **Not checked / awaiting owner:** a walk through the Models page with the owner watching (Task 15 Step 5), a download larger than 0.2 GB, and three of the five DeepSeek settings (C, D and E: the computer ran low on memory). The audit is in `docs/audits/AUDIT_2026-12-24_BLUEPRINT.md`.
+
+---
+
+## Agent space (2026-12-24)
+
+**Built (phases 0-7 of `docs/superpowers/plans/2026-12-24-agent-space-plan.md`, by Claude Code):**
+- **Run code** only on this computer or by an administrator, with at most 768 MB of memory.
+- **Workers, permissions, file locks, action log** (`src/maya/tools.rs`, `supervise.rs`, `board/mod.rs`): every started step has a worker with a role, a place, an owner and an end time; every use of a tool is written into the goal's file.
+- **Steering**: pause, resume, cancel or change one step; Stop all for one's own work; Ctrl+Alt+Esc for everything on this computer. A remote answer isn't waited for after a stop (it may still be billed, so it is charged at its maximum).
+- **The page**: a live stream instead of polling, times and words per step, results to open and change, the action log. Its old name was Goals. The status pill shrinks to ∞.
+- **Files** (`Recipe::Files`): code finds the files, the model only picks from that list, numbers that are in no file are refused by a rule. Posting or saving needs an OK for exactly that text. After a crash it asks again and never repeats by itself.
+- **Plans by a model** (`src/maya/planner.rs`): optional, checked by code, one try, then the standard plan with the reason shown.
+- **Kept plans** (`src/maya/skills.rs`): only by the user, only when the result passed its check the first time; later uses are counted.
+- **Other apps** (`src/maya/app/connect.rs`): MCP 2026-07-28 and the two versions before it, off at first, read-only.
+
+**Checked in the real app** (headless Edge, a throwaway data folder, a made-up model server): plan, live steps, pause, resume, change a result, Stop all, files, approve and post, and the connection for other apps. 390 pixels wide: no sideways scrolling.
+
+**Measured, plans by real local models** (8 requests, one try each): OLMoE 1B 0 of 8, turned away by the exam in 0.6 s, so the standard plan ran. Qwen3-30B 5 of 8 accepted; it chose the reader with nothing attached, so the reader is now offered only with a text, and then 7 of 8, about 3 to 5 s each once loaded (one unusable reply took 36 s). The change was tried on the same 8 requests. Accepted means that the plan can run, not that the answer gets better: that was not measured.
+
+**Not checked:** whether a suggested plan gives better answers than the standard one; a real online provider; a real MCP app; the ∞ pill on the screen (its click rules are tested, its drawing is not); the owner walking through it.
+
+**Limits:** one goal at a time per person; PDF and Word files aren't read by the file agent; a stopped remote server may go on working on its answer; a small model that fails the exam (OLMoE does) never plans.

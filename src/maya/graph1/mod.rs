@@ -33,6 +33,8 @@ pub trait Agent {
     }
 }
 
+pub type Watch = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Agent sharing the one loaded model.
 pub struct EngineAgent<'a> {
     pub engine: &'a mut dyn LocalModel,
@@ -43,8 +45,8 @@ pub struct EngineAgent<'a> {
     /// Research/demo only: also apply vectors that failed a Shree gate (still bounded by their
     /// measured safe strengths). Off by default.
     pub allow_unverified: bool,
-    /// Ends an answer in the middle once it is set.
-    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Sees each piece of an answer as it is written; `false` ends the answer in the middle.
+    pub watch: Option<Watch>,
 }
 
 impl<'a> EngineAgent<'a> {
@@ -55,7 +57,7 @@ impl<'a> EngineAgent<'a> {
             total_tokens: 0,
             profile: None,
             allow_unverified: false,
-            stop: None,
+            watch: None,
         }
     }
 
@@ -108,12 +110,11 @@ impl Agent for EngineAgent<'_> {
             temperature: self.temperature.max(0.0),
             seed: 42,
         };
-        let res = match &self.stop {
+        let res = match &self.watch {
             None => self.engine.chat(&msgs, None, &cfg, None)?,
-            Some(stop) => {
-                let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
-                let res = self.engine.chat(&msgs, None, &cfg, Some(&mut |_: &str| !stopped()));
-                if stopped() {
+            Some(watch) => {
+                let res = self.engine.chat(&msgs, None, &cfg, Some(&mut |piece: &str| watch(piece)));
+                if !watch("") {
                     // Half an answer must not count as one.
                     return Err("Stopped. Start it again to carry on.".into());
                 }

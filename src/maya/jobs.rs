@@ -130,6 +130,13 @@ impl Jobs {
         }
     }
 
+    /// Stops this user's jobs, or everyone's.
+    pub fn cancel_all(&mut self, user_id: Option<&str>) {
+        for j in self.map.values_mut().filter(|j| user_id.is_none_or(|u| u == j.user_id) && matches!(j.status, JobStatus::Queued | JobStatus::Running)) {
+            j.cancel = true;
+        }
+    }
+
     /// This user's jobs, newest first, without their events.
     pub fn list(&self, user_id: &str) -> Vec<Value> {
         let mut v: Vec<(&String, &Job)> = self.map.iter().filter(|(_, j)| j.user_id == user_id).collect();

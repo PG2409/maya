@@ -55,7 +55,7 @@ mod tray {
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SPACE};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_ESCAPE, VK_SPACE};
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
@@ -70,9 +70,11 @@ mod tray {
     const ID_QUIT: usize = 2;
     const ID_ASK: usize = 3;
     const HOTKEY: i32 = 1;
+    const STOP_KEY: i32 = 2;
     /// Windows sends this message when the taskbar starts again (after Explorer crashed); every tray icon is gone then.
     static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
     static TARGET: OnceLock<(String, PathBuf)> = OnceLock::new();
+    static STOP_ALL: OnceLock<super::StopAll> = OnceLock::new();
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -176,7 +178,13 @@ mod tray {
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_HOTKEY {
-            ask();
+            if wparam == STOP_KEY as WPARAM {
+                crate::maya::hud::press_stop();
+                // The tray must answer at once, whatever is locked elsewhere.
+                std::thread::spawn(|| STOP_ALL.get().map(|stop| stop()));
+            } else {
+                ask();
+            }
             return 0;
         }
         if TASKBAR_CREATED.get() == Some(&msg) {
@@ -237,8 +245,9 @@ mod tray {
     }
 
     /// Shows the tray icon and runs its message loop until the user picks "Quit Maya".
-    pub fn run(url: String, root: PathBuf) -> Result<(), String> {
+    pub fn run(url: String, root: PathBuf, stop_all: super::StopAll) -> Result<(), String> {
         let _ = TARGET.set((url, root));
+        let _ = STOP_ALL.set(stop_all);
         let class = wide("MayaTray");
         let title = wide("Maya");
         // SAFETY: plain Win32 calls; every pointer passed is valid for the duration of its call, and
@@ -273,6 +282,10 @@ mod tray {
             if !hotkey {
                 println!("Ctrl+Shift+Space is taken by another app; use the tray menu's \"Ask Maya\" instead.");
             }
+            let stop_key = RegisterHotKey(hwnd, STOP_KEY, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, u32::from(VK_ESCAPE)) != 0;
+            if !stop_key {
+                println!("Ctrl+Alt+Esc is taken by another app; stop work with Stop all in Maya's window instead.");
+            }
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -280,6 +293,9 @@ mod tray {
             }
             if hotkey {
                 UnregisterHotKey(hwnd, HOTKEY);
+            }
+            if stop_key {
+                UnregisterHotKey(hwnd, STOP_KEY);
             }
             Shell_NotifyIconW(NIM_DELETE, &nid);
             DestroyWindow(hwnd);
@@ -294,14 +310,17 @@ pub fn toggle_quick() {
     tray::toggle_quick()
 }
 
+/// What Ctrl+Alt+Esc does.
+pub type StopAll = Box<dyn Fn() + Send + Sync>;
+
 /// Runs the tray icon until the user quits. Blocks the calling thread.
 #[cfg(windows)]
-pub fn run_tray(url: String, root: PathBuf) -> Result<(), String> {
-    tray::run(url, root)
+pub fn run_tray(url: String, root: PathBuf, stop_all: StopAll) -> Result<(), String> {
+    tray::run(url, root, stop_all)
 }
 
 #[cfg(not(windows))]
-pub fn run_tray(_url: String, _root: PathBuf) -> Result<(), String> {
+pub fn run_tray(_url: String, _root: PathBuf, _stop_all: StopAll) -> Result<(), String> {
     Err("The tray icon needs Windows; the server keeps running in this terminal".into())
 }
 

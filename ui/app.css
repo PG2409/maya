@@ -504,6 +504,17 @@ html.quick .greet { font-size: var(--fs-16); font-weight: 500; color: var(--mute
 .edges line { vector-effect: non-scaling-stroke; stroke-width: 1.5; }
 .chip { font-size: var(--fs-12); border: 1px solid var(--line-strong); border-radius: 8px; padding: 1px 8px; color: var(--muted); }
 .chip.ok { color: var(--ok); } .chip.warn { color: var(--warn); } .chip.bad { color: var(--bad); } .chip.away { color: var(--accent); }
+.step-now { font-variant-numeric: tabular-nums; }
+.step-tail { width: 100%; margin: 0; max-height: 4.5em; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); font-size: var(--fs-12); }
+.step-do { display: flex; flex-wrap: wrap; gap: 4px; margin-left: -8px; }
+.step-do button { padding: 3px 8px; font-size: var(--fs-12); color: var(--accent); }
+.step-goal { overflow-wrap: anywhere; }
+.step[data-state=paused] { border-color: var(--warn); border-style: dashed; }
+.ask { border: 1px solid var(--accent); border-radius: var(--radius); padding: 14px 16px; margin-top: 14px; }
+.ask h3 { margin-top: 0; color: var(--ink); font-size: var(--fs-14); }
+.log li { padding: 4px 0; font-size: var(--fs-12); overflow-wrap: anywhere; }
+.log .bad { color: var(--bad); }
+#stop-everything { margin: 6px 4px 0; }
 .limits { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0 0 12px; }
 .limit { display: grid; gap: 2px; }
 .limit meter { width: 180px; height: 8px; }

@@ -17,7 +17,7 @@ let pendingUnsent = null; // In-memory only: restores unsent chat input for the 
 
 const VIEWS = {
   chat: { label: "Chat", view: "chat" },
-  goals: { label: "Goals", view: "goals" },
+  goals: { label: "Agent space", view: "goals" },
   drive: { label: "Files", view: "drive" },
   code: { label: "Code", view: "code" },
   canvas: { label: "Canvas", view: "canvas" },
@@ -54,15 +54,15 @@ async function api(method, url, body) {
   return { ok: res.ok, status: res.status, data };
 }
 
-// POST answered with server-sent events. Returns { completed, aborted, error }.
-async function stream(url, body, onEvent, signal) {
+// A request answered with server-sent events. Returns { completed, aborted, error }.
+async function stream(url, body, onEvent, signal, method = "POST") {
   let completed = false;
   let streamError = null;
   try {
     const res = await fetch(url, {
-      method: "POST",
+      method,
       headers: auth({ "Content-Type": "application/json" }),
-      body: JSON.stringify(body),
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
     if (res.status === 401) { signedOut("Your session ended. Sign in again."); return { completed: false, aborted: false, error: "unauthorized" }; }
@@ -463,14 +463,15 @@ function show(feature) {
   $("view-title").textContent = $("view-" + view).dataset.title;
   if (view === "code") ideInit();
   if (view === "drive") loadDrive();
-  if (view === "goals") { loadGoals(); loadAgents(); }
+  if (view === "goals") { loadGoals(); loadAgents(); if (goalId) openGoal(goalId); }
+  else stopLive();
   if (view === "code" || (view === "settings" && me.kind === "personal")) loadProfile();
   if (view === "hub") {
     loadChannels();
     requestAnimationFrame(() => { const ml = $("message-list"); if (ml) ml.scrollTop = ml.scrollHeight; });
   }
   if (view === "settings" && me.kind === "office") loadOrg();
-  if (view === "settings") { loadActions(); loadGrants(); }
+  if (view === "settings") { loadActions(); loadGrants(); loadConnect(); }
   if (view === "models") { loadModels(); watchDownload(); }
   if (view === "settings" || view === "setup") {
     $(view === "setup" ? "pc-key-slot" : "mode-key-slot").append($("key-box"));
@@ -747,6 +748,7 @@ async function refreshJobs() {
   const active = lastJobs.filter((j) => j.status === "queued" || j.status === "running");
   const running = active.length + lastGoals.length;
   $("running").hidden = running === 0;
+  $("stop-everything").hidden = running === 0;
   $("running").textContent = running + " working";
   $("jobs").hidden = active.length === 0;
   $("jobs").replaceChildren(...active.map(jobCard));
@@ -788,7 +790,7 @@ function renderWorkers() {
     pause.type = "button";
     pause.setAttribute("aria-label", "Pause " + g.text);
     pause.addEventListener("click", () => { pause.disabled = true; api("POST", "/api/goals/" + g.id + "/cancel").then(refreshJobs); });
-    li.append(dot, el("span", (g.agent || "Starting") + (g.place ? " · " + g.place : ""), "who"), open, el("span", clock(g.seconds), "time"), pause);
+    li.append(dot, el("span", (AGENT[g.agent] || g.agent || "Starting") + (g.place ? " · " + g.place : ""), "who"), open, el("span", clock(g.seconds), "time"), pause);
     rows.push(li);
   }
   for (const j of recentFail) {
@@ -2808,6 +2810,38 @@ async function loadActions() {
     : [el("li", "No computer actions yet.")]));
 }
 
+// ---------- other apps on this computer ----------
+
+function showConnect(c) {
+  $("connect-card").hidden = !c.available;
+  $("connect-state").textContent = c.on ? "On since " + new Date(c.since * 1000).toLocaleString() + "." : "Off. No app can read your files through Maya.";
+  $("connect-on").textContent = c.on ? "Make a new key" : "Turn on";
+  $("connect-off").hidden = !c.on;
+  $("connect-key-box").hidden = !c.key;
+  $("connect-key").value = c.key || "";
+  $("connect-address").value = location.origin + "/mcp";
+}
+
+async function loadConnect() {
+  const r = await api("GET", "/api/connect");
+  if (r.ok) showConnect(r.data);
+}
+
+async function setConnect(on) {
+  const r = await api("POST", "/api/connect", { on });
+  if (r.ok) showConnect(r.data);
+  $("connect-status").textContent = !r.ok ? r.data.error || "Could not change this" : on ? "On. An earlier key no longer works." : "Turned off.";
+}
+$("connect-on").addEventListener("click", () => setConnect(true));
+$("connect-off").addEventListener("click", () => setConnect(false));
+
+$("stop-everything").addEventListener("click", async () => {
+  $("stop-everything").disabled = true;
+  await api("POST", "/api/stop-all", {});
+  $("stop-everything").disabled = false;
+  await refreshJobs();
+});
+
 function renderGrants(items) {
   const rows = (items || []).map((g) => {
     const li = el("li", "", "row");
@@ -2935,13 +2969,37 @@ $("taste-forget").addEventListener("click", () => changeTaste("DELETE", "/api/ta
 // ---------- goals ----------
 
 let goalId = "", goalTimer = null, goalPicks = {};
+// The open goal's live feed, and what the steps looked like when they were last drawn.
+let goalLive = null, goalDrawn = "", goalTurn = 0;
+
+function stopLive() {
+  clearTimeout(goalTimer);
+  if (goalLive) goalLive.abort.abort();
+  goalLive = null;
+}
+
+// Shows a running goal as it changes. When the feed ends or breaks, the goal is asked for again.
+async function followLive(id) {
+  if (goalLive && goalLive.id === id) return;
+  stopLive();
+  const mine = goalLive = { id, abort: new AbortController() };
+  let heard = false;
+  await stream("/api/goals/" + id + "/live", undefined, (g) => {
+    if (goalLive !== mine || g.id !== id) return;
+    heard = true;
+    showGoal(g);
+  }, mine.abort.signal, "GET");
+  if (goalLive !== mine) return;
+  goalLive = null;
+  goalTimer = setTimeout(() => openGoal(id), heard ? 0 : 1500);
+}
 
 // Waits for a goal to finish and returns it; null when the page can't reach it.
 async function followGoal(id, status) {
   for (;;) {
     const r = await api("GET", "/api/goals/" + id).catch(() => ({ ok: false, data: {} }));
     if (!r.ok) {
-      if (status) status.textContent = (r.data && r.data.error) || "Lost sight of this goal. It is listed under Goals.";
+      if (status) status.textContent = (r.data && r.data.error) || "Lost sight of this goal. It is listed in the Agent space.";
       return null;
     }
     if (r.data.state !== "running") return r.data;
@@ -2967,7 +3025,7 @@ function goalTrust(g) {
   if (g.draft) return "The checker refused this draft. It passed the fixed rules, and a strict checker can also refuse right work, so compare it with the original before you use it.";
   if (!g.answer) return "";
   if (g.kind === "learn") return "The times were added up by Maya. The choice of topics is the model's own.";
-  const rules = { picture: "Its numbers were found in the document. ", meeting: "Its numbers and the people named for actions were found in the transcript. " }[g.kind] || "";
+  const rules = { files: "Its numbers were found in the files or follow from them. ", picture: "Its numbers were found in the document. ", meeting: "Its numbers and the people named for actions were found in the transcript. " }[g.kind] || "";
   const partly = g.partly_read ? " The checker could read only part of the original." : "";
   if (g.tests_passed) return "Passed your tests (" + g.tests_passed + "). Only what they cover is proven.";
   if (g.state === "not checked") return rules + (rules ? "The rest is not checked. " : "Not checked. ") + "The model in use approves wrong answers too, so this may be wrong. Choose a bigger model on the Models page.";
@@ -2978,6 +3036,7 @@ async function loadGoals() {
   const r = await api("GET", "/api/goals").catch(() => ({ ok: false }));
   if (!r.ok) return;
   markReady((r.data.goals || []).filter((g) => g.ready).length);
+  showPlans(r.data.plans || []);
   $("goal-list").replaceChildren(...(r.data.goals || []).map((g) => {
     const more = g.state === "running" ? "" : g.ready ? " · ready for you to read" : g.later ? " · " + laterText(g.later) : g.to_apply ? " · waiting for you to apply it" : "";
     const b = el("button", g.text + " · " + g.state + more, "ghost");
@@ -3028,19 +3087,183 @@ function proof(g, s) {
   return g.same_model_check ? "Checked by the same model" : "Checked by another model";
 }
 
-const stepName = (s) => s.agent + (s.for ? " for " + s.for : "");
+const AGENT = { Retriever: "File finder", Action: "Sender" };
+const stepName = (s) => (AGENT[s.agent] || s.agent) + (s.for ? " for " + s.for : "");
+
+function stepButton(text, label, key, run) {
+  const b = el("button", text, "ghost small-btn");
+  b.type = "button";
+  b.dataset.key = key;
+  b.setAttribute("aria-label", label);
+  b.addEventListener("click", run);
+  return b;
+}
+
+// What the user can do with one step now.
+function stepButtons(g, s) {
+  const row = el("div", null, "step-do"), open = s.status !== "verified";
+  const steer = (text, what) => stepButton(text, text + " " + stepName(s), s.id + ":" + what, () => steerStep(s.id, what));
+  if (g.mine !== false && open) {
+    if (s.paused) row.append(steer("Resume", "resume"));
+    else if (g.state === "running") row.append(steer("Pause", "pause"), steer("Cancel", "cancel"));
+  }
+  if (!open && s.version) row.append(stepButton("Result", "Result of " + stepName(s), s.id + ":result", () => openResult(s)));
+  return row;
+}
+
+async function steerStep(step, what) {
+  const id = goalId;
+  const r = await api("POST", "/api/goals/" + id + "/steps/" + step + "/" + what, what === "resume" ? { placements: goalPicks } : {});
+  if (goalId !== id) return;
+  if (!r.ok) { $("goal-note").textContent = r.data.error || "Could not do that"; return; }
+  showGoal(r.data);
+  refreshJobs();
+  if (r.data.state === "running") followLive(id);
+}
+
+// ---------- one step's result, and the user's own version of it ----------
+
+let resultOf = null;
+
+async function openResult(s) {
+  const id = goalId;
+  const r = await api("GET", "/api/goals/" + id + "/steps/" + s.id + "/result");
+  if (goalId !== id) return;
+  if (!r.ok) { $("goal-note").textContent = r.data.error || "Could not show it"; return; }
+  resultOf = { goal: id, step: s.id, version: r.data.version };
+  $("goal-result").hidden = false;
+  $("goal-result-title").textContent = "Result of " + stepName(s) + (s.id.startsWith("part") ? ": " + s.goal.split("\n")[0] : "") + (r.data.version > 1 ? ", version " + r.data.version : "");
+  $("goal-result-text").value = r.data.text;
+  $("goal-result-text").readOnly = !r.data.can_edit;
+  $("goal-result-save").hidden = !r.data.can_edit;
+  $("goal-result-help").textContent = r.data.can_edit ? "You can change this. Steps that used the old text run again with yours." : "";
+  $("goal-result-status").textContent = "";
+  $("goal-result-text").focus();
+}
+
+function closeResult() {
+  resultOf = null;
+  $("goal-result").hidden = true;
+}
+
+$("goal-result-close").addEventListener("click", closeResult);
+$("goal-result-save").addEventListener("click", async () => {
+  const at = resultOf;
+  if (!at) return;
+  const r = await api("POST", "/api/goals/" + at.goal + "/steps/" + at.step + "/edit", { text: $("goal-result-text").value, version: at.version });
+  if (resultOf !== at) return;
+  // What was typed stays in the box when it can't be saved.
+  if (!r.ok) { $("goal-result-status").textContent = r.data.error || "Could not save it"; return; }
+  closeResult();
+  showGoal(r.data);
+});
+
+// ---------- what the agents did ----------
+
+const TOOL_WORDS = { FindFiles: "look for files", ReadFile: "read", RunTests: "run your tests", FindVideos: "look for videos", LockFile: "keep for this goal", ChangeFile: "change", PostMessage: "post to", SaveFile: "save", Edit: "change the result of" };
+const DECISION_WORDS = { Allowed: "allowed", Asked: "asked you", Approved: "you approved", Started: "started", Done: "done", Failed: "failed", Refused: "refused" };
+
+function logLine(l, steps) {
+  const who = l.who ? AGENT[l.who] || l.who : "You";
+  // The user's own changes name a version of a step's result.
+  const of = l.tool === "Edit" && steps.find((s) => s.id === l.target.split(".")[0]), target = of ? stepName(of) : l.target;
+  const text = new Date(l.at * 1000).toLocaleTimeString() + "  " + who + ": " + (TOOL_WORDS[l.tool] || l.tool) + (target ? " " + target : "") + ", " + (DECISION_WORDS[l.decision] || l.decision) + (l.detail ? ". " + l.detail : "");
+  return el("li", text, l.decision === "Failed" || l.decision === "Refused" ? "bad" : "");
+}
+
+// ---------- the user's OK for sending or saving ----------
+
+function showAsk(g) {
+  const a = g.ask, post = a && a.tool === "PostMessage";
+  $("goal-ask").hidden = !a;
+  $("goal-done").hidden = !g.sent;
+  $("goal-done").textContent = g.sent || "";
+  if (!a) return;
+  $("goal-ask-title").textContent = post ? "Post the text above to " + a.target + "?" : "Save the text above as " + a.target + " in your files?";
+  $("goal-ask-note").textContent = (a.detail ? a.detail + " " : "") + (a.confidential ? (post ? "It was written from confidential files, and everyone in " + a.target + " will see it. " : "It was written from confidential files, and the new file will not be marked confidential. ") : "") + "Your OK counts for exactly this text. If the text changes, you are asked again.";
+  $("goal-ask-yes").textContent = post ? "Approve and post" : "Approve and save";
+  const answer = (allow) => async () => {
+    $("goal-ask-yes").disabled = $("goal-ask-no").disabled = true;
+    const id = g.id, r = await api("POST", "/api/goals/" + id + "/steps/" + a.step + "/decide", { key: a.key, allow });
+    $("goal-ask-yes").disabled = $("goal-ask-no").disabled = false;
+    if (goalId !== id) return;
+    if (r.ok) await openGoal(id);
+    else $("goal-note").textContent = r.data.error || "Could not do that";
+  };
+  $("goal-ask-yes").onclick = answer(true);
+  $("goal-ask-no").onclick = answer(false);
+}
+
+// ---------- who plans, and plans the user kept ----------
+
+function showPlanned(g) {
+  const p = g.planned;
+  $("goal-planned").hidden = !p;
+  $("goal-planned").textContent = !p ? "" : p.by === "model" ? "A model suggested these steps. Maya checked them and added the last check."
+    : p.by === "saved" ? "Follows a plan you kept" + (p.name ? ": " + p.name : "") + "."
+    : "This is the standard plan" + (p.why ? ", because " + p.why : "") + ".";
+  $("goal-keep").hidden = !(p && p.can_keep);
+}
+
+function showPlans(plans) {
+  const chosen = $("goal-planner").value;
+  $("goal-planner").replaceChildren(...[["", "Maya's standard plan"], ["model", "Let the model suggest a plan"], ...plans.map((p) => [p.id, "Plan I kept: " + p.name])].map(([id, name]) => {
+    const o = el("option", name);
+    o.value = id;
+    return o;
+  }));
+  $("goal-planner").value = chosen === "model" || plans.some((p) => p.id === chosen) ? chosen : "";
+  $("goal-kept").replaceChildren(...plans.map((p) => {
+    const li = el("li", null, "row"), drop = el("button", "Remove", "ghost small-btn");
+    li.append(el("span", p.name + (p.used ? ": right the first time in " + p.passed + " of " + p.used + " uses" : ": not used again yet")));
+    li.title = p.steps.join("\n");
+    drop.type = "button";
+    drop.setAttribute("aria-label", "Remove the plan " + p.name);
+    drop.addEventListener("click", async () => { if ((await api("DELETE", "/api/plans/" + p.id)).ok) await loadGoals(); });
+    li.append(drop);
+    return li;
+  }));
+}
+showPlans([]);
+
+$("goal-keep").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (!(await changeGoal("keep", { name: $("goal-keep-name").value }, "Could not keep it"))) return;
+  $("goal-keep-name").value = "";
+  await loadGoals();
+});
+
+// How long a step has worked and how much it wrote, so it is never silent.
+function liveText(s) {
+  const l = s.live;
+  if (!l) return "";
+  return clock(l.seconds) + (l.words ? ", " + l.words + " words" : "") + (l.quiet >= 20 ? ", nothing new for " + clock(l.quiet) : "");
+}
 
 function stepCard(g, s) {
   const card = el("div", null, "step");
   const shown = proof(g, s), unsure = shown === "Not checked";
   // Finished is not the same as approved, so this step must not look green.
-  card.dataset.state = unsure ? "unsure" : s.status;
+  card.dataset.state = unsure ? "unsure" : s.paused ? "paused" : s.status;
   const head = el("div", null, "step-head");
-  head.append(el("strong", stepName(s)), el("span", unsure ? "Finished" : STEP_STATE[s.status] || s.status, "muted small"));
-  card.append(head, el("span", s.problem || s.place, s.problem ? "chip bad" : s.left_computer ? "chip away" : "chip"));
+  head.append(el("strong", stepName(s)), el("span", unsure ? "Finished" : s.paused ? "Paused" : STEP_STATE[s.status] || s.status, "muted small"));
+  card.append(head);
+  // In a suggested plan the agent's name alone doesn't say what the step is for.
+  if (s.id.startsWith("part") && s.goal) card.append(el("span", s.goal.split("\n")[0], "step-goal small"));
+  card.append(el("span", s.problem || s.place, s.problem ? "chip bad" : s.left_computer ? "chip away" : "chip"));
   if (s.read) {
     const cut = g.all_tokens > 0 && s.read_tokens < g.all_tokens ? ", " + Math.max(1, Math.round((100 * s.read_tokens) / g.all_tokens)) + "% of the text" : "";
     card.append(el("span", (s.left_computer ? "Sent " : "Read ") + s.read + (g.all_notes ? " of " + g.all_notes : "") + " notes" + cut, "muted small"));
+  }
+  if (s.file) card.append(el("span", "Keeps " + s.file + " until this goal ends", "chip"));
+  if (s.live) {
+    const now = el("span", liveText(s), "step-now small"), tail = el("p", s.live.tail, "step-tail");
+    now.dataset.live = s.id;
+    tail.dataset.live = s.id;
+    // Read aloud it would never stop.
+    tail.setAttribute("aria-hidden", "true");
+    goalNow.set(s.id, { now, tail });
+    card.append(now, tail);
   }
   if (shown) card.append(el("span", shown, unsure ? "chip warn" : "chip ok"));
   if (!s.no_model && s.status === "pending" && g.state !== "running" && (g.places || []).length > 1) {
@@ -3056,7 +3279,30 @@ function stepCard(g, s) {
     });
     card.append(b);
   }
+  const buttons = stepButtons(g, s);
+  if (buttons.children.length) card.append(buttons);
   return card;
+}
+
+// The times and words of running steps, updated in place. Drawing the cards again each time would
+// take the focus away and lose a click that is half done.
+const goalNow = new Map();
+
+function drawSteps(g) {
+  const looks = JSON.stringify([g.id, g.state, g.mine, g.places, g.tests_passed, g.same_model_check, g.all_notes, g.all_tokens, g.steps.map((s) => ({ ...s, live: !!s.live }))]);
+  if (looks === goalDrawn) {
+    for (const s of g.steps) {
+      const at = s.live && goalNow.get(s.id);
+      if (at) { at.now.textContent = liveText(s); at.tail.textContent = s.live.tail; }
+    }
+    return;
+  }
+  goalDrawn = looks;
+  goalNow.clear();
+  const held = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : "";
+  $("goal-steps").replaceChildren(...goalGraph(g));
+  const again = held && [...$("goal-steps").querySelectorAll("button")].find((b) => b.dataset.key === held);
+  if (again) again.focus();
 }
 
 // Steps that wait for nothing are on top; each other step is one row below the last one it waits for.
@@ -3114,7 +3360,7 @@ async function loadBigModels() {
 }
 
 function showGoal(g) {
-  if (g.id !== goalId) goalPicks = {};
+  if (g.id !== goalId) { goalPicks = {}; closeResult(); }
   goalId = g.id;
   const costs = [];
   if (g.spent_cents > 0) costs.push("About " + cents(g.spent_cents) + " spent so far.");
@@ -3130,7 +3376,9 @@ function showGoal(g) {
   $("goal-open").hidden = false;
   $("goal-title").textContent = g.text;
   $("goal-note").textContent = g.note;
-  $("goal-start").hidden = g.state === "running" || !!g.answer;
+  // The answer is there, but sending or saving it failed: it can be tried again.
+  const unsent = !g.ask && g.steps.some((s) => s.id === "send" && s.status !== "verified");
+  $("goal-start").hidden = g.state === "running" || (!!g.answer && !unsent);
   $("goal-start").textContent = g.state === "planned" ? "Start" : "Resume";
   $("goal-stop").hidden = g.state !== "running";
   const c = g.change;
@@ -3151,7 +3399,12 @@ function showGoal(g) {
   $("goal-weak").hidden = !g.answer && !g.draft;
   $("goal-weak").textContent = goalTrust(g);
   showGoalExtras(g);
-  $("goal-steps").replaceChildren(...goalGraph(g));
+  showAsk(g);
+  showPlanned(g);
+  const log = g.log || [];
+  $("goal-log-box").hidden = !log.length;
+  $("goal-log").replaceChildren(...log.map((l) => logLine(l, g.steps)));
+  drawSteps(g);
 }
 
 function showGoalExtras(g) {
@@ -3173,9 +3426,9 @@ function showGoalExtras(g) {
   else if (post) loadPostChannels();
 }
 
-async function loadPostChannels() {
+async function loadPostChannels(select = $("goal-channel")) {
   const r = await api("GET", "/api/hub/channels").catch(() => ({ ok: false }));
-  if (r.ok) $("goal-channel").replaceChildren(...r.data.channels.map((c) => { const o = el("option", "# " + c); o.value = c; return o; }));
+  if (r.ok) select.replaceChildren(...r.data.channels.map((c) => { const o = el("option", "# " + c); o.value = c; return o; }));
 }
 
 async function changeGoal(what, body, failed) {
@@ -3196,7 +3449,7 @@ $("team-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("team-status").textContent = "Planning…";
   const r = await api("POST", "/api/goals", { kind: "team", text: $("team-text").value, people: $("team-people").value }).catch(() => ({ ok: false, data: {} }));
-  $("team-status").textContent = r.ok ? "Shared. Everyone finds it under Goals." : (r.data.error || "Could not plan that");
+  $("team-status").textContent = r.ok ? "Shared. Everyone finds it in the Agent space." : (r.data.error || "Could not plan that");
   if (!r.ok) return;
   showGoal(r.data);
   await loadGoals();
@@ -3257,13 +3510,17 @@ $("agent-form").addEventListener("submit", async (ev) => {
 
 async function openGoal(id) {
   clearTimeout(goalTimer);
+  if (goalLive && goalLive.id !== id) stopLive();
   if (id !== goalId) $("goal-sent").hidden = true;
+  const turn = ++goalTurn;
   const r = await api("GET", "/api/goals/" + id);
+  // Another goal was opened while this one was on its way.
+  if (turn !== goalTurn) return;
   // Without this, one lost request would leave a running goal frozen on the page.
   if (!r.status) goalTimer = setTimeout(() => openGoal(id), 3000);
   if (!r.ok) return;
   showGoal(r.data);
-  if (r.data.state === "running") goalTimer = setTimeout(() => openGoal(id), 1500);
+  if (r.data.state === "running") followLive(id);
   else {
     // It starts without a click here, so the page has to look.
     if (r.data.later && !r.data.later.problem) goalTimer = setTimeout(() => openGoal(id), 5000);
@@ -3271,7 +3528,29 @@ async function openGoal(id) {
   }
 }
 
-const goalInput = () => ({ text: $("goal-text").value, material: $("goal-material").value, tests: $("goal-tests").value, root: $("goal-root").value.trim() });
+const goalInput = () => {
+  const text = $("goal-text").value, root = $("goal-source").value;
+  if (root) {
+    const then = $("goal-then").value;
+    return { kind: "files", text, root, save_as: then === "save" ? $("goal-save").value.trim() : "", post_to: then === "post" ? $("goal-to").value : "" };
+  }
+  return { text, material: $("goal-material").value, tests: $("goal-tests").value, root: $("goal-root").value.trim(), plan: $("goal-planner").value };
+};
+
+function showGoalInput() {
+  const files = !!$("goal-source").value, then = $("goal-then").value;
+  $("goal-from-files").hidden = !files;
+  $("goal-from-text").hidden = files;
+  $("goal-suggest").hidden = files;
+  $("goal-save-box").hidden = then !== "save";
+  $("goal-save").required = files && then === "save";
+  $("goal-to-box").hidden = then !== "post";
+}
+$("goal-source").addEventListener("change", showGoalInput);
+$("goal-then").addEventListener("change", async () => {
+  showGoalInput();
+  if ($("goal-then").value === "post") await loadPostChannels($("goal-to"));
+});
 
 for (const what of ["apply", "undo"]) {
   $("goal-" + what).addEventListener("click", async () => {
@@ -3297,7 +3576,10 @@ $("goal-suggest").addEventListener("click", async () => {
 $("goal-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("goal-status").textContent = "Planning…";
+  // A model that plans can take a while, and it can be stopped.
+  if ($("goal-planner").value) $("stop-everything").hidden = false;
   const r = await api("POST", "/api/goals", goalInput()).catch(() => ({ ok: false, data: {} }));
+  refreshJobs();
   $("goal-status").textContent = r.ok ? "" : (r.data.error || "Could not plan that");
   if (!r.ok) return;
   $("goal-sent").hidden = true;
@@ -3340,7 +3622,7 @@ $("goal-discard").addEventListener("click", async () => {
   if (!(await confirmModal("Cancel this goal? Its drafts are thrown away. Your files are not touched.", "Cancel goal"))) return;
   const r = await api("POST", "/api/goals/" + id + "/discard").catch(() => ({ ok: false, data: {} }));
   if (!r.ok) { $("goal-note").textContent = r.data.error || "Could not cancel"; return; }
-  clearTimeout(goalTimer);
+  stopLive();
   if (goalId === id) { goalId = null; $("goal-open").hidden = true; }
   await loadGoals();
   refreshJobs();
@@ -4162,6 +4444,7 @@ $("pw-form").addEventListener("submit", async (ev) => {
     voiceRun++;
     if (chatAbort) chatAbort.abort();
     clearInterval(hudTimer);
+    stopLive();
     clearTimeout(jobsTimer);
     clearTimeout(hubTimer);
     clearTimeout(agentTimer);

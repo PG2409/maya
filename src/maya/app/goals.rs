@@ -9,12 +9,17 @@ use crate::maya::board::{Board, ContextKind, ContextNode, Role, TaskStatus};
 use crate::maya::graph1::graph::TaskNode;
 use crate::maya::jobs::PlaylistItem;
 use crate::maya::project::{self, JsChecks};
-use crate::maya::recipes::{self, Recipe, Team};
+use crate::maya::planner::{self, Origin, Part};
+use crate::maya::recipes::{self, Recipe, Team, Then};
+use crate::maya::skills;
 use crate::maya::graph1::review_bench;
 use crate::maya::swarm::{self, Block, Change, Limits, Outcome, Places, ThinkError, Thinker};
+use crate::maya::supervise::{Control, HumanEdit, Leases};
+use crate::maya::tools::{Decision, Tool};
 use crate::maya::{later, trust};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::RecvTimeoutError;
 
 const LOCAL_MAX_TOKENS: u32 = 700;
 /// The agents whose model can be chosen.
@@ -47,9 +52,9 @@ const MAX_BLOCKS: usize = 300;
 
 #[derive(Default)]
 pub(super) struct GoalRun {
-    user_id: String,
+    pub(super) user_id: String,
     pub(super) running: bool,
-    stop: Arc<AtomicBool>,
+    pub(super) ctl: Arc<Control>,
     /// Why it stopped, when the board alone doesn't say.
     note: String,
     started: Option<Instant>,
@@ -120,8 +125,20 @@ struct AppThinker {
     node: Option<PathBuf>,
     /// The folder of a goal that works on a project.
     base: Option<PathBuf>,
+    /// Which folder `base` is ("drive:my", "drive:team" or a path), and whether confidential team
+    /// files may be read.
+    root: String,
+    admin: bool,
+    /// Where a finished answer may be saved or posted, after the user's OK.
+    own_drive: PathBuf,
+    org: PathBuf,
+    hub_lock: Arc<Mutex<()>>,
+    title: String,
     /// Ends a step in the middle: on a big model one step can take many minutes.
-    stop: Option<Arc<AtomicBool>>,
+    ctl: Arc<Control>,
+    leases: Leases,
+    /// How long this goal may keep a file.
+    lease_time: Duration,
 }
 
 impl AppThinker {
@@ -145,7 +162,15 @@ impl AppThinker {
             checkers: app.checkers.clone(),
             node: app.node.clone(),
             base,
-            stop: None,
+            root: String::new(),
+            admin: is_admin(app, ctx),
+            own_drive: ctx.space.join("drive"),
+            org: app.org_dir(),
+            hub_lock: app.hub_lock.clone(),
+            title: String::new(),
+            ctl: Arc::default(),
+            leases: app.leases.clone(),
+            lease_time: Limits::default().time,
         }
     }
 
@@ -184,11 +209,18 @@ impl AppThinker {
         })
     }
 
+    fn watched(&self, step: &str) -> Watched {
+        Watched { to: self.transport.clone(), ctl: self.ctl.clone(), step: step.into(), dropped: AtomicBool::new(false) }
+    }
+
     /// Asks a model on this computer.
-    fn ask_here(&self, to: &Thinking, system: &str, user: &str, max: u32) -> Result<String, ThinkError> {
+    fn ask_here(&self, step: &str, to: &Thinking, system: &str, user: &str, max: u32) -> Result<String, ThinkError> {
         if let Thinking::LocalServer { id, .. } = to {
-            let res = online::ask_local(&self.keys_dir, &self.settings, id, system, user, max, &*self.transport);
-            note_health(&self.health, id, res.is_ok());
+            let line = self.watched(step);
+            let res = online::ask_local(&self.keys_dir, &self.settings, id, system, user, max, &line);
+            if !line.dropped() {
+                note_health(&self.health, id, res.is_ok());
+            }
             return match res {
                 Ok(reply) => Ok(reply.text),
                 Err(SendError::Failed(why)) => Err(ThinkError::Unreachable(format!("The local server didn't answer: {why}"))),
@@ -197,7 +229,10 @@ impl AppThinker {
             };
         }
         let engine = self.engine.as_ref().ok_or_else(|| ThinkError::Refused("No model is loaded".into()))?;
-        let mut st = acquire_for_answer(&self.queue, None, engine, Some(&self.goal), |_| true).map_err(ThinkError::Refused)?;
+        let mut st = acquire_for_answer(&self.queue, None, engine, Some(&self.goal), |_| {
+            self.ctl.beat(step, "");
+            !self.ctl.halted(step)
+        }).map_err(ThinkError::Refused)?;
         // The model may have been changed since this work was planned, and its record is its own.
         if let Thinking::ThisComputer { model } = to {
             let loaded = st.model_dir().file_name().map(|n| n.to_string_lossy().into_owned());
@@ -207,7 +242,11 @@ impl AppThinker {
         }
         let model = st.engine_mut().map_err(ThinkError::Refused)?;
         let mut agent = EngineAgent::new(model, 0.0);
-        agent.stop.clone_from(&self.stop);
+        let (ctl, step) = (self.ctl.clone(), step.to_string());
+        agent.watch = Some(Arc::new(move |piece: &str| {
+            ctl.beat(&step, piece);
+            !ctl.halted(&step)
+        }));
         agent.complete(system, user, max).map_err(ThinkError::Refused)
     }
 
@@ -229,7 +268,7 @@ struct Examinee {
 
 impl Agent for Examinee {
     fn complete(&mut self, system: &str, user: &str, max_tokens: u32) -> Result<String, String> {
-        self.thinker.ask_here(&self.to, system, user, max_tokens).map_err(|e| match e {
+        self.thinker.ask_here("", &self.to, system, user, max_tokens).map_err(|e| match e {
             ThinkError::Unreachable(why) | ThinkError::Refused(why) => why,
         })
     }
@@ -284,6 +323,47 @@ impl Thinker for AppThinker {
         PythonChecks { python: self.python.clone()?, run_tests: true }.run(code, call, expected)
     }
 
+    fn find_files(&mut self, request: &str, most: usize) -> Result<Vec<(String, bool)>, String> {
+        let base = self.base.as_ref().ok_or("The folder can't be opened")?;
+        let secret = |p: &str| self.root.starts_with("drive:") && drive::confidential(base, p);
+        let found = drive::locate(base, request, most).into_iter().map(|(p, ..)| { let c = secret(&p); (p, c) });
+        Ok(found.filter(|(_, c)| !c || self.admin || self.root != "drive:team").collect())
+    }
+
+    /// shortcut: text and code files only, read PDF and Word files through `drive::document_text` when someone asks for them.
+    fn read_file(&mut self, path: &str) -> Result<Block, String> {
+        let base = self.base.as_ref().ok_or("The folder can't be opened")?;
+        let text = drive::read_text(base, path)?.ok_or("Not a text file")?;
+        let confidential = self.root.starts_with("drive:") && drive::confidential(base, path);
+        Ok(Block { path: path.into(), text, confidential })
+    }
+
+    fn carry_out(&mut self, then: &Then, text: &str) -> Result<String, String> {
+        if self.flagged.load(Ordering::SeqCst) {
+            return Err("This session is flagged, so nothing is sent or saved".into());
+        }
+        match then {
+            Then::Post(channel) => {
+                let _one = self.hub_lock.lock().map_err(|_| "The team's messages are locked. Restart Maya")?;
+                hub::post(&self.org, channel, "maya", &format!("{}\n\n{text}", self.title))?;
+                Ok(format!("Posted to #{channel}."))
+            }
+            Then::Save(path) => {
+                std::fs::create_dir_all(&self.own_drive).map_err(|e| format!("Your files can't be opened: {e}"))?;
+                if drive::resolve(&self.own_drive, path)?.exists() {
+                    return Err(format!("There is already a file called {path}, so nothing was saved"));
+                }
+                drive::write_text(&self.own_drive, path, text, "")?;
+                Ok(format!("Saved as {path} in your files."))
+            }
+        }
+    }
+
+    fn lease(&mut self, path: &str) -> Result<(), String> {
+        let base = self.base.as_ref().ok_or("The project folder can't be opened")?;
+        self.leases.take(&drive::resolve(base, path)?, &self.goal, self.lease_time)
+    }
+
     fn patched(&mut self, c: &Change) -> Result<String, String> {
         let base = self.base.as_ref().ok_or("The project folder can't be opened")?;
         let file = drive::read_text(base, &c.path)?.ok_or("Not a text file")?;
@@ -301,7 +381,7 @@ impl Thinker for AppThinker {
     fn think(&mut self, to: &Thinking, view: &View, shape: &str) -> Result<String, ThinkError> {
         if matches!(to, Thinking::ThisComputer { .. } | Thinking::LocalServer { .. }) {
             let (system, user) = self.local_prompt(view, shape);
-            return self.ask_here(to, &system, &user, LOCAL_MAX_TOKENS);
+            return self.ask_here(&view.task, to, &system, &user, LOCAL_MAX_TOKENS);
         }
         let (Thinking::MyServer { id, .. } | Thinking::Online { provider: id, .. }) = to else {
             return Err(ThinkError::Refused("This step has no model".into()));
@@ -317,13 +397,19 @@ impl Thinker for AppThinker {
             spend::allow(&self.keys_dir, now_unix(), &self.goal, *held, price, most).map_err(ThinkError::Refused)?;
             *held += reserve;
         }
-        let res = online::send(&self.space, &self.keys_dir, &self.settings, to, &env, ONLINE_MAX_TOKENS, self.flagged.load(Ordering::SeqCst), &*self.transport);
+        let line = self.watched(&view.task);
+        let res = online::send(&self.space, &self.keys_dir, &self.settings, to, &env, ONLINE_MAX_TOKENS, self.flagged.load(Ordering::SeqCst), &line);
         {
             let mut held = self.held.lock().map_err(|_| locked())?;
             *held = (*held - reserve).max(0.0);
-            if let (Ok(reply), Some(price)) = (&res, price) {
-                // A provider that reports no usage is charged the most it could have been.
-                let tokens = if reply.tokens > 0 { reply.tokens as usize } else { most };
+            // The most it could have been, for a provider that reports no usage and for a request that
+            // was given up: it may still be billed.
+            let used = match &res {
+                Ok(reply) if reply.tokens > 0 => Some(reply.tokens as usize),
+                Ok(_) => Some(most),
+                Err(_) => line.dropped().then_some(most),
+            };
+            if let (Some(tokens), Some(price)) = (used, price) {
                 spend::record(&self.keys_dir, now_unix(), &self.goal, spend::cost(price, tokens)).map_err(ThinkError::Refused)?;
             }
         }
@@ -334,12 +420,48 @@ impl Thinker for AppThinker {
             }
             Err(SendError::NotAllowed(why)) => Err(ThinkError::Refused(why)),
             Err(SendError::Failed(why)) => {
-                note_health(&self.health, id, false);
+                if !line.dropped() {
+                    note_health(&self.health, id, false);
+                }
                 Err(ThinkError::Unreachable(why))
             }
             Err(SendError::Flagged(reason)) => {
                 self.flag(&reason.to_string());
                 Err(ThinkError::Refused(format!("Blocked, and this session is now flagged: {reason}")))
+            }
+        }
+    }
+}
+
+/// A request that isn't waited for any longer once the user stops or pauses its step.
+/// shortcut: the other server may go on working on it, close the connection when one is slow to notice.
+struct Watched {
+    to: Arc<dyn online::Transport + Send + Sync>,
+    ctl: Arc<Control>,
+    step: String,
+    dropped: AtomicBool,
+}
+
+impl Watched {
+    fn dropped(&self) -> bool {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+impl online::Transport for Watched {
+    fn post(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String> {
+        let (done, answer) = std::sync::mpsc::channel();
+        let (to, url, key, body) = (self.to.clone(), url.to_string(), key.to_string(), body.to_string());
+        std::thread::spawn(move || done.send(to.post(&url, &key, &body)));
+        loop {
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(r) => return r,
+                Err(RecvTimeoutError::Disconnected) => return Err("The request stopped unexpectedly".into()),
+                Err(RecvTimeoutError::Timeout) if self.ctl.halted(&self.step) => {
+                    self.dropped.store(true, Ordering::SeqCst);
+                    return Err("Stopped".into());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
@@ -454,7 +576,7 @@ fn not_found() -> Refusal {
     refuse("404 Not Found", "No such goal")
 }
 
-fn internal(e: String) -> Refusal {
+pub(super) fn internal(e: String) -> Refusal {
     refuse("500 Internal Server Error", &e)
 }
 
@@ -530,6 +652,14 @@ struct NewGoal {
     material: String,
     #[serde(default)]
     tests: String,
+    /// Who plans an ordinary goal: "" for the standard plan, "model", or the id of a saved plan.
+    #[serde(default)]
+    plan: String,
+    /// A question about files: post the answer to this channel, or save it as this file.
+    #[serde(default)]
+    post_to: String,
+    #[serde(default)]
+    save_as: String,
     /// A project folder to work on: "drive:my", "drive:team" or a folder on this computer.
     #[serde(default)]
     root: String,
@@ -572,7 +702,7 @@ pub(super) fn suggest_tests(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, 
     let here = choices(app, ctx, engine).into_iter().map(|c| c.2).find(|t| matches!(t, Thinking::ThisComputer { .. } | Thinking::LocalServer { .. }));
     let here = here.ok_or_else(|| refuse("503 Service Unavailable", "Suggesting tests needs a model on this computer. You can still write them yourself."))?;
     let view = swarm::test_view(text, &blocks);
-    let reply = AppThinker::new(app, ctx, engine, "", None).think(&here, &view, swarm::SUGGEST_SHAPE).map_err(|e| match e {
+    let reply = asking(app, ctx, engine)?.think(&here, &view, swarm::SUGGEST_SHAPE).map_err(|e| match e {
         ThinkError::Unreachable(why) | ThinkError::Refused(why) => refuse("503 Service Unavailable", &why),
     })?;
     Ok(json!({ "tests": swarm::tests_in(&reply, &view) }))
@@ -598,7 +728,11 @@ pub(super) fn apply(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str
         return Err(refuse("403 Forbidden", CONFIDENTIAL_EDIT));
     }
     let itself = swarm::applied_itself(store.board());
-    write_change(&mut store, &base, &c, on, false).map_err(|e| refuse("409 Conflict", &e))?;
+    let file = drive::resolve(&base, &c.path).map_err(|e| refuse("400 Bad Request", &e))?;
+    app.leases.take(&file, id, Duration::from_secs(60)).map_err(|e| refuse("409 Conflict", &e))?;
+    let written = write_change(&mut store, &base, &c, on, false);
+    app.leases.free(id);
+    written.map_err(|e| refuse("409 Conflict", &e))?;
     // Taking back what an agent did by itself says it wasn't right.
     let writer = store.board().tasks.get("write").and_then(|t| trust::key(t.actual.as_ref()?));
     if let (true, false, Some(model)) = (itself, on, writer) {
@@ -614,6 +748,9 @@ fn write_change(store: &mut BoardStore, base: &std::path::Path, c: &Change, on: 
     let (from, to) = if on { (&c.old, &c.new) } else { (&c.new, &c.old) };
     let text = project::splice(&file, from, to)?;
     drive::write_text(base, &c.path, &text, &file)?;
+    let writer = store.board().workers.values().filter(|w| by_maya && w.task == "write").max_by_key(|w| w.expires_at).map(|w| w.agent_id.clone());
+    let who = writer.as_deref().unwrap_or(crate::maya::board::YOU);
+    swarm::log(store, who, "write", Tool::ChangeFile, &c.path, Decision::Done, if on { "" } else { "put back" })?;
     swarm::mark_applied(store, on, by_maya)
 }
 
@@ -654,7 +791,7 @@ pub(super) fn create(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, body: &
     if req.material.chars().count() > MAX_MATERIAL_CHARS {
         return Err(refuse("400 Bad Request", "The attached text is too long"));
     }
-    let blocks = if req.root.is_empty() { Vec::new() } else { gather(app, ctx, text, &req.root)? };
+    let blocks = if req.root.is_empty() || !req.kind.is_empty() { Vec::new() } else { gather(app, ctx, text, &req.root)? };
     let code: String = blocks.iter().map(|b| b.text.as_str()).collect();
     company_ok(app, ctx, &format!("{text}\n{}\n{}\n{}\n{code}", req.material, req.tests, req.people))?;
     if !req.kind.is_empty() {
@@ -673,7 +810,16 @@ pub(super) fn create(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, body: &
     if let Err(e) = taste.save(&ctx.space) {
         crate::maya::log::error(&format!("taste not saved: {e}"));
     }
-    let mut store = if blocks.is_empty() {
+    let planned = (blocks.is_empty() && tests.is_empty() && !req.plan.is_empty()).then(|| plan(app, ctx, engine, text, &req)).transpose()?;
+    let mut store = if let Some(o) = planned {
+        let sections = swarm::sections(&req.material);
+        let store = if o.parts.is_empty() {
+            swarm::create(&ctx.space, text, &req.material, ctx.kind.as_str(), &ctx.user_id)
+        } else {
+            swarm::create_from(&ctx.space, text, &sections, planner::steps(&o.parts, text, sections.len()), ctx.kind.as_str(), &ctx.user_id)
+        };
+        store.and_then(|mut s| s.append(planner::note(&o)?).map(|_| s))
+    } else if blocks.is_empty() {
         swarm::create(&ctx.space, text, &req.material, ctx.kind.as_str(), &ctx.user_id)
     } else {
         let style = style::load(&ctx.space).coding.map(|c| c.summary()).unwrap_or_default();
@@ -684,10 +830,105 @@ pub(super) fn create(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, body: &
     Ok(view(app, ctx, engine, store.id(), store.board()))
 }
 
+/// The plan the user asked for, or why it is the standard one after all.
+fn plan(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, text: &str, req: &NewGoal) -> Result<Origin, Refusal> {
+    let sections = swarm::sections(&req.material).len();
+    if req.plan == "model" {
+        return Ok(match ask_for_plan(app, ctx, engine, text, sections) {
+            Ok(parts) => Origin { by: "model".into(), parts, ..Origin::default() },
+            Err(why) => Origin { by: "standard".into(), why, ..Origin::default() },
+        });
+    }
+    let saved = skills::load(&ctx.space).map_err(internal)?.into_iter().find(|s| s.id == req.plan);
+    let saved = saved.ok_or_else(|| refuse("404 Not Found", "This saved plan is gone. Choose another."))?;
+    Ok(match planner::check(&saved.parts, sections) {
+        Ok(()) => Origin { by: "saved".into(), parts: saved.parts, saved: saved.id, ..Origin::default() },
+        Err(why) => Origin { by: "standard".into(), why, ..Origin::default() },
+    })
+}
+
+/// A model asked before there is a goal. Stop all reaches it like a goal's.
+fn asking(app: &AppState, ctx: &Ctx, engine: Option<&Engine>) -> Result<AppThinker, Refusal> {
+    let thinker = AppThinker::new(app, ctx, engine, "", None);
+    let mut asking = locked(&app.asking)?;
+    asking.retain(|(_, c)| c.strong_count() > 0);
+    asking.push((ctx.user_id.clone(), Arc::downgrade(&thinker.ctl)));
+    Ok(thinker)
+}
+
+/// One try. A model that can't tell right work from wrong isn't asked at all.
+fn ask_for_plan(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, text: &str, sections: usize) -> Result<Vec<Part>, String> {
+    let to = places(app, ctx, engine, &Board::default(), &BTreeMap::new()).choose("plan", Role::Leader, 0, &[])?;
+    let mut thinker = asking(app, ctx, engine).map_err(|_| "Maya's list of running work is locked. Restart Maya")?;
+    let able = thinker.can_check(&to);
+    let reply = if able { Some(thinker.think(&to, &planner::view(text, sections), &planner::shape(sections))) } else { None };
+    if thinker.ctl.stopped() {
+        return Err("you stopped the model".into());
+    }
+    let reply = reply.ok_or("the model in use approves wrong answers, so it isn't trusted to plan")?.map_err(|e| match e {
+        ThinkError::Unreachable(why) | ThinkError::Refused(why) => why,
+    })?;
+    planner::parse(&reply, sections)
+}
+
+#[derive(Deserialize)]
+struct Keep {
+    name: String,
+}
+
+/// Whether the model's plan for this goal is worth keeping: its result passed the first time.
+fn worth_keeping(b: &Board) -> Option<Vec<Part>> {
+    let o = planner::origin(b).filter(|o| o.by == "model")?;
+    (swarm::answer(b).is_some() && !swarm::unchecked(b) && swarm::refusals(b) == 0).then_some(o.parts)
+}
+
+/// Keeps a plan that worked. Only the user does this.
+pub(super) fn keep_plan(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, body: &[u8]) -> Result<Value, Refusal> {
+    let req: Keep = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let (_, b) = find(app, ctx, id)?;
+    let parts = worth_keeping(&b).filter(|_| is_mine(&b, &ctx.user_id));
+    let parts = parts.ok_or_else(|| refuse("409 Conflict", "Only a model's plan whose result passed its check the first time can be kept"))?;
+    skills::keep(&ctx.space, &req.name, &parts).map_err(|e| refuse("409 Conflict", &e))?;
+    Ok(view(app, ctx, engine, id, &b))
+}
+
+#[derive(Deserialize)]
+struct Decide {
+    key: String,
+    allow: bool,
+}
+
+/// The user's yes or no to sending or saving exactly the text they were shown.
+pub(super) fn decide(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, step: &str, body: &[u8]) -> Result<Value, Refusal> {
+    let req: Decide = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    {
+        let runs = locked(&app.goals)?;
+        if runs.values().any(|r| r.running && r.user_id == ctx.user_id) {
+            return Err(refuse("409 Conflict", "One of your goals is running. Try again when it is done."));
+        }
+        let mut store = BoardStore::open(&ctx.space, id).map_err(|_| not_found())?;
+        if req.allow {
+            if ctx.flagged.is_some() {
+                return Err(refuse("403 Forbidden", "This session is flagged, so nothing can be sent or saved"));
+            }
+            company_ok(app, ctx, &swarm::answer(store.board()).unwrap_or_default())?;
+        }
+        swarm::decide(&mut store, step, &req.key, req.allow).map_err(|e| refuse("409 Conflict", &e))?;
+    }
+    start(app, ctx, engine, id, &[])?;
+    show(app, ctx, engine, id)
+}
+
 /// Goals that follow a recipe of their own.
 fn create_special(app: &AppState, ctx: &Ctx, text: &str, req: &NewGoal) -> Result<BoardStore, Refusal> {
     let (space, kind, user) = (&ctx.space, ctx.kind.as_str(), &ctx.user_id);
     match (req.kind.as_str(), ctx.kind) {
+        ("files", _) => {
+            // Opens it once now, so a folder that isn't allowed is refused before anything is planned.
+            project_base(app, ctx, &req.root)?;
+            let root = if req.root.is_empty() { "drive:my" } else { &req.root };
+            recipes::files(space, text, root, then(app, ctx, req)?, kind, user)
+        }
         ("learn", AccountKind::Personal) => {
             let learning = style::load(space).learning;
             let minutes = jobs::time_budget(text).unwrap_or(learning.max_session_minutes);
@@ -701,6 +942,26 @@ fn create_special(app: &AppState, ctx: &Ctx, text: &str, req: &NewGoal) -> Resul
         _ => return Err(refuse("400 Bad Request", "Unknown kind of goal")),
     }
     .map_err(|e| refuse("400 Bad Request", &e))
+}
+
+/// What the user wants done with the answer. It waits for their OK all the same.
+fn then(app: &AppState, ctx: &Ctx, req: &NewGoal) -> Result<Option<Then>, Refusal> {
+    let bad = |e: &str| Err(refuse("400 Bad Request", e));
+    match (req.post_to.trim(), req.save_as.trim()) {
+        ("", "") => Ok(None),
+        (channel, "") if ctx.kind != AccountKind::Office => bad(&format!("#{channel} is part of the office space")),
+        (channel, "") if !hub::channels(&app.org_dir()).iter().any(|c| c == channel) => bad("There is no such channel"),
+        (channel, "") => Ok(Some(Then::Post(channel.into()))),
+        ("", path) => {
+            let path = if path.contains('.') { path.to_string() } else { format!("{path}.md") };
+            let base = project_base(app, ctx, "drive:my")?;
+            if !drive::is_text_path(&path) || drive::resolve(&base, &path).is_err() {
+                return bad("Give a file name like notes.md");
+            }
+            Ok(Some(Then::Save(path)))
+        }
+        _ => bad("Choose to post the answer or to save it, not both"),
+    }
 }
 
 /// A learning plan asked for in chat or by voice: planned and started at once.
@@ -792,7 +1053,8 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
         return Err(refuse("409 Conflict", &format!("Still waiting for {}", waiting.join(" and "))));
     }
     let mut store = BoardStore::open(&space, id).map_err(|_| not_found())?;
-    let base = swarm::project_root(store.board()).map(|root| project_base(app, ctx, root)).transpose()?;
+    let root = swarm::project_root(store.board()).map(str::to_string).or_else(|| recipes::folder(store.board()));
+    let base = root.as_ref().map(|root| project_base(app, ctx, root)).transpose()?;
     let mut places = places(app, ctx, engine, store.board(), placements);
     if alone {
         places.mode = RunMode::Offline;
@@ -807,25 +1069,32 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
         }
     }
     later::remove(&ctx.space, id).map_err(internal)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    runs.insert(id.to_string(), GoalRun { user_id: ctx.user_id.clone(), running: true, stop: stop.clone(), started: Some(Instant::now()), big, ..GoalRun::default() });
+    // A step the user paused stays paused until they resume it.
+    let ctl = Arc::new(Control::holding(runs.get(id).map(|r| r.ctl.held()).unwrap_or_default()));
+    runs.insert(id.to_string(), GoalRun { user_id: ctx.user_id.clone(), running: true, ctl: ctl.clone(), started: Some(Instant::now()), big, ..GoalRun::default() });
     drop(runs);
     let mut thinker = AppThinker::new(app, ctx, engine, id, base.clone());
     if alone {
         thinker.settings.mode = RunMode::Offline;
     }
-    thinker.stop = big.then(|| stop.clone());
+    thinker.ctl = ctl.clone();
+    thinker.root = root.unwrap_or_default();
+    thinker.title = store.board().goal.as_ref().map(|g| g.text.clone()).unwrap_or_default();
+    let limits = if big { Limits::overnight() } else { Limits::default() };
+    thinker.lease_time = 2 * limits.time;
     let writer = places.choose("write", Role::Coder, 0, &[]).ok().and_then(|t| trust::key(&t));
     let had_answer = swarm::answer(store.board()).is_some();
     let (goals, id, root, own_space) = (app.goals.clone(), id.to_string(), app.root.clone(), ctx.space.clone());
     std::thread::spawn(move || {
-        let limits = if big { Limits::overnight() } else { Limits::default() };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| swarm::run(&mut store, &places, &mut thinker, &stop, &limits)))
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| swarm::run(&mut store, &places, &mut thinker, &ctl, &limits)))
             .unwrap_or_else(|_| Err("The goal stopped unexpectedly".into()));
         let done = outcome == Ok(Outcome::Done);
+        // A stop or a pause by the user says nothing about the work.
+        let judged = done || matches!(outcome, Ok(Outcome::NeedsYou(_)));
         let mut note = match outcome {
             Ok(Outcome::Done) => String::new(),
             Ok(Outcome::Stopped) => "Stopped. Start it again to carry on.".into(),
+            Ok(Outcome::Paused) => "Paused. Press Resume on the paused step to carry on.".into(),
             Ok(Outcome::NeedsYou(why)) => why,
             Err(e) => {
                 crate::maya::log::error(&format!("goal failed: {e}"));
@@ -841,7 +1110,20 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
                 Err(e) => crate::maya::log::error(&format!("trust not saved: {e}")),
             }
         }
+        thinker.leases.free(&id);
+        // Every use of a saved plan is graded: right the first time, or not.
+        let saved = planner::origin(store.board()).filter(|o| o.by == "saved" && !had_answer && judged);
+        if let Some(o) = saved {
+            let passed = done && swarm::refusals(store.board()) == 0 && !swarm::unchecked(store.board());
+            if let Err(e) = skills::record(&own_space, &o.saved, passed) {
+                crate::maya::log::error(&format!("a saved plan was not graded: {e}"));
+            }
+        }
         if let Ok(mut runs) = goals.lock() {
+            // A change that arrived after the last step still counts. No more can come: they need this lock.
+            if let Err(e) = swarm::take_edits(&mut store, &ctl) {
+                crate::maya::log::error(&format!("a change to a goal was not saved: {e}"));
+            }
             if let Some(r) = runs.get_mut(&id) {
                 if big && !r.discard {
                     if let Err(e) = later::finish(&own_space, &id) {
@@ -865,8 +1147,120 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
 pub(super) fn cancel(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
     let runs = locked(&app.goals)?;
     let run = runs.get(id).filter(|r| r.user_id == ctx.user_id).ok_or_else(not_found)?;
-    run.stop.store(true, Ordering::Relaxed);
+    run.ctl.stop();
     Ok(json!({ "ok": true }))
+}
+
+/// Pauses, resumes or cancels one step.
+pub(super) fn steer(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, step: &str, what: &str, body: &[u8]) -> Result<Value, Refusal> {
+    let (_, b) = find(app, ctx, id)?;
+    let task = b.tasks.get(step).ok_or_else(not_found)?;
+    if !is_mine(&b, &ctx.user_id) {
+        return Err(refuse("403 Forbidden", "The person who made this goal does this"));
+    }
+    if task.status == TaskStatus::Verified {
+        return Err(refuse("409 Conflict", "This step is already done"));
+    }
+    let running = {
+        let runs = locked(&app.goals)?;
+        let run = runs.get(id).ok_or_else(|| refuse("409 Conflict", "This goal isn't running"))?;
+        match what {
+            "resume" => run.ctl.release(step),
+            "pause" if run.running => run.ctl.hold(step),
+            "cancel" if run.running => run.ctl.cancel(step),
+            "pause" | "cancel" => return Err(refuse("409 Conflict", "This goal isn't running")),
+            _ => return Err(refuse("404 Not Found", "No such page")),
+        }
+        run.running
+    };
+    if what == "resume" && !running {
+        start(app, ctx, engine, id, body)?;
+    }
+    show(app, ctx, engine, id)
+}
+
+/// What one step made, for the person whose step it is.
+pub(super) fn result(app: &AppState, ctx: &Ctx, id: &str, step: &str) -> Result<Value, Refusal> {
+    let (_, b) = find(app, ctx, id)?;
+    let task = b.tasks.get(step).ok_or_else(not_found)?;
+    if !may_see_sent(ctx, &b, task) {
+        return Err(refuse("403 Forbidden", "This part belongs to someone else"));
+    }
+    let made = swarm::output(&b, step).ok_or_else(|| refuse("404 Not Found", "This step has no result yet"))?;
+    Ok(json!({ "text": made.text, "version": made.version, "can_edit": swarm::editable(&b, step).is_some() }))
+}
+
+#[derive(Deserialize)]
+struct EditStep {
+    text: String,
+    version: u32,
+}
+
+/// The user's own version of a step's result. A running goal takes it in at once: the steps that
+/// used the old one start again.
+pub(super) fn edit(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, step: &str, body: &[u8]) -> Result<Value, Refusal> {
+    let req: EditStep = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if req.text.chars().count() > MAX_MATERIAL_CHARS {
+        return Err(refuse("400 Bad Request", "The text is too long"));
+    }
+    company_ok(app, ctx, &req.text)?;
+    // Held to the end: the goal can't start or finish in between.
+    let runs = locked(&app.goals)?;
+    let (space, b) = find(app, ctx, id)?;
+    let task = b.tasks.get(step).ok_or_else(not_found)?;
+    if !may_see_sent(ctx, &b, task) {
+        return Err(refuse("403 Forbidden", "This part belongs to someone else"));
+    }
+    if swarm::is_applied(&b) {
+        return Err(refuse("409 Conflict", "This change is in your file. Undo it first."));
+    }
+    if let Some(run) = runs.get(id).filter(|r| r.running) {
+        let now = swarm::editable(&b, step).map(|n| n.version);
+        if now != Some(req.version) || req.text.trim().is_empty() {
+            return Err(refuse("409 Conflict", "This changed since you opened it, or the text is empty. Open it again first."));
+        }
+        let mut touches = swarm::after(&b, step);
+        touches.push(step.to_string());
+        run.ctl.edit(HumanEdit { step: step.into(), text: req.text, version: req.version, touches });
+    } else {
+        let mut store = BoardStore::open(&space, id).map_err(|_| not_found())?;
+        swarm::edit(&mut store, step, &req.text, req.version).map_err(|e| refuse("409 Conflict", &e))?;
+    }
+    drop(runs);
+    show(app, ctx, engine, id)
+}
+
+/// How long one page may listen before it asks again.
+const LISTEN: Duration = Duration::from_secs(10 * 60);
+
+/// Sends the goal as it changes, until it stops running.
+pub(super) fn live<W: Write>(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, w: &mut W) -> Result<(), String> {
+    if let Err((status, v)) = find(app, ctx, id) {
+        return respond(w, Err((status, v)));
+    }
+    sse_start(w)?;
+    let (began, mut last, mut sent) = (Instant::now(), String::new(), Instant::now());
+    loop {
+        // Cancelled goals are removed, and someone who signed out sees nothing more.
+        let Ok(v) = show(app, ctx, engine, id) else { return Ok(()) };
+        if lock(&app.sessions)?.get_mut(&ctx.token, Instant::now()).is_none() {
+            return Ok(());
+        }
+        let now = v.to_string();
+        let there = if now != last {
+            (last, sent) = (now, Instant::now());
+            sse(w, &v)
+        } else if sent.elapsed() > Duration::from_secs(10) {
+            sent = Instant::now();
+            sse_keepalive(w)
+        } else {
+            true
+        };
+        if !there || v["state"] != "running" || began.elapsed() > LISTEN {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 fn remove(space: &std::path::Path, id: &str) {
@@ -887,7 +1281,7 @@ pub(super) fn discard(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refu
     }
     if let Some(run) = runs.get_mut(id).filter(|r| r.running) {
         run.discard = true;
-        run.stop.store(true, Ordering::Relaxed);
+        run.ctl.stop();
     } else {
         runs.remove(id);
         remove(&space, id);
@@ -1207,6 +1601,8 @@ pub(super) fn ready_goals(ctx: &Ctx) -> usize {
 fn state(running: bool, b: &Board) -> &'static str {
     if running {
         "running"
+    } else if swarm::asked(b).is_some() {
+        "waiting for your OK"
     } else if swarm::answer(b).is_some() {
         if swarm::unchecked(b) { "not checked" } else { "done" }
     } else if b.tasks.values().any(|t| t.status == TaskStatus::Failed) {
@@ -1218,6 +1614,17 @@ fn state(running: bool, b: &Board) -> &'static str {
     } else {
         "stopped"
     }
+}
+
+fn saved_name(ctx: &Ctx, o: &Origin) -> Option<String> {
+    skills::load(&ctx.space).ok()?.into_iter().find(|s| s.id == o.saved).map(|s| s.name)
+}
+
+/// What agents and the user did with tools, newest first.
+fn journal(b: &Board) -> Vec<Value> {
+    let role = |id: &str| b.workers.get(id).map(|w| format!("{:?}", w.role));
+    let line = |(at, a): &(u64, crate::maya::board::Action)| json!({ "at": at, "who": role(&a.worker), "tool": a.tool, "target": a.target, "decision": a.decision, "detail": a.detail });
+    b.actions.iter().rev().take(40).map(line).collect()
 }
 
 /// `tests`: whether the user's own tests decided.
@@ -1259,6 +1666,8 @@ fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board)
 
 fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board, (running, note): (bool, String)) -> Value {
     let places = places(app, ctx, engine, b, &BTreeMap::new());
+    let ctl = app.goals.lock().ok().and_then(|r| r.get(id).map(|r| r.ctl.clone())).unwrap_or_default();
+    let locked_file = b.actions.iter().rev().find(|(_, a)| a.tool == Tool::LockFile && a.decision == Decision::Allowed && app.leases.holds(id)).map(|(_, a)| a.target.as_str());
     let input = |n: &&ContextNode| n.source == swarm::ATTACHED || n.kind == ContextKind::Symbol;
     let attached: usize = b.contexts.values().filter(input).map(|n| n.tokens).sum();
     // The most the steps still to run could cost, without retries.
@@ -1277,7 +1686,7 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
         .map(|t| {
             let role = t.role.unwrap_or(Role::Coder);
             // Where it did run, or where it would.
-            let no_model = t.id == VIDEOS || (role == Role::Auditor && (tests > 0 || matches!(recipe, Some(Recipe::Learn { .. }))));
+            let no_model = t.id == VIDEOS || role == Role::Action || (role == Role::Auditor && (tests > 0 || matches!(recipe, Some(Recipe::Learn { .. }))));
             let planned = || if no_model { Ok(Thinking::None) } else { places.choose(&t.id, role, 0, &[]) };
             let (place, left, problem) = match t.actual.clone().map_or_else(planned, Ok) {
                 Ok(_) if t.id == VIDEOS => {
@@ -1295,8 +1704,15 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
                 }
                 Err(why) => (String::new(), false, why),
             };
+            let own = may_see_sent(ctx, b, t);
+            let at_work = running && t.status == TaskStatus::Running;
             json!({
                 "id": t.id,
+                "goal": t.goal,
+                "paused": ctl.is_held(&t.id) && t.status != TaskStatus::Verified,
+                "file": locked_file.filter(|_| t.id == "write"),
+                "version": swarm::output(b, &t.id).filter(|_| own).map(|n| n.version),
+                "live": ctl.progress(&t.id).filter(|_| at_work && own).map(|p| json!({ "seconds": p.seconds, "quiet": p.quiet, "words": p.words, "tail": p.tail })),
                 "agent": format!("{role:?}"),
                 "status": format!("{:?}", t.status).to_lowercase(),
                 "place": place,
@@ -1328,12 +1744,22 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
         "id": id,
         "kind": match &recipe {
             None => "",
+            Some(Recipe::Files { .. }) => "files",
             Some(Recipe::Learn { .. }) => "learn",
             Some(Recipe::Picture { .. }) => "picture",
             Some(Recipe::Meeting) => "meeting",
             Some(Recipe::Shared { .. }) => "team",
         },
         "mine": is_mine(b, &ctx.user_id),
+        // Exactly what an OK would send or save.
+        "ask": swarm::asked(b).filter(|_| !running && is_mine(b, &ctx.user_id)).map(|a| json!({ "step": a.task, "key": a.key, "tool": a.tool, "target": a.target, "detail": a.detail, "confidential": b.contexts.values().any(|n| n.confidential && n.kind == ContextKind::DocSection) })),
+        "sent": swarm::output(b, "send").map(|n| n.text.as_str()),
+        "planned": planner::origin(b).map(|o| json!({
+            "by": o.by,
+            "why": o.why,
+            "name": saved_name(ctx, &o),
+            "can_keep": worth_keeping(b).is_some_and(|p| is_mine(b, &ctx.user_id) && !skills::load(&ctx.space).is_ok_and(|all| all.iter().any(|s| s.parts == p))),
+        })),
         "teams": teams,
         "manner": if teams.is_empty() { "" } else { recipes::manner(b) },
         "plan": learning_plan(b),
@@ -1342,7 +1768,11 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
         // A checker that saw only some of the original can't vouch for the rest.
         "partly_read": answer.is_some() && read_by_check < b.contexts.values().filter(pages).count(),
         "text": b.goal.as_ref().map(|g| g.text.as_str()),
-        "state": state(running, b),
+        "state": match state(running, b) {
+            "stopped" | "planned" if b.tasks.values().any(|t| t.status == TaskStatus::Pending && ctl.is_held(&t.id)) => "paused",
+            s => s,
+        },
+        "log": if is_mine(b, &ctx.user_id) { journal(b) } else { Vec::new() },
         "note": note,
         "notes": b.contexts.values().filter(input).count(),
         "change": swarm::answer(b).and_then(|_| swarm::change(b)).map(|c| json!({ "path": c.path, "old": c.old, "new": c.new, "applied": swarm::is_applied(b), "by_itself": swarm::applied_itself(b) })),
@@ -1401,7 +1831,12 @@ pub(super) fn list(app: &AppState, ctx: &Ctx) -> Value {
         })
         .collect();
     goals.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
-    json!({ "goals": goals.into_iter().take(30).map(|(_, v)| v).collect::<Vec<_>>() })
+    let plans: Vec<Value> = skills::load(&ctx.space)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| json!({ "id": s.id, "name": s.name, "used": s.used, "passed": s.passed, "steps": s.parts.iter().map(|p| p.what.as_str()).collect::<Vec<_>>() }))
+        .collect();
+    json!({ "goals": goals.into_iter().take(30).map(|(_, v)| v).collect::<Vec<_>>(), "plans": plans })
 }
 
 /// "What was sent": rebuilt from the notes the step read, and shown only if it matches the egress log.
