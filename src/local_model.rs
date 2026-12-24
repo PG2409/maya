@@ -76,7 +76,7 @@ pub fn load(dir: &Path, opts: &crate::tefq_engine::TefqLoadOptions) -> Result<Bo
 // ---------- the files ----------
 
 /// One llama.cpp model: its file (the first, if it has parts) and its picture reader.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gguf {
     pub model: PathBuf,
     pub reader: Option<PathBuf>,
@@ -196,10 +196,13 @@ pub struct LlamaServer {
     context: usize,
     gpu_error: Option<String>,
     log: PathBuf,
+    source: Option<(Gguf, bool)>,
 }
 
 impl LlamaServer {
     fn start(files: &Gguf, force_cpu: bool) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
         let program = program().ok_or(NO_PROGRAM)?;
         let vram = crate::doctor::DoctorEngine::probe().memory.total_vram_bytes as u64;
         // Leaves a gigabyte for the screen and the chat's memory.
@@ -208,7 +211,8 @@ impl LlamaServer {
         // The port is free now and taken again at once; if another program is quicker, the start fails.
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let key = hex(&random_bytes(16)?);
-        let log = std::env::temp_dir().join(format!("maya-llama-{}.log", std::process::id()));
+        let seq = LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let log = std::env::temp_dir().join(format!("maya-llama-{}-{seq}.log", std::process::id()));
         let out = std::fs::File::create(&log).map_err(|e| format!("no log for llama.cpp: {e}"))?;
         let mut cmd = Command::new(&program);
         cmd.arg("-m").arg(&files.model);
@@ -239,7 +243,7 @@ impl LlamaServer {
         #[cfg(not(windows))]
         let run = Running { child };
         let gpu_error = if force_cpu { Some(crate::tefq_engine::STARTED_WITH_CPU.to_string()) } else { None };
-        let mut s = Self { run, port, key, context, gpu_error, log };
+        let mut s = Self { run, port, key, context, gpu_error, log, source: Some((files.clone(), force_cpu)) };
         let began = Instant::now();
         while !s.ready() {
             if s.run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
@@ -275,6 +279,18 @@ impl LlamaServer {
         let Ok(s) = self.connect("GET", "/health", "") else { return false };
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         read_head(&mut BufReader::new(s)).is_ok_and(|(status, _)| status == 200)
+    }
+
+    fn revive(&mut self) -> Result<(), String> {
+        if !self.run.child.try_wait().is_ok_and(|s| s.is_some()) {
+            return Ok(());
+        }
+        let Some((files, force_cpu)) = self.source.clone() else {
+            return Ok(());
+        };
+        crate::maya::log::error(&format!("llama.cpp stopped ({}); restarting", self.last_error()));
+        *self = Self::start(&files, force_cpu)?;
+        Ok(())
     }
 }
 
@@ -404,6 +420,7 @@ impl LocalModel for LlamaServer {
     }
 
     fn chat(&mut self, msgs: &[OpenAiChatMessage], seen: Option<&Seen>, cfg: &TefqGenerateConfig, mut on_text: OnText) -> Result<TefqGenerateResult, String> {
+        self.revive()?;
         let stream = self.connect("POST", "/v1/chat/completions", &request(msgs, seen, cfg)?.to_string())?;
         let closer = stream.try_clone().map_err(|e| e.to_string())?;
         let (tx, rx) = channel();
@@ -528,7 +545,7 @@ pub(crate) mod tests {
         });
         let child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         let run = Running { child, #[cfg(windows)] _job: None };
-        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, log: "none".into() }, t)
+        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, log: "none".into(), source: None }, t)
     }
 
     const OK: &str = "200 OK";
@@ -563,5 +580,18 @@ pub(crate) mod tests {
         let (mut m, _t) = stand_in(OK, &["data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"], Duration::ZERO);
         assert!(m.chat(&msgs, None, &cfg, None).unwrap_err().contains("in the middle"), "a cut answer is not shown as a whole one");
         assert!(m.chat(&msgs, Some(&Seen::Rows(MmPrompt::default())), &cfg, None).unwrap_err().contains("model was changed"));
+    }
+
+    #[test]
+    fn test_a_dead_program_is_started_again() {
+        let msgs = [OpenAiChatMessage { role: "user".into(), content: "hi".into() }];
+        let cfg = TefqGenerateConfig::default();
+        let (mut m, t) = stand_in(OK, &["data: [DONE]\n\n"], Duration::ZERO);
+        let _ = m.run.child.wait();
+        assert!(m.chat(&msgs, None, &cfg, None).is_ok());
+        t.join().unwrap();
+        m.source = Some((Gguf { model: PathBuf::from("no-such.gguf"), reader: None, bytes: 0 }, false));
+        let err = m.chat(&msgs, None, &cfg, None).unwrap_err();
+        assert!(!err.contains("doesn't answer"), "{err}");
     }
 }

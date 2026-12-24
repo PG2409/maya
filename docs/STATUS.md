@@ -152,3 +152,13 @@ Definition: implemented with unit or synthetic tests, but not on the primary inf
 | `src/sparse.rs` `SparseModel` (+ `CudaSparseExecutor`) | Single-FFN-layer EFPE/Schur demo over synthetic manifests | ❌ (demo or imported single layer) | partial (mmap) | ❌ | **Research island.** Remove from the daemon in P3. Keep behind `--features research`. |
 
 Import cycles to break in Phase 1 (from the graph report): `model.rs ↔ olmoe.rs`, and `convert.rs → model.rs → olmoe.rs → convert.rs`.
+
+---
+
+## Blueprint Phase 1 measurements (2026-12-24)
+
+- **`--ctx-checkpoints` on `ui-tars-1.5-7b-gguf` (`llama-server.exe` build 12806, 3-turn greedy chat, `-c 16384 -np 1 --cache-ram 0`):**
+  - Default (`32`): `4,883.2 MiB` working set (`7,177.6 MiB` private), answers `391 | 782 | 772`.
+  - `--ctx-checkpoints 0`: `4,977.8 MiB` working set (`7,178.4 MiB` private), answers `391 | 782 | 772`.
+  - Decision: kept the default because `0` saved no RAM (`+94.6 MiB` working set, `+0.8 MiB` private) and produced identical answers.
+- **`llama.cpp` auto-restart (`LlamaServer::revive`):** tested live with `ui-tars-1.5-7b-gguf` (`sri serve --ui`); killed `llama-server.exe` PID `25992`, and the next `/v1/chat/completions` reloaded `llama-server.exe` (PID `41592`) and answered `OK`.
