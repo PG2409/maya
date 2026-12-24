@@ -3950,6 +3950,9 @@ struct HudReq {
     caption: String,
     #[serde(default)]
     confirm: Option<HudConfirm>,
+    /// The window was double-clicked: fold it into the floating sign.
+    #[serde(default)]
+    fold: bool,
 }
 
 /// The "Ask Maya" window reports its state for the status pill and collects the pill's clicks.
@@ -3959,9 +3962,14 @@ fn hud_report(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
     }
     let req: HudReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
     let confirm = req.confirm.as_ref().map(|c| (c.proposal.as_str(), c.summary.as_str(), c.expires_in));
-    let (stop, decided) = crate::maya::hud::report(&req.phase, &req.caption, confirm).map_err(|e| refuse("400 Bad Request", &e))?;
+    // Idle, the last words said stay in the window; on the screen they would never go away.
+    let caption = if req.phase == "ready" { "" } else { &req.caption };
+    if req.fold {
+        crate::maya::hud::press_fold();
+    }
+    let (stop, decided) = crate::maya::hud::report(&req.phase, caption, confirm).map_err(|e| refuse("400 Bad Request", &e))?;
     let decide: Vec<Value> = decided.into_iter().map(|(proposal, allow)| json!({ "proposal": proposal, "allow": allow })).collect();
-    Ok(json!({ "stop": stop, "decide": decide }))
+    Ok(json!({ "stop": stop, "mic": crate::maya::hud::mics(), "decide": decide }))
 }
 
 fn read_actions(ctx: &Ctx, limit: usize) -> Vec<Value> {
@@ -4433,6 +4441,24 @@ mod tests {
         assert!(left() < Duration::from_secs(61), "the page's own timer must not keep a session alive");
         call(&app, "GET", "/api/me", Some(&tok), "");
         assert!(left() > Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn test_the_page_folds_its_window_and_hears_the_floating_microphone() {
+        let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = app("floating");
+        app.local_files = true;
+        let tok = sign_in(&app, "asha", "correct horse");
+        let hud = |b: &str| call(&app, "POST", "/api/hud", Some(&tok), b);
+        let mic = |r: &str| r.split("\r\n\r\n").nth(1).and_then(|b| serde_json::from_str::<Value>(b).ok()).and_then(|v| v["mic"].as_u64());
+        let before = mic(&hud(r#"{"phase":"ready"}"#));
+        assert!(before.is_some());
+        crate::maya::hud::press_mic();
+        assert_eq!(mic(&hud(r#"{"phase":"ready"}"#)), before.map(|n| n + 1));
+        assert!(hud(r#"{"phase":"ready","caption":"You: hello","fold":true}"#).starts_with("HTTP/1.1 200"));
+        assert!(crate::maya::hud::take_fold());
+        // What was said last is in the window; idle, it must not bring the bar up.
+        assert!(crate::maya::hud::view().is_none_or(|(_, v)| !v.caption.contains("hello")));
     }
 
     #[test]

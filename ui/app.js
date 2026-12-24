@@ -4113,7 +4113,7 @@ async function startListening() {
   if (ctx.state !== "running") {
     media.getTracks().forEach((t) => t.stop());
     ctx.close();
-    $("voice-state").textContent = "Click the circle to talk";
+    $("voice-state").textContent = "Click the microphone to talk";
     return;
   }
   let proc;
@@ -4213,28 +4213,41 @@ async function finishUtterance(send) {
   sendChat(data.text, true);
 }
 
-// The orb shows the live mic level, so the user can see Maya hears them.
+// A microphone in the middle of a `size` wide picture, over a disc that grows with the sound level.
+function micIcon(g, size, level, disc, ink) {
+  const c = size / 2, line = (...p) => { g.beginPath(); g.moveTo(p[0], p[1]); g.lineTo(p[2], p[3]); g.stroke(); };
+  g.clearRect(0, 0, size, size);
+  g.fillStyle = disc;
+  g.beginPath();
+  g.arc(c, c, 15 + Math.min(1, level * 2.5) * 7, 0, Math.PI * 2);
+  g.fill();
+  g.strokeStyle = ink;
+  g.lineCap = "round";
+  g.lineWidth = 8;
+  line(c, c - 7, c, c - 1);
+  g.lineWidth = 2;
+  g.beginPath();
+  g.arc(c, c - 1, 8, 0, Math.PI);
+  g.stroke();
+  line(c, c + 7, c, c + 11);
+  line(c - 5, c + 11, c + 5, c + 11);
+}
+
+// The button shows the live mic level, so the user can see Maya hears them.
 let orbLoop = false;
 function drawOrbs() {
   if (orbLoop) return;
   orbLoop = true;
   const canvases = [...document.querySelectorAll(".orb canvas")];
   const wave = new Uint8Array(256);
-  const colors = { idle: "#30363d", listening: "#f85149", transcribing: "#d29922", thinking: "#d29922", speaking: "#3fb950" };
+  const colors = { idle: "#21262d", listening: "#f85149", transcribing: "#d29922", thinking: "#d29922", speaking: "#3fb950" };
   const frame = () => {
     let level = 0;
     if (rec) {
       rec.analyser.getByteTimeDomainData(wave);
       for (const v of wave) level = Math.max(level, Math.abs(v - 128) / 128);
     }
-    for (const c of canvases) {
-      const g = c.getContext("2d");
-      g.clearRect(0, 0, c.width, c.height);
-      g.fillStyle = colors[voiceState] || colors.idle;
-      g.beginPath();
-      g.arc(c.width / 2, c.height / 2, 7 + Math.min(1, level * 2.5) * 13, 0, Math.PI * 2);
-      g.fill();
-    }
+    for (const c of canvases) micIcon(c.getContext("2d"), c.width, level, colors[voiceState] || colors.idle, "#ffffff");
     if (rec || voiceState !== "idle") requestAnimationFrame(frame); else orbLoop = false;
   };
   requestAnimationFrame(frame);
@@ -4309,7 +4322,7 @@ function speak(text) {
   const u = new SpeechSynthesisUtterance(said);
   u.voice = voice;
   u.lang = voice.lang;
-  caption("Maya: " + said);
+  caption(said.startsWith("Maya ") ? said : "Maya: " + said);
   u.onstart = () => { setVoice("speaking"); drawOrbs(); };
   u.onend = u.onerror = () => { if (voiceState === "speaking") setVoice(rec ? "listening" : "idle"); };
   speechSynthesis.speak(u);
@@ -4404,8 +4417,8 @@ $("pw-form").addEventListener("submit", async (ev) => {
   $("pw-status").textContent = r.ok ? "Password updated. Other sessions signed out." : (r.data.error || "Could not update password");
 });
 
-  let hudOn = true, hudStopSeen = null;
-  hudSync = async () => {
+  let hudOn = true, hudStopSeen = null, hudMicSeen = null;
+  hudSync = async (fold) => {
     if (!hudOn || !me) return;
     const card = [...pendingCards].pop();
     let state;
@@ -4417,15 +4430,28 @@ $("pw-form").addEventListener("submit", async (ev) => {
       if (!caption && chatAbort && hudBody && hudBody.textContent !== "…") caption = hudBody.textContent.slice(-160);
       state = { phase, caption: caption.slice(0, 300) };
     }
+    if (fold) state.fold = true;
     const r = await api("POST", "/api/hud", state).catch(() => ({ ok: false, status: 0 }));
     if (!r.ok) { if (r.status === 403 || r.status === 404) hudOn = false; return; }
     if (hudStopSeen === null) hudStopSeen = r.data.stop;
     else if (r.data.stop > hudStopSeen) { hudStopSeen = r.data.stop; stopAll(); }
+    // The floating microphone. Presses from before this window was open do not count.
+    const pressed = hudMicSeen !== null && r.data.mic > hudMicSeen;
+    hudMicSeen = r.data.mic;
+    if (pressed && !rec) toggleMic();
     for (const d of r.data.decide || []) {
       const c = [...pendingCards].find((x) => x.d.proposal === d.proposal);
       if (c) c.decide(!!d.allow);
     }
   };
+  if (QUICK) {
+    // A double click on empty space folds the window into the floating sign.
+    document.addEventListener("dblclick", (e) => {
+      if (!e.target.closest("button, textarea, input, select, label, a, summary, .msg, .modal-dialog")) hudSync(true);
+    }, { signal: bound.signal });
+    // Folded, this page's timers sleep; ask at once when it can be seen again.
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) hudSync(); }, { signal: bound.signal });
+  }
   stopAll = () => {
     const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking;
     voiceRun++;

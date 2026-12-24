@@ -73,6 +73,7 @@ function world(meExtra = {}, search = "") {
     ctx, log, get, setVoiceReply: (f) => { voiceReply = f; }, setChatReply: (f) => { chatReply = f; }, json,
     run: (code) => ctx.inside(code),
     win: (type, e) => { for (const f of winL[type] || []) f(e); },
+    doc: (type, e) => { for (const f of docL[type] || []) f(e); },
     key: (e) => { for (const f of docL.keydown || []) f(Object.assign({ preventDefault() {}, stopPropagation() {}, key: "", ctrlKey: false, altKey: false }, e)); },
     talk: () => { const loud = () => workletPort && workletPort.onmessage && workletPort.onmessage({ data: new Float32Array(4096).fill(0.3) }); loud(); loud(); loud(); },
   };
@@ -872,6 +873,61 @@ const tests = {
   async "the page follows its own security policy, and Ask Maya is black"() {
     assert.ok(!/\sstyle="/.test(ui("index.html")), "inline styles are blocked by the page's policy");
     assert.match(ui("app.css"), /html\.quick body \{ background: #000000; \}/);
+  },
+  async "a double click on empty space folds Ask Maya; on a button or a message it does not"() {
+    const w = world({}, "?quick=1"); await sleep(60);
+    const sent = [], plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => { if (url === "/api/hud") { sent.push(JSON.parse(o.body)); return w.json({ stop: 0, mic: 0, decide: [] }); } return plain(url, o); };
+    const on = (hit) => ({ target: { closest: () => (hit ? {} : null) }, preventDefault() {} });
+    w.doc("dblclick", on(true)); await sleep(20);
+    assert.ok(!sent.some((s) => s.fold));
+    w.doc("dblclick", on(false)); await sleep(20);
+    assert.equal(sent.filter((s) => s.fold).length, 1);
+    const main = await open(), before = main.log.fetches.length;
+    main.doc("dblclick", on(false)); await sleep(20);
+    assert.equal(main.log.fetches.length, before, "Maya's main window does not fold");
+  },
+  async "the floating microphone opens the window's own, and never closes it"() {
+    const w = world({ voice: true }, "?quick=1");
+    let mic = 4;
+    const plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => (url === "/api/hud" ? w.json({ stop: 0, mic, decide: [] }) : plain(url, o));
+    await sleep(60);
+    w.key({ key: "Escape" }); await sleep(20);
+    await w.run("hudSync()"); await sleep(50);
+    assert.equal(w.log.openMics, 0, "presses from before this window do not count");
+    mic = 5;
+    // Folded, the page's timers sleep: it asks as soon as it can be seen again.
+    w.doc("visibilitychange", {}); await sleep(80);
+    assert.equal(w.log.openMics, 1);
+    mic = 6;
+    await w.run("hudSync()"); await sleep(50);
+    assert.equal(w.log.openMics, 1);
+    w.key({ key: "Escape" });
+  },
+  async "what Maya says is not announced twice"() {
+    const w = await open();
+    w.ctx.speechSynthesis.getVoices = () => [{ localService: true, lang: "en-US", name: "v" }];
+    w.ctx.speechSynthesis.onvoiceschanged();
+    w.ctx.SpeechSynthesisUtterance = class { constructor(t) { this.text = t; } };
+    w.get("speak").checked = true;
+    const says = async (text) => {
+      w.setChatReply(() => sse([{ done: true, text }]));
+      w.get("chat-input").value = "hi";
+      w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+      return w.get("voice-caption").textContent;
+    };
+    assert.equal(await says("Hello."), "Maya: Hello.");
+    assert.equal(await says("Maya stopped: it was asked to."), "Maya stopped: it was asked to.");
+  },
+  async "Ask Maya has no Ready sign, and the microphone button looks like one"() {
+    const css = ui("app.css");
+    assert.ok(!css.includes('"Ready"'));
+    assert.match(css, /html\.quick \.voice-state:empty \{ display: none; \}/);
+    const w = await open(), drawn = [];
+    const pen = new Proxy({}, { get: (_, k) => () => { drawn.push(k); }, set: () => true });
+    w.run("micIcon")(pen, 44, 0, "#000", "#fff");
+    assert.ok(drawn.includes("stroke") && drawn.includes("arc") && drawn.includes("lineTo"), drawn.join());
   },
   async "a remembered action runs without an Allow button, and a fresh one asks"() {
     const w = await open();

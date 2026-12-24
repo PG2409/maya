@@ -192,8 +192,8 @@ fn call(s: &str) -> Option<(String, String)> {
         }
     }
     let close = close?;
-    // ...but a second call after it is two actions, never one.
-    if s[close + 1..].contains('(') {
+    // ...but a second call after it is two actions, never one. "favorites (Ctrl+D)" is an item's name.
+    if s.as_bytes()[close + 1..].windows(2).any(|w| w[1] == b'(' && (w[0].is_ascii_alphanumeric() || w[0] == b'_')) {
         return None;
     }
     let name = s[..open].trim().to_ascii_lowercase();
@@ -436,6 +436,29 @@ pub fn describe(step: &Step, obs: &Observation) -> String {
     }
 }
 
+/// A finished step as the model would write it, for its own list: models copy that list's wording.
+fn in_actions(step: &Step, obs: &Observation) -> String {
+    let on = |call: &str, n: &usize| match obs.elements.get(n.wrapping_sub(1)) {
+        Some(e) if e.name.is_empty() => format!("{call}({n}) on {}", e.kind),
+        Some(e) => format!("{call}({n}) on {} \u{201c}{}\u{201d}", e.kind, short(&e.name, 50)),
+        None => format!("{call}({n})"),
+    };
+    let quoted = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t");
+    match step {
+        Step::Click(n) => on("click", n),
+        Step::DoubleClick(n) => on("double_click", n),
+        Step::RightClick(n) => on("right_click", n),
+        Step::Type(s) => format!("type(\"{}\")", quoted(s)),
+        Step::Key(k) => format!("key(\"{k}\")"),
+        Step::Scroll(down) => format!("scroll(\"{}\")", if *down { "down" } else { "up" }),
+        Step::Open(Action::Folder(name, _) | Action::App(name, ..)) => format!("open(\"{name}\")"),
+        Step::Open(Action::Installed(name, _) | Action::Url(name)) => format!("open(\"{}\")", quoted(name)),
+        Step::Switch(k) => format!("switch({k}) to \u{201c}{}\u{201d}", short(obs.windows.get(k.wrapping_sub(1)).map_or("", String::as_str), 60)),
+        Step::Wait => "wait()".into(),
+        Step::Open(_) | Step::OpenChat(_) | Step::Done(_) | Step::AskUser(_) => describe(step, obs),
+    }
+}
+
 // ---------- the prompt ----------
 
 const RULES: &str = "You operate the user's Windows computer to finish ONE task they asked for and allowed. \
@@ -663,7 +686,7 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
             Err(Problem::Unclear(e)) => {
                 unclear += 1;
                 if unclear >= 2 {
-                    return End::Failed("it could not work out the next step".into());
+                    return End::Failed(format!("it could not work out the next step ({e})"));
                 }
                 history.push(format!("(your last reply was not a valid action: {e})"));
                 continue;
@@ -697,13 +720,14 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
             history.push("(not done: first open the right chat with open_chat(\"name\"); typing now could reach the wrong person)".into());
             continue;
         }
+        let done = in_actions(&step, &obs);
         let acted = match host.act(&step, &obs) {
             Ok(()) => {
-                history.push(did);
+                history.push(done);
                 true
             }
             Err(e) => {
-                history.push(format!("{did} (failed: {e})"));
+                history.push(format!("{done} (failed: {e})"));
                 false
             }
         };
@@ -1322,6 +1346,53 @@ mod tests {
 
     fn fake(replies: Vec<&'static str>) -> Fake {
         Fake { replies, acted: Vec::new(), stop_after: usize::MAX, reported: 0, screen: obs(), page_ends: 0 }
+    }
+
+    /// Qwen3-30B copies the "Done so far" lines. In the user's wording ("Click [13] Button ...") its
+    /// next action was no action at all, and the task ended half way.
+    #[test]
+    fn test_a_finished_step_copied_from_the_list_is_a_valid_action() {
+        let o = Observation {
+            elements: vec![
+                Element { kind: "Button".into(), name: "Add this page to favorites (Ctrl+D)".into(), rect: [0, 0, 10, 10] },
+                Element { kind: "Document".into(), name: "".into(), rect: [0, 60, 800, 500] },
+            ],
+            ..obs()
+        };
+        let open = |t: &str| match computer::parse(t) {
+            Some(a) => Step::Open(a),
+            None => panic!("{t}"),
+        };
+        let steps = [
+            Step::Click(1),
+            Step::DoubleClick(1),
+            Step::RightClick(2),
+            Step::Type("say \"hi\" \\o/ (now)\n\tbye".into()),
+            Step::Key("ctrl+s".into()),
+            Step::Scroll(true),
+            Step::Scroll(false),
+            Step::Switch(2),
+            Step::Wait,
+            open("open edge"),
+            open("open notepad"),
+            open("open downloads"),
+            open("open example.com"),
+        ];
+        for s in steps {
+            let line = in_actions(&s, &o);
+            assert_eq!(parse_reply(&format!("Thought: x\nAction: {line}")).map(|(_, s)| s), Ok(s), "{line}");
+        }
+        assert_eq!(in_actions(&Step::Click(1), &obs()), "click(1) on MenuItem \u{201c}File\u{201d}");
+        // The loop itself hands them over that way.
+        let mut history = Vec::new();
+        let _ = carry_on("x", &mut history, &mut fake(vec!["Action: click(1)", "Action: done(\"ok\")"]));
+        assert_eq!(history, ["click(1) on MenuItem \u{201c}File\u{201d}"]);
+    }
+
+    #[test]
+    fn test_a_task_that_stops_on_an_odd_reply_says_what_it_was() {
+        let end = run_task("x", &mut fake(vec!["nonsense", "more nonsense"]));
+        assert!(matches!(&end, End::Failed(e) if e.contains("more nonsense")), "{end:?}");
     }
 
     #[test]

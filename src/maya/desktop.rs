@@ -18,6 +18,9 @@ fn edge_path() -> Option<PathBuf> {
 /// Window title the page sets in quick mode; the hotkey finds the window by it.
 pub const QUICK_TITLE: &str = "Ask Maya";
 const QUICK_SIZE: (i32, i32) = (440, 620);
+/// How solid that window is, of 255: the app behind it shows through, its words stay easy to read.
+/// shortcut: the whole window, words too, has one strength; only-the-background needs a window that is not Edge's.
+const GLASS: u8 = 205;
 
 /// Opens Maya's window. The profile lives under Maya's data root, separate from the user's browser.
 pub fn open_window(url: &str, root: &Path) -> Result<(), String> {
@@ -53,16 +56,18 @@ fn launch(url: &str, root: &Path, (w, h): (i32, i32)) -> Result<(), String> {
 mod tray {
     use std::path::PathBuf;
     use std::sync::OnceLock;
+    use crate::maya::hud::Chat;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_ESCAPE, VK_SPACE};
     use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextW, IsIconic, IsWindowVisible, LoadIconW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SetForegroundWindow, SetProcessDPIAware, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG,
-        SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
-        WM_RBUTTONUP, WNDCLASSW,
+        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowPlacement, GetWindowTextW, IsIconic, IsWindowVisible, IsZoomed, LoadIconW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SetForegroundWindow, SetLayeredWindowAttributes, SetProcessDPIAware, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG,
+        LWA_ALPHA, SPI_GETWORKAREA, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_HOTKEY, WM_LBUTTONUP,
+        WINDOWPLACEMENT, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
     };
 
     const WM_TRAY: u32 = WM_APP + 1;
@@ -92,8 +97,11 @@ mod tray {
         let mut buf = [0u16; 64];
         // SAFETY: buf is valid for its length; `found` is the &mut HWND passed by find_quick.
         unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
             let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if IsWindowVisible(hwnd) != 0 && String::from_utf16_lossy(&buf[..n.max(0) as usize]) == super::QUICK_TITLE {
+            if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == super::QUICK_TITLE {
                 *(found as *mut HWND) = hwnd;
                 return 0;
             }
@@ -120,7 +128,44 @@ mod tray {
         }
     }
 
-    /// Pins the quick window on top of every app, bottom-right, and gives it the keyboard.
+    /// The quick window, the place it has or comes back to, and whether it fills the screen.
+    pub fn chat() -> (Chat, [i32; 4], bool) {
+        let Some(hwnd) = find_quick() else { return (Chat::Closed, [0; 4], false) };
+        // SAFETY: hwnd came from EnumWindows; an all-zero WINDOWPLACEMENT with its length set is valid.
+        unsafe {
+            let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+            p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            GetWindowPlacement(hwnd, &mut p);
+            let r = p.rcNormalPosition;
+            (if IsIconic(hwnd) != 0 { Chat::Folded } else { Chat::Open }, [r.left, r.top, r.right, r.bottom], IsZoomed(hwnd) != 0)
+        }
+    }
+
+    /// The part of the screen nearest to `r` that apps may use.
+    pub fn work_area(r: [i32; 4]) -> Option<[i32; 4]> {
+        let r = RECT { left: r[0], top: r[1], right: r[2], bottom: r[3] };
+        // SAFETY: r and the info struct are valid for the calls.
+        unsafe {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let ok = GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut info) != 0;
+            ok.then_some([info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom])
+        }
+    }
+
+    /// Folds the quick window; a zoomed one goes back to its own size first, so it opens small again.
+    pub fn fold_quick(zoomed: bool) {
+        let Some(hwnd) = find_quick() else { return };
+        // SAFETY: hwnd came from EnumWindows.
+        unsafe {
+            if zoomed {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    }
+
+    /// Pins the quick window on top of every app, bottom-right, see-through, and gives it the keyboard.
     fn pin(hwnd: HWND) {
         let mut work = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
         let s = scale();
@@ -129,6 +174,8 @@ mod tray {
         unsafe {
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut core::ffi::c_void, 0);
             let (x, y) = super::corner((work.left, work.top, work.right, work.bottom), size);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, GetWindowLongW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED as i32);
+            SetLayeredWindowAttributes(hwnd, 0, super::GLASS, LWA_ALPHA);
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, size.0, size.1, SWP_SHOWWINDOW);
             SetForegroundWindow(hwnd);
         }
@@ -310,6 +357,9 @@ pub fn toggle_quick() {
     tray::toggle_quick()
 }
 
+#[cfg(windows)]
+pub use tray::{chat, fold_quick, work_area};
+
 /// What Ctrl+Alt+Esc does.
 pub type StopAll = Box<dyn Fn() + Send + Sync>;
 
@@ -327,6 +377,12 @@ pub fn run_tray(_url: String, _root: PathBuf, _stop_all: StopAll) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The page and the window styles: see-through enough to notice, solid enough to read.
+    #[test]
+    fn test_the_quick_window_is_glass() {
+        assert!((180..=225).contains(&GLASS), "{GLASS}");
+    }
 
     #[test]
     fn test_quick_window_url_and_corner() {
