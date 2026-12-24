@@ -1313,7 +1313,7 @@ fn is_team(uri: &str) -> bool {
 fn me(app: &AppState, ctx: &Ctx) -> Value {
     let features: &[&str] = match ctx.kind {
         AccountKind::Office => &["goals", "chat", "drive", "ide", "canvas", "hub"],
-        AccountKind::Personal => &["chat", "goals", "code", "learn", "drive"],
+        AccountKind::Personal => &["chat", "goals", "code", "drive"],
     };
     json!({
         "name": ctx.name,
@@ -4330,6 +4330,7 @@ mod tests {
         let me = body_of(&call(&app, "GET", "/api/me", Some(&asha), ""));
         assert_eq!(me["kind"], "personal");
         assert!(!me["features"].as_array().unwrap().contains(&json!("agents")));
+        assert!(!me["features"].as_array().unwrap().contains(&json!("learn")));
         // The server, not the UI, refuses office features to a personal account.
         let r = call(&app, "POST", "/api/jobs", Some(&asha), r#"{"kind":"agents","task":"plan a launch"}"#);
         assert!(r.starts_with("HTTP/1.1 403"), "{r}");

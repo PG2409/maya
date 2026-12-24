@@ -176,6 +176,8 @@ main:focus { outline: none; }
 .orb { flex: none; width: 44px; height: 44px; padding: 0; border-radius: 50%; border: 2px solid var(--line); background: var(--bg); justify-content: center; }
 .orb canvas { width: 40px; height: 40px; border-radius: 50%; }
 .orb:hover { border-color: var(--accent); background: var(--bg); }
+.mic-switch { flex: none; height: 34px; padding: 0 10px; border-radius: 999px; font-size: var(--fs-12); align-self: center; white-space: nowrap; }
+.mic-switch[aria-pressed="false"] { color: var(--muted); border-color: var(--line); }
 body[data-voice=listening] .orb { border-color: var(--bad); }
 body[data-voice=transcribing] .orb, body[data-voice=thinking] .orb { border-color: var(--warn); animation: pulse 1.2s infinite; }
 body[data-voice=speaking] .orb { border-color: var(--ok); }

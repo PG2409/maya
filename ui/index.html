@@ -125,6 +125,7 @@
             <div id="chat-pics" class="pics" aria-label="Pictures for this message" hidden></div>
             <div class="prompt-bar">
               <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
+              <button type="button" id="mic-switch" class="ghost mic-switch" aria-pressed="true" title="Turn microphone on or off">Mic on</button>
               <button type="button" id="chat-pic" class="pic" title="Add a picture, video or sound clip (or paste or drop one)" aria-label="Add a picture, video or sound clip" hidden>＋</button>
               <input type="file" id="chat-pic-file" accept="image/png,image/jpeg,image/webp,video/*,audio/*" hidden>
               <label for="chat-input" class="sr-only">Message</label>
@@ -284,20 +285,6 @@
               </div>
             </aside>
           </div>
-        </section>
-
-        <!-- Personal: learn -->
-        <section id="view-learn" class="view narrow" data-title="Learn" hidden>
-          <form id="learn-form" class="prompt-line">
-            <label for="learn-task" class="sr-only">What do you want to learn?</label>
-            <input id="learn-task" required placeholder="What do you want to learn, and in how long?">
-            <button type="submit" class="primary">Plan</button>
-          </form>
-          <p id="learn-profile" class="muted small"></p>
-          <p id="learn-status" class="status" aria-live="polite"></p>
-          <p id="learn-trust" class="muted small"></p>
-          <ol id="playlist" class="playlist"></ol>
-          <p id="learn-note" class="muted small"></p>
         </section>
 
         <!-- Setup (both): shown once after the first sign-in, and again from Settings -->

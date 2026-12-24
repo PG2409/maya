@@ -20,7 +20,6 @@ const VIEWS = {
   goals: { label: "Goals", view: "goals" },
   drive: { label: "Files", view: "drive" },
   code: { label: "Code", view: "code" },
-  learn: { label: "Learn", view: "learn" },
   canvas: { label: "Canvas", view: "canvas" },
   ide: { label: "Code", view: "code" },
   hub: { label: "Team", view: "hub" },
@@ -370,7 +369,7 @@ function initShell() {
   freshSignIn = false;
   if (QUICK) {
     // Voice first, like a desktop companion: answers are spoken and Maya listens right away.
-    $("greet").textContent = "Ask me anything. Try \u201copen WhatsApp\u201d, \u201cgive me today\u2019s news\u201d or \u201cwhat\u2019s on my screen?\u201d";
+    $("greet").textContent = "Ask me anything.";
     $("chat-input").focus();
     clearInterval(hudTimer);
     hudTimer = setInterval(() => hudSync(), 600);
@@ -452,7 +451,7 @@ function show(feature) {
   if (view === "code") ideInit();
   if (view === "drive") loadDrive();
   if (view === "goals") { loadGoals(); loadAgents(); }
-  if (view === "code" || view === "learn" || (view === "settings" && me.kind === "personal")) loadProfile();
+  if (view === "code" || (view === "settings" && me.kind === "personal")) loadProfile();
   if (view === "hub") {
     loadChannels();
     requestAnimationFrame(() => { const ml = $("message-list"); if (ml) ml.scrollTop = ml.scrollHeight; });
@@ -2324,20 +2323,6 @@ function planRows(plan) {
 
 const planLine = (p) => p.items.length + " topics, " + p.minutes + " of " + p.budget + " minutes.";
 
-function showPlan(g) {
-  $("playlist").replaceChildren(...(g.plan ? planRows(g.plan) : []));
-  $("learn-status").textContent = g.plan ? "Your plan: " + planLine(g.plan) : (g.note || "Could not make a plan");
-  $("learn-note").textContent = g.plan ? g.plan.note : "";
-  $("learn-trust").textContent = goalTrust(g);
-}
-
-$("learn-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  showPlan({ plan: { items: [], note: "" } });
-  const g = await runGoal({ kind: "learn", text: $("learn-task").value }, $("learn-status"));
-  if (g) showPlan(g);
-});
-
 // A plan asked for in chat or by voice.
 async function learnFromChat(id, bubble) {
   const g = await followGoal(id, null);
@@ -2347,7 +2332,7 @@ async function learnFromChat(id, bubble) {
   if (g.plan) {
     const b = el("button", "Open the plan", "more");
     b.type = "button";
-    b.addEventListener("click", () => { show("learn"); showPlan(g); });
+    b.addEventListener("click", () => { show("goals"); showGoal(g); });
     bubble.append(b);
   }
   speak(said);
@@ -2367,7 +2352,6 @@ async function loadProfile() {
   $("lp-max").value = l.max_session_minutes;
   $("lp-avoid").value = l.avoid.join(", ");
   document.querySelectorAll("input[name=lp-format]").forEach((c) => { c.checked = l.formats.includes(c.value); });
-  $("learn-profile").textContent = "Using your profile: " + l.pace.replace("_", " ") + " pace, " + l.depth.replace("_", " ") + ", up to " + l.max_session_minutes + " minutes (a time in your request wins).";
   $("code-style").textContent = profile.coding ? "Fixes follow your measured style (" + profile.coding.function_case + " names, " + profile.coding.indent + ")." : "";
 }
 
@@ -3665,6 +3649,28 @@ function setVoice(state) {
   document.querySelectorAll(".orb").forEach((o) => o.setAttribute("aria-pressed", String(!!rec)));
 }
 
+const micEnabled = () => { try { return localStorage.getItem("maya_mic") !== "off"; } catch (_) { return true; } };
+function syncMicSwitch() {
+  const on = micEnabled();
+  const b = $("mic-switch");
+  if (!b) return;
+  b.textContent = on ? "Mic on" : "Mic off";
+  b.setAttribute("aria-pressed", String(on));
+}
+syncMicSwitch();
+if ($("mic-switch")) $("mic-switch").addEventListener("click", () => {
+  const next = !micEnabled();
+  try { localStorage.setItem("maya_mic", next ? "on" : "off"); } catch (_) {}
+  syncMicSwitch();
+  if (!next) {
+    voiceRun++;
+    stopListening();
+    if (voiceState === "listening" || voiceState === "transcribing") setVoice("idle");
+  } else if (voiceState === "idle" && $("voice-state").textContent === "Mic is off") {
+    $("voice-state").textContent = "";
+  }
+});
+
 document.querySelectorAll(".orb").forEach((o) => o.addEventListener("click", toggleMic));
 $("converse").addEventListener("change", () => {
   if ($("converse").checked) {
@@ -3685,6 +3691,10 @@ const MIC_ERROR = {
 
 function toggleMic() {
   if (!me) return;
+  if (!micEnabled()) {
+    $("voice-state").textContent = "Mic is off";
+    return;
+  }
   if (!me.voice) {
     $("voice-state").textContent = "Talking needs Python and a speech model: choose them in Settings";
     if (!QUICK) { show("settings"); jumpTo("settings-pc-slot"); }
@@ -3700,7 +3710,7 @@ function caption(text) {
 }
 
 async function startListening() {
-  if (rec) return;
+  if (!micEnabled() || rec) return;
   const run = voiceRun;
   let media;
   try { media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
@@ -3806,7 +3816,7 @@ async function finishUtterance(send) {
   }
   if (run !== voiceRun) return;
   if (res.status === 401) { signedOut("Your session ended. Sign in again."); return; }
-  if ($("converse").checked) startListening();
+  if ($("converse").checked && micEnabled()) startListening();
   if (!res.ok || !data.text || !data.text.trim()) {
     setVoice(rec ? "listening" : "idle");
     $("voice-state").textContent = data.error || "Did not catch that";

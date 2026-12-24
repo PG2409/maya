@@ -4,7 +4,7 @@ const ui = (f) => fs.readFileSync(path.join(__dirname, "../ui", f), "utf8");
 const src = ui("app.js");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function world(meExtra = {}) {
+function world(meExtra = {}, search = "") {
   const els = new Map(), docL = {}, log = { fetches: [], chats: [], openMics: 0 };
   let voiceReply = null, chatReply = null, workletPort = null;
   function mk(id) {
@@ -39,7 +39,7 @@ function world(meExtra = {}) {
   const me = { name: "a", kind: "personal", features: ["chat"], models: [], voice: true, pictures: false, flagged: null, ...meExtra };
   const ctx = {
     console: { log: console.log, assert() {}, error() {}, warn() {} }, document, sessionStorage: storage, localStorage: storage,
-    location: { search: "", hostname: "127.0.0.1", port: "1", origin: "http://127.0.0.1:1" }, URLSearchParams, URL, TextDecoder, AbortController, Blob,
+    location: { search, hostname: "127.0.0.1", port: "1", origin: "http://127.0.0.1:1" }, URLSearchParams, URL, TextDecoder, AbortController, Blob,
     setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame() {}, Float32Array, Uint8Array, ArrayBuffer, DataView, Promise,
     BroadcastChannel: class { postMessage() {} }, addEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
     speechSynthesis: { cancel() {}, speak() {}, getVoices: () => [], speaking: false }, SpeechSynthesisUtterance: class {},
@@ -339,9 +339,10 @@ const tests = {
     await sleep(50);
     const button = w.get("chat-log").children.flatMap(all).find((e) => e.textContent === "Open the plan");
     button.L.click[0]();
-    const links = w.get("playlist").children.map((li) => li.children[2]);
+    assert.equal(w.get("view-title").textContent, w.get("view-goals").dataset.title);
+    const links = w.get("goal-plan").children.map((li) => li.children[2]);
     assert.deepEqual(links.map((a) => [a.textContent, a.href]), [["Watch", "https://www.youtube.com/watch?v=aaaaaaaaaaa"], ["Search YouTube", ""]]);
-    assert.match(w.get("learn-status").textContent, /33 of 60 minutes/);
+    assert.match(w.get("goal-plan-note").textContent, /33 of 60 minutes/);
   },
   async "meeting notes are posted only when the user presses Post"() {
     const w = await open({ kind: "office", features: ["hub"] });
@@ -706,6 +707,71 @@ const tests = {
     w.get("settings-btn").L.click[0](); await sleep(40);
     all(w.get("grants-list")).find((e) => e.textContent === "Remove").L.click[0](); await sleep(40);
     assert.deepEqual(forgot, [{ key: "folder:Downloads" }]);
+  },
+  async "Learn page is gone and Ask Maya greeting is clean"() {
+    assert.ok(!ui("index.html").includes("view-learn"));
+    const w = world({ voice: false }, "?quick=1");
+    await sleep(60);
+    assert.equal(w.get("greet").textContent, "Ask me anything.");
+  },
+  async "mic switch stops listening, blocks mic and stays off across sign-in and speaking"() {
+    const w = await open();
+    let voiceCalls = 0, cancels = 0;
+    const utterances = [];
+    w.setVoiceReply(async () => { voiceCalls++; return w.json({ text: "hi" }); });
+    Object.assign(w.ctx.speechSynthesis, {
+      getVoices: () => [{ localService: true, lang: "en-US", name: "v" }],
+      speak: (u) => { utterances.push(u); },
+      cancel: () => { cancels++; },
+    });
+    w.ctx.speechSynthesis.onvoiceschanged();
+    w.ctx.SpeechSynthesisUtterance = class { constructor(t) { this.text = t; } };
+
+    // Mic off while listening: tracks stop and nothing is sent.
+    await mic(w); w.talk();
+    assert.equal(w.log.openMics, 1);
+    w.get("mic-switch").L.click[0]();
+    await sleep(50);
+    assert.equal(w.log.openMics, 0);
+    assert.equal(voiceCalls, 0);
+    assert.equal(w.get("mic-switch").textContent, "Mic off");
+    assert.equal(w.get("mic-switch").getAttribute("aria-pressed"), "false");
+
+    // Mic off, then orb or Ctrl+M: getUserMedia not called and voice-state says Mic is off.
+    const fetchesBefore = w.log.fetches.length;
+    await mic(w);
+    w.get("chat-form").children;
+    assert.equal(w.log.openMics, 0);
+    assert.equal(w.get("voice-state").textContent, "Mic is off");
+    assert.equal(w.log.fetches.length, fetchesBefore);
+
+    // Turn mic back on, converse + speak, turn mic off while speaking: finishes speaking, mic stays closed.
+    w.get("mic-switch").L.click[0]();
+    assert.equal(w.get("mic-switch").textContent, "Mic on");
+    assert.equal(w.get("mic-switch").getAttribute("aria-pressed"), "true");
+    w.get("speak").checked = true;
+    w.get("converse").checked = true;
+    w.setChatReply(() => sse([{ done: true, text: "All good." }]));
+    w.get("chat-input").value = "hi";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} });
+    await sleep(60);
+    const u = utterances.at(-1);
+    u.onstart();
+    cancels = 0;
+    w.get("mic-switch").L.click[0]();
+    assert.equal(cancels, 0, "switching mic off lets Maya finish her sentence");
+    u.onend();
+    await sleep(30);
+    assert.equal(w.log.openMics, 0);
+
+    // Sign out, sign in: mic stays off.
+    w.get("logout").L.click[0](); await sleep(30);
+    w.get("login-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+    assert.equal(w.get("mic-switch").textContent, "Mic off");
+    assert.equal(w.get("mic-switch").getAttribute("aria-pressed"), "false");
+    await mic(w);
+    assert.equal(w.log.openMics, 0);
+    assert.equal(w.get("voice-state").textContent, "Mic is off");
   },
 };
 
