@@ -157,8 +157,23 @@ Import cycles to break in Phase 1 (from the graph report): `model.rs ↔ olmoe.r
 
 ## Blueprint Phase 1 measurements (2026-12-24)
 
+**Built in Phase 1 (Tasks 1–7):**
+- `.graphifyignore` excludes third-party / build directories from `graphify` (`143` files indexed instead of `1,002`).
+- Multi-step desktop parsing (`join_steps`, `app_then_task` in `src/maya/computer.rs`) handles `"open edge then youtube and find vyuk"` and `"open <app> then <task>"` while leaving `"open edge and search for if then else"` and normal chat untouched.
+- Remembered open grants (`src/maya/grants.rs`, `/api/grants`, `/api/grants/forget`, Settings → "Opens without asking"): personal accounts ask on first open (`Allow` + `"Maya won't ask again for <name>"`) and remember folders/apps/sites on `done`; web searches, news, screen reads, computer control, and office accounts still ask every time with `Allow once`; flagged sessions are blocked.
+- Audio in `/v1/chat/completions` (`src/server.rs`, `decode_audio` in `src/maya/app.rs`): forwards `input_audio` WAV clips to `app.look`, strips `AUDIO_NOTE` / `IMAGE_NOTE` for multimodal models, and returns HTTP 400 `"This model can't hear sound clips"` when the loaded model lacks ears.
+- `LlamaServer::revive` (`src/local_model.rs`): restarts `llama-server.exe` once on the next `chat` if the child exited unexpectedly.
+- F16 GPU KV cache (`kv_append_f16`, `attn_decode_gqa_f16` in `src/kernels.ptx` / `src/gpu_runtime.rs`, `GpuKvCache` in `src/tefq_engine.rs`, `MAX_CONTEXT = 32_768`): passed `test_attn_decode_gqa_f16_ptx_parity` (11/11) and `tefq_engine_parity` (OLMoE + Qwen3 token-exact).
+- UI cleanup (`ui/index.html`, `ui/app.js`, `ui/app.css`, `src/maya/app.rs`): removed `view-learn` and personal `"learn"` feature (learning plans open in Goals; "How I learn" stays in Settings), set Ask Maya greeting to `"Ask me anything."`, and added `#mic-switch` (`maya_mic` in `localStorage`).
+
+**Measured in Phase 1:**
 - **`--ctx-checkpoints` on `ui-tars-1.5-7b-gguf` (`llama-server.exe` build 12806, 3-turn greedy chat, `-c 16384 -np 1 --cache-ram 0`):**
   - Default (`32`): `4,883.2 MiB` working set (`7,177.6 MiB` private), answers `391 | 782 | 772`.
   - `--ctx-checkpoints 0`: `4,977.8 MiB` working set (`7,178.4 MiB` private), answers `391 | 782 | 772`.
   - Decision: kept the default because `0` saved no RAM (`+94.6 MiB` working set, `+0.8 MiB` private) and produced identical answers.
 - **`llama.cpp` auto-restart (`LlamaServer::revive`):** tested live with `ui-tars-1.5-7b-gguf` (`sri serve --ui`); killed `llama-server.exe` PID `25992`, and the next `/v1/chat/completions` reloaded `llama-server.exe` (PID `41592`) and answered `OK`.
+- **F16 KV cache speeds (`docs/PARETO.md`):** OLMoE 1B-7B `311.6` tok/s read, `105.86 / 111.32` tok/s write (vs `305.3` read, `110.72 / 113.31` F32); Qwen3-30B-A3B `86.3` tok/s read, `17.22 / 22.42` tok/s write (vs `80.8` read, `13.08 / 19.11` F32).
+
+**Not checked / awaiting owner:**
+- Live `/v1/chat/completions` `input_audio` end-to-end on real Qwen3-Omni encoders (checked via unit/integration tests and UI-TARS `no-ears` 400 path).
+- Task 8 Step 2 live walkthrough with the owner watching on the real Maya app.
