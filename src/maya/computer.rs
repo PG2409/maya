@@ -185,6 +185,41 @@ fn about_screen(t: &str) -> bool {
     ON_SCREEN.iter().any(|n| lower.contains(n)) && has(&LOOK_WORDS) && !has(&DOING) && !["how to ", "how do i ", "how can i "].iter().any(|p| lower.contains(p))
 }
 
+/// Where a new part of a request can begin.
+const PART_ENDS: [&str; 9] = [", and then ", ", then ", ", and ", " and then ", " and ", " then ", ". ", "; ", ", "];
+/// "find ... in Chrome", "draft a WhatsApp message": one of these words first, and one of these places.
+const PART_VERBS: [&str; 15] = ["find", "search", "look", "google", "draft", "write", "send", "message", "text", "type", "reply", "paste", "save", "go", "post"];
+const PART_PLACES: [&str; 14] = ["whatsapp", "telegram", "chrome", "browser", "google", "internet", "online", "web", "youtube", "gmail", "outlook", "notepad", "slack", "discord"];
+
+/// Whether this part of a request is work in another window: words alone can't answer it.
+fn needs_computer(part: &str) -> bool {
+    let fixed = clean_text(part);
+    let w = words(strip_polite(&fixed, &["then ", "also "]));
+    let Some(first) = w.first() else { return false };
+    (first == "open" && w.len() > 1) || (PART_VERBS.contains(&first.as_str()) && w.iter().any(|x| PART_PLACES.contains(&x.as_str())))
+}
+
+/// Splits a request at its first part that needs the computer: (what comes before it, the rest).
+fn split_rest(text: &str) -> Option<(&str, &str)> {
+    let (text, lower) = (text.trim(), text.trim().to_ascii_lowercase());
+    let end_at = |i: usize| PART_ENDS.iter().find(|e| lower[i..].starts_with(**e)).map(|e| e.len());
+    let ends: Vec<(usize, usize)> = lower.char_indices().filter_map(|(i, _)| end_at(i).map(|n| (i, i + n))).collect();
+    let starts = std::iter::once((0, 0)).chain(ends.iter().copied());
+    starts.into_iter().find_map(|(before, start)| {
+        let stop = ends.iter().map(|e| e.0).find(|&e| e >= start).unwrap_or(text.len());
+        needs_computer(&text[start..stop]).then(|| (text[..before].trim(), &text[start..]))
+    })
+}
+
+/// "Scan the PDF on my screen, find similar papers in Chrome and ...": what the look at the screen
+/// answers, and what is left to do on the computer after it.
+pub fn after_look(text: &str) -> Option<(String, String)> {
+    let (first, rest) = split_rest(text)?;
+    // "search the web for x" was that work: its results are what was just read.
+    let done = first.is_empty() && parse(text).is_some_and(|a| reads_back(&a));
+    (!done && rest.chars().count() <= crate::maya::control::MAX_TASK_CHARS).then(|| (first.to_string(), rest.to_string()))
+}
+
 /// "What is this?" and the like: about the screen when it is asked over another app.
 pub fn points_at_screen(text: &str) -> bool {
     let fixed = clean_text(text);
@@ -345,7 +380,8 @@ pub fn parse(text: &str) -> Option<Action> {
             return Some(Action::Screen);
         }
     }
-    if about_screen(t) {
+    // Words like "send" in a later part don't make the first part less of a look.
+    if about_screen(t) || split_rest(text).is_some_and(|(first, _)| about_screen(first)) {
         return Some(Action::Screen);
     }
     if let Some(d) = email_draft(t) {
@@ -895,6 +931,28 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
         assert_eq!(tidy_screen("Open windows:\r\n- Notepad\r\n\r\nWords on the screen:\r\n  \r\n"), None);
         assert_eq!(tidy_screen("Open windows:\n- Notepad\n\nWords on the screen:\nHello  \n").as_deref(), Some("Open windows:\n- Notepad\nWords on the screen:\nHello"));
         assert_eq!(tidy_screen(&format!("Words on the screen:\n{}", "x".repeat(9000))).map(|t| t.chars().count()), Some(SCREEN_CHARS));
+    }
+
+    /// The user's own message: only the look was ever done, again and again.
+    #[test]
+    fn test_what_is_left_to_do_after_a_look_at_the_screen() {
+        let ask = "Scan the PDF on my screen, summarize it, find similar papers in Chrome, and draft a WhatsApp message to Mom with the summary and links for similar papers";
+        assert_eq!(parse(ask), Some(Action::Screen));
+        let rest = "find similar papers in Chrome, and draft a WhatsApp message to Mom with the summary and links for similar papers";
+        assert_eq!(after_look(ask), Some(("Scan the PDF on my screen, summarize it".into(), rest.into())));
+        for (ask, rest) in [
+            ("look at my screen and then search for it on google", "search for it on google"),
+            ("read my screen, then send mom the summary on whatsapp", "send mom the summary on whatsapp"),
+            ("find similar papers in chrome and draft a whatsapp message to mom", "find similar papers in chrome and draft a whatsapp message to mom"),
+            ("can you summarize this page. Open notepad and type the summary", "Open notepad and type the summary"),
+        ] {
+            assert_eq!(after_look(ask).map(|(_, r)| r).as_deref(), Some(rest), "{ask}");
+        }
+        // The look comes first even when a later part writes or opens something.
+        assert_eq!(parse("read my screen, then send mom the summary on whatsapp"), Some(Action::Screen));
+        for only in ["analyze my screen and tell me what this is", "what is on my screen and how do I search in Chrome", "find the email address on my screen", "look at my screen and find the total", "see my screen and delete everything", "search the web for rust traits", "what is this", ""] {
+            assert_eq!(after_look(only), None, "{only}");
+        }
     }
 
     /// More of the user's own messages: these got "I can't directly open your email".

@@ -2243,9 +2243,10 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         sse(w, &json!({ "done": true, "text": text, "truncated": false, "tok_per_sec": 0.0 }));
         return Ok(());
     }
-    // Offer a desktop/app/WhatsApp action when the user asks for one, even while "Seeing screen" is on.
+    // "open downloads": a desktop action the user must allow; the model is not involved. Once a look
+    // was taken for this question, only its answer is left: another offer here would look forever.
     supersede(app, ctx);
-    let offer = desktop_offer(app, ctx, doc.is_none(), &message);
+    let offer = if screen.is_some() { Ok(None) } else { desktop_offer(app, ctx, doc.is_none(), &message) };
     let offer = match offer {
         Ok(o) => o,
         Err((status, v)) => return json_err(w, status, v["error"].as_str().unwrap_or("Not allowed")),
@@ -2314,6 +2315,10 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
                 "\n\nThe user allowed you to look at their screen just now. This is what is on it, read on this laptop (open windows, then the words on the screen):\n<<<\n{part}\n>>>\n{} Answer the question in plain words: say what it is, then what you can tell about it. If you are not sure what something is, say what it looks like and that you are not sure.",
                 if images.is_empty() { "You can see this text." } else { "You can also see the picture of the screen that comes with the question: look at the picture first, and use the text to read names in it." }
             ));
+            if let Some((first, _)) = computer::after_look(&message) {
+                let part = if first.is_empty() { "say in one or two sentences what is on the screen that matters for it".into() } else { format!("\u{201c}{first}\u{201d}") };
+                system.push_str(&format!("\nThe message asks for more than you can do in words. Do only this now: {part}. Right after your answer Maya asks the user whether to do the rest on the computer, so don't do the rest here and never say that it is done."));
+            }
         }
         let mut msgs = vec![OpenAiChatMessage { role: "system".into(), content: system }];
         msgs.extend(s.history[first..].iter().cloned());
@@ -2425,7 +2430,8 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             save_assistant_reply(app, ctx, conv_id, &r.text);
             // Hit the length limit: the UI offers "Continue" instead of a silently cut answer.
             let truncated = r.generated_count >= max_tokens;
-            sse(w, &json!({ "done": true, "text": r.text, "truncated": truncated, "tok_per_sec": r.telemetry.decode_tok_per_sec }));
+            let next = screen.as_ref().and_then(|_| after_look_offer(app, ctx, &message, &r.text));
+            sse(w, &json!({ "done": true, "text": r.text, "truncated": truncated, "tok_per_sec": r.telemetry.decode_tok_per_sec, "desktop": next }));
         }
         Err(_) if halted() => {
             sse(w, &json!({ "error": "Stopped with Ctrl+Alt+Esc" }));
@@ -3781,6 +3787,15 @@ fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> 
     Ok(new_proposal(app, ctx, action, Vec::new()))
 }
 
+/// The rest of a request that began with a look at the screen, with what Maya read there. It is
+/// planned step by step from the screen like any computer task, and asks first like one.
+fn after_look_offer(app: &AppState, ctx: &Ctx, message: &str, answer: &str) -> Option<Value> {
+    let (_, rest) = computer::after_look(message)?;
+    // The rules already passed the whole request when the look was offered.
+    desktop_rules(app, ctx, &rest).ok()?;
+    new_proposal(app, ctx, computer::Action::Control(rest), vec![control::kept(answer)])
+}
+
 fn desktop_rules(app: &AppState, ctx: &Ctx, text: &str) -> Result<(), Refusal> {
     if ctx.kind == AccountKind::Office {
         let verdict = company_verdict(app, "desktop", text)?;
@@ -4019,7 +4034,7 @@ fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, bod
     sse_start(w)?;
     let (end, wrote) = run_on_desk(app, engine, ctx, &action, &mut history, w);
     let task = if let computer::Action::Control(task) = action { Some(task) } else { None };
-    let can_continue = task.is_some() && matches!(end, control::End::Stopped | control::End::Question(_));
+    let can_continue = task.is_some() && control::can_continue(&end);
     if let (true, Some(task)) = (can_continue, task) {
         // Something must mark it as begun, or "continue" would start it over.
         if history.is_empty() {
@@ -4117,7 +4132,7 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
     fn think(&mut self, system: &str, user: &str, picture: Option<&[u8]>) -> Result<String, String> {
         let engine = self.engine.ok_or("no model is loaded")?;
         let msgs = [OpenAiChatMessage { role: "system".into(), content: system.into() }, OpenAiChatMessage { role: "user".into(), content: user.into() }];
-        let cfg = TefqGenerateConfig { max_tokens: 160, greedy: true, temperature: 0.0, seed: 42 };
+        let cfg = TefqGenerateConfig { max_tokens: 300, greedy: true, temperature: 0.0, seed: 42 };
         let (w, esc, hud_stop) = (&mut *self.w, &self.desk, self.hud_stop);
         let (began, mut shown, mut caption) = (Instant::now(), 0, self.caption.clone());
         // Every token: still watched, no Esc, no Stop on the pill (and the pill stays up).
@@ -7914,6 +7929,33 @@ mod tests {
 
     /// "hello world" in standard base64.
     const STD_B64_TEXT: &str = "aGVsbG8gd29ybGQ=";
+
+    /// The user's recording of 25 Dec 2026: Maya looked at the screen once a second and never answered.
+    #[test]
+    fn test_a_look_is_followed_by_its_answer_and_then_by_the_rest() {
+        let mut app = app("lookonce");
+        app.local_files = true;
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ctx = authorize(&app, Some(&format!("Bearer {asha}"))).unwrap();
+        let ask = "Scan the PDF on my screen, summarize it, find similar papers in Chrome, and draft a WhatsApp message to Mom with the summary and links for similar papers";
+        for action in [computer::Action::Screen, computer::Action::Search("rust traits".into())] {
+            let q = if action == computer::Action::Screen { ask } else { "search the web for rust traits" };
+            let p = Proposal { token: asha.clone(), action, history: Vec::new(), summary: "Look".into(), created: Instant::now(), outcome: Some(json!({ "status": "done" })), seen: Some(screen::Seen { text: "Words on the screen:\nhello".into(), picture: None }) };
+            app.proposals.lock().unwrap().insert("p1".into(), p);
+            let d = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), &json!({ "text": q, "over": true, "see": true }).to_string()));
+            assert!(d.get("desktop").is_none() && d["chat"][0].is_string(), "{d}");
+            let out = call(&app, "POST", "/api/chat", Some(&asha), &json!({ "message": q }).to_string());
+            assert!(!out.contains("\"desktop\""), "asked to look again instead of answering: {out}");
+        }
+        // The rest of the sentence comes as one card, with what was read; nothing runs by itself.
+        let d = after_look_offer(&app, &ctx, ask, "The paper is about graphs.").unwrap();
+        assert!(d["summary"].as_str().unwrap().contains("find similar papers in Chrome, and draft a WhatsApp message") && d.get("auto").is_none(), "{d}");
+        let map = app.proposals.lock().unwrap();
+        assert_eq!(map[d["proposal"].as_str().unwrap()].history, vec![control::kept("The paper is about graphs.")]);
+        drop(map);
+        assert!(after_look_offer(&app, &ctx, "what's on my screen", "A page.").is_none());
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
 
     #[test]
     fn test_screen_text_is_used_once_by_its_own_session() {

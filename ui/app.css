@@ -488,10 +488,9 @@ html.quick .top-left::before { content: "\221E"; color: var(--accent); font-size
 html.quick .top-left::after { content: "Maya"; color: var(--ink); font-weight: 600; font-size: var(--fs-14); }
 html.quick .who { flex-direction: row; align-items: center; gap: 8px; }
 html.quick .voice-state { display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 2px 10px; border-radius: 999px; background: rgba(255, 255, 255, .06); color: var(--ink); }
-html.quick body[data-mic=off] .voice-state { color: var(--bad); }
 html.quick .voice-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
 html.quick .voice-state:empty { display: none; }
-html.quick body[data-voice=listening] .voice-state::before, html.quick body[data-mic=off][data-voice=idle] .voice-state::before { background: var(--bad); }
+html.quick body[data-voice=listening] .voice-state::before { background: var(--bad); }
 html.quick body[data-voice=thinking] .voice-state::before, html.quick body[data-voice=transcribing] .voice-state::before { background: var(--warn); }
 html.quick .voice-caption { display: none; }
 html.quick main { padding: 0 12px 10px; }
@@ -499,7 +498,9 @@ html.quick .chat-log { padding: 10px 4px 12px; gap: 10px; }
 html.quick .msg { max-width: 92%; font-size: 13.5px; line-height: 1.5; }
 html.quick .msg.user { background: var(--surface-3); border-radius: 16px 16px 4px 16px; padding: 7px 12px; }
 html.quick .msg.bot { background: rgba(22, 27, 34, .72); border: 1px solid rgba(255, 255, 255, .07); border-radius: 16px 16px 16px 4px; padding: 9px 13px; }
-html.quick .prompt-bar { border-radius: 999px; background: rgba(13, 17, 23, .92); border-color: rgba(255, 255, 255, .12); box-shadow: 0 10px 30px rgba(0, 0, 0, .55), 0 0 0 1px rgba(88, 166, 255, .08); }
+html.quick .prompt-bar { flex-wrap: wrap; align-items: center; border-radius: 20px; background: rgba(13, 17, 23, .92); border-color: rgba(255, 255, 255, .12); box-shadow: 0 10px 30px rgba(0, 0, 0, .55), 0 0 0 1px rgba(88, 166, 255, .08); }
+html.quick .prompt-bar textarea { order: -1; flex: 1 0 100%; padding: 8px 10px 2px; }
+html.quick .prompt-bar .send { margin-left: auto; }
 html.quick .prompt-bar:focus-within { border-color: rgba(88, 166, 255, .55); }
 html.quick .greet { font-size: var(--fs-16); font-weight: 500; color: var(--muted); line-height: 1.6; padding: 0 22px; }
 

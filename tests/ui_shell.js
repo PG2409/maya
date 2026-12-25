@@ -1098,6 +1098,44 @@ const tests = {
     assert.ok(seen.includes("The Taj Mahal") && seen.includes("Looked at your screen"));
     assert.ok(!seen.some((t) => /^Looking at/.test(t)));
   },
+  async "after the answer about the screen, the rest of the request asks once"() {
+    const w = await open();
+    const fetch0 = w.ctx.fetch;
+    let ran = 0;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/chat") return sse([{ delta: "It is about graphs." }, { done: true, text: "It is about graphs.", desktop: { proposal: "p9", summary: "Use your mouse and keyboard to: find similar papers", expires_in: 60 } }]);
+      if (url === "/api/desktop/decide") ran++;
+      return fetch0(url, o);
+    };
+    w.get("chat-input").value = "summarize my screen, find similar papers in chrome";
+    w.get("chat-input").style.height = "150px";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(120);
+    const seen = all(w.get("chat-log")).map((e) => e.textContent);
+    assert.ok(seen.includes("It is about graphs.") && seen.includes("Use your mouse and keyboard to: find similar papers?") && seen.includes("Allow once"), seen.join("|"));
+    assert.equal(ran, 0);
+    assert.equal(w.get("chat-input").style.height, "", "an empty message box is one line high");
+  },
+  async "a look that is already allowed is not put as a question"() {
+    const w = await open();
+    const fetch0 = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/dispatch") return w.json({ jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "p1", summary: "Look at your screen", auto: true, expires_in: 60 } });
+      if (url === "/api/desktop/decide") return new Promise(() => {});
+      return fetch0(url, o);
+    };
+    w.get("chat-input").value = "what is this";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+    const seen = all(w.get("chat-log")).map((e) => e.textContent);
+    assert.ok(seen.includes("Look at your screen.") && seen.includes("Maya is using your computer"), seen.join("|"));
+  },
+  async "the small window has a tidy message box and shows the microphone once"() {
+    const w = world({ mic: false }, "?quick=1"); await sleep(60);
+    assert.deepEqual([w.get("mic-switch").textContent, w.get("voice-state").textContent || ""], ["Mic off", ""]);
+    const css = ui("app.css");
+    assert.match(css, /html\.quick \.prompt-bar \{[^}]*flex-wrap: wrap[^}]*border-radius: 20px/);
+    assert.match(css, /html\.quick \.prompt-bar textarea \{[^}]*flex: 1 0 100%/);
+    assert.ok(!css.includes("html.quick body[data-mic=off]"), "thinking is not an error, so it is not red");
+  },
   async "a desktop action says so when Maya can't be reached"() {
     for (const auto of [true, false]) {
       const w = await open();

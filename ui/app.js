@@ -914,7 +914,7 @@ function desktopCard(parent, d, onAnswer) {
     parent.append(el("p", "In: " + d.review.window, "muted small"));
     if (d.review.text) parent.append(text);
   }
-  parent.prepend(el("span", d.review ? "Review and approve" : "Maya wants to use your computer", "action-head"));
+  parent.prepend(el("span", d.review ? "Review and approve" : d.auto ? "Maya is using your computer" : "Maya wants to use your computer", "action-head"));
   const finish = (note, r) => {
     note.textContent = r.ok ? r.data.message : r.data.error || "Could not do that";
     parent.classList.add("settled");
@@ -980,7 +980,14 @@ function desktopCard(parent, d, onAnswer) {
   // No auto-focus: an Enter meant for the next message must never approve an action.
   if (hint) parent.append(row, hint, bar); else parent.append(row, bar);
 }
-const asks = (d) => d.summary + (d.review ? "." : "?");
+const asks = (d) => d.summary + (d.review || d.auto ? "." : "?");
+// What comes next after an answer or a task, in a message of its own.
+function offerCard(d) {
+  const next = el("div", null, "msg bot");
+  next.append(el("span", asks(d)));
+  $("chat-log").append(next);
+  desktopCard(next, d);
+}
 // Asks for the rest of a stopped task. Maya then shows it and waits for Allow once again.
 function continueButton(bot) {
   const go = el("button", "Continue", "more");
@@ -1033,12 +1040,7 @@ async function runControl(bot, proposal) {
       speak(e.text);
       if (e.can_continue) continueButton(bot);
       if (e.status === "blocked") recheckFlag();
-      if (e.desktop) {
-        const next = el("div", null, "msg bot");
-        next.append(el("span", asks(e.desktop)));
-        log.append(next);
-        desktopCard(next, e.desktop);
-      }
+      if (e.desktop) offerCard(e.desktop);
     }
     if (e.error) { status.textContent = e.error; bot.classList.add("error"); }
     // A card that waits for an answer is always brought into view.
@@ -1295,7 +1297,7 @@ async function sendChat(text, fromVoice, again, kept) {
   text = text.trim();
   if (!text) return;
   if (!fromVoice) heardLanguage = null;
-  if (!again && !kept) $("chat-input").value = "";
+  if (!again && !kept) { $("chat-input").value = ""; $("chat-input").style.height = ""; }
   supersedeCards();
   const btn = $("chat-send");
   btn.textContent = "■";
@@ -1405,7 +1407,7 @@ async function sendChat(text, fromVoice, again, kept) {
       }
       if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
       if (e.reading) { clearSlow(); if (meta.textContent.startsWith("Waiting, ")) meta.textContent = ""; meta.textContent = e.reading === "your screen" ? "Looking at your screen…" : "Reading " + e.reading + " in parts…"; }
-      if (e.desktop) desktopCard(bot, e.desktop, () => sendChat(text, fromVoice, true));
+      if (e.desktop && !e.done) desktopCard(bot, e.desktop, () => sendChat(text, fromVoice, true));
       if (e.delta) {
         clearSlow();
         setStatusLine();
@@ -1428,6 +1430,8 @@ async function sendChat(text, fromVoice, again, kept) {
         loadChatHistory();
         if (chatChannel) chatChannel.postMessage({ type: "sync", from: WINDOW });
         if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+        // The rest of a request that began with a look at the screen.
+        if (e.desktop) offerCard(e.desktop);
       }
       if (e.error) {
         clearSlow();
@@ -1435,7 +1439,8 @@ async function sendChat(text, fromVoice, again, kept) {
         bot.classList.add("error");
         if (/flagged/.test(e.error)) recheckFlag();
       }
-      if (atBottom) log.scrollTop = log.scrollHeight;
+      // A card that waits for an answer is always brought into view.
+      if (atBottom || (e.done && e.desktop)) log.scrollTop = log.scrollHeight;
       return e.done ? "end" : undefined;
     }, mine.signal);
 
@@ -4084,7 +4089,8 @@ let voiceRun = 0; // raised by Esc, Stop and sign-out: voice work begun before t
 function setVoice(state) {
   voiceState = state;
   document.body.dataset.voice = state;
-  $("voice-state").textContent = state === "idle" && !micOn ? "Mic off" : VOICE_LABEL[state];
+  // In the small window the switch in the message box, right below, already says it.
+  $("voice-state").textContent = state === "idle" && !micOn && !QUICK ? "Mic off" : VOICE_LABEL[state];
   document.querySelectorAll(".orb").forEach((o) => o.setAttribute("aria-pressed", String(!!rec)));
 }
 
