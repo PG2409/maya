@@ -61,32 +61,35 @@ fn read_json(r: &mut BufReader<ChildStdout>) -> Result<serde_json::Value, String
 }
 
 impl Sidecar {
-    pub fn start(python: &Path, model: &Path) -> Result<Self, String> {
-        Self::start_script(python, SIDECAR, &[model.as_os_str()])
-    }
-
     /// Starts `script` under isolated Python (`-I`) and waits for its `{"ready": true}` line.
     pub fn start_script(python: &Path, script: &str, args: &[&std::ffi::OsStr]) -> Result<Self, String> {
+        Self::spawn(Self::command(python, script, args), REPLY_LIMIT)?.ready()
+    }
+
+    fn command(python: &Path, script: &str, args: &[&std::ffi::OsStr]) -> Command {
         let mut cmd = Command::new(python);
         cmd.args(["-I", "-c", script])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        Self::launch(cmd, REPLY_LIMIT)
+        cmd
     }
 
     /// Starts a helper that must answer each request within `limit`.
-    fn launch(mut cmd: Command, limit: Duration) -> Result<Self, String> {
+    fn spawn(mut cmd: Command, limit: Duration) -> Result<Self, String> {
         let mut child = cmd.spawn().map_err(|e| format!("could not start the Python helper: {e}"))?;
         let stdin = child.stdin.take().ok_or("no sidecar stdin")?;
         let stdout = BufReader::new(child.stdout.take().ok_or("no sidecar stdout")?);
-        let mut s = Self { child: Arc::new(Mutex::new(child)), stdin, stdout, limit };
-        let ready = s.timed(|s| read_json(&mut s.stdout))?;
-        if ready["ready"] != true {
+        Ok(Self { child: Arc::new(Mutex::new(child)), stdin, stdout, limit })
+    }
+
+    /// Waits until its model is loaded.
+    fn ready(mut self) -> Result<Self, String> {
+        if self.timed(|s| read_json(&mut s.stdout))?["ready"] != true {
             return Err("the Python helper failed to load its model".into());
         }
-        Ok(s)
+        Ok(self)
     }
 
     /// Sends one JSON request line and reads one JSON reply line.
@@ -116,12 +119,23 @@ impl Sidecar {
 
 }
 
+pub const MUTED: &str = "The microphone is off";
+
 /// Checks a WAV header before it is handed to the sidecar.
 pub fn check_wav(b: &[u8]) -> Result<(), &'static str> {
     if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("Send a 16-bit mono WAV recording");
     }
     Ok(())
+}
+
+/// The helper that is transcribing right now, so switching the microphone off can end it at once.
+pub type InFlight = Mutex<Option<Arc<Mutex<Child>>>>;
+
+/// Ends the transcription under way, if any. The helper loads its model again for the next one.
+pub fn abort(now: &InFlight) -> bool {
+    let Some(child) = now.lock().ok().and_then(|mut n| n.take()) else { return false };
+    child.lock().is_ok_and(|mut c| c.kill().is_ok())
 }
 
 pub struct Voice {
@@ -131,11 +145,29 @@ pub struct Voice {
 }
 
 impl Voice {
-    /// The words, and the language Whisper heard (its English name, in lower case).
-    pub fn transcribe(&mut self, wav: &[u8]) -> Result<(String, Option<String>), String> {
-        if self.sidecar.is_none() {
-            self.sidecar = Some(Sidecar::start(&self.python, &self.model)?);
+    /// The words, and the language Whisper heard (its English name, in lower case). `now` holds the
+    /// helper from the moment it starts, because loading its model takes longer than most clips.
+    pub fn transcribe(&mut self, wav: &[u8], now: &InFlight, wanted: impl Fn() -> bool) -> Result<(String, Option<String>), String> {
+        let cmd = Sidecar::command(&self.python, SIDECAR, &[self.model.as_os_str()]);
+        let res = self.run(cmd, wav, now, wanted);
+        let _ = now.lock().map(|mut n| n.take());
+        res
+    }
+
+    fn run(&mut self, cmd: Command, wav: &[u8], now: &InFlight, wanted: impl Fn() -> bool) -> Result<(String, Option<String>), String> {
+        let (helper, loaded) = match self.sidecar.take() {
+            Some(s) => (s, true),
+            None => (Sidecar::spawn(cmd, REPLY_LIMIT)?, false),
+        };
+        if let Ok(mut n) = now.lock() {
+            *n = Some(Arc::clone(&helper.child));
         }
+        // After `now` is set: a switch-off from here on finds the helper to end.
+        if !wanted() {
+            self.sidecar = loaded.then_some(helper);
+            return Err(MUTED.into());
+        }
+        self.sidecar = Some(if loaded { helper } else { helper.ready()? });
         let reply = self.sidecar.as_mut().ok_or("speech sidecar missing")?.ask(&serde_json::json!({ "wav_hex": crate::maya::crypto::hex(wav) }));
         if reply.is_err() {
             // The helper itself failed (an error it reports is a normal reply): start a new one next time.
@@ -167,7 +199,7 @@ mod tests {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-Command", &format!("[Console]::Out.WriteLine('{{\"ready\":true}}'); {then}")]);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        Sidecar::launch(cmd, limit).unwrap()
+        Sidecar::spawn(cmd, limit).unwrap().ready().unwrap()
     }
 
     #[test]
@@ -175,7 +207,7 @@ mod tests {
         let s = helper("exit", REPLY_LIMIT);
         s.child.lock().unwrap().wait().unwrap();
         let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: Some(s) };
-        assert!(v.transcribe(b"x").is_err());
+        assert!(v.transcribe(b"x", &InFlight::default(), || true).is_err());
         assert!(v.sidecar.is_none(), "the next request must start a new helper");
     }
 
@@ -183,8 +215,42 @@ mod tests {
     fn test_an_error_answer_keeps_the_helper() {
         let s = helper("while ($null -ne [Console]::In.ReadLine()) { [Console]::Out.WriteLine('{\"error\":\"exited early\"}') }", REPLY_LIMIT);
         let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: Some(s) };
-        assert_eq!(v.transcribe(b"x"), Err("exited early".to_string()));
+        assert_eq!(v.transcribe(b"x", &InFlight::default(), || true), Err("exited early".to_string()));
         assert!(v.sidecar.is_some(), "the helper is fine; loading its model again would be slow");
+    }
+
+    #[test]
+    fn test_switching_the_mic_off_ends_a_transcription_at_once() {
+        let s = helper("$null = [Console]::In.ReadLine(); Start-Sleep 20", REPLY_LIMIT);
+        let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: Some(s) };
+        let now = InFlight::default();
+        assert!(!abort(&now), "nothing to end");
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let answer = s.spawn(|| v.transcribe(b"x", &now, || true));
+            while !abort(&now) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(answer.join().unwrap().is_err());
+        });
+        assert!(t.elapsed() < Duration::from_secs(8), "waited {:?}", t.elapsed());
+        // Off just before: nothing is asked of the loaded helper, and it stays for the next time.
+        let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: Some(helper("Start-Sleep 20", REPLY_LIMIT)) };
+        assert_eq!(v.transcribe(b"x", &now, || false), Err(MUTED.to_string()));
+        assert!(v.sidecar.is_some());
+        // Off while the model is still loading, which takes half a minute for Whisper.
+        let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: None };
+        let mut slow = Command::new("powershell.exe");
+        slow.args(["-NoProfile", "-Command", "Start-Sleep 20"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let (t, now) = (std::time::Instant::now(), InFlight::default());
+        std::thread::scope(|s| {
+            let answer = s.spawn(|| v.run(slow, b"x", &now, || true));
+            while !abort(&now) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(answer.join().unwrap().is_err());
+        });
+        assert!(t.elapsed() < Duration::from_secs(8) && v.sidecar.is_none(), "waited {:?}", t.elapsed());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Remembered desktop open grants per personal account (`allowed.json` in the account's space).
-//! Only opening folders, apps and websites can be remembered; reading the screen, web searches,
-//! news and computer control always ask.
+//! Opening folders, apps and websites and looking at the screen can be remembered (a look still
+//! happens only when the user asks about the screen); web searches, news, computer control, drafts
+//! and sending always ask.
 
 use crate::maya::computer::Action;
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,8 @@ pub fn key(a: &Action) -> Option<String> {
         Action::Installed(_, id) => (!id.is_empty()).then(|| format!("app:{id}")),
         Action::Url(u) => url_host(u).map(|h| format!("site:{h}")),
         Action::YouTube(_) => Some("site:www.youtube.com".into()),
-        Action::Search(_) | Action::News(_) | Action::Screen | Action::Control(_) => None,
+        Action::Screen => Some("screen".into()),
+        Action::Search(_) | Action::News(_) | Action::Control(_) | Action::Draft(_) | Action::Approve(_) => None,
     }
 }
 
@@ -40,7 +42,8 @@ pub fn label(a: &Action) -> Option<String> {
         Action::Installed(name, id) => (!id.is_empty()).then(|| name.clone()),
         Action::Url(u) => url_host(u),
         Action::YouTube(_) => Some("YouTube".into()),
-        Action::Search(_) | Action::News(_) | Action::Screen | Action::Control(_) => None,
+        Action::Screen => Some("looking at your screen when you ask about it".into()),
+        Action::Search(_) | Action::News(_) | Action::Control(_) | Action::Draft(_) | Action::Approve(_) => None,
     }
 }
 
@@ -79,7 +82,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_only_opening_things_can_be_remembered() {
+    fn test_only_opening_things_and_looking_can_be_remembered() {
         assert_eq!(key(&Action::Folder("Downloads", "Downloads")).as_deref(), Some("folder:Downloads"));
         assert_eq!(key(&Action::App("Notepad", "notepad.exe", "")).as_deref(), Some("app:Notepad"));
         assert_eq!(key(&Action::Installed("WhatsApp".into(), "WA!App".into())).as_deref(), Some("app:WA!App"));
@@ -89,7 +92,9 @@ mod tests {
         assert_eq!(key(&Action::YouTube("vyuk".into())).as_deref(), Some("site:www.youtube.com"));
         assert_eq!(key(&Action::Search("rust".into())), None);
         assert_eq!(key(&Action::News(None)), None);
-        assert_eq!(key(&Action::Screen), None);
+        assert_eq!(key(&Action::Screen).as_deref(), Some("screen"));
+        assert_eq!(key(&Action::Draft(Default::default())), None);
+        assert_eq!(key(&Action::Approve(Default::default())), None, "sending is asked for every time");
         assert_eq!(key(&Action::Control("open notepad".into())), None);
     }
 

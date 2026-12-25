@@ -31,7 +31,7 @@ use crate::maya::style::{self, LearningProfile, UserStyleProfile};
 use crate::maya::voice::{check_wav, Voice};
 use crate::maya::passkey::{self, Challenges, Purpose};
 use crate::maya::otp::{self, Mail, Otp, OtpError};
-use crate::maya::{advice, computer, control, drive, grants, hub, neel, omni, scrub, spend, vak};
+use crate::maya::{advice, computer, control, drive, grants, hub, neel, omni, screen, scrub, spend, vak};
 use crate::server::{OpenAiChatMessage, TefqServerState};
 use crate::tefq_engine::TefqGenerateConfig;
 use serde::de::DeserializeOwned;
@@ -73,9 +73,11 @@ const DIGEST_SLOT: &str = "\u{1}reader-notes\u{1}";
 /// Who the model is and what it cannot do: without this a small local model invents file
 /// contents and expands "LLM" as a law degree.
 const IDENTITY: &str = "You are Maya, a private assistant running as a local language model (an LLM, a large language model) on the user's own laptop. \
-You cannot browse the web or open files, links or apps yourself; you only see the text in this conversation. \
-The Maya app can do those things for the user when they ask plainly, for example \"open WhatsApp\", \"give me today's news\", \"search the web for ...\", \"what's on my screen?\" or \"use my computer to ...\"; if they ask for something like that, tell them to ask that way instead of saying it is impossible. \
-If you are asked about a file, page or fact you were not given, or you are not sure, say so in one sentence instead of guessing. \
+Answer clearly, concisely, and directly using the conversation, any file provided, and any screen text or screenshot provided. \
+Never tell the user to repeat a prompt back to you (never write `Say: \"...\"`). \
+Never pretend or claim that you opened an app, searched the browser/Chrome, drafted an email, or sent a WhatsApp message unless this conversation explicitly shows the completed action result. \
+If the user asks for both an explanation/summary and an action (like sending a message), give the helpful answer/summary first, then state in one short sentence what still needs to be done as a separate action (or ask for approval if needed). \
+If you are asked about a file, page, or fact you were not given, or you are not sure, say so in one sentence instead of guessing. \
 Never invent what a document says. Finish every answer: a short complete answer is better than a long unfinished one.";
 const CONFIDENTIAL_DOWNLOAD: &str = "This file is confidential: you can view it in Maya, but it cannot be downloaded";
 const CONFIDENTIAL_EDIT: &str = "This file is confidential: you can view it, but not edit it. An administrator can mark it not confidential";
@@ -103,6 +105,13 @@ pub struct AppState {
     leases: crate::maya::supervise::Leases,
     /// Computer tasks a person took over, by session, so "continue" can pick them up.
     paused: Mutex<std::collections::HashMap<String, Paused>>,
+    /// The words Maya wrote last and left in a window, by session, so "send that" means them.
+    left: Mutex<std::collections::HashMap<String, (control::Gate, Instant)>>,
+    /// The microphone of each account: the one truth for every window, told apart by `mics_changed`.
+    mics: Mutex<Mics>,
+    mics_changed: std::sync::Condvar,
+    /// The speech helper while it works for a page's microphone.
+    hearing: crate::maya::voice::InFlight,
     waiting: AtomicUsize,
     jobs: Arc<Mutex<Jobs>>,
     hub_lock: Arc<Mutex<()>>,
@@ -130,6 +139,7 @@ pub struct AppState {
     pub origin: Option<String>,
     /// Hookable in tests so `desktop_decide` exercises real state transitions without spawning Explorer.
     desktop_run: fn(&computer::Action) -> Result<(), String>,
+    desktop_look: fn(isize) -> Result<control::Observation, String>,
     challenges: Mutex<Challenges>,
     /// Sends sign-in codes to accounts that have an email address.
     pub mail: Option<Mail>,
@@ -150,6 +160,30 @@ pub struct AppState {
     big: Mutex<Option<goals::BigRun>>,
     /// How fast each model answered last.
     speeds: Arc<Mutex<models::Speeds>>,
+}
+
+const MICS_FILE: &str = "mic_off.json";
+
+/// Which accounts switched their microphone off (kept across restarts), and what the others do.
+#[derive(Default)]
+struct Mics {
+    off: std::collections::BTreeSet<String>,
+    /// Whose speech is being written down now.
+    hearing: Option<String>,
+    /// Account -> (state, the window it is in).
+    live: std::collections::HashMap<String, (String, String)>,
+    /// Raised by every change.
+    version: u64,
+}
+
+#[cfg(windows)]
+fn look_at(handle: isize) -> Result<control::Observation, String> {
+    control::look_at(handle)
+}
+
+#[cfg(not(windows))]
+fn look_at(_: isize) -> Result<control::Observation, String> {
+    Err("Looking at windows works on Windows only".into())
 }
 
 /// Pictures and sound ready for the model, and the encoders that read them, if any did.
@@ -213,6 +247,11 @@ impl AppState {
         let accounts = AccountStore::load(&path)?;
         let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
         let pending = load_pending_approvals(&root);
+        // A list that can't be read leaves every microphone off, never on.
+        let off = match std::fs::read(root.join(MICS_FILE)) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| accounts.accounts.iter().map(|a| a.id.clone()).collect()),
+            Err(_) => Default::default(),
+        };
         Ok(Self {
             root,
             accounts: Mutex::new(accounts),
@@ -226,6 +265,10 @@ impl AppState {
             asking: Default::default(),
             leases: Default::default(),
             paused: Mutex::default(),
+            left: Mutex::default(),
+            mics: Mutex::new(Mics { off, ..Mics::default() }),
+            mics_changed: Default::default(),
+            hearing: Default::default(),
             waiting: AtomicUsize::new(0),
             jobs: Arc::new(Mutex::new(Jobs::default())),
             hub_lock: Arc::new(Mutex::new(())),
@@ -242,6 +285,7 @@ impl AppState {
             local_files: false,
             origin: None,
             desktop_run: computer::run,
+            desktop_look: look_at,
             challenges: Mutex::new(Challenges::default()),
             mail: None,
             otp: Mutex::new(Otp::default()),
@@ -298,7 +342,58 @@ impl AppState {
         }
         if user_id.is_none() {
             self.halts.fetch_add(1, Ordering::SeqCst);
+            // Ctrl+Alt+Esc also closes every microphone, in every window.
+            let all: Vec<String> = self.accounts.lock().map(|a| a.accounts.iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
+            self.switch_mics(&all, false);
         }
+    }
+
+    pub(crate) fn mic_on(&self, user_id: &str) -> bool {
+        self.mics.lock().is_ok_and(|m| !m.off.contains(user_id))
+    }
+
+    /// Off ends a transcription under way as well, and all open windows hear of it at once.
+    fn switch_mics(&self, users: &[String], on: bool) {
+        let Ok(mut m) = self.mics.lock() else { return };
+        let mut hearing = false;
+        for u in users {
+            if on {
+                m.off.remove(u);
+            } else {
+                m.off.insert(u.clone());
+                m.live.remove(u);
+                hearing |= m.hearing.as_ref() == Some(u);
+            }
+        }
+        m.version += 1;
+        let saved = serde_json::to_vec(&m.off).map_err(|e| e.to_string()).and_then(|b| super::save_file(&self.root.join(MICS_FILE), b).map_err(|e| e.to_string()));
+        drop(m);
+        if let Err(e) = saved {
+            crate::maya::log::error(&format!("the microphone switch was not saved: {e}"));
+        }
+        if hearing {
+            crate::maya::voice::abort(&self.hearing);
+        }
+        self.mics_changed.notify_all();
+    }
+
+    fn mic_state(&self, user_id: &str, state: &str, window: &str) {
+        if let Ok(mut m) = self.mics.lock() {
+            // Only the window that has the microphone can say it is idle again.
+            let other = m.live.get(user_id).is_some_and(|(_, w)| w != window);
+            if m.off.contains(user_id) || (state == "idle" && other) {
+                return;
+            }
+            m.live.insert(user_id.to_string(), (state.to_string(), window.to_string()));
+            m.version += 1;
+        }
+        self.mics_changed.notify_all();
+    }
+
+    fn mic_view(&self, user_id: &str) -> Value {
+        let (on, live) = self.mics.lock().map_or((false, None), |m| (!m.off.contains(user_id), m.live.get(user_id).cloned()));
+        let (state, window) = live.unwrap_or_else(|| ("idle".into(), String::new()));
+        json!({ "on": on, "state": if on { state.as_str() } else { "muted" }, "window": window, "halts": self.halts.load(Ordering::SeqCst) })
     }
 
     /// Starts the goals whose time has come. Called every few seconds while Maya is open.
@@ -899,7 +994,7 @@ pub fn handle<W: Write>(
         Err((status, msg)) => return json_err(w, status, msg),
     };
     // The page reports its status pill and looks for due agents on a timer; that alone is not somebody using Maya.
-    if p != "/api/hud" && (method, p) != ("GET", "/api/agents") {
+    if p != "/api/hud" && p != "/api/mic/live" && (method, p) != ("GET", "/api/agents") {
         lock(&app.sessions)?.touch(&ctx.token, Instant::now());
     }
     let office_only = matches!(p, "/api/team-status" | "/api/rules" | "/api/org/terms") || p.starts_with("/api/hub/");
@@ -970,6 +1065,8 @@ pub fn handle<W: Write>(
             }
             Ok(json!({ "ok": true }))
         }
+        ("GET", "/api/mic/live") => return mic_live(app, &ctx, w),
+        ("POST", "/api/mic") => mic_report(app, &ctx, body),
         ("GET", "/api/agents") => agents_view(&ctx),
         ("POST", "/api/agents") => agents_add(&ctx, body),
         ("POST", _) if p.starts_with("/api/agents/") && p.ends_with("/run") => {
@@ -1014,7 +1111,7 @@ pub fn handle<W: Write>(
             let id = &p["/api/approvals/".len()..p.len() - "/deny".len()];
             deny_pending_job(app, &ctx, id)
         }
-        ("POST", "/api/voice") => voice(app, body),
+        ("POST", "/api/voice") => voice(app, &ctx, body),
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
         ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
         ("POST", "/api/desktop/decide") => desktop_decide(app, &ctx, body),
@@ -1483,6 +1580,7 @@ fn me(app: &AppState, ctx: &Ctx) -> Value {
         "models": provider_router::describe(ctx.kind),
         "python": app.python().is_some(),
         "voice": app.voice_on.load(Ordering::Relaxed),
+        "mic": app.mic_on(&ctx.user_id),
         "can_set_up": may_set_up(app, ctx).is_ok(),
         "first_run": may_change_online(app, ctx).is_ok() && !run_mode::chosen(&app.root, ctx.kind, &ctx.space),
         "pictures": app.pictures(),
@@ -2094,7 +2192,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     if message.is_empty() || message.chars().count() > MAX_MESSAGE_CHARS {
         return json_err(w, "400 Bad Request", "Message must be 1-8000 characters");
     }
-    let (images, audio, media_note) = match decode_media(&req) {
+    let (mut images, audio, media_note) = match decode_media(&req) {
         Ok(v) => v,
         Err(e) => return json_err(w, "400 Bad Request", e),
     };
@@ -2104,23 +2202,32 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     }
     let settings = run_mode::load(&app.root, ctx.kind, &ctx.space);
     let key = online_key(app, ctx);
+    // What was seen on the screen stays on this laptop, whatever the mode.
+    let (screen, shot) = take_screen(app, ctx).map_or((None, None), |s| (Some(s.text), s.picture));
     // Online mode has no other choice to make; hybrid goes online only when asked.
-    let prefer_online = settings.mode == RunMode::Online || (settings.mode == RunMode::Hybrid && req.cloud);
-    if settings.mode == RunMode::Online && key.is_none() {
+    let prefer_online = screen.is_none() && (settings.mode == RunMode::Online || (settings.mode == RunMode::Hybrid && req.cloud));
+    if settings.mode == RunMode::Online && key.is_none() && screen.is_none() {
         return json_err(w, "409 Conflict", "Maya is set to work online but has no key yet. Add one in Settings, or choose another mode.");
     }
     let plan = match provider_router::plan(ctx.kind, Task::Chat, key.as_ref().map(|k| k.label.as_str()), prefer_online) {
         Ok(p) => p,
         Err(e) => return json_err(w, "403 Forbidden", e),
     };
-    // Taken before the cloud branch: what was read on the screen is used only by the local model.
-    let screen = take_screen(app, ctx);
     if let (Provider::Cloud(_), Some(key)) = (&plan.provider, &key) {
         if has_media {
             return json_err(w, "400 Bad Request", "Pictures, videos and sound clips stay on this laptop. Switch to the model on this computer to ask about them.");
         }
         return online_chat(app, ctx, &settings, key, &message, w);
     }
+    // A picture of the screen needs a model that can see: the one in use, or another one here for this answer.
+    let eyes = if shot.is_some() && !app.pictures() { seeing_model(app, ctx) } else { None };
+    let saw = shot.as_ref().map(|_| match &eyes {
+        Some((id, _)) => format!("Looking at your screen with {id}, because the model in use reads only text. Yours comes back after this answer."),
+        None if app.pictures() => "Looked at your screen".to_string(),
+        None => WORDS_ONLY.to_string(),
+    });
+    let on_screen = shot.is_some() && images.is_empty();
+    images.extend(shot.filter(|_| app.pictures() || eyes.is_some()));
     let max_tokens = if req.voice { VOICE_MAX_TOKENS } else { CHAT_MAX_TOKENS };
     let doc = mentioned_file(app, ctx, &message);
     // A promoted reader sub-agent reads a long file in parts; only its short notes reach the prompt.
@@ -2136,9 +2243,9 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         sse(w, &json!({ "done": true, "text": text, "truncated": false, "tok_per_sec": 0.0 }));
         return Ok(());
     }
-    // "open downloads": a desktop action the user must allow; the model is not involved.
+    // Offer a desktop/app/WhatsApp action when the user asks for one, even while "Seeing screen" is on.
     supersede(app, ctx);
-    let offer = if screen.is_some() { Ok(None) } else { desktop_offer(app, ctx, doc.is_none(), &message) };
+    let offer = desktop_offer(app, ctx, doc.is_none(), &message);
     let offer = match offer {
         Ok(o) => o,
         Err((status, v)) => return json_err(w, status, v["error"].as_str().unwrap_or("Not allowed")),
@@ -2204,7 +2311,8 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             let room = budget.saturating_sub(used).saturating_sub(300).min(computer::SCREEN_CHARS);
             let part: String = text.chars().take(room).collect();
             system.push_str(&format!(
-                "\n\nThe user allowed you to look at their screen just now. This is what is on it, read on this laptop (open windows, then the words on the screen):\n<<<\n{part}\n>>>\nYou can see this text. Answer from it in plain words; if something is not in it, say you can't make it out."
+                "\n\nThe user allowed you to look at their screen just now. This is what is on it, read on this laptop (open windows, then the words on the screen):\n<<<\n{part}\n>>>\n{} Answer the question in plain words: say what it is, then what you can tell about it. If you are not sure what something is, say what it looks like and that you are not sure.",
+                if images.is_empty() { "You can see this text." } else { "You can also see the picture of the screen that comes with the question: look at the picture first, and use the text to read names in it." }
             ));
         }
         let mut msgs = vec![OpenAiChatMessage { role: "system".into(), content: system }];
@@ -2235,10 +2343,33 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
         };
         msgs[0].content = msgs[0].content.replace(DIGEST_SLOT, &notes);
     }
-    let look = if !has_media {
+    if let Some(saw) = &saw {
+        sse(w, &json!({ "saw": saw }));
+    }
+    // The other model is loaded before the picture is read, and stays held until yours is back.
+    let (mut held, mut back) = (None, None);
+    if let Some((id, dir)) = &eyes {
+        sse(w, &json!({ "reading": "your screen" }));
+        let mut guard = match lock_engine(app, engine, w) {
+            Ok(g) => g,
+            Err(e) => {
+                sse(w, &json!({ "error": e }));
+                return Ok(());
+            }
+        };
+        let yours = (guard.model_dir().to_path_buf(), guard.model_id.clone());
+        if switch_held(app, &mut guard, dir, id).is_ok() {
+            back = Some(yours);
+        } else {
+            images.clear();
+            sse(w, &json!({ "saw": WORDS_ONLY }));
+        }
+        held = Some(guard);
+    }
+    let look = if images.is_empty() && audio.is_empty() {
         None
     } else {
-        let what = if media_note.is_some() { "your video" } else if images.is_empty() { "your sound clip" } else { "your picture" };
+        let what = if on_screen { "your screen" } else if media_note.is_some() { "your video" } else if images.is_empty() { "your sound clip" } else { "your picture" };
         sse(w, &json!({ "reading": what }));
         let mut turns: Vec<(String, String)> = msgs.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
         if let (Some(note), Some(last)) = (&media_note, turns.last_mut()) {
@@ -2259,7 +2390,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     };
     let halts = app.halts.load(Ordering::SeqCst);
     let halted = || app.halts.load(Ordering::SeqCst) != halts;
-    let mut guard = match lock_engine(app, engine, w) {
+    let mut guard = match held.map_or_else(|| lock_engine(app, engine, w), Ok) {
         Ok(g) => g,
         Err(e) => {
             sse(w, &json!({ "error": e }));
@@ -2288,7 +2419,7 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
     });
     // Steering is per request: never let one user's state leak into the next request.
     let _ = engine.set_steering(Vec::new());
-    drop(guard);
+    let back = back.map(|yours| (yours, guard));
     match res {
         Ok(r) => {
             save_assistant_reply(app, ctx, conv_id, &r.text);
@@ -2304,7 +2435,27 @@ fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8
             sse(w, &json!({ "error": "Generation failed; see server log" }));
         }
     }
+    // The page has its answer; other questions wait in line until this is done.
+    if let Some(((dir, id), mut guard)) = back {
+        // Its own message is in the log; the seeing model then stays in use.
+        let _ = switch_held(app, &mut guard, &dir, &id);
+    }
     Ok(())
+}
+
+const WORDS_ONLY: &str = "No model here can see pictures right now, so this answer comes from the words on your screen. For pictures, choose UI-TARS or Qwen3-Omni on the Models page.";
+
+/// The smallest model on this computer that takes pictures, if it may be borrowed for one answer.
+fn seeing_model(app: &AppState, ctx: &Ctx) -> Option<(String, PathBuf)> {
+    may_change_models(app, ctx).ok()?;
+    kept(app).ok()?;
+    // A goal thinks in several steps and stops when its model is gone.
+    if app.goals.lock().map_or(true, |g| g.values().any(|r| r.running)) {
+        return None;
+    }
+    let all = models::discover(&app.root, app.models_dir().as_deref());
+    let (e, _) = all.into_iter().filter(|(_, d)| crate::local_model::reads_pictures(d)).min_by_key(|(e, _)| e.bytes)?;
+    find_model(app, &e.id).ok().map(|dir| (e.id, dir))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2767,21 +2918,97 @@ fn remove_key(app: &AppState, ctx: &Ctx, id: &str) -> Result<Value, Refusal> {
 
 // ---------- voice ----------
 
-fn voice(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
-    app.transcribe_wav(body)
-        .map(|(text, language)| json!({ "text": text, "language": language }))
-        .map_err(|(status, msg)| refuse(status, &msg))
+fn voice(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let on = || app.mic_on(&ctx.user_id);
+    let muted = || refuse("409 Conflict", crate::maya::voice::MUTED);
+    if !on() {
+        return Err(muted());
+    }
+    let window = app.mics.lock().ok().and_then(|m| m.live.get(&ctx.user_id).map(|(_, w)| w.clone())).unwrap_or_default();
+    app.mic_state(&ctx.user_id, "transcribing", &window);
+    let heard = app.hear(body, &app.hearing, || {
+        // Asked once the helper is ready: from here on, switching off ends it.
+        if let Ok(mut m) = app.mics.lock() {
+            m.hearing = Some(ctx.user_id.clone());
+        }
+        on()
+    });
+    if let Ok(mut m) = app.mics.lock() {
+        m.hearing = None;
+    }
+    app.mic_state(&ctx.user_id, "idle", &window);
+    // Switched off meanwhile: whatever was heard is dropped here too.
+    if !on() {
+        return Err(muted());
+    }
+    heard.map(|(text, language)| json!({ "text": text, "language": language })).map_err(|(status, msg)| refuse(status, &msg))
+}
+
+#[derive(Deserialize)]
+struct MicReq {
+    /// The switch.
+    #[serde(default)]
+    on: Option<bool>,
+    /// What a window does with the microphone now.
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    window: String,
+}
+
+fn mic_report(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: MicReq = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    if req.window.len() > 40 {
+        return Err(refuse("400 Bad Request", "No such window"));
+    }
+    if let Some(on) = req.on {
+        app.switch_mics(std::slice::from_ref(&ctx.user_id), on);
+    }
+    match req.state.as_deref() {
+        None => {}
+        Some(s @ ("idle" | "listening")) => app.mic_state(&ctx.user_id, s, &req.window),
+        Some(_) => return Err(refuse("400 Bad Request", "No such state")),
+    }
+    Ok(app.mic_view(&ctx.user_id))
+}
+
+/// Tells a window what the microphone does, the moment it changes.
+fn mic_live<W: Write>(app: &AppState, ctx: &Ctx, w: &mut W) -> Result<(), String> {
+    sse_start(w)?;
+    let (began, mut last) = (Instant::now(), None);
+    // The page asks again after this, so a window that is gone never keeps a connection for long.
+    while began.elapsed() < Duration::from_secs(10 * 60) {
+        if lock(&app.sessions)?.get_mut(&ctx.token, Instant::now()).is_none() {
+            return Ok(());
+        }
+        let version = lock(&app.mics)?.version;
+        let there = if last == Some(version) { sse_keepalive(w) } else { sse(w, &app.mic_view(&ctx.user_id)) };
+        if !there {
+            return Ok(());
+        }
+        last = Some(version);
+        let held = lock(&app.mics)?;
+        drop(app.mics_changed.wait_timeout_while(held, Duration::from_secs(10), |m| m.version == version).map_err(|e| e.to_string())?);
+    }
+    Ok(())
 }
 
 impl AppState {
-    /// Shared local Whisper transcription for both Maya UI (`/api/voice`) and OpenAI `/v1/audio/transcriptions` (DeskDive).
+    /// Local Whisper for other apps (`/v1/audio/transcriptions`, DeskDive), which have their own microphone.
     pub fn transcribe_wav(&self, body: &[u8]) -> Result<(String, Option<String>), (&'static str, String)> {
+        self.hear(body, &Default::default(), || true)
+    }
+
+    fn hear(&self, body: &[u8], now: &crate::maya::voice::InFlight, wanted: impl Fn() -> bool) -> Result<(String, Option<String>), (&'static str, String)> {
         check_wav(body).map_err(|e| ("400 Bad Request", e.to_string()))?;
         let mut guard = self.voice.lock().map_err(|_| ("500 Internal Server Error", "voice lock poisoned".to_string()))?;
         let v = guard
             .as_mut()
             .ok_or(("503 Service Unavailable", "Voice is not set up. Choose a speech model in Settings, under This computer".to_string()))?;
-        v.transcribe(body).map_err(|e| {
+        v.transcribe(body, now, &wanted).map_err(|e| {
+            if !wanted() {
+                return ("409 Conflict", crate::maya::voice::MUTED.to_string());
+            }
             crate::maya::log::error(&format!("voice failed: {e}"));
             ("500 Internal Server Error", "Speech recognition failed; see server log".to_string())
         })
@@ -3324,6 +3551,12 @@ struct DispatchReq {
     code: String,
     #[serde(default)]
     approved: bool,
+    /// Asked in "Ask Maya", over another app: "what is this?" means that app.
+    #[serde(default)]
+    over: bool,
+    /// "See screen" is on: every question comes with a look at the screen.
+    #[serde(default)]
+    see: bool,
 }
 
 /// One typed or spoken command can start several agents at once; plain questions go to chat.
@@ -3346,7 +3579,19 @@ fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8]) -> 
         return Ok(json!({ "jobs": [], "goals": [], "chat": [], "problems": [], "desktop": offer }));
     }
     let (mut started, mut goals, mut chat, mut problems) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for intent in jobs::classify(&req.text) {
+    let intents = jobs::classify(&req.text);
+    let asks = intents.iter().all(|i| matches!(i, Intent::Chat(_)));
+    if app.local_files && asks && (req.see || (req.over && computer::points_at_screen(&req.text))) {
+        desktop_rules(app, ctx, &req.text)?;
+        if let Some(mut offer) = new_proposal(app, ctx, computer::Action::Screen, Vec::new()) {
+            // The switch in the window is the user's OK for as long as it is on.
+            if req.see && ctx.flagged.is_none() {
+                offer["auto"] = json!(true);
+            }
+            return Ok(json!({ "jobs": [], "goals": [], "chat": [], "problems": [], "desktop": offer }));
+        }
+    }
+    for intent in intents {
         match intent {
             Intent::Job(kind, task) if provider_router::plan(ctx.kind, task_for(kind), None, false).is_ok() => {
                 let jr = JobReq { kind: kind.as_str().into(), task: task.clone(), code: req.code.clone(), approved: req.approved, ..JobReq::default() };
@@ -3412,31 +3657,90 @@ struct Proposal {
     summary: String,
     created: Instant,
     outcome: Option<Value>,
-    /// Screen text the user allowed Maya to read; taken by the next local answer, never stored or sent.
-    seen: Option<String>,
+    /// The screen the user allowed Maya to look at; taken by the next local answer, never stored or sent.
+    seen: Option<screen::Seen>,
 }
 
 /// A computer task the user took over with Esc, or that asked them something.
 struct Paused {
     task: String,
     history: Vec<String>,
+    question: Option<String>,
     at: Instant,
 }
 
 /// How long "continue" can pick up a stopped task.
 const PAUSED_SECS: u64 = 30 * 60;
 
-fn paused_task(app: &AppState, ctx: &Ctx) -> Option<(String, Vec<String>)> {
+fn paused_task(app: &AppState, ctx: &Ctx) -> Option<(String, Vec<String>, Option<String>)> {
     let mut map = app.paused.lock().ok()?;
     map.retain(|_, p| p.at.elapsed().as_secs() < PAUSED_SECS);
-    map.get(&ctx.token).map(|p| (p.task.clone(), p.history.clone()))
+    map.get(&ctx.token).map(|p| (p.task.clone(), p.history.clone(), p.question.clone()))
+}
+
+/// If the paused task asked which WhatsApp chat to open and the user replied with a contact name,
+/// rewrite the task with that full name so it continues cleanly instead of falling back to chat.
+fn reply_to_chat_question(task: &str, question: Option<&str>, reply: &str) -> Option<String> {
+    let q = question?;
+    let prefix = ["Several WhatsApp chats match \u{201c}", "Maya couldn't find a WhatsApp chat called \u{201c}"]
+        .iter()
+        .find(|p| q.starts_with(**p))?;
+    let old_name = q.strip_prefix(*prefix)?.split('\u{201d}').next()?.trim();
+    let new_name = reply.trim();
+    if old_name.is_empty()
+        || new_name.is_empty()
+        || new_name.chars().count() > 40
+        || !new_name.chars().all(|c| c.is_alphanumeric() || " .-'_".contains(c))
+    {
+        return None;
+    }
+    let lower_reply = new_name.to_ascii_lowercase();
+    if matches!(lower_reply.as_str(), "no" | "cancel" | "stop" | "never mind" | "nevermind" | "skip") {
+        return None;
+    }
+    let lower_task = task.to_ascii_lowercase();
+    let lower_old = old_name.to_ascii_lowercase();
+    let mut start = 0;
+    while let Some(rel) = lower_task[start..].find(&lower_old) {
+        let idx = start + rel;
+        let end = idx + lower_old.len();
+        let left_ok = idx == 0 || !task[..idx].ends_with(|c: char| c.is_alphanumeric());
+        let right_ok = end == task.len() || !task[end..].starts_with(|c: char| c.is_alphanumeric());
+        if left_ok && right_ok {
+            return Some(format!("{}{new_name}{}", &task[..idx], &task[end..]));
+        }
+        start = idx + 1;
+    }
+    None
 }
 
 /// How long allowed screen text waits for the answer it was read for.
 const SCREEN_KEEP_SECS: u64 = 180;
 
-/// The screen text this session just allowed, handed out once.
-fn take_screen(app: &AppState, ctx: &Ctx) -> Option<String> {
+/// How long the user has: an email takes longer to read than "Open Notepad?".
+fn proposal_secs(a: &computer::Action) -> u64 {
+    if matches!(a, computer::Action::Approve(_)) { 300 } else { PROPOSAL_SECS }
+}
+
+/// "Send that": the words Maya wrote last, read again in their window as they are now.
+fn send_offer(app: &AppState, ctx: &Ctx) -> Result<Option<Value>, Refusal> {
+    let last = locked(&app.left)?.get(&ctx.token).filter(|(_, at)| at.elapsed().as_secs() < PAUSED_SECS).map(|(g, _)| g.clone());
+    let Some(g) = last else {
+        return Err(refuse("409 Conflict", "Maya has nothing written that waits to be sent. Say what and to whom, for example \u{201c}message Sam hi on WhatsApp\u{201d} or \u{201c}draft an email to sam@example.com saying hi\u{201d}."));
+    };
+    let now = (app.desktop_look)(g.handle).map_err(|e| refuse("409 Conflict", &format!("Maya can't look at \u{201c}{}\u{201d}: {e}. Nothing was sent.", g.title)))?;
+    let Some(g) = control::gate(&g.what, &now, &g.text, g.to.as_deref()) else {
+        return Err(refuse("409 Conflict", &format!("The words Maya wrote are not in \u{201c}{}\u{201d} any more. Nothing was sent.", g.title)));
+    };
+    if !g.can_send() {
+        return Err(refuse("409 Conflict", &format!("\u{201c}{}\u{201d} is in \u{201c}{}\u{201d}, which has no Send button. Say who it is for, for example \u{201c}message Sam {} on WhatsApp\u{201d}.", g.text, g.title, g.text)));
+    }
+    desktop_rules(app, ctx, &format!("send a message: {}", g.text))?;
+    Ok(new_proposal(app, ctx, computer::Action::Approve(g), Vec::new()))
+}
+
+/// The screen this session just allowed, handed out once.
+fn take_screen(app: &AppState, ctx: &Ctx) -> Option<screen::Seen> {
     let mut map = app.proposals.lock().ok()?;
     map.values_mut().filter(|p| p.token == ctx.token && p.created.elapsed().as_secs() < SCREEN_KEEP_SECS).find_map(|p| p.seen.take())
 }
@@ -3447,8 +3751,17 @@ fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text: &str) -> 
     if !app.local_files || !no_file_named {
         return Ok(None);
     }
-    let paused = control::is_continue(text).then(|| paused_task(app, ctx)).flatten();
-    // The company's rules look at the task itself, not at the word "continue".
+    if computer::wants_send(text) {
+        return send_offer(app, ctx);
+    }
+    let paused = if control::is_continue(text) {
+        paused_task(app, ctx).map(|(task, history, _)| (task, history))
+    } else {
+        paused_task(app, ctx).and_then(|(task, history, question)| {
+            reply_to_chat_question(&task, question.as_deref(), text).map(|updated| (updated, history))
+        })
+    };
+    // The company's rules look at the task itself, not at the word "continue" or the contact name.
     let text = paused.as_ref().map_or(text, |(task, _)| task.as_str());
     if let Some((task, history)) = &paused {
         desktop_rules(app, ctx, text)?;
@@ -3502,7 +3815,10 @@ fn new_proposal(app: &AppState, ctx: &Ctx, action: computer::Action, history: Ve
     if map.values().any(|p| p.token == ctx.token && p.seen.is_some() && p.created.elapsed().as_secs() < SCREEN_KEEP_SECS) {
         return None;
     }
-    let mut out = json!({ "proposal": id, "summary": summary, "expires_in": PROPOSAL_SECS });
+    let mut out = json!({ "proposal": id, "summary": summary, "expires_in": proposal_secs(&action) });
+    if let computer::Action::Approve(g) = &action {
+        out["review"] = json!({ "text": g.text, "to": g.to, "window": g.title });
+    }
     if ctx.kind == AccountKind::Personal && ctx.flagged.is_none() {
         if let Some(grant_key) = grants::key(&action) {
             if grants::has(&ctx.space, &grant_key) {
@@ -3564,6 +3880,9 @@ fn desktop_action(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
 struct DecideReq {
     proposal: String,
     allow: bool,
+    /// Not yet: the user changes the draft in its window first.
+    #[serde(default)]
+    edit: bool,
 }
 
 /// The user's decision on one proposal. Runs the action at most once.
@@ -3586,11 +3905,16 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
     }
     let outcome = if ctx.flagged.is_some() {
         json!({ "status": "blocked", "message": "This session is flagged, so desktop actions are off." })
-    } else if p.created.elapsed().as_secs() >= PROPOSAL_SECS {
+    } else if p.created.elapsed().as_secs() >= proposal_secs(&p.action) {
         json!({ "status": "expired", "message": "This request expired before it was allowed. Ask again." })
+    } else if let (true, computer::Action::Approve(g)) = (req.edit, &p.action) {
+        match (app.desktop_look)(g.handle) {
+            Ok(_) => json!({ "status": "editing", "message": "Nothing was sent. Change it in its window, then say \u{201c}send it\u{201d} to check it again." }),
+            Err(e) => json!({ "status": "failed", "message": format!("Nothing was sent. Maya can't show the window: {e}") }),
+        }
     } else if !req.allow {
-        json!({ "status": "declined", "message": "Cancelled. Nothing was opened." })
-    } else if matches!(p.action, computer::Action::Control(_)) {
+        json!({ "status": "declined", "message": if matches!(p.action, computer::Action::Approve(_)) { "Cancelled. Nothing was sent; the draft is still in its window." } else { "Cancelled. Nothing was opened." } })
+    } else if matches!(p.action, computer::Action::Control(_) | computer::Action::Draft(_) | computer::Action::Approve(_)) {
         // The task itself runs in /api/control, streamed to the window that allowed it.
         json!({ "status": "allowed", "control": true, "message": "Maya is using your computer. Press Esc to stop." })
     } else if computer::reads_back(&p.action) {
@@ -3601,9 +3925,9 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
         match logged.and_then(|()| (app.desktop_run)(&p.action)) {
             Ok(()) => {
                 std::thread::sleep(std::time::Duration::from_secs(6));
-                match computer::read_screen() {
-                    Ok(text) => {
-                        p.seen = Some(text);
+                match computer::read_screen(false) {
+                    Ok(seen) => {
+                        p.seen = Some(seen);
                         json!({ "status": "done", "message": "Opened in your browser and read the page.", "answer": true })
                     }
                     Err(e) => json!({ "status": "done", "message": format!("Opened in your browser, but Maya couldn't read the page: {e}") }),
@@ -3612,10 +3936,10 @@ fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refus
             Err(e) => json!({ "status": "failed", "message": e }),
         }
     } else if p.action == computer::Action::Screen {
-        // shortcut: reads (about 1 s) while holding the proposals lock; move outside it if several people share one Maya.
-        match computer::read_screen() {
-            Ok(text) => {
-                p.seen = Some(text);
+        // shortcut: looks (about 2 s) while holding the proposals lock; move outside it if several people share one Maya.
+        match computer::read_screen(true) {
+            Ok(seen) => {
+                p.seen = Some(seen);
                 json!({ "status": "done", "message": "Maya looked at your screen.", "answer": true })
             }
             Err(e) => json!({ "status": "failed", "message": e }),
@@ -3672,28 +3996,51 @@ fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, bod
             flag_session(app, &ctx.token, "computer control from another session");
             return json_err(w, "403 Forbidden", "This action belongs to another session. The session is flagged.");
         }
-        let computer::Action::Control(task) = &p.action else { return json_err(w, "400 Bad Request", "This is not a computer task") };
-        if p.outcome.as_ref().is_none_or(|o| o["status"] != "allowed") || p.created.elapsed().as_secs() >= PROPOSAL_SECS * 2 {
+        // Only these need the model: a draft with the user's own words, and an approved send, don't.
+        let thinks = match &p.action {
+            computer::Action::Control(_) => true,
+            computer::Action::Draft(d) => d.body.is_empty() && d.about.is_some(),
+            computer::Action::Approve(_) => false,
+            _ => return json_err(w, "400 Bad Request", "This is not a computer task"),
+        };
+        if p.outcome.as_ref().is_none_or(|o| o["status"] != "allowed") || p.created.elapsed().as_secs() >= proposal_secs(&p.action) + PROPOSAL_SECS {
             return json_err(w, "409 Conflict", "Allow this task first. Each allowed task runs once.");
         }
-        let Some(engine) = engine else { return json_err(w, "503 Service Unavailable", "No model is loaded") };
-        let task = (task.clone(), engine, p.history.clone());
+        if thinks && engine.is_none() {
+            return json_err(w, "503 Service Unavailable", "No model is loaded");
+        }
+        let task = (p.action.clone(), p.history.clone());
         p.outcome = Some(json!({ "status": "running", "message": "Maya is using your computer." }));
         task
     };
-    let (task, engine, mut history) = task;
+    let (action, mut history) = task;
     // A new task replaces the one that was stopped.
     lock(&app.paused)?.remove(&ctx.token);
     sse_start(w)?;
-    let end = run_on_desk(app, engine, &task, &mut history, w);
-    let can_continue = matches!(end, control::End::Stopped | control::End::Question(_));
-    if can_continue {
+    let (end, wrote) = run_on_desk(app, engine, ctx, &action, &mut history, w);
+    let task = if let computer::Action::Control(task) = action { Some(task) } else { None };
+    let can_continue = task.is_some() && matches!(end, control::End::Stopped | control::End::Question(_));
+    if let (true, Some(task)) = (can_continue, task) {
         // Something must mark it as begun, or "continue" would start it over.
         if history.is_empty() {
             history.push("(nothing was done yet)".into());
         }
-        lock(&app.paused)?.insert(ctx.token.clone(), Paused { task, history, at: Instant::now() });
+        let question = if let control::End::Question(q) = &end { Some(q.clone()) } else { None };
+        lock(&app.paused)?.insert(ctx.token.clone(), Paused { task, history, question, at: Instant::now() });
     }
+    // What was written waits for "send that". Where Maya can send it, the user is asked right away.
+    let waits = if let control::End::Review(g) = &end { Some(g.clone()) } else { wrote };
+    {
+        let mut left = lock(&app.left)?;
+        left.retain(|_, (_, at)| at.elapsed().as_secs() < PAUSED_SECS);
+        match &waits {
+            Some(g) => drop(left.insert(ctx.token.clone(), (g.clone(), Instant::now()))),
+            // Sent, or a new task: the older words are not "that" any more.
+            None if matches!(end, control::End::Done(_)) => drop(left.remove(&ctx.token)),
+            None => {}
+        }
+    }
+    let offer = waits.filter(|g| g.can_send() && matches!(end, control::End::Review(_) | control::End::Done(_))).and_then(|g| new_proposal(app, ctx, computer::Action::Approve(g), Vec::new()));
     if let control::End::Blocked(e) = &end {
         flag_session(app, &ctx.token, &format!("computer control: {e}"));
     }
@@ -3706,21 +4053,29 @@ fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, bod
         }
     }
     let _ = crate::maya::hud::report("ready", &message, None);
-    sse(w, &json!({ "done": true, "status": status, "text": message, "can_continue": can_continue }));
+    sse(w, &json!({ "done": true, "status": status, "text": message, "can_continue": can_continue, "desktop": offer }));
     Ok(())
 }
 
+/// How it ended, and the words it left in a window.
 #[cfg(windows)]
-fn run_on_desk<W: Write>(app: &AppState, engine: &Engine, task: &str, history: &mut Vec<String>, w: &mut W) -> control::End {
+fn run_on_desk<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, action: &computer::Action, history: &mut Vec<String>, w: &mut W) -> (control::End, Option<control::Gate>) {
     let picture = app.pictures();
     let hud_stop = crate::maya::hud::report("thinking", "Using your computer \u{b7} Esc to stop", None).map_or(0, |r| r.0);
-    let mut host = DeskHost { app, engine, w, desk: control::Desk::start(move || crate::maya::hud::stops() > hud_stop), picture, hud_stop, caption: String::new(), gone: false };
-    control::carry_on(task, history, &mut host)
+    let desk = control::Desk::start(move || crate::maya::hud::stops() > hud_stop);
+    let mut host = DeskHost { app, engine, space: &ctx.space, w, desk, picture, hud_stop, caption: String::new(), gone: false, wrote: None };
+    let end = match action {
+        computer::Action::Control(task) => control::carry_on(task, history, &mut host),
+        computer::Action::Draft(d) => control::draft(d, &mut host),
+        computer::Action::Approve(g) => control::approve(g, &mut host),
+        _ => control::End::Failed("this is not a computer task".into()),
+    };
+    (end, host.wrote)
 }
 
 #[cfg(not(windows))]
-fn run_on_desk<W: Write>(_: &AppState, _: &Engine, _: &str, _: &mut Vec<String>, _: &mut W) -> control::End {
-    control::End::Failed("using the mouse and keyboard works on Windows only".into())
+fn run_on_desk<W: Write>(_: &AppState, _: Option<&Engine>, _: &Ctx, _: &computer::Action, _: &mut Vec<String>, _: &mut W) -> (control::End, Option<control::Gate>) {
+    (control::End::Failed("using the mouse and keyboard works on Windows only".into()), None)
 }
 
 /// What the user sees while the model chooses the next step.
@@ -3734,13 +4089,15 @@ fn waiting_text(secs: u64) -> String {
 #[cfg(windows)]
 struct DeskHost<'a, W: Write> {
     app: &'a AppState,
-    engine: &'a Engine,
+    engine: Option<&'a Engine>,
+    space: &'a Path,
     w: &'a mut W,
     desk: control::Desk,
     picture: bool,
     hud_stop: u64,
     caption: String,
     gone: bool,
+    wrote: Option<control::Gate>,
 }
 
 #[cfg(windows)]
@@ -3758,6 +4115,7 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
     }
 
     fn think(&mut self, system: &str, user: &str, picture: Option<&[u8]>) -> Result<String, String> {
+        let engine = self.engine.ok_or("no model is loaded")?;
         let msgs = [OpenAiChatMessage { role: "system".into(), content: system.into() }, OpenAiChatMessage { role: "user".into(), content: user.into() }];
         let cfg = TefqGenerateConfig { max_tokens: 160, greedy: true, temperature: 0.0, seed: 42 };
         let (w, esc, hud_stop) = (&mut *self.w, &self.desk, self.hud_stop);
@@ -3781,7 +4139,7 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
             }
             None => None,
         };
-        let mut guard = acquire_for_answer(&self.app.engine_queue, Some(&self.app.waiting), self.engine, None, |_| on_text(""))?;
+        let mut guard = acquire_for_answer(&self.app.engine_queue, Some(&self.app.waiting), engine, None, |_| on_text(""))?;
         let st = &mut *guard;
         st.engine_mut()?.set_steering(Vec::new())?;
         if let Some(look) = &look {
@@ -3792,7 +4150,28 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
     }
 
     fn act(&mut self, step: &control::Step, obs: &control::Observation) -> Result<(), String> {
+        // The browser sends the address out: recorded like any other data leaving this laptop.
+        if let control::Step::Open(a) = step {
+            if let Some(url) = computer::address(a) {
+                EgressEntry::new("browser (you allowed)", &url, None).and_then(|e| gateway::log_egress(self.space, &e))?;
+            }
+        }
         self.desk.act(step, obs)
+    }
+
+    fn checked(&mut self, n: usize, ok: bool, seen: &str, obs: &control::Observation) {
+        let shot = self.desk.thumbnail(obs).map(|jpg| format!("data:image/jpeg;base64,{}", passkey::b64url(&jpg).replace('-', "+").replace('_', "/")));
+        if !sse(self.w, &json!({ "check": n, "ok": ok, "seen": seen, "shot": shot })) {
+            self.gone = true;
+        }
+    }
+
+    fn settle(&mut self) {
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+
+    fn wrote(&mut self, left: control::Gate) {
+        self.wrote = Some(left);
     }
 
     fn stopped(&mut self) -> bool {
@@ -3969,7 +4348,7 @@ fn hud_report(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
     }
     let (stop, decided) = crate::maya::hud::report(&req.phase, caption, confirm).map_err(|e| refuse("400 Bad Request", &e))?;
     let decide: Vec<Value> = decided.into_iter().map(|(proposal, allow)| json!({ "proposal": proposal, "allow": allow })).collect();
-    Ok(json!({ "stop": stop, "mic": crate::maya::hud::mics(), "decide": decide }))
+    Ok(json!({ "stop": stop, "decide": decide }))
 }
 
 fn read_actions(ctx: &Ctx, limit: usize) -> Vec<Value> {
@@ -4444,17 +4823,12 @@ mod tests {
     }
 
     #[test]
-    fn test_the_page_folds_its_window_and_hears_the_floating_microphone() {
+    fn test_the_page_folds_its_window() {
         let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = app("floating");
         app.local_files = true;
         let tok = sign_in(&app, "asha", "correct horse");
         let hud = |b: &str| call(&app, "POST", "/api/hud", Some(&tok), b);
-        let mic = |r: &str| r.split("\r\n\r\n").nth(1).and_then(|b| serde_json::from_str::<Value>(b).ok()).and_then(|v| v["mic"].as_u64());
-        let before = mic(&hud(r#"{"phase":"ready"}"#));
-        assert!(before.is_some());
-        crate::maya::hud::press_mic();
-        assert_eq!(mic(&hud(r#"{"phase":"ready"}"#)), before.map(|n| n + 1));
         assert!(hud(r#"{"phase":"ready","caption":"You: hello","fold":true}"#).starts_with("HTTP/1.1 200"));
         assert!(crate::maya::hud::take_fold());
         // What was said last is in the window; idle, it must not bring the bar up.
@@ -4636,6 +5010,129 @@ mod tests {
         let o5 = offer(&asha2, "open downloads");
         assert!(o5.get("auto").is_none(), "{o5}");
         assert_eq!(o5["remembers"].as_bool(), Some(true), "{o5}");
+    }
+
+    #[test]
+    fn test_the_mic_switch_is_one_for_all_windows_and_nothing_is_transcribed_while_off() {
+        let app = app("mics");
+        let (asha, ravi) = (sign_in(&app, "asha", "correct horse"), sign_in(&app, "ravi", "battery staple"));
+        let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+        wav.resize(44, 0);
+        // The helper would have to be started: it does not exist, so reaching it is a 500, not a 409.
+        *app.voice.lock().unwrap() = Some(Voice { python: "no-such-python".into(), model: "none".into(), sidecar: None });
+        let speak = |tok: &str| {
+            let mut out = Vec::new();
+            handle(&app, None, "POST", "/api/voice", Some(&format!("Bearer {tok}")), &wav, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let mic = |tok: &str, body: &str| body_of(&call(&app, "POST", "/api/mic", Some(tok), body));
+        assert!(speak(&asha).starts_with("HTTP/1.1 500"));
+        assert_eq!(mic(&asha, r#"{"state":"listening","window":"w1"}"#)["state"], "listening");
+        assert_eq!(mic(&asha, r#"{"state":"idle","window":"w2"}"#)["state"], "listening", "another window does not have it");
+        let off = mic(&asha, r#"{"on":false,"window":"w2"}"#);
+        assert_eq!((off["on"].as_bool(), off["state"].as_str()), (Some(false), Some("muted")));
+        assert_eq!(mic(&asha, r#"{"state":"listening","window":"w1"}"#)["state"], "muted");
+        assert!(speak(&asha).starts_with("HTTP/1.1 409"), "no speech helper is asked");
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&asha), ""))["mic"], false);
+        assert_eq!(body_of(&call(&app, "GET", "/api/me", Some(&ravi), ""))["mic"], true, "each account has its own");
+        // A restart keeps it, and Ctrl+Alt+Esc switches everyone's off.
+        assert!(!AppState::open(app.root.clone()).unwrap().mic_on(&asha_id(&app)));
+        assert_eq!(mic(&asha, r#"{"on":true}"#)["on"], true);
+        app.stop_all(None);
+        let seen = mic(&ravi, "{}");
+        assert_eq!((seen["on"].as_bool(), seen["halts"].as_u64()), (Some(false), Some(1)));
+        assert!(speak(&asha).starts_with("HTTP/1.1 409"));
+
+        // An open window hears of it at once.
+        struct Page<'a>(&'a AppState, String, Vec<String>, Instant);
+        impl Write for Page<'_> {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                let s = String::from_utf8_lossy(b).to_string();
+                if s.contains("\"on\":") {
+                    self.2.push(s);
+                    if self.2.len() == 2 {
+                        return Err(std::io::Error::other("window closed"));
+                    }
+                    self.0.switch_mics(std::slice::from_ref(&self.1), true);
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let ctx = authorize(&app, Some(&format!("Bearer {asha}"))).unwrap();
+        let mut page = Page(&app, asha_id(&app), Vec::new(), Instant::now());
+        mic_live(&app, &ctx, &mut page).unwrap();
+        assert!(page.2[0].contains("\"on\":false") && page.2[1].contains("\"on\":true"), "{:?}", page.2);
+        assert!(page.3.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    /// "send that hi message" got a refusal; now it is the words Maya wrote last, after a review.
+    #[test]
+    fn test_send_that_means_the_last_draft_and_always_asks() {
+        fn el(kind: &str, name: &str, value: &str) -> control::Element {
+            control::Element { kind: kind.into(), name: name.into(), value: value.into(), rect: [0, 0, 9, 9] }
+        }
+        fn look(handle: isize) -> Result<control::Observation, String> {
+            let (title, items) = match handle {
+                1 => ("Chat with Sam", vec![el("Edit", "Message", "hi"), el("Button", "Send", "")]),
+                2 => ("Chat with Sam", vec![el("Edit", "Message", "hi, changed by me"), el("Button", "Send", "")]),
+                3 => ("Untitled - Notepad", vec![el("Document", "Text editor", "hi")]),
+                _ => return Err("that window is not open any more".into()),
+            };
+            Ok(control::Observation { windows: vec![title.into()], handles: vec![handle], process: "x".into(), elements: items, picture: None })
+        }
+        let mut app = app("sendthat");
+        app.local_files = true;
+        app.desktop_look = look;
+        let (asha, mira) = (sign_in(&app, "asha", "correct horse"), sign_in(&app, "ravi", "battery staple"));
+        let say = |tok: &str| call(&app, "POST", "/api/dispatch", Some(tok), r#"{"text":"send that hi message"}"#);
+        let nothing = say(&asha);
+        assert!(nothing.starts_with("HTTP/1.1 409") && nothing.contains("nothing written"), "{nothing}");
+        let left = |handle| {
+            let g = control::Gate { what: "Send it".into(), title: "Chat with Sam".into(), handle, text: "hi".into(), ..Default::default() };
+            app.left.lock().unwrap().insert(asha.clone(), (g, Instant::now()));
+        };
+        left(1);
+        let d = body_of(&say(&asha))["desktop"].clone();
+        assert_eq!((d["review"]["text"].as_str(), d["review"]["window"].as_str(), d["expires_in"].as_u64()), (Some("hi"), Some("Chat with Sam"), Some(300)), "{d}");
+        assert!(d.get("auto").is_none() && d.get("remembers").is_none(), "asked for every time: {d}");
+        assert!(say(&mira).starts_with("HTTP/1.1 409"), "another session's words");
+        // Edit: nothing runs, and this card is used up.
+        let edit = body_of(&call(&app, "POST", "/api/desktop/decide", Some(&asha), &json!({ "proposal": d["proposal"], "allow": false, "edit": true }).to_string()));
+        assert_eq!(edit["status"], "editing");
+        assert!(call(&app, "POST", "/api/control", Some(&asha), &json!({ "proposal": d["proposal"] }).to_string()).starts_with("HTTP/1.1 409"));
+        // What is shown is what is in the window now.
+        left(2);
+        assert_eq!(body_of(&say(&asha))["desktop"]["review"]["text"], "hi, changed by me");
+        left(3);
+        assert!(say(&asha).contains("no Send button"));
+        left(4);
+        assert!(say(&asha).contains("not open any more"));
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_screen_questions_and_emails_become_actions_not_refusals() {
+        let mut app = app("screenask");
+        app.local_files = true;
+        let asha = sign_in(&app, "asha", "correct horse");
+        let ask = |body: Value| body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), &body.to_string()));
+        for text in ["analyze my screen and tell me what this structure is", "analysis my screen and tell what is this stucture"] {
+            let d = ask(json!({ "text": text }))["desktop"].clone();
+            assert!(d["summary"].as_str().unwrap().starts_with("Look at your screen") && d["remembers"] == true && d.get("auto").is_none(), "{text}: {d}");
+        }
+        assert!(ask(json!({ "text": "what is this" })).get("desktop").is_none(), "in the main window it means the chat");
+        assert!(ask(json!({ "text": "what is this", "over": true }))["desktop"]["summary"].is_string());
+        let see = ask(json!({ "text": "how tall is it", "over": true, "see": true }))["desktop"].clone();
+        assert_eq!(see["auto"], true, "{see}");
+        let mail = ask(json!({ "text": "open email form me@example.com and draft mail sayning i am at home" }))["desktop"].clone();
+        assert!(mail["summary"].as_str().unwrap().contains("Write an email from me@example.com saying \u{201c}i am at home\u{201d}"), "{mail}");
+        assert!(mail.get("remembers").is_none(), "{mail}");
+        assert!(!IDENTITY.contains("cannot browse") && IDENTITY.contains("Never pretend or claim") && IDENTITY.contains("never write `Say:"));
+        let _ = std::fs::remove_dir_all(&app.root);
     }
 
     fn asha_id(app: &AppState) -> String {
@@ -5850,7 +6347,7 @@ mod tests {
         let asha = sign_in(&app, "asha", "correct horse");
         let say = |tok: &str| body_of(&call(&app, "POST", "/api/dispatch", Some(tok), r#"{"text":"continue"}"#));
         let pause = |tok: &str, task: &str, at: Instant| {
-            app.paused.lock().unwrap().insert(tok.into(), Paused { task: task.into(), history: vec!["Clicked Save".into()], at });
+            app.paused.lock().unwrap().insert(tok.into(), Paused { task: task.into(), history: vec!["Clicked Save".into()], question: None, at });
         };
         assert!(say(&asha)["desktop"].is_null(), "nothing was stopped: an ordinary message");
         pause(&asha, "tidy the desktop", Instant::now());
@@ -5870,6 +6367,27 @@ mod tests {
             pause(&asha, "tidy the desktop", old);
             assert!(say(&asha)["desktop"].is_null(), "too long ago");
         }
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
+
+    #[test]
+    fn test_replying_with_full_whatsapp_name_resumes_the_paused_task() {
+        let mut app = app("wa_followup");
+        app.local_files = true;
+        let asha = sign_in(&app, "asha", "correct horse");
+        app.paused.lock().unwrap().insert(
+            asha.clone(),
+            Paused {
+                task: "open whatsapp and send hi to anuj".into(),
+                history: vec!["Opened WhatsApp".into()],
+                question: Some("Several WhatsApp chats match \u{201c}anuj\u{201d} (anuj dau, anuj kumar). Say the full name.".into()),
+                at: Instant::now(),
+            },
+        );
+        let offer = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"anuj dau"}"#));
+        let summary = offer["desktop"]["summary"].as_str().unwrap_or("");
+        assert!(summary.contains("open whatsapp and send hi to anuj dau"), "{offer}");
+        assert_eq!(reply_to_chat_question("open whatsapp and send hi to anuj", Some("Several WhatsApp chats match \u{201c}anuj\u{201d} (a, b). Say the full name."), "cancel"), None);
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
@@ -7402,7 +7920,7 @@ mod tests {
         let (app, boss, emp) = office_with_prod_rule("screen");
         let emp_ctx = authorize(&app, Some(&format!("Bearer {emp}"))).unwrap();
         let boss_ctx = authorize(&app, Some(&format!("Bearer {boss}"))).unwrap();
-        let p = Proposal { token: emp.clone(), action: computer::Action::Screen, history: Vec::new(), summary: "Look".into(), created: Instant::now(), outcome: None, seen: Some("Words on the screen:\nhello".into()) };
+        let p = Proposal { token: emp.clone(), action: computer::Action::Screen, history: Vec::new(), summary: "Look".into(), created: Instant::now(), outcome: None, seen: Some(screen::Seen { text: "Words on the screen:\nhello".into(), picture: None }) };
         app.proposals.lock().unwrap().insert("p1".into(), p);
         assert_eq!(take_screen(&app, &boss_ctx), None, "another session read this screen");
         // The follow-up question is answered from the screen text, not offered as a new card.

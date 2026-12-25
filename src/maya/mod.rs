@@ -39,6 +39,7 @@ pub mod project;
 pub mod recipes;
 pub mod provider_router;
 pub mod run_mode;
+pub mod screen;
 pub mod scrub;
 pub mod setup;
 pub mod shree;

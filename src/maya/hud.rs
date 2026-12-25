@@ -2,7 +2,7 @@
 //! HUD (https://github.com/lymvista/DeskDive, MIT OR Apache-2.0): colours, sizes and state words
 //! follow its overlay. The "Ask Maya" window reports what it is doing; the pill shows it, and its
 //! Stop and Confirm/Cancel clicks go back to that window, which acts on them through the normal API.
-//! Idle, nothing is drawn; a folded "Ask Maya" window leaves a small ∞ and a microphone in its place.
+//! Idle, nothing is drawn; a folded "Ask Maya" window leaves a small ∞ there.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -28,13 +28,12 @@ struct Hud {
     seen: Option<Instant>,
     version: u64,
     stop_seq: u64,
-    mic_seq: u64,
     fold: bool,
     decisions: Vec<(String, bool)>,
 }
 
 static HUD: Mutex<Hud> =
-    Mutex::new(Hud { phase: String::new(), caption: String::new(), confirm: None, seen: None, version: 0, stop_seq: 0, mic_seq: 0, fold: false, decisions: Vec::new() });
+    Mutex::new(Hud { phase: String::new(), caption: String::new(), confirm: None, seen: None, version: 0, stop_seq: 0, fold: false, decisions: Vec::new() });
 
 fn clean(s: &str, max: usize) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
@@ -95,17 +94,6 @@ pub fn stops() -> u64 {
     HUD.lock().map_or(0, |h| h.stop_seq)
 }
 
-pub fn press_mic() {
-    if let Ok(mut h) = HUD.lock() {
-        h.mic_seq += 1;
-    }
-}
-
-/// How many times the floating microphone was pressed so far.
-pub fn mics() -> u64 {
-    HUD.lock().map_or(0, |h| h.mic_seq)
-}
-
 /// The "Ask Maya" window was double-clicked; the overlay's thread folds it at its next look.
 pub fn press_fold() {
     if let Ok(mut h) = HUD.lock() {
@@ -147,7 +135,6 @@ pub struct Layout {
     pub stop: Option<Rect>,
     pub confirm: Option<Rect>,
     pub cancel: Option<Rect>,
-    pub mic: Option<Rect>,
 }
 
 /// The "Ask Maya" window.
@@ -164,8 +151,8 @@ pub enum Shape {
     Card,
     /// What Maya is doing, with Stop.
     Pill,
-    /// The small sign, with a microphone while Maya is idle.
-    Mark { mic: bool },
+    /// The small sign.
+    Mark,
 }
 
 /// What belongs on the screen now. `small`: the user folded it, so work shows as the mark too.
@@ -178,9 +165,8 @@ pub fn shape(v: Option<&View>, chat: Chat, small: bool) -> Option<Shape> {
     match chat {
         Chat::Open => None,
         _ if says && !small => Some(Shape::Pill),
-        _ if busy => Some(Shape::Mark { mic: false }),
-        Chat::Folded => Some(Shape::Mark { mic: true }),
-        Chat::Closed => None,
+        Chat::Closed if !busy => None,
+        _ => Some(Shape::Mark),
     }
 }
 
@@ -204,25 +190,22 @@ pub fn layout(phase: &str, text_w: f32, card_text_h: Option<f32>) -> Layout {
             stop: None,
             confirm: Some([CARD_W - 18.0 - 96.0, by, 96.0, 36.0]),
             cancel: Some([CARD_W - 18.0 - 96.0 - 8.0 - 88.0, by, 88.0, 36.0]),
-            mic: None,
         };
     }
     let busy = is_busy(phase);
     let right = if busy { STOP_W + 6.0 } else { 10.0 };
     let w = (5.0 + 32.0 + 8.0 + text_w + 14.0 + right).clamp(234.0, 448.0);
-    Layout { w, h: PILL_H, stop: busy.then_some([w - 6.0 - STOP_W, 6.0, STOP_W, 32.0]), confirm: None, cancel: None, mic: None }
+    Layout { w, h: PILL_H, stop: busy.then_some([w - 6.0 - STOP_W, 6.0, STOP_W, 32.0]), confirm: None, cancel: None }
 }
 
-/// The small sign alone, or with a microphone on its right.
-pub fn mark(mic: bool) -> Layout {
-    let w = if mic { PILL_H + 40.0 } else { PILL_H };
-    Layout { w, h: PILL_H, stop: None, confirm: None, cancel: None, mic: mic.then_some([PILL_H, 4.0, 36.0, 36.0]) }
+/// The small sign.
+pub fn mark() -> Layout {
+    Layout { w: PILL_H, h: PILL_H, stop: None, confirm: None, cancel: None }
 }
 
-/// Where the mark goes: the folded window's lower right corner, inside the screen (left, top, right, bottom).
-pub fn mark_at(work: [i32; 4], window: [i32; 4], (w, h): (i32, i32)) -> (i32, i32) {
-    let fit = |end: i32, size: i32, lo: i32, hi: i32| (end - size).min(hi - size).max(lo);
-    (fit(window[2], w, work[0], work[2]), fit(window[3], h, work[1], work[3]))
+/// Where a drawing `w` pixels wide goes on the screen (left, top, right, bottom) at `scale`.
+pub fn top_middle(work: [i32; 4], w: i32, scale: f32) -> (i32, i32) {
+    (work[0] + (work[2] - work[0] - w) / 2, work[1] + (18.0 * scale) as i32)
 }
 
 /// What a click does: whether it is small afterwards, and whether the window opens or closes.
@@ -241,7 +224,6 @@ pub enum Target {
     Stop,
     Confirm,
     Cancel,
-    Mic,
     Pill,
 }
 
@@ -258,13 +240,7 @@ pub fn target(l: &Layout, card: bool, x: f32, y: f32) -> Option<Target> {
             None
         };
     }
-    Some(if hit(&l.stop, x, y) {
-        Target::Stop
-    } else if hit(&l.mic, x, y) {
-        Target::Mic
-    } else {
-        Target::Pill
-    })
+    Some(if hit(&l.stop, x, y) { Target::Stop } else { Target::Pill })
 }
 
 /// A click counts only when it was pressed and released on the same button, and Confirm only once
@@ -280,7 +256,7 @@ pub fn accept(down: Option<Target>, up: Option<Target>, card_age: Duration) -> O
 pub mod overlay {
     //! Per-pixel transparent, always-on-top, never-focused window drawn with GDI+ (part of Windows),
     //! hidden from screen captures so Maya's own screen reading never sees it.
-    use super::{accept, is_busy, label, layout, mark, mark_at, pill_click, press_decide, press_mic, press_stop, shape, take_fold, target, view, Chat, Layout, Shape, Target, View, PILL_H};
+    use super::{accept, is_busy, label, layout, mark, pill_click, press_decide, press_stop, shape, take_fold, target, top_middle, view, Chat, Layout, Shape, Target, View, PILL_H};
     use crate::maya::desktop;
     use std::cell::{Cell, RefCell};
     use std::time::Instant;
@@ -312,8 +288,6 @@ pub mod overlay {
     const RIM: u32 = 0x59747477;
     /// Around light signs, so they can be read on a white page too.
     const EDGE: u32 = 0x99141518;
-    /// The sign in the "Ask Maya" window's own blue.
-    const SIGN: u32 = 0xFF58A6FF;
     const STOP_BG: u32 = 0x40D94E28;
     const PIXEL_FORMAT_32BPP_PARGB: i32 = 0xE200B;
     /// Largest drawing in logical pixels; the window shows only the part in use.
@@ -329,7 +303,7 @@ pub mod overlay {
 
     thread_local! {
         static SCALE: Cell<f32> = const { Cell::new(1.0) };
-        /// What is on the screen: report, seconds left, shape and, for the mark, the window it stands for.
+        /// What is on the screen: report, seconds left and shape.
         static LAST: Cell<Option<Drawn>> = const { Cell::new(None) };
         static SHOWN: RefCell<Option<(Layout, View, Shape)>> = const { RefCell::new(None) };
         static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
@@ -339,7 +313,7 @@ pub mod overlay {
         static CARD_SINCE: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
     }
 
-    type Drawn = (u64, u64, Shape, [i32; 4]);
+    type Drawn = (u64, u64, Shape);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -426,7 +400,7 @@ pub mod overlay {
     }
 
     fn on_mark() -> bool {
-        SHOWN.with_borrow(|s| matches!(s, Some((_, _, Shape::Mark { .. }))))
+        SHOWN.with_borrow(|s| matches!(s, Some((_, _, Shape::Mark))))
     }
 
     fn click(hwnd: HWND, up: Option<Target>) {
@@ -437,11 +411,6 @@ pub mod overlay {
             (Target::Confirm, Some(id)) => press_decide(&id, true),
             (Target::Cancel, Some(id)) => press_decide(&id, false),
             (Target::Stop, _) => press_stop(),
-            // The window comes back to show what Maya hears; its page then opens the microphone.
-            (Target::Mic, _) => {
-                press_mic();
-                pill(hwnd, false);
-            }
             // Nothing else can happen to the mark, so it need not wait for a second click.
             (Target::Pill, _) if on_mark() => pill(hwnd, false),
             // SAFETY: hwnd is this thread's own window.
@@ -453,7 +422,7 @@ pub mod overlay {
     }
 
     fn tick(hwnd: HWND) {
-        let (mut chat, place, zoomed) = desktop::chat();
+        let (mut chat, zoomed) = desktop::chat();
         // A double click on the window's title bar would fill the screen with it: that folds it too.
         if (take_fold() || zoomed) && chat == Chat::Open {
             desktop::fold_quick(zoomed);
@@ -474,12 +443,12 @@ pub mod overlay {
         };
         let (version, v) = seen.unwrap_or_default();
         let secs = v.confirm.as_ref().map_or(0, |c| c.2);
-        let now = Some((version, secs, shape, place));
+        let now = Some((version, secs, shape));
         if LAST.get() == now {
             return;
         }
         LAST.set(now);
-        if let Err(e) = paint(hwnd, shape, v, place) {
+        if let Err(e) = paint(hwnd, shape, v) {
             eprintln!("status pill: {e}");
         }
     }
@@ -599,20 +568,6 @@ pub mod overlay {
                 GdipDeletePen(pen);
             }
         }
-        /// A microphone, 16 by 22, around its centre.
-        fn microphone(&self, cx: f32, cy: f32, color: u32, grow: f32) {
-            let s = self.s;
-            self.line(cx, cy - 6.0, cx, cy - 1.0, color, 6.4 + grow);
-            let mut pen = std::ptr::null_mut();
-            // SAFETY: pen created and deleted here.
-            unsafe {
-                GdipCreatePen1(color, (1.8 + grow) * s, UnitPixel, &mut pen);
-                GdipDrawArc(self.g, pen, (cx - 6.5) * s, (cy - 8.0) * s, 13.0 * s, 13.0 * s, 0.0, 180.0);
-                GdipDeletePen(pen);
-            }
-            self.line(cx, cy + 5.0, cx, cy + 9.0, color, 1.8 + grow);
-            self.line(cx - 4.0, cy + 9.0, cx + 4.0, cy + 9.0, color, 1.8 + grow);
-        }
         /// Text with a dark edge.
         fn edged(&self, text: &str, size: f32, color: u32, [x, y, w, h]: [f32; 4]) {
             for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-0.7, -0.7), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7)] {
@@ -728,7 +683,7 @@ pub mod overlay {
         Result::Ok((px, w, h))
     }
 
-    fn paint(hwnd: HWND, shape: Shape, v: View, place: [i32; 4]) -> Result<(), String> {
+    fn paint(hwnd: HWND, shape: Shape, v: View) -> Result<(), String> {
         let s = SCALE.get();
         let (dc, _, bw, bh, layout) = render(shape, &v)?;
         let (w, h) = size(&layout);
@@ -736,16 +691,8 @@ pub mod overlay {
         // SAFETY: valid RECT for SPI_GETWORKAREA; DCs and structs are valid for the layered update.
         unsafe {
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut core::ffi::c_void, 0);
-            let pos = match shape {
-                // Folded while Maya works for her main window, there is no window to stand for.
-                Shape::Mark { .. } => {
-                    let all = [work.left, work.top, work.right, work.bottom];
-                    let (screen, window) = if place == [0; 4] { (all, [0, 0, work.right - 16, work.bottom - 16]) } else { (desktop::work_area(place).unwrap_or(all), place) };
-                    let (x, y) = mark_at(screen, window, (w, h));
-                    POINT { x, y }
-                }
-                _ => POINT { x: work.left + ((work.right - work.left) - w) / 2, y: work.top + (18.0 * s) as i32 },
-            };
+            let (x, y) = top_middle([work.left, work.top, work.right, work.bottom], w, s);
+            let pos = POINT { x, y };
             let size = SIZE { cx: w.min(bw), cy: h.min(bh) };
             let src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
@@ -785,17 +732,12 @@ pub mod overlay {
             ink.text(&format!("Cancels in {secs}s"), false, 13.0, AMBER, [19.0, l.h - 18.0 - 36.0 + 1.0, 140.0, 36.0], false);
             return l;
         }
-        if let Shape::Mark { mic } = shape {
-            let l = mark(mic);
+        if shape == Shape::Mark {
+            let l = mark();
             // Nearly clear, but not fully: Windows passes clicks through pixels that are.
             ink.fill_round([1.0, 1.0, l.w, l.h], PILL_H / 2.0, FAINT);
             let (tw, _) = ink.measure("\u{221e}", true, 28.0, PILL_H, false);
-            ink.edged("\u{221e}", 28.0, if is_busy(&v.phase) { ACCENT } else { SIGN }, [1.0 + (PILL_H - tw) / 2.0, 0.0, tw + 2.0, l.h]);
-            if let Some([x, y, w, h]) = l.mic {
-                let (cx, cy) = (1.0 + x + w / 2.0, 1.0 + y + h / 2.0);
-                ink.microphone(cx, cy, EDGE, 2.0);
-                ink.microphone(cx, cy, INK, 0.0);
-            }
+            ink.edged("\u{221e}", 28.0, if is_busy(&v.phase) { ACCENT } else { INK }, [1.0 + (PILL_H - tw) / 2.0, 0.0, tw + 2.0, l.h]);
             return l;
         }
         let words = if v.caption.is_empty() { label(&v.phase).to_string() } else { v.caption.clone() };
@@ -841,7 +783,7 @@ mod tests {
     #[test]
     fn test_pill_layout_grows_with_text_and_shows_stop_only_when_busy() {
         let idle = layout("ready", 40.0, None);
-        assert_eq!((idle.w, idle.h, idle.stop, idle.mic), (234.0, PILL_H, None, None));
+        assert_eq!((idle.w, idle.h, idle.stop), (234.0, PILL_H, None));
         let busy = layout("thinking", 200.0, None);
         assert_eq!(busy.w, 5.0 + 32.0 + 8.0 + 200.0 + 14.0 + 74.0);
         assert!(hit(&busy.stop, busy.w - 30.0, 20.0) && !hit(&busy.stop, 10.0, 20.0));
@@ -865,9 +807,9 @@ mod tests {
                 assert_eq!(shape(Some(&ready), chat, small), None, "no \"Ready\" on the screen");
                 assert_eq!(shape(None, chat, small), None);
             }
-            assert_eq!(shape(Some(&ready), Chat::Folded, small), Some(Shape::Mark { mic: true }));
+            assert_eq!(shape(Some(&ready), Chat::Folded, small), Some(Shape::Mark));
             // A page in a minimised window soon stops reporting: the mark must stay.
-            assert_eq!(shape(None, Chat::Folded, small), Some(Shape::Mark { mic: true }));
+            assert_eq!(shape(None, Chat::Folded, small), Some(Shape::Mark));
         }
     }
 
@@ -878,7 +820,7 @@ mod tests {
             assert_eq!(shape(Some(&v), Chat::Closed, false), Some(Shape::Pill), "a task from Maya's main window");
             assert_eq!(shape(Some(&v), Chat::Folded, false), Some(Shape::Pill));
             assert_eq!(shape(Some(&v), Chat::Open, false), None, "the window itself shows it");
-            assert_eq!(shape(Some(&v), Chat::Folded, true), Some(Shape::Mark { mic: false }));
+            assert_eq!(shape(Some(&v), Chat::Folded, true), Some(Shape::Mark));
         }
         assert_eq!(shape(Some(&seen("ready", "Done: opened Edge")), Chat::Folded, false), Some(Shape::Pill), "how a task ended");
         let mut v = seen("confirm", "");
@@ -897,29 +839,18 @@ mod tests {
             assert_eq!(pill_click(true, double, Chat::Closed), (false, false), "no window to open: the bar comes back");
             assert_eq!(pill_click(true, double, Chat::Open), (false, false), "the second half of a double click must not close it again");
         }
-        let m = mark(true);
-        let [x, y, w, h] = m.mic.unwrap_or_default();
-        assert_eq!(target(&m, false, 20.0, 20.0), Some(Target::Pill));
-        assert_eq!(target(&m, false, x + w / 2.0, y + h / 2.0), Some(Target::Mic));
-        assert!(w >= 32.0 && h >= 32.0 && x + w <= m.w, "big enough to hit");
-        assert_eq!(target(&mark(false), false, 20.0, 20.0), Some(Target::Pill));
-        assert_eq!(mark(false).mic, None);
+        assert_eq!(target(&mark(), false, 20.0, 20.0), Some(Target::Pill));
     }
 
     #[test]
-    fn test_the_mark_takes_the_windows_place_and_stays_on_the_screen() {
-        let work = [0, 0, 1920, 1040];
-        assert_eq!(mark_at(work, [1464, 404, 1904, 1024], (86, 46)), (1818, 978));
-        assert_eq!(mark_at(work, [1800, 900, 2240, 1520], (86, 46)), (1834, 994), "window half off the screen");
-        assert_eq!(mark_at(work, [-900, -900, -460, -280], (86, 46)), (0, 0));
+    fn test_everything_sits_at_the_top_middle() {
+        assert_eq!(top_middle([0, 0, 1920, 1040], 58, 1.25), (931, 22));
+        assert_eq!(top_middle([100, 40, 1100, 900], 50, 1.0), (575, 58));
     }
 
     #[test]
-    fn test_the_mic_and_fold_clicks_are_handed_on_once() {
+    fn test_the_fold_click_is_handed_on_once() {
         let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let before = mics();
-        press_mic();
-        assert_eq!(mics(), before + 1);
         press_fold();
         assert!(take_fold() && !take_fold());
     }
@@ -929,7 +860,7 @@ mod tests {
     #[test]
     fn test_the_drawings_are_see_through() {
         let work = seen("thinking", "Using your computer");
-        for (shape, v, name) in [(Shape::Mark { mic: true }, seen("ready", ""), "mark"), (Shape::Pill, work, "pill")] {
+        for (shape, v, name) in [(Shape::Mark, seen("ready", ""), "mark"), (Shape::Pill, work, "pill")] {
             let (px, w, h) = overlay::picture(shape, &v).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(px.len(), (w * h * 4) as usize);
             if let Some(dir) = std::env::var_os("MAYA_DRAWINGS") {

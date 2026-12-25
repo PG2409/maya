@@ -1,7 +1,9 @@
 //! Maya uses the mouse and keyboard to finish one task the user allowed once ("use my computer to
 //! ..."). Each step: read the window Maya works in (its buttons, fields and words, through Windows
 //! UI Automation and the built-in OCR, plus a picture when the loaded model can see), ask the model
-//! for ONE action from a small fixed list, check it here, then do it.
+//! for ONE action from a small fixed list, check it here, do it, then look again to see that it
+//! worked. What can't be taken back (Send, Delete, Pay) is never one of those steps: the task stops
+//! at a `Gate`, which the user approves on its own.
 //!
 //! The model only names an action and a numbered item; it never sees tool schemas, never runs a
 //! program and never picks screen coordinates itself. Command, system and Maya's own windows are
@@ -16,13 +18,17 @@ const MAX_TYPE_CHARS: usize = 500;
 /// Items shown to the model per step: UI Automation items first, then OCR lines.
 const MAX_ELEMENTS: usize = 80;
 const MAX_UIA: usize = 60;
+/// How often Maya looks again for something that needs time: a page, a sent message.
+const LOOKS: usize = 10;
 const HISTORY_SHOWN: usize = 8;
 
 /// Something on screen the model can point at by its number.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Element {
     pub kind: String,
     pub name: String,
+    /// What is written in a field or document (never a password), or a page's address.
+    pub value: String,
     /// left, top, width, height in screen pixels.
     pub rect: [i32; 4],
 }
@@ -45,6 +51,32 @@ pub struct Observation {
     pub elements: Vec<Element>,
     /// PNG of the first window, only when the model can see pictures.
     pub picture: Option<Vec<u8>>,
+}
+
+/// One step that can't be taken back, with everything the user must see before it. Maya does it only
+/// after they approved this very text in this very window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Gate {
+    /// "Send this email to a@b.c"
+    pub what: String,
+    /// The window it is in, as it was when the user was shown it.
+    pub title: String,
+    pub handle: isize,
+    /// The words that go out; empty for Delete and the like.
+    pub text: String,
+    /// The address seen in the window.
+    pub to: Option<String>,
+    /// The button that does it.
+    pub button: Option<String>,
+    /// Without a button: Enter in the message box sends (chat apps).
+    pub enter: bool,
+}
+
+impl Gate {
+    /// Whether Maya knows how to send it.
+    pub fn can_send(&self) -> bool {
+        self.button.is_some() || self.enter
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +112,8 @@ pub enum Problem {
 pub enum End {
     Done(String),
     Question(String),
+    /// Everything is ready; what is left needs the user's own OK.
+    Review(Gate),
     Stopped,
     Blocked(String),
     Failed(String),
@@ -92,6 +126,7 @@ pub fn end_message(end: &End) -> (&'static str, String) {
         End::Done(s) if s.trim().is_empty() => ("done", "Done.".into()),
         End::Done(s) => ("done", format!("Done: {s}")),
         End::Question(q) => ("question", q.clone()),
+        End::Review(g) => ("review", format!("Ready for you to check. {} only after you approve: nothing has gone out yet.", g.what)),
         End::Stopped => ("stopped", "Stopped. You have the mouse and keyboard back. Say \u{201c}continue\u{201d} when Maya should carry on.".into()),
         End::Blocked(e) => ("blocked", format!("Maya stopped: {e}. This session is flagged.")),
         End::Failed(e) => ("failed", format!("Maya stopped: {e}.")),
@@ -379,16 +414,23 @@ pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
             Ok(())
         }
     };
-    // Sending is the user's: in WhatsApp, Maya types but never presses Enter or clicks Send.
-    if is_whatsapp(obs) {
+    // Sending is the user's: Maya types, but only an approved Gate presses Enter or Send.
+    if is_chat_app(obs) || send_button(obs).is_some() {
         let sends = match step {
             Step::Key(k) => k.split('+').any(|p| p == "enter"),
             Step::Type(s) => s.contains(['\n', '\r']),
-            Step::Click(n) | Step::DoubleClick(n) => obs.elements.get(n.wrapping_sub(1)).is_some_and(|e| e.name.trim().to_ascii_lowercase().starts_with("send")),
+            Step::Click(n) | Step::DoubleClick(n) => is_chat_app(obs) && obs.elements.get(n.wrapping_sub(1)).is_some_and(|e| e.name.trim().to_ascii_lowercase().starts_with("send")),
             _ => false,
         };
         if sends {
-            return Err(Problem::Refused("Maya never sends messages: the message is typed, so finish with done and the user presses Enter".into()));
+            return Err(Problem::Refused("Maya never sends messages: the message is typed, so finish with done and the user approves it".into()));
+        }
+    }
+    if let Step::Key(k) = step {
+        let (del, enter) = (k.split('+').any(|p| p == "delete"), k.split('+').any(|p| p == "enter"));
+        let title = obs.windows.first().map(|t| t.to_lowercase()).unwrap_or_default();
+        if (del && program(&obs.process) == "explorer") || (enter && title.starts_with("delete ")) {
+            return Err(Problem::Refused("deleting files is the user's to do; ask_user instead".into()));
         }
     }
     match step {
@@ -410,6 +452,113 @@ pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
             Some(_) => Ok(()),
         },
         Step::Open(_) | Step::OpenChat(_) | Step::Wait | Step::Done(_) | Step::AskUser(_) => Ok(()),
+    }
+}
+
+/// Buttons whose click can't be taken back.
+const FINAL_WORDS: [&str; 14] = [
+    "send", "delete", "delete permanently", "permanently delete", "empty recycle bin", "pay", "buy", "buy now", "place order", "place your order", "confirm order", "complete purchase", "purchase", "transfer",
+];
+
+/// Does this item do something final when clicked?
+fn is_final(e: &Element) -> bool {
+    let name = e.name.trim().to_lowercase();
+    let word = |w: &str| name.strip_prefix(w).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+    let button = matches!(e.kind.as_str(), "Button" | "SplitButton" | "MenuItem" | "Hyperlink");
+    // Words read off the picture can be a button too, but a sentence is not.
+    let short_text = e.kind == "Text" && name.split_whitespace().count() <= 3;
+    (button || short_text) && FINAL_WORDS.iter().any(|w| word(w)) && !["feedback", "later", "option", "schedule"].iter().any(|no| name.contains(no))
+}
+
+/// The window's own Send button.
+fn send_button(obs: &Observation) -> Option<usize> {
+    obs.elements.iter().position(|e| matches!(e.kind.as_str(), "Button" | "SplitButton") && e.name.trim().to_lowercase().starts_with("send") && is_final(e))
+}
+
+/// Apps where Enter in the message box sends.
+fn is_chat_app(obs: &Observation) -> bool {
+    let title = obs.windows.first().map(|t| t.to_lowercase()).unwrap_or_default();
+    is_whatsapp(obs)
+        || ["telegram", "discord", "slack", "signal", "teams", "ms-teams"].contains(&program(&obs.process).as_str())
+        || ["telegram web", "discord |", "microsoft teams", "messenger |"].iter().any(|t| title.contains(t))
+}
+
+// ---------- what the screen says about a step ----------
+
+fn plain(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The fields and documents someone writes in, not the ones that search or hold an address.
+fn boxes(obs: &Observation) -> impl Iterator<Item = &Element> {
+    obs.elements.iter().filter(|e| is_box(e))
+}
+
+fn is_box(e: &Element) -> bool {
+    let page = e.kind == "Document" && e.value.contains("://") && !e.value.contains(char::is_whitespace);
+    (e.kind == "Edit" || e.kind == "Document") && !page && !e.name.to_lowercase().contains("search")
+}
+
+/// Are these words anywhere in the window?
+fn shows(obs: &Observation, words: &str) -> bool {
+    let want = plain(words);
+    let read = || plain(&obs.elements.iter().filter(|e| e.kind == "Text").map(|e| e.name.as_str()).collect::<Vec<_>>().join(" "));
+    !want.is_empty() && (obs.elements.iter().any(|e| plain(&e.value).contains(&want) || plain(&e.name).contains(&want)) || read().contains(&want))
+}
+
+/// Everything in the box that holds `known`: exactly what Send would send. When the user has changed
+/// it, the box that is named like a message's.
+fn draft_words(obs: &Observation, known: &str) -> Option<String> {
+    let want = plain(known);
+    let filled = || boxes(obs).filter(|e| !e.value.trim().is_empty());
+    let message = |e: &&Element| ["message", "body", "reply", "compose", "note"].iter().any(|w| e.name.to_lowercase().contains(w));
+    let found = filled()
+        .find(|e| !want.is_empty() && plain(&e.value) == want)
+        .or_else(|| filled().find(|e| !want.is_empty() && plain(&e.value).contains(&want)))
+        .or_else(|| filled().find(message));
+    match found {
+        Some(e) => Some(e.value.trim().to_string()),
+        // Some apps don't say what is in their fields; then the words read off the picture count.
+        None => shows(obs, known).then(|| known.trim().to_string()),
+    }
+}
+
+/// What approving would send from this window. None: these words are not there any more.
+pub fn gate(what: &str, obs: &Observation, known: &str, to: Option<&str>) -> Option<Gate> {
+    let title = obs.windows.first()?.clone();
+    Some(Gate {
+        what: what.to_string(),
+        handle: obs.handles.first().copied().unwrap_or_default(),
+        text: draft_words(obs, known)?,
+        to: to.filter(|t| shows(obs, t)).map(str::to_string),
+        button: send_button(obs).map(|i| obs.elements[i].name.clone()),
+        enter: is_chat_app(obs) && boxes(obs).any(|e| plain(&e.value).contains(&plain(known))),
+        title,
+    })
+}
+
+const NOTHING: &str = "nothing changed on the screen";
+
+/// Did the step do what it says? Read from the screen after it, for the user and the model.
+pub fn verify(step: &Step, before: &Observation, after: &Observation) -> (bool, String) {
+    let front = after.windows.first().map(|t| short(t, 60)).unwrap_or_default();
+    let changed = before != after;
+    match step {
+        Step::Type(s) if shows(after, s) => {
+            let place = boxes(after).find(|e| plain(&e.value).contains(&plain(s))).filter(|e| !e.name.is_empty()).map(|e| format!("\u{201c}{}\u{201d} of ", short(&e.name, 40))).unwrap_or_default();
+            (true, format!("the words are in {place}\u{201c}{front}\u{201d}"))
+        }
+        Step::Type(_) => (false, format!("the words can't be seen in \u{201c}{front}\u{201d}")),
+        Step::Switch(k) => {
+            let want = before.handles.get(k.wrapping_sub(1));
+            let ok = if want.is_some() { want == after.handles.first() } else { before.windows.get(k.wrapping_sub(1)) == after.windows.first() };
+            (ok, format!("in front now: \u{201c}{front}\u{201d}"))
+        }
+        Step::Open(_) if !changed => (false, "no new window can be seen".into()),
+        Step::Open(_) => (true, format!("in front now: \u{201c}{front}\u{201d}")),
+        Step::Wait => (true, format!("in front: \u{201c}{front}\u{201d}")),
+        _ if changed => (true, format!("\u{201c}{front}\u{201d} changed")),
+        _ => (false, NOTHING.into()),
     }
 }
 
@@ -476,7 +625,8 @@ switch(k)  - bring open window k to the front\n\
 wait()  - when something is still loading\n\
 done(\"what you did\")  - when the task is finished\n\
 ask_user(\"question\")  - when you need the user (a password, a choice, anything risky like deleting or buying)\n\
-Never send a message yourself: type it, then finish with done and the user presses Enter. \
+After each step you are told whether the screen changed; if it did not, try another way. \
+Never send a message yourself: type it, then finish with done and the user approves it. \
 When the user says what to write, type their exact words. Never type passwords or payment details. Do one action per turn.\n\
 Example:\nTask: tell Sam I am late on WhatsApp\nThought: I need Sam's chat in WhatsApp first.\nAction: open_chat(\"Sam\")\n\
 (next turn, after \"Opened the chat with Sam\")\nThought: The chat with Sam is open, so I write the message.\nAction: type(\"I am late\")\n\
@@ -499,7 +649,8 @@ pub fn prompt(task: &str, history: &[String], obs: &Observation) -> (String, Str
     u.push_str("\nIn the active window:\n");
     for (i, e) in obs.elements.iter().enumerate() {
         let (x, y) = e.center();
-        u.push_str(&format!("[{}] {} \u{201c}{}\u{201d} at {x},{y}\n", i + 1, e.kind, short(&e.name, 80)));
+        let holds = if e.value.is_empty() { String::new() } else { format!(" holds \u{201c}{}\u{201d}", short(&e.value, 80)) };
+        u.push_str(&format!("[{}] {} \u{201c}{}\u{201d}{holds} at {x},{y}\n", i + 1, e.kind, short(&e.name, 80)));
     }
     if obs.elements.is_empty() {
         u.push_str("(nothing readable)\n");
@@ -531,6 +682,12 @@ pub trait Host {
     fn stopped(&mut self) -> bool;
     /// Shows one step before it runs; false when nobody is watching any more.
     fn report(&mut self, n: usize, thought: &str, did: &str) -> bool;
+    /// What the screen showed after step `n`.
+    fn checked(&mut self, _n: usize, _ok: bool, _seen: &str, _obs: &Observation) {}
+    /// Gives a slow window time before another look.
+    fn settle(&mut self) {}
+    /// Words Maya wrote and left in a window, so "send that" means them.
+    fn wrote(&mut self, _left: Gate) {}
 }
 
 /// "message gudii hi", "send hi to mom on whatsapp", "open whatsapp and text sam: on my way"
@@ -588,13 +745,18 @@ fn pick_chat(name: &str, obs: &Observation) -> Result<usize, String> {
         let (x, y) = e.center();
         search.is_none_or(|s| x >= s.rect[0] && x <= s.rect[0] + s.rect[2] && y > s.rect[1] + s.rect[3])
     };
-    // "Mom" matches "Mom" and "Mom, 10:47 am" but not "Mommy".
+    // "Mom" matches "Mom" and "Mom, 10:47 am" but not "Mommy", nor group preview subtitles
+    // ("Anuj Dau is also in this group" under "Groups in common").
     let label = |e: &Element| e.name.split([',', '\u{2022}']).next().unwrap_or("").trim().to_lowercase();
     let hits: Vec<usize> = (0..obs.elements.len())
         .filter(|&i| {
             let e = &obs.elements[i];
             let l = label(e);
-            e.kind != "Edit" && below(e) && l.starts_with(&want) && !l[want.len()..].starts_with(|c: char| c.is_alphanumeric())
+            e.kind != "Edit"
+                && below(e)
+                && !l.contains("is also in this group")
+                && l.starts_with(&want)
+                && !l[want.len()..].starts_with(|c: char| c.is_alphanumeric())
         })
         .collect();
     let top = |v: &[usize]| v.iter().copied().min_by_key(|&i| obs.elements[i].rect[1]);
@@ -661,13 +823,18 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
     // The chat open_chat opened; until then, typing in WhatsApp could reach the wrong person.
     let mut chat: Option<String> = None;
     let mut unclear = 0;
-    // The screen before the previous step.
+    // The screen before the previous step, and the look after it, which the next step starts from.
     let mut before: Option<Observation> = None;
+    let mut next: Option<Observation> = None;
+    // The last words typed, and whether the last step can be seen to have worked.
+    let mut typed = String::new();
+    let (mut sure, mut doubted) = (true, false);
+    let mut open_fails = 0usize;
     for n in 1..=MAX_STEPS {
         if host.stopped() {
             return End::Stopped;
         }
-        let obs = match host.observe() {
+        let obs = match next.take().map_or_else(|| host.observe(), Ok) {
             Ok(o) => o,
             Err(e) => return End::Failed(format!("could not read the screen ({e})")),
         };
@@ -697,9 +864,30 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
             }
         };
         unclear = 0;
-        match step {
-            Step::Done(s) => return End::Done(s),
-            Step::AskUser(q) => return End::Question(q),
+        match &step {
+            // "Done" right after a step that changed nothing is a guess: the model looks once more.
+            Step::Done(_) if !sure && !doubted => {
+                doubted = true;
+                history.push("(not finished: the last step can't be seen on the screen. Look again and do it another way, or use ask_user)".into());
+                continue;
+            }
+            Step::Done(s) => {
+                leave(host, &obs, &typed);
+                return End::Done(if sure { s.clone() } else { format!("{s} (Maya could not see the last step on the screen, so check it)") });
+            }
+            Step::AskUser(q) => return End::Question(q.clone()),
+            Step::Click(i) | Step::DoubleClick(i) if is_final(&obs.elements[i - 1]) => {
+                let (name, title) = (obs.elements[i - 1].name.trim(), obs.windows.first().cloned().unwrap_or_default());
+                let sends = name.to_lowercase().starts_with("send");
+                let what = if sends { format!("Send it from \u{201c}{}\u{201d}", short(&title, 60)) } else { format!("Click \u{201c}{}\u{201d} in \u{201c}{}\u{201d}", short(name, 40), short(&title, 60)) };
+                let text = if sends { draft_words(&obs, &typed).unwrap_or_default() } else { String::new() };
+                // Approving needs words to show. A browser lists a page's fields only from the second look on.
+                if sends && text.is_empty() && typed.is_empty() {
+                    history.push("(not done: no message can be seen here yet. Click the message box and type the words first)".into());
+                    continue;
+                }
+                return End::Review(Gate { what, handle: obs.handles.first().copied().unwrap_or_default(), title, text, to: None, button: Some(obs.elements[i - 1].name.clone()), enter: false });
+            }
             _ => {}
         }
         let did = describe(&step, &obs);
@@ -723,28 +911,215 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
         let done = in_actions(&step, &obs);
         let acted = match host.act(&step, &obs) {
             Ok(()) => {
-                history.push(done);
-                true
+                let (after, ok, seen) = match look_after(&step, &obs, host) {
+                    Ok(v) => v,
+                    Err(e) => return End::Failed(format!("could not read the screen ({e})")),
+                };
+                host.checked(n, ok, &seen, &after);
+                history.push(if ok { done } else { format!("{done} - {seen}") });
+                next = Some(after);
+                sure = ok;
+                if let Step::Type(s) = &step {
+                    typed.clone_from(s);
+                }
+                ok
             }
+            Err(_) if host.stopped() => return End::Stopped,
             Err(e) => {
+                host.checked(n, false, &e, &obs);
                 history.push(format!("{done} (failed: {e})"));
+                sure = false;
                 false
             }
         };
         // Goal check: the asked-for words are in the asked-for chat, so the task is finished.
         if let (true, Some((who, words)), Some(open), Step::Type(typed)) = (acted, &goal, &chat, &step) {
             if open.eq_ignore_ascii_case(who) && typed.trim().eq_ignore_ascii_case(words.trim()) {
-                return End::Done(format!("typed \u{201c}{words}\u{201d} in your chat with {who}. Check it is the right person, then press Enter to send it"));
+                if let Some(o) = &next {
+                    leave(host, o, typed);
+                }
+                return End::Done(format!("typed \u{201c}{words}\u{201d} in your chat with {who}. Check it is the right person, then approve it here or press Enter there to send it"));
             }
         }
+        // Track repeated failed open(...) steps even when the model tries different app names.
+        if matches!(step, Step::Open(_)) && !acted {
+            open_fails += 1;
+            if open_fails >= 3 {
+                return End::Failed("Maya could not open that app after trying 3 times. Check that it is installed, or open it yourself and try again.".into());
+            }
+        } else {
+            open_fails = 0;
+        }
         // Scrolling a long page is no loop while each scroll still shows something new.
-        let moving = acted && matches!(step, Step::Scroll(_)) && before.as_ref() != Some(&obs);
-        if !moving && history.len() >= 3 && history[history.len() - 3..].iter().all(|h| *h == history[history.len() - 1]) {
+        let moving = matches!(step, Step::Scroll(_)) && before.as_ref() != Some(&obs);
+        // The same step counts as the same, whether or not it changed something.
+        let bare = |h: &String| h.trim_end_matches(NOTHING).trim_end_matches(" - ").to_string();
+        if !moving && history.len() >= 3 && history[history.len() - 3..].iter().all(|h| bare(h) == bare(&history[history.len() - 1])) {
             return End::Failed("it kept repeating the same step".into());
         }
         before = Some(obs);
     }
     End::OutOfSteps
+}
+
+/// Looks after a step, a second time when the first shows nothing yet.
+fn look_after(step: &Step, before: &Observation, host: &mut dyn Host) -> Result<(Observation, bool, String), String> {
+    let after = host.observe()?;
+    let (ok, seen) = verify(step, before, &after);
+    if ok || host.stopped() {
+        return Ok((after, ok, seen));
+    }
+    host.settle();
+    let after = host.observe()?;
+    let (ok, seen) = verify(step, before, &after);
+    Ok((after, ok, seen))
+}
+
+/// Notes the words a finished task left in the window, for "send that".
+fn leave(host: &mut dyn Host, obs: &Observation, typed: &str) {
+    if typed.trim().is_empty() {
+        return;
+    }
+    let title = obs.windows.first().map(|t| short(t, 60)).unwrap_or_default();
+    if let Some(g) = gate(&format!("Send it from \u{201c}{title}\u{201d}"), obs, typed, None) {
+        host.wrote(g);
+    }
+}
+
+// ---------- email drafts and the approved send ----------
+
+/// Opens a filled-in email in the browser, sees that the words are in it, and stops before Send.
+pub fn draft(d: &computer::Draft, host: &mut dyn Host) -> End {
+    let mut d = d.clone();
+    if let (true, Some(about)) = (d.body.is_empty(), &d.about) {
+        let rules = "You write the body of one short, polite email for the user, in their name. Reply with the body only: no subject line, no notes. Never invent facts; leave [brackets] where you don't know something.";
+        match host.think(rules, &format!("Write the email about: {about}"), None) {
+            Ok(t) if !t.trim().is_empty() => d.body = t.trim().chars().take(1500).collect(),
+            Ok(_) => return End::Failed("the model wrote nothing for this email. Say the words yourself: draft an email to ... saying ...".into()),
+            Err(_) if host.stopped() => return End::Stopped,
+            Err(e) => return End::Failed(format!("the model could not write the email ({e})")),
+        }
+    }
+    let to = d.to.as_deref().map(|t| format!(" to {t}")).unwrap_or_default();
+    if !host.report(1, "", &format!("Open a new email{to} in your browser")) || host.stopped() {
+        return End::Stopped;
+    }
+    if let Err(e) = host.act(&Step::Open(Action::Url(computer::compose_url(&d))), &Observation::default()) {
+        return End::Failed(e);
+    }
+    let mut last = Observation::default();
+    for _ in 0..LOOKS {
+        if host.stopped() {
+            return End::Stopped;
+        }
+        last = match host.observe() {
+            Ok(o) => o,
+            Err(e) => return End::Failed(format!("could not read the screen ({e})")),
+        };
+        let title = last.windows.first().map(|t| t.to_lowercase()).unwrap_or_default();
+        if title.contains("sign in") || last.elements.iter().any(|e| e.kind == "Edit" && e.name.to_lowercase().contains("email or phone")) {
+            host.checked(1, false, "your mail asks you to sign in", &last);
+            return End::Failed("your mail asks you to sign in first. Sign in in the browser, then ask for the email again. Nothing was sent".into());
+        }
+        let there = if d.body.is_empty() { d.to.as_deref().is_some_and(|t| shows(&last, t)) } else { shows(&last, &d.body) };
+        // The words can be on the page a moment before its Send button is.
+        if there && send_button(&last).is_some() {
+            break;
+        }
+        // Windows can leave the browser behind the window the user is in.
+        let is_mail = |t: &str| ["compose", "gmail", "outlook"].iter().any(|w| t.to_lowercase().contains(w));
+        if let (false, Some(k)) = (is_mail(&title), last.windows.iter().position(|t| is_mail(t))) {
+            if let Err(e) = host.act(&Step::Switch(k + 1), &last) {
+                return End::Failed(format!("the email is open, but Maya can't bring its window to the front ({e}). Nothing was sent"));
+            }
+        }
+        host.settle();
+    }
+    let title = last.windows.first().map(|t| short(t, 60)).unwrap_or_default();
+    let there = if d.body.is_empty() { d.to.as_deref().is_some_and(|t| shows(&last, t)) } else { shows(&last, &d.body) };
+    if !there {
+        host.checked(1, false, &format!("your words can't be seen in \u{201c}{title}\u{201d}"), &last);
+        return End::Failed("the email page opened, but Maya can't see your words in it. Nothing was sent".into());
+    }
+    let g = gate(&format!("Send this email{to}"), &last, &d.body, d.to.as_deref());
+    let to_seen = g.as_ref().is_some_and(|g| g.to.is_some());
+    let who = match (&d.to, to_seen) {
+        (Some(t), true) => format!("{t} and "),
+        (Some(_), false) => "(Maya can't read the To field, so check it) ".into(),
+        _ => String::new(),
+    };
+    host.checked(1, true, &format!("{who}your words are in \u{201c}{title}\u{201d}"), &last);
+    match g {
+        Some(g) if d.to.is_some() && !g.text.is_empty() && g.can_send() => End::Review(g),
+        left => {
+            if let Some(g) = left {
+                host.wrote(g);
+            }
+            End::Done(if d.to.is_none() { "the draft is open with your words in it. Add who it goes to, then say \u{201c}send it\u{201d} to check and send it" } else { "the draft is open. Finish it, then say \u{201c}send it\u{201d} to check and send it" }.into())
+        }
+    }
+}
+
+/// Does the one step the user approved, if the window still shows exactly what they approved.
+pub fn approve(g: &Gate, host: &mut dyn Host) -> End {
+    let look = |host: &mut dyn Host| host.observe().map_err(|e| format!("could not read the screen ({e}). Nothing was sent"));
+    let mut obs = match look(host) {
+        Ok(o) => o,
+        Err(e) => return End::Failed(e),
+    };
+    if obs.handles.first() != Some(&g.handle) {
+        let Some(k) = obs.handles.iter().position(|h| *h == g.handle) else {
+            return End::Failed(format!("\u{201c}{}\u{201d} is not open any more. Nothing was sent", short(&g.title, 60)));
+        };
+        if let Err(e) = host.act(&Step::Switch(k + 1), &obs) {
+            return End::Failed(format!("{e}. Nothing was sent"));
+        }
+        obs = match look(host) {
+            Ok(o) => o,
+            Err(e) => return End::Failed(e),
+        };
+    }
+    let title = obs.windows.first().cloned().unwrap_or_default();
+    let same = if g.text.is_empty() { title == g.title } else { draft_words(&obs, &g.text).is_some_and(|t| plain(&t) == plain(&g.text)) };
+    if obs.handles.first() != Some(&g.handle) || !same || g.to.as_ref().is_some_and(|t| !shows(&obs, t)) {
+        return End::Failed("the window is not as it was when you approved. Nothing was sent. Say \u{201c}send it\u{201d} to check it again".into());
+    }
+    if off_limits(&title, &obs.process) {
+        return End::Blocked(format!("\u{201c}{}\u{201d} is off limits", short(&title, 60)));
+    }
+    let steps = match &g.button {
+        Some(name) => match obs.elements.iter().position(|e| e.name == *name && is_final(e)) {
+            Some(i) => vec![Step::Click(i + 1)],
+            None => return End::Failed(format!("the button \u{201c}{}\u{201d} is gone. Nothing was sent", short(name, 40))),
+        },
+        // The box first: Enter anywhere else could do something else.
+        None => match obs.elements.iter().position(|e| is_box(e) && plain(&e.value) == plain(&g.text)) {
+            Some(i) if g.enter => vec![Step::Click(i + 1), Step::Key("enter".into())],
+            _ => return End::Failed("Maya can't find the box your words are in. Nothing was sent".into()),
+        },
+    };
+    for (n, step) in steps.iter().enumerate() {
+        if !host.report(n + 1, "", &describe(step, &obs)) || host.stopped() {
+            return End::Stopped;
+        }
+        if let Err(e) = host.act(step, &obs) {
+            return End::Failed(format!("{e}. Nothing was sent"));
+        }
+    }
+    let n = steps.len();
+    for _ in 0..LOOKS / 2 {
+        let Ok(after) = host.observe() else { break };
+        let gone = after.handles.first() != Some(&g.handle);
+        let left = if g.text.is_empty() { after != obs } else { !boxes(&after).any(|e| plain(&e.value).contains(&plain(&g.text))) && (boxes(&obs).any(|e| plain(&e.value) == plain(&g.text)) || !shows(&after, &g.text)) };
+        if gone || left {
+            let seen = if shows(&after, "message sent") { "the page says \u{201c}Message sent\u{201d}" } else if gone { "its window has closed" } else if g.text.is_empty() { "the window changed" } else { "your words have left the box" };
+            host.checked(n, true, seen, &after);
+            return End::Done(format!("{}: {seen}", g.what));
+        }
+        host.settle();
+    }
+    host.checked(n, false, NOTHING, &obs);
+    End::Failed("it pressed the button, but can't see that anything went out. Look at the window before you try again".into())
 }
 
 // ---------- reading the window ----------
@@ -768,9 +1143,13 @@ $n = 0; foreach ($e in $A::FromHandle([IntPtr]{HWND}).FindAll([Windows.Automatio
 $r = $e.Current.BoundingRectangle; if ($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4) { continue }; \
 $kind = $e.Current.ControlType.ProgrammaticName -replace 'ControlType\\.', ''; $name = Clean $e.Current.Name; \
 if (-not $name -and $kind -ne 'Edit' -and $kind -ne 'Document') { continue }; \
-\"E`t$kind`t$name`t$([int]$r.Left)`t$([int]$r.Top)`t$([int]$r.Width)`t$([int]$r.Height)\"; if (++$n -ge 150) { break } } \
+$val = ''; if (($kind -eq 'Edit' -or $kind -eq 'Document') -and -not $e.Current.IsPassword) { $p = $null; \
+if ($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $val = $p.Current.Value } \
+elseif ($e.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern, [ref]$p)) { $val = $p.DocumentRange.GetText(4000) }; \
+$val = Clean $val; if ($val.Length -gt 4000) { $val = $val.Substring(0, 4000) } }; \
+\"E`t$kind`t$name`t$([int]$r.Left)`t$([int]$r.Top)`t$([int]$r.Width)`t$([int]$r.Height)`t$val\"; if (++$n -ge 300) { break } } \
 } catch { \"X`t\" + (Clean $_.Exception.Message) }; \
-$bmp = New-Object System.Drawing.Bitmap {W}, {H}; $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen({L}, {T}, 0, 0, $bmp.Size); $g.Dispose(); \
+{GRAB} \
 try { \
 $ms = New-Object System.IO.MemoryStream; $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $ms.Position = 0; \
 $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]; \
@@ -788,9 +1167,14 @@ $x1 = 1e9; $y1 = 1e9; $x2 = -1e9; $y2 = -1e9; foreach ($w in $ln.Words) { $b = $
 if ({PIC}) { $s = [Math]::Min(1.0, 1024.0 / [Math]::Max($bmp.Width, $bmp.Height)); $small = New-Object System.Drawing.Bitmap $bmp, ([int]($bmp.Width * $s)), ([int]($bmp.Height * $s)); \
 $ps = New-Object System.IO.MemoryStream; $small.Save($ps, [System.Drawing.Imaging.ImageFormat]::Png); \"I`t\" + [Convert]::ToBase64String($ps.ToArray()) }";
 
+/// The picture is taken by the script itself, or handed to it (one without Maya's windows in it).
+const GRAB: &str = "$bmp = New-Object System.Drawing.Bitmap {W}, {H}; $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen({L}, {T}, 0, 0, $bmp.Size); $g.Dispose();";
+const GRAB_FED: &str = "$fed = New-Object System.IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($fed); $bmp = New-Object System.Drawing.Bitmap $fed;";
+
 /// The script for one window. Every placeholder becomes a number, so no text reaches PowerShell.
-fn observe_script(hwnd: isize, pid: u32, rect: [i32; 4], picture: bool) -> String {
+fn script(grab: &str, hwnd: isize, pid: u32, rect: [i32; 4], picture: bool) -> String {
     OBSERVE_PS
+        .replace("{GRAB}", grab)
         .replace("{HWND}", &hwnd.to_string())
         .replace("{PID}", &pid.to_string())
         .replace("{L}", &rect[0].to_string())
@@ -809,18 +1193,26 @@ fn parse_observation(raw: &str) -> (String, Vec<Element>, Option<Vec<u8>>) {
         let rect = |i: usize| -> Option<[i32; 4]> { Some([f.get(i)?.parse().ok()?, f.get(i + 1)?.parse().ok()?, f.get(i + 2)?.parse().ok()?, f.get(i + 3)?.parse().ok()?]) };
         match f.first().copied() {
             Some("P") => process = f.get(1).unwrap_or(&"").trim().to_string(),
-            Some("E") if f.len() == 7 => {
+            Some("E") if f.len() == 7 || f.len() == 8 => {
                 if let Some(r) = rect(3) {
-                    uia.push(Element { kind: f[1].to_string(), name: f[2].trim().to_string(), rect: r });
+                    uia.push(Element { kind: f[1].to_string(), name: f[2].trim().to_string(), value: f.get(7).unwrap_or(&"").trim().to_string(), rect: r });
                 }
             }
             Some("O") if f.len() == 6 && !f[1].trim().is_empty() => {
                 if let Some(r) = rect(2) {
-                    ocr.push(Element { kind: "Text".into(), name: f[1].trim().to_string(), rect: r });
+                    ocr.push(Element { kind: "Text".into(), name: f[1].trim().to_string(), value: String::new(), rect: r });
                 }
             }
             Some("I") => picture = f.get(1).and_then(|b| std_b64_decode(b.trim())),
             _ => {}
+        }
+    }
+    // A browser lists its own buttons first: the fields and Send of the page must not fall off the end.
+    let mut spare = uia.len().saturating_sub(MAX_UIA);
+    for i in (0..uia.len()).rev() {
+        if spare > 0 && uia[i].kind != "Edit" && !is_final(&uia[i]) {
+            uia.remove(i);
+            spare -= 1;
         }
     }
     uia.truncate(MAX_UIA);
@@ -851,7 +1243,32 @@ fn short(s: &str, n: usize) -> String {
 // ---------- the real mouse and keyboard ----------
 
 #[cfg(windows)]
-pub use win::Desk;
+pub use win::{bring, look_at, see_screen, Desk};
+
+/// The words for a model that was asked about the screen.
+#[cfg(any(windows, test))]
+fn screen_words(windows: &[String], process: &str, items: &[Element]) -> String {
+    let mut t = String::from("Open windows (the first is in front):\n");
+    for w in windows {
+        t.push_str(&format!("- {}\n", short(w, 120)));
+    }
+    if !process.is_empty() {
+        t.push_str(&format!("The one in front is the program \u{201c}{process}\u{201d}.\n"));
+    }
+    if let Some(page) = items.iter().find(|e| e.kind == "Document" && e.value.contains("://")) {
+        t.push_str(&format!("Page address: {}\n", short(&page.value, 200)));
+    }
+    let named: Vec<String> = items.iter().filter(|e| e.kind != "Text" && e.kind != "Document" && !e.name.is_empty()).take(30).map(|e| format!("{} \u{201c}{}\u{201d}", e.kind, short(&e.name, 50))).collect();
+    if !named.is_empty() {
+        t.push_str(&format!("Buttons and fields in it: {}\n", named.join(", ")));
+    }
+    t.push_str("Words on the screen:\n");
+    for e in items.iter().filter(|e| e.kind == "Text") {
+        t.push_str(&e.name);
+        t.push('\n');
+    }
+    t
+}
 
 #[cfg(windows)]
 mod win {
@@ -861,13 +1278,14 @@ mod win {
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_ESCAPE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        BringWindowToTop, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
         SetCursorPos, SetForegroundWindow, SetProcessDPIAware, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, SW_MINIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW,
     };
 
@@ -950,6 +1368,79 @@ mod win {
         }
     }
 
+    /// The window's title, what it says of its items, and the words read in it.
+    /// `shot` is a picture taken before, instead of one taken now.
+    fn read(h: HWND, title: String, picture: bool, shot: Option<Vec<u8>>) -> Result<Observation, String> {
+        let mut pid = 0u32;
+        // SAFETY: the handle is only looked up; pid is a valid out pointer.
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        let grab = if shot.is_some() { super::GRAB_FED } else { super::GRAB };
+        let raw = crate::maya::computer::powershell_fed(&super::script(grab, h as isize, pid, rect(h), picture), shot.unwrap_or_default(), 30)?;
+        let (process, elements, picture) = super::parse_observation(&raw);
+        Ok(Observation { windows: vec![title], handles: vec![h as isize], process, elements, picture })
+    }
+
+    /// One window as it is now, brought to the front so that it can be read.
+    pub fn look_at(handle: isize) -> Result<Observation, String> {
+        use crate::maya::screen::{Kind, Shot, Unseen};
+        bring(handle)?;
+        let h = handle as HWND;
+        // "Ask Maya" is always on top: it must not cover what is read here.
+        let shot = {
+            let _unseen = Unseen::start();
+            Shot::take(rect(h))?
+        };
+        read(h, title(h), false, Some(shot.encode(i32::MAX, Kind::Png)?))
+    }
+
+    /// Brings a window Maya worked in back to the front.
+    pub fn bring(handle: isize) -> Result<(), String> {
+        let h = handle as HWND;
+        // SAFETY: a handle from an earlier look; Windows says so when it is gone.
+        unsafe {
+            SetProcessDPIAware();
+            if IsWindow(h) == 0 {
+                return Err("that window is not open any more".into());
+            }
+            if IsIconic(h) != 0 {
+                ShowWindow(h, SW_RESTORE);
+            }
+        }
+        front_or_err(h)
+    }
+
+    /// The screen the user works on, as words and (when asked) a picture, without Maya's windows.
+    pub fn see_screen(picture: bool) -> Result<(String, Option<Vec<u8>>), String> {
+        use crate::maya::screen::{Kind, Shot, Unseen, LONGEST};
+        // SAFETY: process-wide DPI awareness, so all positions are real pixels.
+        unsafe { SetProcessDPIAware() };
+        let wins = app_windows();
+        let front = wins.first().map_or(std::ptr::null_mut(), |w| w.0);
+        // SAFETY: `mi` says its own size; MonitorFromWindow falls back to the main screen.
+        let area = unsafe {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY), &mut mi) == 0 {
+                return Err("Windows did not say where the screen is".into());
+            }
+            let r = mi.rcMonitor;
+            [r.left, r.top, r.right - r.left, r.bottom - r.top]
+        };
+        let shot = {
+            let _unseen = Unseen::start();
+            Shot::take(area)?
+        };
+        let mut pid = 0u32;
+        // SAFETY: as in `read`.
+        unsafe { GetWindowThreadProcessId(front, &mut pid) };
+        // Read at full size: small letters are lost in the smaller picture.
+        let raw = crate::maya::computer::powershell_fed(&super::script(super::GRAB_FED, front as isize, pid, area, false), shot.encode(i32::MAX, Kind::Png)?, 30)?;
+        let (process, items, _) = super::parse_observation(&raw);
+        let titles: Vec<String> = wins.into_iter().map(|w| w.1).collect();
+        let picture = picture.then(|| shot.encode(LONGEST, Kind::Png)).transpose()?;
+        Ok((super::screen_words(&titles, &process, &items), picture))
+    }
+
     fn front_or_err(h: HWND) -> Result<(), String> {
         if focus(h) {
             Ok(())
@@ -1000,6 +1491,12 @@ mod win {
             Desk { esc, done, hidden }
         }
 
+        /// A small picture of the window Maya works in, for the user.
+        pub fn thumbnail(&self, obs: &Observation) -> Option<Vec<u8>> {
+            use crate::maya::screen::{Kind, Shot};
+            Shot::take(rect(*obs.handles.first()? as HWND)).and_then(|s| s.encode(480, Kind::Jpeg)).ok()
+        }
+
         pub fn esc_pressed(&self) -> bool {
             self.esc.load(Ordering::SeqCst)
         }
@@ -1007,15 +1504,9 @@ mod win {
         pub fn observe(&mut self, picture: bool) -> Result<Observation, String> {
             let wins = app_windows();
             let mut obs = Observation { windows: wins.iter().map(|w| w.1.clone()).collect(), handles: wins.iter().map(|w| w.0 as isize).collect(), ..Observation::default() };
-            let Some(&(h, _)) = wins.first() else { return Ok(obs) };
-            let mut pid = 0u32;
-            // SAFETY: h came from window enumeration; pid is a valid out pointer.
-            unsafe { GetWindowThreadProcessId(h, &mut pid) };
-            let raw = crate::maya::computer::powershell(&super::observe_script(h as isize, pid, rect(h), picture), 30)?;
-            let (process, elements, pic) = super::parse_observation(&raw);
-            obs.process = process;
-            obs.elements = elements;
-            obs.picture = pic;
+            let Some((h, title)) = wins.first() else { return Ok(obs) };
+            let seen = read(*h, title.clone(), picture, None)?;
+            (obs.process, obs.elements, obs.picture) = (seen.process, seen.elements, seen.picture);
             Ok(obs)
         }
 
@@ -1151,7 +1642,7 @@ $k = New-Object Windows.Forms.Timer; $k.Interval = 40000; $k.Add_Tick({ $f.Close
             let mut pid = 0u32;
             // SAFETY: h is the test form's handle; pid is a valid out pointer.
             unsafe { GetWindowThreadProcessId(h, &mut pid) };
-            let raw = crate::maya::computer::powershell(&super::super::observe_script(hwnd, pid, rect(h), true), 30).unwrap();
+            let raw = crate::maya::computer::powershell(&super::super::script(super::super::GRAB, hwnd, pid, rect(h), true), 30).unwrap();
             let (process, elements, pic) = super::super::parse_observation(&raw);
             println!("{}\n{process} {elements:?} picture {} bytes", raw.lines().filter(|l| !l.starts_with("I\t")).collect::<Vec<_>>().join("\n"), pic.as_ref().map_or(0, Vec::len));
             assert_eq!(process, "powershell");
@@ -1176,6 +1667,174 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_done_is_not_believed_when_the_screen_shows_nothing_of_it() {
+        let mut f = fake(vec!["Action: type(\"hi\")", "Action: done(\"typed hi\")", "Action: done(\"typed hi\")"]);
+        f.dead = true;
+        let mut history = Vec::new();
+        let end = carry_on("type hi", &mut history, &mut f);
+        assert!(matches!(&end, End::Done(s) if s.contains("could not see the last step")), "{end:?}");
+        assert!(history[0].starts_with("type(\"hi\") - the words can't be seen") && history[1].contains("not finished"), "{history:?}");
+        let (a, mut b) = (obs(), obs());
+        assert_eq!(verify(&Step::Click(1), &a, &b), (false, "nothing changed on the screen".into()));
+        b.elements[1].value = "well HI  there".into();
+        assert!(verify(&Step::Type("hi there".into()), &a, &b).0);
+        b.windows.swap(0, 1);
+        assert!(verify(&Step::Switch(2), &a, &b).0 && !verify(&Step::Switch(2), &a, &a).0);
+    }
+
+    fn el(kind: &str, name: &str, value: &str) -> Element {
+        Element { kind: kind.into(), name: name.into(), value: value.into(), rect: [0, 0, 10, 10] }
+    }
+
+    /// A mail page or a chat: Send empties the box when `sends`.
+    struct Mail {
+        screen: Observation,
+        acted: Vec<Step>,
+        sends: bool,
+        left: Option<Gate>,
+        checks: Vec<(bool, String)>,
+        /// What the window in the back shows once it is in front.
+        behind: Vec<Element>,
+    }
+
+    impl Host for Mail {
+        fn observe(&mut self) -> Result<Observation, String> {
+            Ok(self.screen.clone())
+        }
+        fn think(&mut self, _: &str, _: &str, _: Option<&[u8]>) -> Result<String, String> {
+            Err("not needed".into())
+        }
+        fn act(&mut self, step: &Step, _: &Observation) -> Result<(), String> {
+            self.acted.push(step.clone());
+            if let Step::Switch(k) = step {
+                self.screen.windows.swap(0, k - 1);
+                self.screen.handles.swap(0, k - 1);
+                std::mem::swap(&mut self.screen.elements, &mut self.behind);
+            }
+            if self.sends && !matches!(step, Step::Open(_) | Step::Switch(_)) {
+                self.screen.elements.iter_mut().filter(|e| e.name == "Message Body").for_each(|e| e.value.clear());
+                self.screen.elements.push(el("Text", "Message sent", ""));
+            }
+            Ok(())
+        }
+        fn stopped(&mut self) -> bool {
+            false
+        }
+        fn report(&mut self, _: usize, _: &str, _: &str) -> bool {
+            true
+        }
+        fn checked(&mut self, _: usize, ok: bool, seen: &str, _: &Observation) {
+            self.checks.push((ok, seen.into()));
+        }
+        fn wrote(&mut self, g: Gate) {
+            self.left = Some(g);
+        }
+    }
+
+    fn compose(to: &str, body: &str) -> Mail {
+        let screen = Observation {
+            windows: vec!["Compose Mail - Gmail - Edge".into()],
+            handles: vec![7],
+            process: "msedge".into(),
+            elements: vec![el("Edit", "Address and search bar", "mail.google.com/?body=I%20am%20at%20home"), el("ListItem", to, ""), el("Edit", "Message Body", body), el("Button", "Send \u{202a}(Ctrl-Enter)\u{202c}", ""), el("Button", "More send options", "")],
+            picture: None,
+        };
+        Mail { screen, acted: Vec::new(), sends: true, left: None, checks: Vec::new(), behind: Vec::new() }
+    }
+
+    #[test]
+    fn test_an_email_is_drafted_shown_and_sent_only_after_approval() {
+        let d = computer::Draft { to: Some("a@b.com".into()), body: "I am at home".into(), ..Default::default() };
+        let mut m = compose("a@b.com", "I am at home\n");
+        let End::Review(g) = draft(&d, &mut m) else { panic!("no review") };
+        assert_eq!((g.text.as_str(), g.to.as_deref(), g.can_send(), g.handle), ("I am at home", Some("a@b.com"), true, 7));
+        assert!(matches!(&m.acted[..], [Step::Open(Action::Url(u))] if u.contains("to=a%40b.com") && u.contains("body=I%20am%20at%20home")), "nothing was pressed: {:?}", m.acted);
+        assert!(end_message(&End::Review(g.clone())).1.contains("nothing has gone out"));
+
+        assert!(matches!(approve(&g, &mut m), End::Done(s) if s.contains("Message sent")));
+        assert_eq!(m.acted.last(), Some(&Step::Click(4)));
+
+        // The browser opened it behind another window: that one's words are not taken for the draft.
+        let mut m = compose("a@b.com", "I am at home");
+        m.screen.windows.insert(0, "A video - Chrome".into());
+        m.screen.handles.insert(0, 3);
+        m.behind = std::mem::take(&mut m.screen.elements);
+        assert!(matches!(draft(&d, &mut m), End::Review(g) if g.handle == 7));
+        assert_eq!(m.acted.last(), Some(&Step::Switch(2)));
+
+        // Changed after it was shown (words, recipient, window): nothing is pressed.
+        for mut other in [compose("a@b.com", "I am NOT at home"), compose("x@y.com", "I am at home"), compose("a@b.com", "")] {
+            assert!(matches!(approve(&g, &mut other), End::Failed(e) if e.contains("Nothing was sent")));
+            assert!(other.acted.is_empty());
+        }
+        let mut closed = compose("a@b.com", "I am at home");
+        closed.screen.handles = vec![8];
+        assert!(matches!(approve(&g, &mut closed), End::Failed(e) if e.contains("not open")));
+        // Send that does nothing is never called sent.
+        let mut stuck = compose("a@b.com", "I am at home");
+        stuck.sends = false;
+        assert!(matches!(approve(&g, &mut stuck), End::Failed(e) if e.contains("can't see that anything went out")));
+
+        // Signed out, or a page without the words: said, not claimed.
+        let mut out = compose("", "");
+        out.screen.windows = vec!["Sign in - Google Accounts - Edge".into()];
+        assert!(matches!(draft(&d, &mut out), End::Failed(e) if e.contains("sign in")));
+        assert!(matches!(draft(&d, &mut compose("", "")), End::Failed(e) if e.contains("can't see your words")));
+        assert!(matches!(draft(&computer::Draft { to: None, ..d }, &mut compose("", "I am at home")), End::Done(s) if s.contains("who it goes to")));
+    }
+
+    #[test]
+    fn test_final_clicks_stop_at_the_gate_and_typed_words_can_be_sent_later() {
+        let mut f = fake(vec!["Action: type(\"hi\")", "Action: click(3)"]);
+        f.screen.elements = vec![el("Button", "Send later", ""), el("Edit", "Message Body", ""), el("Button", "Send", ""), el("Edit", "Message Body", "")];
+        let end = run_task("write hi", &mut f);
+        assert!(matches!(&end, End::Review(g) if g.text == "hi" && g.button.as_deref() == Some("Send")), "{end:?}");
+        assert_eq!(f.acted, vec![Step::Type("hi".into())], "Send was not clicked");
+        // Nobody is asked to approve an empty message: the words come first.
+        for elements in [vec![el("Edit", "Message", ""), el("Button", "Send", "")], vec![el("Text", "Chat with Sam", ""), el("Text", "Send", "")]] {
+            let mut f = fake(vec!["Action: click(2)", "Action: type(\"hi\")", "Action: click(2)"]);
+            f.screen.elements = elements;
+            let end = run_task("write hi", &mut f);
+            assert!(matches!(&end, End::Review(_)) && f.acted == vec![Step::Type("hi".into())], "{end:?} {:?}", f.acted);
+        }
+        for (kind, name, last) in [("Button", "Delete", true), ("Button", "Deleted items", false), ("Button", "Pay \u{20b9}499", true), ("Button", "Payments", false), ("ListItem", "Send hi", false), ("Hyperlink", "Send feedback", false), ("Text", "Send", true), ("Text", "Delete the old file and go on", false)] {
+            assert_eq!(is_final(&el(kind, name, "")), last, "{name}");
+        }
+        let mut o = compose("a@b.com", "x").screen;
+        assert!(matches!(check(&Step::Key("ctrl+enter".into()), &o), Err(Problem::Refused(_))), "the keyboard way to send");
+        o = obs();
+        o.process = "explorer".into();
+        assert!(matches!(check(&Step::Key("shift+delete".into()), &o), Err(Problem::Refused(_))));
+
+        // A chat app: no button, so Enter in the box the words are in.
+        let mut chat = compose("", "hi");
+        chat.screen.windows = vec!["Telegram".into()];
+        chat.screen.process = "Telegram".into();
+        chat.screen.elements = vec![el("Edit", "Search", "hi"), el("Edit", "Message Body", "hi")];
+        let seen = chat.screen.clone();
+        leave(&mut chat, &seen, "hi");
+        let g = chat.left.clone().unwrap();
+        assert!(g.enter && g.button.is_none());
+        assert!(matches!(approve(&g, &mut chat), End::Done(_)));
+        assert_eq!(chat.acted, vec![Step::Click(2), Step::Key("enter".into())], "not the search box");
+        // Notepad has nothing to send with.
+        let mut pad = obs();
+        pad.elements[1].value = "hi".into();
+        assert!(!gate("Send it", &pad, "hi", None).unwrap().can_send());
+    }
+
+    #[test]
+    fn test_a_page_with_many_buttons_keeps_its_fields_and_send() {
+        let mut raw: String = (0..200).map(|i| format!("E\tButton\tB{i}\t0\t{i}\t9\t9\t\n")).collect();
+        raw += "E\tEdit\tMessage Body\t0\t0\t9\t9\tI am at home\nE\tButton\tSend\t0\t0\t9\t9\t\nO\thello\t0\t0\t9\t9\n";
+        let (_, els, _) = parse_observation(&raw);
+        assert_eq!(els.len(), MAX_UIA + 1);
+        assert!(els.iter().any(|e| e.value == "I am at home") && els.iter().any(|e| e.name == "Send") && els[0].name == "B0");
+        let words = screen_words(&["Paris - Edge".into()], "msedge", &[el("Document", "Paris", "https://example.com/paris"), els[0].clone(), el("Text", "Eiffel Tower", "")]);
+        assert!(words.contains("- Paris - Edge") && words.contains("Page address: https://example.com/paris") && words.ends_with("Words on the screen:\nEiffel Tower\n"), "{words}");
+    }
+
+    #[test]
     fn test_a_return_in_the_text_never_sends_a_whatsapp_message() {
         let obs = Observation { windows: vec!["WhatsApp".into()], process: "WhatsApp".into(), ..Default::default() };
         for text in ["hi\n", "hi\r"] {
@@ -1189,14 +1848,57 @@ mod tests {
         assert_eq!(whatsapp_message("message sam: I know that on whatsapp"), Some(("sam".into(), "I know that".into())));
     }
 
+    #[test]
+    fn test_pick_chat_ignores_groups_in_common_subtitle() {
+        let o = Observation {
+            windows: vec!["WhatsApp".into()],
+            process: "WhatsApp".into(),
+            elements: vec![
+                Element { kind: "Edit".into(), name: "Search".into(), rect: [10, 10, 200, 30], ..Default::default() },
+                Element { kind: "ListItem".into(), name: "Anuj Dau, Yesterday, byee".into(), rect: [10, 60, 200, 40], ..Default::default() },
+                Element { kind: "ListItem".into(), name: "Anuj Dau is also in this group".into(), rect: [10, 220, 200, 30], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(pick_chat("anuj", &o), Ok(1));
+    }
+
+    #[test]
+    fn test_three_failed_opens_stop_before_flailing() {
+        struct FailOpen(Vec<String>);
+        impl Host for FailOpen {
+            fn observe(&mut self) -> Result<Observation, String> { Ok(obs()) }
+            fn think(&mut self, _: &str, _: &str, _: Option<&[u8]>) -> Result<String, String> { Ok(self.0.remove(0)) }
+            fn act(&mut self, step: &Step, _: &Observation) -> Result<(), String> {
+                match step {
+                    Step::Open(_) => Err("not on the Start menu".into()),
+                    _ => Ok(()),
+                }
+            }
+            fn settle(&mut self) {}
+            fn report(&mut self, _: usize, _: &str, _: &str) -> bool { true }
+            fn checked(&mut self, _: usize, _: bool, _: &str, _: &Observation) {}
+            fn wrote(&mut self, _: Gate) {}
+            fn stopped(&mut self) -> bool { false }
+        }
+        let mut h = FailOpen(vec![
+            "Action: open(\"paint\")".into(),
+            "Action: open(\"mspaint\")".into(),
+            "Action: open(\"photoshop\")".into(),
+            "Action: open(\"start\")".into(),
+        ]);
+        let end = run_task("open paint and draw", &mut h);
+        assert!(matches!(end, End::Failed(ref e) if e.contains("3 times")), "{end:?}");
+    }
+
     fn obs() -> Observation {
         Observation {
             windows: vec!["Untitled - Notepad".into(), "Downloads".into(), "Ask Maya".into(), "Windows PowerShell".into()],
             handles: vec![],
             process: "notepad".into(),
             elements: vec![
-                Element { kind: "MenuItem".into(), name: "File".into(), rect: [10, 30, 40, 20] },
-                Element { kind: "Document".into(), name: "".into(), rect: [0, 60, 800, 500] },
+                Element { kind: "MenuItem".into(), name: "File".into(), rect: [10, 30, 40, 20], ..Default::default() },
+                Element { kind: "Document".into(), name: "".into(), rect: [0, 60, 800, 500], ..Default::default() },
             ],
             picture: None,
         }
@@ -1302,7 +2004,7 @@ mod tests {
         assert_eq!(pic.as_deref(), Some(&b"\x89PNG\r\n\x1a\n"[..]));
         let many: String = (0..200).map(|i| format!("O\tline {i}\t0\t{i}\t10\t10\n")).collect();
         assert_eq!(parse_observation(&many).1.len(), MAX_ELEMENTS);
-        let s = observe_script(123, 45, [-8, -8, 1936, 1056], true);
+        let s = script(GRAB, 123, 45, [-8, -8, 1936, 1056], true);
         assert!(s.contains("FromHandle([IntPtr]123)") && s.contains("-Id 45") && s.contains("CopyFromScreen(-8, -8") && s.contains("if ($true)"));
         assert!(!s.contains("{HWND}") && !s.contains("{PIC}"));
     }
@@ -1315,6 +2017,8 @@ mod tests {
         screen: Observation,
         /// Scrolls that still move the page.
         page_ends: usize,
+        /// Nothing Maya does shows on the screen.
+        dead: bool,
     }
 
     impl Host for Fake {
@@ -1329,6 +2033,15 @@ mod tests {
         }
         fn act(&mut self, step: &Step, _: &Observation) -> Result<(), String> {
             self.acted.push(step.clone());
+            // A live screen: what was typed can be seen, and a click changes something.
+            if self.dead {
+                return Ok(());
+            }
+            match (step, self.screen.elements.last_mut()) {
+                (Step::Type(s), Some(e)) => e.value = s.clone(),
+                (Step::Click(_) | Step::Key(_) | Step::Open(_), Some(e)) => e.rect[3] += 1,
+                _ => {}
+            }
             if matches!(step, Step::Scroll(_)) && self.page_ends > 0 {
                 self.page_ends -= 1;
                 self.screen.elements[0].rect[1] -= 10;
@@ -1345,7 +2058,7 @@ mod tests {
     }
 
     fn fake(replies: Vec<&'static str>) -> Fake {
-        Fake { replies, acted: Vec::new(), stop_after: usize::MAX, reported: 0, screen: obs(), page_ends: 0 }
+        Fake { replies, acted: Vec::new(), stop_after: usize::MAX, reported: 0, screen: obs(), page_ends: 0, dead: false }
     }
 
     /// Qwen3-30B copies the "Done so far" lines. In the user's wording ("Click [13] Button ...") its
@@ -1354,8 +2067,8 @@ mod tests {
     fn test_a_finished_step_copied_from_the_list_is_a_valid_action() {
         let o = Observation {
             elements: vec![
-                Element { kind: "Button".into(), name: "Add this page to favorites (Ctrl+D)".into(), rect: [0, 0, 10, 10] },
-                Element { kind: "Document".into(), name: "".into(), rect: [0, 60, 800, 500] },
+                Element { kind: "Button".into(), name: "Add this page to favorites (Ctrl+D)".into(), rect: [0, 0, 10, 10], ..Default::default() },
+                Element { kind: "Document".into(), name: "".into(), rect: [0, 60, 800, 500], ..Default::default() },
             ],
             ..obs()
         };
@@ -1469,7 +2182,7 @@ mod tests {
 
         // The user did something on the screen in between.
         let mut f = fake(vec!["Action: done(\"finished\")"]);
-        f.screen.elements = vec![Element { kind: "Button".into(), name: "Placed by the user".into(), rect: [0, 0, 10, 10] }];
+        f.screen.elements = vec![Element { kind: "Button".into(), name: "Placed by the user".into(), rect: [0, 0, 10, 10], ..Default::default() }];
         let mut w = Watch(f, Vec::new());
         assert_eq!(carry_on("x", &mut history, &mut w), End::Done("finished".into()));
         assert!(w.0.acted.is_empty(), "nothing is done twice");
@@ -1520,7 +2233,7 @@ mod tests {
             assert_eq!(m(no), None, "{no}");
         }
 
-        let el = |kind: &str, name: &str, rect: [i32; 4]| Element { kind: kind.into(), name: name.into(), rect };
+        let el = |kind: &str, name: &str, rect: [i32; 4]| Element { kind: kind.into(), name: name.into(), rect, ..Default::default() };
         // Search box on the left, results under it, the open chat's header and Send on the right.
         let whatsapp = Observation {
             windows: vec!["WhatsApp".into()],

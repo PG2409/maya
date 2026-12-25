@@ -93,6 +93,7 @@
           <h1 id="view-title" class="view-title"></h1>
         </div>
         <div id="who" class="who">
+          <button type="button" id="see-screen" class="ghost mic-switch see-screen" aria-pressed="false" title="While this is on, Maya looks at your screen with every question. Pictures stay on this laptop" hidden>See screen</button>
           <span id="voice-state" class="voice-state" role="status" aria-live="polite"></span>
           <span id="voice-caption" class="voice-caption"></span>
           <label class="toggle" title="Read short answers aloud with this computer's own voices"><input type="checkbox" id="speak"> Voice replies</label>
@@ -126,7 +127,7 @@
             <div id="chat-pics" class="pics" aria-label="Pictures for this message" hidden></div>
             <div class="prompt-bar">
               <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
-              <button type="button" id="mic-switch" class="ghost mic-switch" aria-pressed="true" title="Turn microphone on or off">Mic on</button>
+              <button type="button" id="mic-switch" class="ghost mic-switch" role="switch" aria-checked="true" aria-pressed="true" title="Turn microphone on or off">Mic on</button>
               <button type="button" id="chat-pic" class="pic" title="Add a picture, video or sound clip (or paste or drop one)" aria-label="Add a picture, video or sound clip" hidden>＋</button>
               <input type="file" id="chat-pic-file" accept="image/png,image/jpeg,image/webp,video/*,audio/*" hidden>
               <label for="chat-input" class="sr-only">Message</label>

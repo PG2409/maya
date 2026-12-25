@@ -88,7 +88,11 @@ async function stream(url, body, onEvent, signal, method = "POST") {
             const ev = JSON.parse(chunk.slice(6));
             if (ev.done || ev.error) completed = true;
             if (ev.error) streamError = ev.error;
-            onEvent(ev);
+            // An answer is complete before the server has finished tidying up after it.
+            if (onEvent(ev) === "end") {
+              if (reader.cancel) reader.cancel().catch(() => {});
+              return { completed, aborted: false, error: streamError };
+            }
           } catch (_) { /* skip a malformed event */ }
         }
       }
@@ -354,6 +358,10 @@ function initShell() {
   $("people-form").hidden = !me.admin;
   $("chat-pic").hidden = !me.pictures;
   document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
+  micOn = me.mic !== false;
+  syncMicSwitch();
+  micLive();
+  $("see-screen").hidden = !(QUICK && me.local_files);
   setStatusLine();
   $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
   setupPasskeyCard();
@@ -515,8 +523,8 @@ document.addEventListener("keydown", (e) => {
     toggleInspector();
   } else if (e.key === "Escape") {
     // One Esc takes over: the reply, the voice and any computer action waiting for an OK all stop.
-    // With nothing to stop, Esc closes the "Ask Maya" window (a dialog's own Esc does not).
-    if (!stopAll() && QUICK && !e.defaultPrevented) window.close();
+    // With nothing to stop, Esc folds the "Ask Maya" window (a dialog's own Esc does not).
+    if (!stopAll() && QUICK && !e.defaultPrevented) hudSync(true);
   }
 }, { signal: bound.signal });
 
@@ -898,26 +906,40 @@ function desktopCard(parent, d, onAnswer) {
   const secs = d.expires_in || 60;
   const end = Date.now() + secs * 1000;
   parent.classList.add("action-card");
-  parent.prepend(el("span", "Maya wants to use your computer", "action-head"));
+  if (d.review) {
+    // Exactly what goes out, and from where.
+    const text = el("p", d.review.text || "", "review-text");
+    text.tabIndex = 0;
+    if (d.review.to) parent.append(el("p", "To: " + d.review.to, "small"));
+    parent.append(el("p", "In: " + d.review.window, "muted small"));
+    if (d.review.text) parent.append(text);
+  }
+  parent.prepend(el("span", d.review ? "Review and approve" : "Maya wants to use your computer", "action-head"));
   const finish = (note, r) => {
     note.textContent = r.ok ? r.data.message : r.data.error || "Could not do that";
     parent.classList.add("settled");
     parent.classList.toggle("ok", !!(r.ok && r.data.status === "done"));
     // "What's on my screen?": once allowed, ask the same question again so Maya answers from what she read.
-    if (r.ok && r.data.answer && onAnswer) onAnswer();
+    if (r.ok && r.data.answer && onAnswer) {
+      // The answer says that Maya looked; a second card for it would only push it down.
+      if (d.auto) parent.remove();
+      onAnswer();
+    }
     if (r.ok && r.data.control) runControl(parent, d.proposal);
     if (/flagged/.test(note.textContent)) recheckFlag();
   };
   if (d.auto) {
-    const note = el("span", "Opening\u2026", "muted small");
+    const note = el("span", "One moment\u2026", "muted small");
     parent.append(note);
     api("POST", "/api/desktop/decide", { proposal: d.proposal, allow: true }).then((r) => finish(note, r));
     return;
   }
   const row = el("div", null, "confirm");
-  const yes = el("button", d.remembers ? "Allow" : "Allow once", "primary");
+  const yes = el("button", d.review ? "Approve" : d.remembers ? "Allow" : "Allow once", "primary");
+  const change = d.review && d.review.text ? el("button", "Edit", "ghost") : null;
   const no = el("button", "Cancel", "ghost");
   yes.type = no.type = "button";
+  if (change) change.type = "button";
   const note = el("span", "Expires in " + secs + " s", "muted small");
   const hint = d.remembers ? el("p", "Maya won't ask again for " + (d.name || "this"), "muted small") : null;
   const bar = el("span", null, "action-bar");
@@ -928,16 +950,17 @@ function desktopCard(parent, d, onAnswer) {
   const card = {
     d, end,
     settle(msg, ok) {
-      yes.remove(); no.remove(); if (hint) hint.remove(); note.textContent = msg;
+      yes.remove(); no.remove(); if (change) change.remove(); if (hint) hint.remove(); note.textContent = msg;
       parent.classList.add("settled");
       parent.classList.toggle("ok", !!ok);
       pendingCards.delete(card); clearTimeout(card.timer); clearInterval(tick);
       setStatusLine();
     },
   };
-  const decide = async (allow) => {
+  const decide = async (allow, edit) => {
     yes.disabled = no.disabled = true;
-    const r = await api("POST", "/api/desktop/decide", { proposal: d.proposal, allow });
+    if (change) change.disabled = true;
+    const r = await api("POST", "/api/desktop/decide", { proposal: d.proposal, allow, edit });
     card.settle(r.ok ? r.data.message : r.data.error || "Could not do that", r.ok && r.data.status === "done");
     if (r.ok && r.data.answer && onAnswer) onAnswer();
     if (r.ok && r.data.control) runControl(parent, d.proposal);
@@ -946,16 +969,18 @@ function desktopCard(parent, d, onAnswer) {
   // Only a real click or key press on this laptop approves; a script-made click does nothing.
   yes.addEventListener("click", (e) => { if (e.isTrusted) decide(true); });
   no.addEventListener("click", () => decide(false));
+  if (change) change.addEventListener("click", () => decide(false, true));
   card.cancel = () => { if (!no.disabled) decide(false); };
   // A click on the status pill's Confirm/Cancel: a real click in Maya's own window on this laptop.
   card.decide = (allow) => { if (!no.disabled) decide(allow); };
   card.timer = setTimeout(() => card.settle("Expired. Ask again if you still want it."), secs * 1000);
   pendingCards.add(card);
   setStatusLine();
-  row.append(yes, no, note);
+  row.append(yes, ...(change ? [change] : []), no, note);
   // No auto-focus: an Enter meant for the next message must never approve an action.
   if (hint) parent.append(row, hint, bar); else parent.append(row, bar);
 }
+const asks = (d) => d.summary + (d.review ? "." : "?");
 // Asks for the rest of a stopped task. Maya then shows it and waits for Allow once again.
 function continueButton(bot) {
   const go = el("button", "Continue", "more");
@@ -969,28 +994,55 @@ function continueButton(bot) {
 async function runControl(bot, proposal) {
   const steps = el("ol", null, "control-steps");
   const status = el("span", "Starting\u2026 Press Esc to stop.", "meta");
+  const log = $("chat-log");
+  const rows = new Map();
+  let shot = null;
   bot.append(steps, status);
   hudBody = status;
   const mine = chatAbort = new AbortController();
   setVoice("thinking");
   const res = await stream("/api/control", { proposal }, (e) => {
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     if (e.queue) status.textContent = "Waiting, " + e.queue + " ahead";
     if (e.step) {
       const li = el("li", e.did);
       // Show the model's reasoning for each step, so the user sees why Maya does it.
       if (e.thought) li.append(el("span", e.thought, "step-thought"));
       steps.append(li);
+      rows.set(e.step, li);
       status.textContent = "Step " + e.step + ": " + e.did + " \u00b7 Esc to stop";
     }
     if (e.waiting) status.textContent = e.waiting;
+    if (e.check && rows.has(e.check)) {
+      rows.get(e.check).append(el("span", (e.ok ? "\u2713 Checked: " : "Not confirmed: ") + e.seen, "step-check " + (e.ok ? "ok" : "no")));
+      // Only the newest picture stays, so a long task is still a list one can read.
+      if (shot) shot.remove();
+      if (e.shot) {
+        shot = document.createElement("img");
+        shot.src = e.shot;
+        shot.alt = "The window after this step";
+        shot.className = "step-shot";
+        // It gets its height only now, after the log was scrolled.
+        shot.addEventListener("load", () => { if (atBottom || pendingCards.size) log.scrollTop = log.scrollHeight; });
+        rows.get(e.check).append(shot);
+      }
+    }
     if (e.done) {
       status.textContent = e.text;
       bot.classList.toggle("error", e.status === "blocked" || e.status === "failed");
       speak(e.text);
       if (e.can_continue) continueButton(bot);
       if (e.status === "blocked") recheckFlag();
+      if (e.desktop) {
+        const next = el("div", null, "msg bot");
+        next.append(el("span", asks(e.desktop)));
+        log.append(next);
+        desktopCard(next, e.desktop);
+      }
     }
     if (e.error) { status.textContent = e.error; bot.classList.add("error"); }
+    // A card that waits for an answer is always brought into view.
+    if (atBottom || e.desktop) log.scrollTop = log.scrollHeight;
   }, mine.signal);
   if (res.aborted) {
     status.textContent = "Stopped. You have the mouse and keyboard back.";
@@ -1002,7 +1054,7 @@ async function runControl(bot, proposal) {
   setStatusLine();
 }
 function supersedeCards() {
-  for (const c of [...pendingCards]) c.settle("Replaced by your newer request. Nothing was opened.");
+  for (const c of [...pendingCards]) c.settle("Replaced by your newer request. Nothing was " + (c.d.review ? "sent." : "opened."));
 }
 
 function handlersFor(kind) {
@@ -1296,13 +1348,14 @@ async function sendChat(text, fromVoice, again, kept) {
   try {
     let chatText = text;
     if (!$("chat-cloud").checked && !pics.length && !clip) {
-      const d = await api("POST", "/api/dispatch", { text }).catch(() => ({ ok: false }));
+      const d = await api("POST", "/api/dispatch", { text, over: QUICK, see: seeing }).catch(() => ({ ok: false }));
       if (d.ok && d.data) {
         if (d.data.desktop) {
           clearSlow();
-          body.textContent = d.data.desktop.summary + "?";
+          body.textContent = asks(d.data.desktop);
           desktopCard(bot, d.data.desktop, () => sendChat(text, fromVoice, true));
-          speak(d.data.desktop.summary + "?");
+          log.scrollTop = log.scrollHeight;
+          if (!d.data.desktop.auto) speak(asks(d.data.desktop));
           if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
           return;
         }
@@ -1345,14 +1398,19 @@ async function sendChat(text, fromVoice, again, kept) {
       // Follow the answer only while the user is at the bottom; never yank them back while they read.
       const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
       if (e.queue) { meta.textContent = "Waiting, " + e.queue + " ahead"; setStatusLine(e.queue); }
+      if (e.saw) {
+        const old = bot.querySelector(".saw");
+        if (old) old.remove();
+        bot.prepend(el("span", e.saw, "doc saw"));
+      }
       if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
-      if (e.reading) { clearSlow(); if (meta.textContent.startsWith("Waiting, ")) meta.textContent = ""; meta.textContent = "Reading " + e.reading + " in parts…"; }
+      if (e.reading) { clearSlow(); if (meta.textContent.startsWith("Waiting, ")) meta.textContent = ""; meta.textContent = e.reading === "your screen" ? "Looking at your screen…" : "Reading " + e.reading + " in parts…"; }
       if (e.desktop) desktopCard(bot, e.desktop, () => sendChat(text, fromVoice, true));
       if (e.delta) {
         clearSlow();
         setStatusLine();
         if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
-        if (!started) { body.textContent = ""; started = true; }
+        if (!started) { body.textContent = ""; started = true; if (/^(Looking at|Reading) /.test(meta.textContent)) meta.textContent = ""; }
         // Blank lines a model puts before its answer would show as a gap.
         body.textContent = (body.textContent + e.delta).trimStart();
       }
@@ -1368,6 +1426,7 @@ async function sendChat(text, fromVoice, again, kept) {
         }
         speak(e.text);
         loadChatHistory();
+        if (chatChannel) chatChannel.postMessage({ type: "sync", from: WINDOW });
         if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
       }
       if (e.error) {
@@ -1377,6 +1436,7 @@ async function sendChat(text, fromVoice, again, kept) {
         if (/flagged/.test(e.error)) recheckFlag();
       }
       if (atBottom) log.scrollTop = log.scrollHeight;
+      return e.done ? "end" : undefined;
     }, mine.signal);
 
     if (res && res.error === "unauthorized") {
@@ -4024,40 +4084,81 @@ let voiceRun = 0; // raised by Esc, Stop and sign-out: voice work begun before t
 function setVoice(state) {
   voiceState = state;
   document.body.dataset.voice = state;
-  $("voice-state").textContent = VOICE_LABEL[state];
+  $("voice-state").textContent = state === "idle" && !micOn ? "Mic off" : VOICE_LABEL[state];
   document.querySelectorAll(".orb").forEach((o) => o.setAttribute("aria-pressed", String(!!rec)));
 }
 
-const micEnabled = () => { try { return localStorage.getItem("maya_mic") !== "off"; } catch (_) { return true; } };
-function syncMicSwitch() {
-  const on = micEnabled();
+// The microphone switch lives on the server, one per account: Maya's windows can run in different
+// browsers, and Ctrl+Alt+Esc has to reach them all. Each window hears of a change at once.
+const WINDOW = Math.random().toString(36).slice(2, 12);
+let micOn = true;
+let micSending = 0;   // switched here, not confirmed yet: older news from the server must not undo it
+let haltsSeen = null;
+let micRun = 0;
+let voiceAbort = null; // the speech being written down now
+const micEnabled = () => micOn;
+function syncMicSwitch(state) {
   const b = $("mic-switch");
-  if (!b) return;
-  b.textContent = on ? "Mic on" : "Mic off";
-  b.setAttribute("aria-pressed", String(on));
+  b.textContent = micOn ? "Mic on" : "Mic off";
+  b.setAttribute("aria-pressed", String(micOn));
+  b.setAttribute("aria-checked", String(micOn));
+  b.dataset.state = micOn ? state || "idle" : "muted";
+  document.body.dataset.mic = micOn ? "on" : "off";
 }
 syncMicSwitch();
-if ($("mic-switch")) $("mic-switch").addEventListener("click", () => {
-  const next = !micEnabled();
-  try { localStorage.setItem("maya_mic", next ? "on" : "off"); } catch (_) {}
-  micSwitched();
+$("mic-switch").addEventListener("click", async () => {
+  const on = !micOn;
+  micSet(on);
+  micSending++;
+  const r = await api("POST", "/api/mic", { on, window: WINDOW });
+  micSending--;
+  // Off stays off here even when Maya can't be reached; on needs Maya's word.
+  if (!r.ok && on) { micSet(false); $("voice-state").textContent = r.data.error || "Could not switch the microphone on"; }
 });
-function micSwitched() {
+function micSet(on) {
+  micOn = on;
   syncMicSwitch();
-  if (!micEnabled()) {
+  if (!on) {
     voiceRun++;
+    if (voiceAbort) voiceAbort.abort();
     stopListening();
-    if (voiceState === "listening" || voiceState === "transcribing") setVoice("idle");
-  } else if (voiceState === "idle" && $("voice-state").textContent === "Mic is off") {
-    $("voice-state").textContent = "";
+    speechSynthesis.cancel();
+    setVoice("idle");
+  } else if (voiceState === "idle") {
+    setVoice("idle");
+  }
+  drawOrbs();
+}
+function micEvent(e) {
+  if (typeof e.on !== "boolean") return;
+  if (haltsSeen !== null && e.halts > haltsSeen) stopAll();
+  haltsSeen = e.halts;
+  if (!micSending && e.on !== micOn) micSet(e.on);
+  // One microphone: the window that was asked last listens.
+  if (e.state === "listening" && e.window !== WINDOW && rec) { voiceRun++; stopListening(true); setVoice("idle"); }
+  syncMicSwitch(e.state);
+}
+async function micLive() {
+  const run = ++micRun;
+  while (me && run === micRun && !bound.signal.aborted) {
+    await stream("/api/mic/live", undefined, micEvent, bound.signal, "GET");
+    await new Promise((r) => setTimeout(r, 2000));
   }
 }
-// Switched in Maya's other window. The key is null when all of the storage was cleared.
-addEventListener("storage", (e) => { if (e.key === "maya_mic" || e.key === null) micSwitched(); }, { signal: bound.signal });
+const micSays = (state) => { if (me && micOn) api("POST", "/api/mic", { state, window: WINDOW }); };
+
+let seeing = false; // "See screen": off whenever the window opens
+$("see-screen").addEventListener("click", () => {
+  seeing = !seeing;
+  $("see-screen").setAttribute("aria-pressed", String(seeing));
+  $("see-screen").textContent = seeing ? "Seeing screen" : "See screen";
+});
 
 document.querySelectorAll(".orb").forEach((o) => o.addEventListener("click", toggleMic));
 $("converse").addEventListener("change", () => {
   if ($("converse").checked) {
+    // Without a speech model, or muted, it would open the microphone for nothing.
+    if (!me || !me.voice || !micOn) { $("converse").checked = false; toggleMic(); return; }
     if (localVoice) $("speak").checked = true;
     if (!rec) startListening();
   } else if (rec && !rec.speech) {
@@ -4076,7 +4177,7 @@ const MIC_ERROR = {
 function toggleMic() {
   if (!me) return;
   if (!micEnabled()) {
-    $("voice-state").textContent = "Mic is off";
+    $("voice-state").textContent = "Mic off";
     return;
   }
   if (!me.voice) {
@@ -4168,11 +4269,12 @@ async function startListening() {
   proc.connect(ctx.destination);
   speechSynthesis.cancel();
   setVoice("listening");
+  micSays("listening");
   drawOrbs();
 }
 
-// Closes the mic and returns the captured chunks and their sample rate.
-function stopListening() {
+// Closes the mic and returns the captured chunks and their sample rate. `quiet`: what comes next says it.
+function stopListening(quiet) {
   const r = rec;
   rec = null;
   if (!r) return null;
@@ -4182,22 +4284,25 @@ function stopListening() {
   const rate = r.ctx.sampleRate;
   r.ctx.close();
   setVoice(voiceState);
+  if (!quiet) micSays("idle");
   return { chunks: r.chunks, rate };
 }
 
 async function finishUtterance(send) {
-  const got = stopListening();
+  const got = stopListening(send);
   if (!got || !send) { setVoice("idle"); return; }
   setVoice("transcribing");
   const run = voiceRun;
+  const mine = voiceAbort = new AbortController();
   let res, data;
   try {
-    res = await fetch("/api/voice", { method: "POST", headers: auth({ "Content-Type": "audio/wav" }), body: encodeWav(got.chunks, got.rate, 16000) });
+    res = await fetch("/api/voice", { method: "POST", headers: auth({ "Content-Type": "audio/wav" }), body: encodeWav(got.chunks, got.rate, 16000), signal: mine.signal });
     data = await res.json().catch(() => ({}));
   } catch (_) {
     res = { ok: false };
     data = { error: "Could not reach Maya. Try again" };
   }
+  if (voiceAbort === mine) voiceAbort = null;
   if (run !== voiceRun) return;
   if (res.status === 401) { signedOut("Your session ended. Sign in again."); return; }
   if ($("converse").checked && micEnabled()) startListening();
@@ -4214,7 +4319,7 @@ async function finishUtterance(send) {
 }
 
 // A microphone in the middle of a `size` wide picture, over a disc that grows with the sound level.
-function micIcon(g, size, level, disc, ink) {
+function micIcon(g, size, level, disc, ink, muted) {
   const c = size / 2, line = (...p) => { g.beginPath(); g.moveTo(p[0], p[1]); g.lineTo(p[2], p[3]); g.stroke(); };
   g.clearRect(0, 0, size, size);
   g.fillStyle = disc;
@@ -4231,6 +4336,11 @@ function micIcon(g, size, level, disc, ink) {
   g.stroke();
   line(c, c + 7, c, c + 11);
   line(c - 5, c + 11, c + 5, c + 11);
+  if (muted) {
+    g.strokeStyle = "#f85149";
+    g.lineWidth = 2.5;
+    line(c - 10, c - 10, c + 10, c + 10);
+  }
 }
 
 // The button shows the live mic level, so the user can see Maya hears them.
@@ -4247,8 +4357,8 @@ function drawOrbs() {
       rec.analyser.getByteTimeDomainData(wave);
       for (const v of wave) level = Math.max(level, Math.abs(v - 128) / 128);
     }
-    for (const c of canvases) micIcon(c.getContext("2d"), c.width, level, colors[voiceState] || colors.idle, "#ffffff");
-    if (rec || voiceState !== "idle") requestAnimationFrame(frame); else orbLoop = false;
+    for (const c of canvases) micIcon(c.getContext("2d"), c.width, micOn ? level : 0, micOn ? (colors[voiceState] || colors.idle) : "#21262d", micOn ? "#ffffff" : "#8b949e", !micOn);
+    if (micOn && (rec || voiceState !== "idle")) requestAnimationFrame(frame); else orbLoop = false;
   };
   requestAnimationFrame(frame);
 }
@@ -4316,14 +4426,18 @@ $("speak").addEventListener("change", () => {
 
 function speak(text) {
   const voice = voiceFor(heardLanguage);
-  if (!$("speak").checked || !voice || !text) return;
+  if (!micOn || !$("speak").checked || !voice || !text) return;
   speechSynthesis.cancel();
   const said = brief(text);
   const u = new SpeechSynthesisUtterance(said);
   u.voice = voice;
   u.lang = voice.lang;
   caption(said.startsWith("Maya ") ? said : "Maya: " + said);
-  u.onstart = () => { setVoice("speaking"); drawOrbs(); };
+  u.onstart = () => {
+    if (!micOn) { speechSynthesis.cancel(); setVoice("idle"); return; }
+    setVoice("speaking");
+    drawOrbs();
+  };
   u.onend = u.onerror = () => { if (voiceState === "speaking") setVoice(rec ? "listening" : "idle"); };
   speechSynthesis.speak(u);
 }
@@ -4417,12 +4531,15 @@ $("pw-form").addEventListener("submit", async (ev) => {
   $("pw-status").textContent = r.ok ? "Password updated. Other sessions signed out." : (r.data.error || "Could not update password");
 });
 
-  let hudOn = true, hudStopSeen = null, hudMicSeen = null;
+  let hudOn = true, hudStopSeen = null;
   hudSync = async (fold) => {
     if (!hudOn || !me) return;
     const card = [...pendingCards].pop();
     let state;
-    if (card) {
+    if (card && card.d.review) {
+      // The pill has no room for the words that go out, so approving happens in the window.
+      state = { phase: "thinking", caption: "Click to check and approve" };
+    } else if (card) {
       state = { phase: "confirm", caption: "", confirm: { proposal: card.d.proposal, summary: card.d.summary, expires_in: Math.max(0, Math.ceil((card.end - Date.now()) / 1000)) } };
     } else {
       const phase = voiceState === "speaking" ? "speaking" : voiceState === "listening" ? "listening" : chatAbort || voiceState !== "idle" ? "thinking" : "ready";
@@ -4435,10 +4552,6 @@ $("pw-form").addEventListener("submit", async (ev) => {
     if (!r.ok) { if (r.status === 403 || r.status === 404) hudOn = false; return; }
     if (hudStopSeen === null) hudStopSeen = r.data.stop;
     else if (r.data.stop > hudStopSeen) { hudStopSeen = r.data.stop; stopAll(); }
-    // The floating microphone. Presses from before this window was open do not count.
-    const pressed = hudMicSeen !== null && r.data.mic > hudMicSeen;
-    hudMicSeen = r.data.mic;
-    if (pressed && !rec) toggleMic();
     for (const d of r.data.decide || []) {
       const c = [...pendingCards].find((x) => x.d.proposal === d.proposal);
       if (c) c.decide(!!d.allow);
@@ -4449,12 +4562,11 @@ $("pw-form").addEventListener("submit", async (ev) => {
     document.addEventListener("dblclick", (e) => {
       if (!e.target.closest("button, textarea, input, select, label, a, summary, .msg, .modal-dialog")) hudSync(true);
     }, { signal: bound.signal });
-    // Folded, this page's timers sleep; ask at once when it can be seen again.
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) hudSync(); }, { signal: bound.signal });
   }
   stopAll = () => {
     const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking;
     voiceRun++;
+    if (voiceAbort) voiceAbort.abort();
     greetSoon = false;
     if (chatAbort) chatAbort.abort();
     for (const c of [...pendingCards]) c.cancel();
@@ -4468,6 +4580,7 @@ $("pw-form").addEventListener("submit", async (ev) => {
   shellCleanup = () => {
     bound.abort();
     voiceRun++;
+    if (voiceAbort) voiceAbort.abort();
     if (chatAbort) chatAbort.abort();
     clearInterval(hudTimer);
     stopLive();
@@ -4488,6 +4601,20 @@ async function checkSetup() {
     $("setup-form").hidden = false;
     $("setup-name").focus();
   }
+}
+
+// Keep chat history and the active conversation in sync between Maya and Ask Maya windows.
+const chatChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("maya-chat") : null;
+if (chatChannel) {
+  chatChannel.onmessage = async (e) => {
+    if (!e.data || e.data.from === WINDOW || !token || e.data.type !== "sync") return;
+    await loadChatHistory();
+    if (!chatAbort && current === "chat") {
+      const r = await api("GET", "/api/chats").catch(() => ({ ok: false }));
+      const latest = r.ok && r.data && r.data.chats && r.data.chats[0];
+      if (latest && latest.id) await openSavedChat(latest.id);
+    }
+  };
 }
 
 // sessionStorage is per window, so the "Ask Maya" window borrows the sign-in of an open Maya window

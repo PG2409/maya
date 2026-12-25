@@ -1,7 +1,8 @@
 //! Desktop actions the user asks for by voice or text: "open downloads", "open notepad",
 //! "open github.com", "search the web for rust traits". The whole request must match a fixed
 //! allowlist, parsed on this laptop. The model never picks or runs an action: Maya asks first,
-//! and for personal accounts remembers opening folders, apps and websites after Allow.
+//! and for personal accounts remembers opening folders, apps and websites, and looking at the
+//! screen, after Allow. Sending anything is asked for every time, with the words that go out.
 
 use crate::maya::jobs::url_encode;
 
@@ -26,9 +27,27 @@ pub enum Action {
     News(Option<String>),
     /// A YouTube search, opened in the default browser.
     YouTube(String),
+    /// Writes an email in the browser and stops before Send.
+    Draft(Draft),
+    /// One step that can't be taken back (Send), on the window Maya last worked in.
+    Approve(crate::maya::control::Gate),
 }
 
-pub const HELP: &str = "I can open a folder (open downloads), any app on your Start menu (open WhatsApp), a website (open example.com), search the web and read you the results (search the web for ...), read today's news (give me today's news), look at your screen (what's on my screen?) or do a task with your mouse and keyboard (use my computer to ...).";
+/// An email to write. What the user did not say stays empty for them to fill in.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Draft {
+    /// The user's own account to write from.
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub subject: String,
+    /// The user's own words.
+    pub body: String,
+    /// What it should be about, when the model has to write it.
+    pub about: Option<String>,
+    pub outlook: bool,
+}
+
+pub const HELP: &str = "I can open a folder (open downloads), any app on your Start menu (open WhatsApp), a website (open example.com), search the web and read you the results (search the web for ...), read today's news (give me today's news), look at your screen (what's on my screen?), write an email (draft an email to ... saying ...) or do a task with your mouse and keyboard (use my computer to ...).";
 
 /// Polite openers removed before matching ("hi maya, can you please open ...").
 const POLITE: [&str; 26] = [
@@ -37,7 +56,9 @@ const POLITE: [&str; 26] = [
     "you need to ", "i want to ",
 ];
 /// Common misspellings, fixed word by word before matching ("serch youtube").
-const TYPOS: [(&str, &str); 10] = [
+const TYPOS: [(&str, &str); 22] = [
+    ("anlyze", "analyze"), ("analize", "analyze"), ("analyse", "analyze"), ("anlayze", "analyze"), ("analysis", "analyze"), ("analaysis", "analyze"), ("anaylsis", "analyze"), ("analsis", "analyze"),
+    ("sayning", "saying"), ("sayin", "saying"), ("sreen", "screen"), ("scren", "screen"),
     ("serch", "search"), ("seach", "search"), ("searh", "search"), ("sarch", "search"), ("youtub", "youtube"),
     ("whatsap", "whatsapp"), ("whatsapps", "whatsapp"), ("watsapp", "whatsapp"), ("watsap", "whatsapp"), ("whatapp", "whatsapp"),
 ];
@@ -60,6 +81,17 @@ const SCREEN_VERBS: [&str; 9] = ["see ", "look at ", "read ", "check ", "what's 
 const SCREEN_NOUNS: [&str; 12] = [
     "my screen", "my desktop", "the screen", "my display", "my computer screen", "this screen", "my laptop screen", "my laptop", "my pc screen", "my pc", "my monitor",
     "my computer",
+];
+/// "analyze my screen and tell me what this is": one of these and the screen, in one request.
+const LOOK_WORDS: [&str; 26] = [
+    "analyze", "analyzing", "look", "see", "read", "check", "describe", "explain", "tell", "what", "whats", "what's", "where", "which", "who", "identify", "summarize", "summarise", "help", "translate", "find", "show", "watch", "view", "scan", "solve",
+];
+const ON_SCREEN: [&str; 11] = ["my screen", "the screen", "this screen", "on screen", "on-screen", "my display", "the display", "my monitor", "the monitor", "my computer screen", "my laptop screen"];
+/// A request that also does something is a task, not a question about the screen.
+const DOING: [&str; 16] = ["delete", "open", "click", "type", "send", "close", "press", "scroll", "write", "record", "recorder", "recording", "saver", "protector", "share", "turn"];
+/// "What is this?" asked from the small window points at the app behind it.
+const POINTING: [&str; 17] = [
+    "what is this", "what's this", "whats this", "what is that", "what am i looking at", "explain this", "describe this", "analyze this", "read this", "summarize this", "summarise this", "translate this", "what does this mean", "what does this say", "help me with this", "tell me about this", "who is this",
 ];
 /// Longest screen text handed to the model.
 pub const SCREEN_CHARS: usize = 3000;
@@ -142,6 +174,126 @@ fn clean_text(text: &str) -> String {
     join_steps(&fixed)
 }
 
+fn words(t: &str) -> Vec<String> {
+    t.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '-')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// A question about what is on the screen, however it is worded.
+fn about_screen(t: &str) -> bool {
+    let (lower, words) = (t.to_lowercase(), words(t));
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    ON_SCREEN.iter().any(|n| lower.contains(n)) && has(&LOOK_WORDS) && !has(&DOING) && !["how to ", "how do i ", "how can i "].iter().any(|p| lower.contains(p))
+}
+
+/// "What is this?" and the like: about the screen when it is asked over another app.
+pub fn points_at_screen(text: &str) -> bool {
+    let fixed = clean_text(text);
+    let t = strip_polite(&fixed, &[]).to_lowercase();
+    POINTING.iter().any(|p| t.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ',', '?'])))
+}
+
+/// "send it", "send that hi message", "now press send": what was written last goes out. A new
+/// message ("send hi to mom") is not this.
+pub fn wants_send(text: &str) -> bool {
+    let fixed = clean_text(text);
+    let t = strip_polite(&fixed, &["yes ", "yes, ", "and ", "then "]).to_lowercase();
+    if matches!(t.as_str(), "send" | "press send" | "hit send" | "click send" | "click on send" | "press the send button" | "click the send button") {
+        return true;
+    }
+    let Some(rest) = t.strip_prefix("send ") else { return false };
+    let w = words(rest);
+    let ends = ["it", "that", "this", "message", "msg", "mail", "email", "draft", "reply", "text"];
+    w.len() <= 12
+        && w.first().is_some_and(|f| matches!(f.as_str(), "it" | "that" | "this" | "the" | "my"))
+        && w.last().is_some_and(|l| ends.contains(&l.as_str()))
+        && !w.iter().any(|x| x == "to")
+}
+
+fn email_address(w: &str) -> Option<String> {
+    let w = w.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+    let (name, host) = w.split_once('@')?;
+    let ok = !name.is_empty()
+        && w.len() <= 254
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+        && host.contains('.')
+        && host.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    ok.then(|| w.to_string())
+}
+
+/// Longest email body put in the address the browser opens.
+const MAX_BODY: usize = 1500;
+
+/// "draft an email to a@b.c saying ...", "open email from me@x.y and draft mail saying ...".
+fn email_draft(t: &str) -> Option<Draft> {
+    // Same length as `t` byte for byte, so positions found here fit `t` too.
+    let lower = t.to_ascii_lowercase();
+    let first_of = |marks: &[&str]| marks.iter().filter_map(|m| lower.find(m).map(|i| (i, i + m.len()))).min();
+    let said = first_of(&[" saying that ", " saying ", " that says ", " which says ", " with the message ", " with message ", " with the body ", " with body ", " body: ", ": "]);
+    let about = first_of(&[" about ", " regarding "]);
+    let head_end = [said, about].iter().flatten().map(|m| m.0).min().unwrap_or(t.len());
+    let head = &t[..head_end];
+    let hw = words(head);
+    let is = |list: &[&str]| hw.iter().any(|w| list.contains(&w.as_str()));
+    let starts = hw.first().is_some_and(|w| matches!(w.as_str(), "open" | "draft" | "write" | "compose" | "send" | "make" | "create" | "prepare" | "email" | "mail" | "start"));
+    let mail_verb = matches!(hw.first().map(String::as_str), Some("email" | "mail"));
+    if !starts || !is(&["mail", "email", "e-mail", "gmail", "outlook"]) || is(&["whatsapp"]) {
+        return None;
+    }
+    let mut d = Draft { outlook: is(&["outlook", "hotmail"]), ..Draft::default() };
+    let mut before = "";
+    for w in head.split_whitespace() {
+        if let Some(a) = email_address(w) {
+            // "form" is how "from" is often typed.
+            if matches!(before.to_ascii_lowercase().as_str(), "from" | "form" | "frm" | "using" | "with") {
+                d.from.get_or_insert(a);
+            } else {
+                d.to.get_or_insert(a);
+            }
+        }
+        before = w;
+    }
+    if let Some(i) = lower[..head_end].find(" subject ") {
+        d.subject = t[i + 9..head_end].trim().trim_matches(['"', ',']).chars().take(MAX_QUERY).collect();
+    }
+    // What comes first wins: "about the trip: ..." has the words after the colon in it.
+    match (said, about) {
+        (Some(s), a) if a.is_none_or(|a| s.0 < a.0) => d.body = t[s.1..].trim().trim_matches('"').to_string(),
+        (_, Some(a)) => d.about = Some(t[a.1..].trim().to_string()),
+        _ => {}
+    }
+    let wrote = !d.body.is_empty() || d.about.as_ref().is_some_and(|a| !a.is_empty());
+    let drafting = mail_verb || is(&["draft", "write", "compose", "send", "make", "create", "prepare"]);
+    ((wrote || (d.to.is_some() && drafting)) && drafting && d.body.chars().count() <= MAX_BODY).then_some(d)
+}
+
+/// The address that opens the draft, filled in, in the user's own signed-in mail.
+pub fn compose_url(d: &Draft) -> String {
+    // A plus is a space in some mail pages and a plus in others; %20 is a space in all.
+    let e = |s: &str| url_encode(s).replace('+', "%20");
+    let to = d.to.as_deref().map(e).unwrap_or_default();
+    if d.outlook {
+        return format!("https://outlook.live.com/mail/0/deeplink/compose?to={to}&subject={}&body={}", e(&d.subject), e(&d.body));
+    }
+    let from = d.from.as_deref().map(|f| format!("&authuser={}", e(f))).unwrap_or_default();
+    format!("https://mail.google.com/mail/?view=cm&fs=1{from}&to={to}&su={}&body={}", e(&d.subject), e(&d.body))
+}
+
+/// "click Save", "scroll down", "type hello in notepad": said to the computer, not to the model.
+fn direct_task(t: &str) -> bool {
+    let w = words(t);
+    let starts = |p: &[&str]| p.iter().any(|p| strip_prefix_ci(t, p).is_some());
+    let has = |list: &[&str]| w.iter().any(|x| list.contains(&x.as_str()));
+    if starts(&["click ", "double click ", "double-click ", "right click ", "right-click ", "scroll down", "scroll up", "switch to ", "minimize ", "minimise ", "maximize ", "maximise "]) {
+        return w.len() >= 2;
+    }
+    if strip_prefix_ci(t, "press ").is_some() {
+        return has(&["enter", "tab", "ctrl", "alt", "shift", "backspace", "key", "button", "escape", "space"]);
+    }
+    // "type hello in notepad" names a place; "type of rock" is a question.
+    (starts(&["type "]) && w.get(1).is_some_and(|x| x != "of") && has(&["in", "into", "there", "here"]))
+        || (starts(&["draft ", "write ", "send ", "reply "]) && has(&["telegram", "teams", "slack", "discord", "messenger", "instagram", "signal"]))
+}
+
 fn strip_polite<'a>(mut t: &'a str, extra: &[&str]) -> &'a str {
     t = t.trim().trim_end_matches(['.', '!', '?']).trim();
     loop {
@@ -189,7 +341,21 @@ pub fn parse(text: &str) -> Option<Action> {
         return (!task.is_empty() && task.chars().count() <= crate::maya::control::MAX_TASK_CHARS).then(|| Action::Control(task.to_string()));
     }
     if let Some(rest) = SCREEN_VERBS.iter().find_map(|v| strip_prefix_ci(t, v)) {
-        return SCREEN_NOUNS.iter().any(|n| rest.trim().eq_ignore_ascii_case(n)).then_some(Action::Screen);
+        if SCREEN_NOUNS.iter().any(|n| rest.trim().eq_ignore_ascii_case(n)) {
+            return Some(Action::Screen);
+        }
+    }
+    if about_screen(t) {
+        return Some(Action::Screen);
+    }
+    if let Some(d) = email_draft(t) {
+        return Some(Action::Draft(d));
+    }
+    if ["open my email", "open email", "open my mail", "open mail", "open my inbox", "open gmail", "open my gmail", "check my email", "check my mail", "check my inbox"].iter().any(|m| t.eq_ignore_ascii_case(m)) {
+        return Some(Action::Url("https://mail.google.com/".into()));
+    }
+    if direct_task(t) {
+        return (t.chars().count() <= crate::maya::control::MAX_TASK_CHARS).then(|| Action::Control(t.to_string()));
     }
     if let Some(q) = youtube(t) {
         return Some(Action::YouTube(q));
@@ -359,7 +525,18 @@ pub fn describe(a: &Action) -> String {
         Action::News(Some(t)) => format!("Open news about \u{201c}{t}\u{201d} in your browser, then read the headlines off your screen to answer"),
         Action::Installed(name, _) => format!("Open {name}"),
         Action::YouTube(q) => format!("Search YouTube for \u{201c}{q}\u{201d} in your browser"),
-        Action::Screen => "Look at your screen: read its words and the names of open windows, on this laptop only, for one answer".into(),
+        Action::Screen => "Look at your screen: a picture of it, its words and the names of open windows, on this laptop only, for one answer".into(),
+        Action::Draft(d) => {
+            let part = |label: &str, v: Option<&str>| v.filter(|v| !v.is_empty()).map(|v| format!(" {label} {v}")).unwrap_or_default();
+            format!(
+                "Write an email{}{}{}{} in your browser, and stop before sending it",
+                part("from", d.from.as_deref()),
+                part("to", d.to.as_deref()),
+                part("about", d.about.as_deref()),
+                if d.body.is_empty() { String::new() } else { format!(" saying \u{201c}{}\u{201d}", d.body) }
+            )
+        }
+        Action::Approve(g) => format!("{}. This can't be undone", g.what),
         Action::Control(t) => format!("Use your mouse and keyboard to: {t} (up to {} steps; press Esc to stop)", crate::maya::control::MAX_STEPS),
     }
 }
@@ -376,25 +553,67 @@ pub fn address(a: &Action) -> Option<String> {
     }
 }
 
+/// Web addresses only: Windows would also start a program or a file given here.
+fn is_web(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"')
+}
+
+/// Opens the default browser. Not through explorer.exe: it opens the Documents folder for an address with "?".
+#[cfg(windows)]
+fn open_address(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    if !is_web(url) {
+        return Err("That is not a web address".into());
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, file) = (wide("open"), wide(url));
+    let none = std::ptr::null();
+    // SAFETY: both strings end in 0 and outlive the call; the other pointers may be null.
+    let code = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), none, none, SW_SHOWNORMAL) } as isize;
+    // Windows' rule: above 32 is success.
+    if code > 32 { Ok(()) } else { Err(format!("Windows could not open the browser (code {code})")) }
+}
+
+#[cfg(not(windows))]
+fn open_address(_: &str) -> Result<(), String> {
+    Err("Desktop actions work on Windows only".into())
+}
+
 /// Runs the action. Programs get their argument directly, never through a shell.
+/// If a built-in Windows app executable is missing (e.g. Store-only Paint), falls back to the Start menu entry.
 pub fn run(a: &Action) -> Result<(), String> {
+    run_with(a, &find_app)
+}
+
+fn run_with(a: &Action, fallback: &dyn Fn(&str) -> Option<Action>) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("Desktop actions work on Windows only".into());
     }
     let (program, arg) = match a {
         Action::Folder(_, shell) => ("explorer.exe", format!("shell:{shell}")),
         Action::App(_, prog, arg) => (*prog, arg.to_string()),
-        Action::Url(_) | Action::Search(_) | Action::News(_) | Action::YouTube(_) => ("explorer.exe", address(a).unwrap_or_default()),
+        Action::Url(_) | Action::Search(_) | Action::News(_) | Action::YouTube(_) => return open_address(&address(a).unwrap_or_default()),
         Action::Installed(_, id) if app_id_ok(id) => ("explorer.exe", format!("shell:AppsFolder\\{id}")),
         Action::Installed(name, _) => return Err(format!("{name} was not found on this computer")),
         Action::Screen => return Err("Use read_screen for this".into()),
-        Action::Control(_) => return Err("Use control::run_task for this".into()),
+        Action::Control(_) | Action::Draft(_) | Action::Approve(_) => return Err("This runs step by step in the task loop".into()),
     };
     let mut cmd = std::process::Command::new(program);
     if !arg.is_empty() {
         cmd.arg(arg);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start {program}: {e}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Action::App(label, _, _) = a {
+                if let Some(alt @ Action::Installed(_, _)) = fallback(label) {
+                    return run_with(&alt, &|_| None);
+                }
+            }
+            return Err(format!("Could not start {program}: {e}"));
+        }
+        Err(e) => return Err(format!("Could not start {program}: {e}")),
+    };
     // Reap it in the background; the app it opened keeps running on its own.
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -402,50 +621,45 @@ pub fn run(a: &Action) -> Result<(), String> {
     Ok(())
 }
 
-// Primary screen at full resolution (DPI-aware), recognised by the OCR built into Windows. The
-// picture stays in memory and is never written to disk; only the text comes back.
-const SCREEN_PS: &str = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Runtime.WindowsRuntime; \
-Add-Type -Name Dpi -Namespace Maya -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();'; \
-$null = [Maya.Dpi]::SetProcessDPIAware(); \
-'Open windows:'; Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { '- ' + $_.MainWindowTitle }; \
-$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \
-$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; \
-$g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); $g.Dispose(); \
-$ms = New-Object System.IO.MemoryStream; $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp); $bmp.Dispose(); $ms.Position = 0; \
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]; \
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]; \
-$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]; \
-function Wait-Op($op, $type) { $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op)); $null = $task.Wait(-1); $task.Result }; \
-$ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms); \
-$dec = Wait-Op ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
-$sb = Wait-Op ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
-$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages(); \
-if (-not $eng) { throw 'No Windows text-recognition language is installed' }; \
-$r = Wait-Op ($eng.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult]); \
-'Words on the screen:'; $r.Lines | ForEach-Object { $_.Text }";
+/// What is on the screen the user works on, right now, without Maya's own windows: open windows,
+/// what the front one says of itself (its buttons and fields), the words seen, and a picture.
+#[cfg(windows)]
+pub fn read_screen(picture: bool) -> Result<crate::maya::screen::Seen, String> {
+    crate::maya::control::see_screen(picture).and_then(|(text, picture)| {
+        let text = tidy_screen(&text);
+        // A photo has no words on it: the picture alone is still an answer.
+        if text.is_none() && picture.is_none() {
+            return Err("No words could be read on the screen".into());
+        }
+        Ok(crate::maya::screen::Seen { text: text.unwrap_or_else(|| "(no words on the screen)".into()), picture })
+    })
+}
 
-/// What is on the screen right now, as text: open window titles, then the words seen on screen.
-/// shortcut: words only (Windows OCR), no pictures or layout; use a local vision model once the user approves downloading one.
-pub fn read_screen() -> Result<String, String> {
-    if !cfg!(windows) {
-        return Err("Reading the screen works on Windows only".into());
-    }
-    let text = powershell(SCREEN_PS, 20).map_err(|e| if e.contains("too long") { "Reading the screen took too long".to_string() } else { "Could not read the screen".to_string() })?;
-    tidy_screen(&text).ok_or_else(|| "No words could be read on the screen".into())
+#[cfg(not(windows))]
+pub fn read_screen(_picture: bool) -> Result<crate::maya::screen::Seen, String> {
+    Err("Reading the screen works on Windows only".into())
 }
 
 /// Runs a fixed PowerShell script (never user text) and returns what it printed, or an error
 /// when it fails or runs past `secs`.
 pub fn powershell(script: &str, secs: u64) -> Result<String, String> {
+    powershell_fed(script, Vec::new(), secs)
+}
+
+/// The same, with `input` for the script to read: pictures go this way, never through a file.
+pub fn powershell_fed(script: &str, input: Vec<u8>, secs: u64) -> Result<String, String> {
     let mut child = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("Could not start PowerShell: {e}"))?;
     let mut out = child.stdout.take().ok_or("PowerShell gave no output")?;
+    if let Some(mut to) = child.stdin.take() {
+        // On its own thread: a script that never reads must not hold this one up.
+        std::thread::spawn(move || std::io::Write::write_all(&mut to, &input));
+    }
     // Read while it runs, so a full pipe can never stall it.
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -535,6 +749,10 @@ mod tests {
         assert_eq!(parse("go to http://example.org?q=1"), Some(Action::Url("http://example.org?q=1".into())));
         assert_eq!(parse("search the web for Rust traits"), Some(Action::Search("Rust traits".into())));
         assert_eq!(address(&Action::Search("a&b c".into())).as_deref(), Some("https://duckduckgo.com/?q=a%26b+c"));
+        assert!(is_web("https://duckduckgo.com/?q=a%26b+c"));
+        for bad in ["", "calc.exe", "file:///C:/x.exe", "ms-settings:", "https://a.com/ x", "https://a.com/\"x"] {
+            assert!(!is_web(bad) && open_address(bad).is_err(), "{bad}");
+        }
 
         // Ordinary messages stay chat, and nothing outside the allowlist runs.
         for chat in [
@@ -651,9 +869,22 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
         for ask in ["hi can you see my desktop", "Can you see my screen?", "what's on my screen", "look at my screen please", "Maya, read the screen", "do you see my desktop"] {
             assert_eq!(parse(ask), Some(Action::Screen), "{ask}");
         }
-        for chat in ["see my screen and delete everything", "look at my screen recorder settings", "open desktop", "read my email"] {
+        for chat in ["see my screen and delete everything", "look at my screen recorder settings", "open desktop", "read my email", "how do I clean my screen, tell me", "what screen size is best"] {
             assert_ne!(parse(chat), Some(Action::Screen), "{chat}");
         }
+        // The user's own messages, which got "I cannot analyze your screen".
+        for ask in [
+            "analysis my screen and tell what is this stucture and where is this located and more informaiton fo rhtis",
+            "analaysis my screen and give me informaiton about this stucture",
+            "analyze my screen and tell me what this structure is",
+            "what is on my screen right now",
+        ] {
+            assert_eq!(parse(ask), Some(Action::Screen), "{ask}");
+        }
+        for ask in ["what is this", "What's this?", "explain this please", "what is this building"] {
+            assert!(points_at_screen(ask), "{ask}");
+        }
+        assert!(!points_at_screen("what is thistle") && !points_at_screen("what is rust"));
         assert_eq!(parse("open desktop"), Some(Action::Folder("Desktop", "Desktop")));
         assert_eq!(parse("Maya, use my computer to open notepad and type hello."), Some(Action::Control("open notepad and type hello".into())));
         assert_eq!(parse("take control and rename the file"), Some(Action::Control("rename the file".into())));
@@ -664,6 +895,47 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
         assert_eq!(tidy_screen("Open windows:\r\n- Notepad\r\n\r\nWords on the screen:\r\n  \r\n"), None);
         assert_eq!(tidy_screen("Open windows:\n- Notepad\n\nWords on the screen:\nHello  \n").as_deref(), Some("Open windows:\n- Notepad\nWords on the screen:\nHello"));
         assert_eq!(tidy_screen(&format!("Words on the screen:\n{}", "x".repeat(9000))).map(|t| t.chars().count()), Some(SCREEN_CHARS));
+    }
+
+    /// More of the user's own messages: these got "I can't directly open your email".
+    #[test]
+    fn test_emails_are_drafted_with_what_the_user_said_and_nothing_else() {
+        let d = |t: &str| match parse(t) {
+            Some(Action::Draft(d)) => d,
+            other => panic!("{t}: {other:?}"),
+        };
+        let own = d("open email form parthgohil249@gmail.com and draft mail sayning i am at home");
+        assert_eq!((own.from.as_deref(), own.to.as_deref(), own.body.as_str()), (Some("parthgohil249@gmail.com"), None, "i am at home"));
+        let to = d("open email draft to a.b+c@example.co.in saying I am at home");
+        assert_eq!((to.from.as_deref(), to.to.as_deref(), to.body.as_str()), (None, Some("a.b+c@example.co.in"), "I am at home"));
+        assert_eq!(compose_url(&to), "https://mail.google.com/mail/?view=cm&fs=1&to=a.b%2Bc%40example.co.in&su=&body=I%20am%20at%20home");
+        assert!(compose_url(&own).contains("&authuser=parthgohil249%40gmail.com&to=&"));
+        let s = d("write an email to a@b.com with subject Trip plan saying see you & bye");
+        assert_eq!((s.subject.as_str(), s.body.as_str()), ("Trip plan", "see you & bye"));
+        assert!(compose_url(&s).ends_with("&su=Trip%20plan&body=see%20you%20%26%20bye"));
+        assert_eq!(d("draft an email to a@b.com about the late invoice").about.as_deref(), Some("the late invoice"));
+        assert!(compose_url(&d("write a mail in outlook to a@b.com saying hi")).starts_with("https://outlook.live.com/"));
+        for chat in ["what is email", "how do I write an email", "read my email", "is a@b.com a valid email", "write a poem about mail", "open whatsapp and mail"] {
+            assert!(!matches!(parse(chat), Some(Action::Draft(_))), "{chat}: {:?}", parse(chat));
+        }
+        assert_eq!(parse("open my email"), Some(Action::Url("https://mail.google.com/".into())));
+        assert!(run(&Action::Draft(to)).is_err(), "only the watched task loop opens drafts");
+    }
+
+    #[test]
+    fn test_send_that_means_the_last_draft_and_direct_orders_are_tasks() {
+        for yes in ["send that hi message", "send it", "Send that.", "now send the email", "ok maya send this", "press send", "yes, send it", "please send the draft"] {
+            assert!(wants_send(yes), "{yes}");
+        }
+        for no in ["send hi to mom on whatsapp", "send that file to bob", "send the report", "how do I send it", "sending", "send"].iter().take(5) {
+            assert!(!wants_send(no), "{no}");
+        }
+        for task in ["click Save", "scroll down", "type hello in notepad", "press ctrl s", "switch to notepad"] {
+            assert_eq!(parse(task), Some(Action::Control(task.into())), "{task}");
+        }
+        for chat in ["type of rock in the sea", "press release for my startup", "click", "write a poem", "send me a joke"] {
+            assert!(!matches!(parse(chat), Some(Action::Control(_))), "{chat}");
+        }
     }
 
     #[test]
@@ -700,5 +972,20 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
         assert_eq!(app_then_task("open spotify then play lofi"), Some(("spotify".into(), "open spotify and play lofi".into())));
         assert_eq!(app_then_task("open spotify"), None);
         assert_eq!(app_then_task("open C:\\x.exe and run it"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_missing_app_exe_falls_back_to_installed_store_app() {
+        let called = std::cell::RefCell::new(None);
+        let missing = Action::App("Paint", "definitely-missing-paint-exe-for-test.exe", "");
+        let err = run_with(&missing, &|label| {
+            *called.borrow_mut() = Some(label.to_string());
+            // Bad app id ensures we verify the fallback ran without launching a real window.
+            Some(Action::Installed("Paint".into(), "bad/id;rejected".into()))
+        })
+        .unwrap_err();
+        assert_eq!(called.borrow().as_deref(), Some("Paint"));
+        assert_eq!(err, "Paint was not found on this computer");
     }
 }
