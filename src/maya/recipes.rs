@@ -6,7 +6,7 @@ use crate::maya::board::store::BoardStore;
 use crate::maya::board::{Board, ContextKind, ContextNode, Event, Role, TaskStatus};
 use crate::maya::graph1::graph::TaskNode;
 use crate::maya::graph1::mood::{Mood, MoodEvent};
-use crate::maya::jobs::{self, PlaylistItem};
+use crate::maya::dispatch::{self, PlaylistItem};
 use crate::maya::planner;
 use crate::maya::swarm::{node, output, require, step, tokens};
 use crate::maya::tools::Tool;
@@ -48,6 +48,15 @@ pub enum Recipe {
         #[serde(default)]
         then: Option<Then>,
     },
+    /// Multi-step team plan (formerly the `agents` background job).
+    Agents,
+    /// Code fix or plan (formerly the `code_fix` background job).
+    CodeFix {
+        #[serde(default)]
+        plan_only: bool,
+    },
+    /// Document summary (formerly the `doc` background job).
+    Doc,
 }
 
 /// Something that can't be taken back, so it waits for the user's OK.
@@ -183,6 +192,43 @@ pub fn files(space: &Path, text: &str, root: &str, then: Option<Then>, space_kin
     for s in steps {
         store.append(Event::Task(s))?;
     }
+    Ok(store)
+}
+
+/// Multi-step team plan recipe on the unified board spine.
+pub fn agents(space: &Path, text: &str, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
+    let mut store = start(space, text, &Recipe::Agents, space_kind, user_id)?;
+    store.append(Event::Task(step("write", Role::Leader, format!("Break down and plan this request: {text}"), &[])))?;
+    store.append(Event::Task(step("check", Role::Auditor, "Check that every step is clear, safe, and complete".into(), &["write".into()])))?;
+    Ok(store)
+}
+
+/// Code fix (or plan-only) recipe on the unified board spine. Ends waiting for Apply.
+pub fn code_fix(space: &Path, text: &str, code: &str, plan_only: bool, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
+    let mut store = start(space, text, &Recipe::CodeFix { plan_only }, space_kind, user_id)?;
+    if !code.trim().is_empty() {
+        store.append(Event::Context(node("code".into(), ContextKind::Symbol, "you", code, 1)))?;
+    }
+    let ask = if plan_only {
+        format!("Write a clear step-by-step fix plan without changing code. Request: {text}")
+    } else {
+        format!("Fix this code and return the changed code in full. Request: {text}")
+    };
+    store.append(Event::Task(step("write", Role::Coder, ask, &[])))?;
+    if !code.trim().is_empty() {
+        require(&mut store, "write", "code")?;
+    }
+    store.append(Event::Task(step("check", Role::Auditor, "Check that the fix or plan solves the request without breaking existing behavior".into(), &["write".into()])))?;
+    Ok(store)
+}
+
+/// Document summary recipe on the unified board spine.
+pub fn doc(space: &Path, text: &str, document: &str, space_kind: &str, user_id: &str) -> Result<BoardStore, String> {
+    let mut store = start(space, text, &Recipe::Doc, space_kind, user_id)?;
+    store.append(Event::Context(node("doc".into(), ContextKind::DocSection, "you", document, 1)))?;
+    store.append(Event::Task(step("write", Role::Doc, format!("Summarize this document clearly. Request: {text}"), &[])))?;
+    require(&mut store, "write", "doc")?;
+    store.append(Event::Task(step("check", Role::Auditor, "Check that every claim in the summary comes from the document".into(), &["write".into()])))?;
     Ok(store)
 }
 
@@ -501,7 +547,7 @@ pub fn judge(b: &Board, r: &Recipe) -> Option<(bool, String)> {
     let refuse = |why: String| Some((false, why));
     match r {
         Recipe::Learn { minutes } => {
-            let items = jobs::parse_playlist(made, *minutes);
+            let items = dispatch::parse_playlist(made, *minutes);
             let total: u32 = items.iter().map(|i| i.minutes).sum();
             if items.len() < 3 {
                 return refuse("fewer than 3 lines look like: topic | minutes | search words".into());
@@ -521,6 +567,7 @@ pub fn judge(b: &Board, r: &Recipe) -> Option<(bool, String)> {
             invented_number(made, &with_sums(&format!("{}\n{asked}", source(b)))).and_then(|n| refuse(format!("{n} is not in the files that were read")))
         }
         Recipe::Shared { .. } => invented_number(made, &with_sums(&team_source(b))).and_then(|n| refuse(format!("{n} is not in anyone's notes. Leave it out"))),
+        Recipe::Agents | Recipe::CodeFix { .. } | Recipe::Doc => None,
     }
 }
 
@@ -612,7 +659,7 @@ pub fn fit_videos(items: &[PlaylistItem], found: &[Vec<Video>], minutes: u32) ->
 /// The plan's topics, for the video step and the page.
 pub fn topics(b: &Board) -> Option<(Vec<PlaylistItem>, u32)> {
     let Some(Recipe::Learn { minutes }) = of(b) else { return None };
-    Some((jobs::parse_playlist(&output(b, "write")?.text, minutes), minutes))
+    Some((dispatch::parse_playlist(&output(b, "write")?.text, minutes), minutes))
 }
 
 #[cfg(test)]
@@ -627,7 +674,7 @@ mod tests {
         let details = json!({ "items": [{ "id": "aaaaaaaaaaa", "snippet": { "title": "T", "channelTitle": "C" }, "contentDetails": { "duration": "PT14M" } }] });
         let v = videos_in(&details, &ids);
         assert_eq!((v[0].minutes, v[0].channel.as_str()), (14, "C"));
-        let items = jobs::parse_playlist("A | 15 | a\nB | 15 | b\nC | 30 | c", 60);
+        let items = dispatch::parse_playlist("A | 15 | a\nB | 15 | b\nC | 30 | c", 60);
         let long = Video { id: "bbbbbbbbbbb".into(), minutes: 300, ..v[0].clone() };
         let plan = fit_videos(&items, &[v.clone(), vec![v[0].clone(), long]], 40);
         assert_eq!(plan.len(), 2, "the last one no longer fits: {plan:?}");
@@ -720,5 +767,23 @@ mod tests {
         assert!(invented_number("up 30%", "30 units").is_some() && invented_number("up 30 %", "30 percent more").is_none());
         assert_eq!(summary("It grew.\n```json\n{\"a\":1}\n```"), "It grew.");
         assert_eq!(json_in("} {"), None);
+    }
+
+    #[test]
+    fn test_job_recipes_end_in_auditor_check() {
+        let dir = std::env::temp_dir().join(format!("maya_job_recipes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = agents(&dir, "plan the launch", "personal", "u1").unwrap();
+        assert_eq!(of(a.board()), Some(Recipe::Agents));
+        assert_eq!(a.board().tasks["check"].role, Some(Role::Auditor));
+        let c = code_fix(&dir, "fix divide by zero", "fn f(a: i32, b: i32) -> i32 { a / b }", false, "personal", "u1").unwrap();
+        assert_eq!(of(c.board()), Some(Recipe::CodeFix { plan_only: false }));
+        assert_eq!(c.board().tasks["check"].role, Some(Role::Auditor));
+        let p = code_fix(&dir, "plan fix", "fn f() {}", true, "office", "u1").unwrap();
+        assert_eq!(of(p.board()), Some(Recipe::CodeFix { plan_only: true }));
+        let d = doc(&dir, "summarize report", "Q4 sales grew 10%.", "office", "u1").unwrap();
+        assert_eq!(of(d.board()), Some(Recipe::Doc));
+        assert_eq!(d.board().tasks["check"].role, Some(Role::Auditor));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

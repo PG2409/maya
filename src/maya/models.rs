@@ -18,6 +18,84 @@ const HEALTH_CHARS: usize = 1200;
 /// weights over a real vocabulary score near ln(50,000) = 10.8.
 const HEALTH_LIMIT: f32 = 6.0;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelCapability {
+    pub vision: bool,
+    pub video: bool,
+    pub hearing: bool,
+    pub tool_calling: bool,
+    pub reasoning: bool,
+    pub max_context: usize,
+}
+
+impl ModelCapability {
+    /// True when `self` satisfies every ability requested in `need`.
+    pub fn meets(&self, need: &Self) -> bool {
+        (!need.vision || self.vision)
+            && (!need.video || self.video)
+            && (!need.hearing || self.hearing)
+            && (!need.tool_calling || self.tool_calling)
+            && (!need.reasoning || self.reasoning)
+            && (need.max_context == 0 || self.max_context >= need.max_context)
+    }
+
+    /// Plain-words description of the first missing ability, if any.
+    pub fn missing_message(&self, need: &Self) -> Option<String> {
+        if need.vision && !self.vision {
+            return Some("No model here can see pictures. Add UI-TARS or Qwen3.5-9B on the Models page.".into());
+        }
+        if need.video && !self.video {
+            return Some("No model here can watch videos. Add a vision model on the Models page.".into());
+        }
+        if need.hearing && !self.hearing {
+            return Some("No model here can hear sound clips. Set up Whisper in Settings.".into());
+        }
+        if need.tool_calling && !self.tool_calling {
+            return Some("No model here supports tool calling.".into());
+        }
+        if need.reasoning && !self.reasoning {
+            return Some("No model here supports reasoning mode.".into());
+        }
+        None
+    }
+}
+
+/// Reads what a model on disk can do strictly from its files (never from its folder name).
+pub fn capability(dir: &Path) -> ModelCapability {
+    if TefqMoeEngine::is_tefq_pack_dir(dir) {
+        let manifest = std::fs::read_to_string(dir.join("manifest.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let max_context = manifest
+            .as_ref()
+            .and_then(|m| m.get("max_seq_len").or_else(|| m.get("context_length")).and_then(|v| v.as_u64()))
+            .map_or(32_768, |n| n as usize);
+        let vision = manifest.as_ref().is_some_and(|m| m.get("vision").is_some_and(|v| !v.is_null()));
+        let hearing = manifest.as_ref().is_some_and(|m| m.get("audio").is_some_and(|v| !v.is_null()));
+        return ModelCapability {
+            vision,
+            video: vision,
+            hearing,
+            tool_calling: true,
+            reasoning: true,
+            max_context,
+        };
+    }
+    if let Some(g) = Gguf::find(dir) {
+        let vision = g.reader.is_some();
+        return ModelCapability {
+            vision,
+            video: vision,
+            hearing: false,
+            tool_calling: true,
+            reasoning: true,
+            max_context: 32_768,
+        };
+    }
+    ModelCapability::default()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Fit {
     Fits,
@@ -243,8 +321,7 @@ fn judge_fit(list: &mut [(ModelEntry, PathBuf)], mut hw: HardwareInfo) {
         }
         let Ok(meta) = SafetensorsInspector::inspect_directory(dir) else { continue };
         let plan = ConstraintStrategyPlanner::plan(&meta, &hw);
-        // The looped plan is for models built that way; a converted one runs all its layers.
-        let ways: Vec<&str> = plan.candidates.iter().filter(|c| c.is_feasible && c.id != "tefq_looped_moe_bsm").map(|c| c.id.as_str()).collect();
+        let ways: Vec<&str> = plan.candidates.iter().filter(|c| c.is_feasible).map(|c| c.id.as_str()).collect();
         entry.fit = Some(if ways.is_empty() {
             Fit::WontFit
         } else if entry.bytes > hw.vram_total_bytes.saturating_sub(hw.wddm_reserve_bytes) as u64 || ways == ["cpu_avx2_fallback"] {
@@ -348,6 +425,25 @@ fn judge(score: f32) -> Result<f32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_capability_reads_files_not_names() {
+        let root = std::env::temp_dir().join(format!("maya_cap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_vision = root.join("vision-audio-super-model");
+        std::fs::create_dir_all(&fake_vision).unwrap();
+        std::fs::write(fake_vision.join("model.gguf"), [0u8; 16]).unwrap();
+        let c1 = capability(&fake_vision);
+        assert!(!c1.vision && !c1.video && !c1.hearing, "folder name must not grant vision");
+
+        let real_vision = root.join("plain-folder");
+        std::fs::create_dir_all(&real_vision).unwrap();
+        std::fs::write(real_vision.join("model.gguf"), [0u8; 16]).unwrap();
+        std::fs::write(real_vision.join("mmproj-model.gguf"), [0u8; 16]).unwrap();
+        let c2 = capability(&real_vision);
+        assert!(c2.vision && c2.video && !c2.hearing, "mmproj file grants vision");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn temp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("maya_models_{tag}_{}", std::process::id()));

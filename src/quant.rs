@@ -380,6 +380,7 @@ unsafe fn matvec_q4_k_avx2_range(
 enum MatvecKind {
     Q4KAvx2,
     Q6KScalar(usize),
+    Q6KAvx2,
 }
 
 struct MatvecJob {
@@ -428,6 +429,16 @@ fn matvec_execute_slice(job: &MatvecJob, tid: usize, num_threads: usize) {
                 let _ = (bytes, x, out, start_row, end_row);
             }
         }
+        MatvecKind::Q6KAvx2 => {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            unsafe {
+                matvec_q6_k_avx2_range(bytes, x, out, start_row, end_row, job.blocks_per_row);
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                let _ = (bytes, x, out, start_row, end_row);
+            }
+        }
         MatvecKind::Q6KScalar(cols) => {
             matvec_q6_k_scalar_range(bytes, x, out, start_row, end_row, cols, job.blocks_per_row);
         }
@@ -437,9 +448,15 @@ fn matvec_execute_slice(job: &MatvecJob, tid: usize, num_threads: usize) {
 fn matvec_pool() -> &'static MatvecPool {
     static POOL: std::sync::OnceLock<MatvecPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
+        // shortcut: two measuring knobs read once (SRI_MATVEC_THREADS, SRI_MATVEC_CORES="0,2,4"); make them the plan's own
+        // numbers if running RAM experts on the processor is ever kept.
+        let num_threads = std::env::var("SRI_MATVEC_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(2, 16))
+            .or_else(|| std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).ok())
             .unwrap_or(4);
+        let cores: Vec<usize> = std::env::var("SRI_MATVEC_CORES").ok().map(|v| v.split(',').filter_map(|c| c.trim().parse().ok()).collect()).unwrap_or_default();
         let shared = std::sync::Arc::new(MatvecShared {
             job: std::cell::UnsafeCell::new(None),
             epoch: std::sync::atomic::AtomicU64::new(0),
@@ -448,7 +465,11 @@ fn matvec_pool() -> &'static MatvecPool {
         let mut workers = Vec::with_capacity(num_threads - 1);
         for tid in 1..num_threads {
             let s = std::sync::Arc::clone(&shared);
+            let pin = cores.get(tid % cores.len().max(1)).copied();
             workers.push(std::thread::spawn(move || {
+                if let Some(id) = pin {
+                    core_affinity::set_for_current(core_affinity::CoreId { id });
+                }
                 let mut seen_epoch = 0u64;
                 loop {
                     let mut spins = 0u32;
@@ -674,12 +695,92 @@ pub fn dequantize_q6_k_slice(bytes: &[u8], rows: usize, cols: usize) -> Vec<f32>
 pub fn matvec_q6_k_cpu(bytes: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let blocks_per_row = cols.div_ceil(Q6_K_BLOCK_SIZE);
     let mut out = vec![0.0f32; rows];
+    if q6_k_can_avx2(bytes, x, rows, cols) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if rows >= 64 {
+                matvec_pool_dispatch(bytes, x, &mut out, blocks_per_row, MatvecKind::Q6KAvx2);
+            } else {
+                unsafe { matvec_q6_k_avx2_range(bytes, x, &mut out, 0, rows, blocks_per_row) };
+            }
+            return out;
+        }
+    }
     if rows >= 64 && cols > 0 {
         matvec_pool_dispatch(bytes, x, &mut out, blocks_per_row, MatvecKind::Q6KScalar(cols));
     } else {
         matvec_q6_k_scalar_range(bytes, x, &mut out, 0, rows, cols, blocks_per_row);
     }
     out
+}
+
+/// Whole blocks only (a row that ends inside a block takes the scalar path), and enough bytes and inputs.
+fn q6_k_can_avx2(bytes: &[u8], x: &[f32], rows: usize, cols: usize) -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        rows > 0
+            && cols > 0
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && cols.is_multiple_of(Q6_K_BLOCK_SIZE)
+            && x.len() >= cols
+            && bytes.len() >= rows.saturating_mul(cols / Q6_K_BLOCK_SIZE).saturating_mul(210)
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        let _ = (bytes, x, rows, cols);
+        false
+    }
+}
+
+/// `matvec_q6_k_scalar_range` with 8 columns at a time; every block of every row must be whole.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn matvec_q6_k_avx2_range(bytes: &[u8], x: &[f32], out: &mut [f32], start_row: usize, end_row: usize, blocks_per_row: usize) {
+    use std::arch::x86_64::*;
+    let (low4, low2, thirty_two) = (_mm256_set1_epi32(0x0F), _mm256_set1_epi32(3), _mm256_set1_epi32(32));
+    let row_stride = blocks_per_row * 210;
+    for (local_idx, out_slot) in out[start_row..end_row].iter_mut().enumerate() {
+        let row = start_row + local_idx;
+        let row_ptr = bytes.as_ptr().add(row * row_stride);
+        let mut acc = _mm256_setzero_ps();
+        for b in 0..blocks_per_row {
+            let blk = row_ptr.add(b * 210);
+            let (ql, qh, scales) = (blk, blk.add(128), blk.add(192));
+            let d = f16_to_f32(u16::from_le_bytes([*blk.add(208), *blk.add(209)]));
+            let x_blk = x.as_ptr().add(b * Q6_K_BLOCK_SIZE);
+            for half in 0..2usize {
+                let (ql_h, qh_h, sc_h, x_h) = (ql.add(half * 64), qh.add(half * 32), scales.add(half * 8), x_blk.add(half * 128));
+                for g in 0..4usize {
+                    let l = g * 8;
+                    let is = l / 16;
+                    let load = |p: *const u8| _mm256_cvtepu8_epi32(_mm_loadl_epi64(p as *const __m128i));
+                    let (ql0, ql1, qh0) = (load(ql_h.add(l)), load(ql_h.add(l + 32)), load(qh_h.add(l)));
+                    let q1 = _mm256_sub_epi32(_mm256_or_si256(_mm256_and_si256(ql0, low4), _mm256_slli_epi32(_mm256_and_si256(qh0, low2), 4)), thirty_two);
+                    let q2 = _mm256_sub_epi32(
+                        _mm256_or_si256(_mm256_and_si256(ql1, low4), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(qh0, 2), low2), 4)),
+                        thirty_two,
+                    );
+                    let q3 = _mm256_sub_epi32(
+                        _mm256_or_si256(_mm256_srli_epi32(ql0, 4), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(qh0, 4), low2), 4)),
+                        thirty_two,
+                    );
+                    let q4 = _mm256_sub_epi32(
+                        _mm256_or_si256(_mm256_srli_epi32(ql1, 4), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(qh0, 6), low2), 4)),
+                        thirty_two,
+                    );
+                    for (k, q) in [q1, q2, q3, q4].into_iter().enumerate() {
+                        let scale = d * (*sc_h.add(is + 2 * k) as i8 as f32);
+                        let w = _mm256_mul_ps(_mm256_set1_ps(scale), _mm256_cvtepi32_ps(q));
+                        acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_h.add(l + 32 * k)), acc);
+                    }
+                }
+            }
+        }
+        let mut tmp = [0.0f32; 8];
+        _mm256_storeu_ps(tmp.as_mut_ptr(), acc);
+        *out_slot = tmp.iter().sum();
+    }
 }
 
 fn matvec_q6_k_scalar_range(
@@ -1196,5 +1297,40 @@ mod tests {
             assert!((f16_mv[r] - exp_f16).abs() < 1e-4);
             assert!((bf16_mv[r] - exp_bf16).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn test_q6_k_avx2_matches_scalar_on_random_rows_including_the_first_and_last() {
+        let (rows, cols) = (70usize, 512usize);
+        let bpr = cols / Q6_K_BLOCK_SIZE;
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut bytes: Vec<u8> = (0..rows * bpr * 210).map(|_| next() as u8).collect();
+        // A normal scale for every block, so no value is NaN or infinite.
+        for blk in 0..rows * bpr {
+            let d = 0x2400u16 + (next() % 0x400) as u16;
+            bytes[blk * 210 + 208..blk * 210 + 210].copy_from_slice(&d.to_le_bytes());
+        }
+        let x: Vec<f32> = (0..cols).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let mut scalar = vec![0.0f32; rows];
+        matvec_q6_k_scalar_range(&bytes, &x, &mut scalar, 0, rows, cols, bpr);
+        let fast = matvec_q6_k_cpu(&bytes, &x, rows, cols);
+        let mut direct = vec![0.0f32; rows];
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            unsafe { matvec_q6_k_avx2_range(&bytes, &x, &mut direct, 0, rows, bpr) };
+        } else {
+            direct.clone_from(&scalar);
+        }
+        for r in 0..rows {
+            for got in [fast[r], direct[r]] {
+                let rel = (got - scalar[r]).abs() / scalar[r].abs().max(1e-3);
+                assert!(rel <= 1e-4, "row {r}: {got} against {}", scalar[r]);
+            }
+        }
+        // A row that ends inside a block, or too few bytes, never takes the fast path.
+        assert!(!q6_k_can_avx2(&bytes, &x, rows, cols - 1) && !q6_k_can_avx2(&bytes[..100], &x, rows, cols));
     }
 }

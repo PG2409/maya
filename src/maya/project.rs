@@ -144,6 +144,161 @@ impl JsChecks<'_> {
     }
 }
 
+/// The cargo already on this computer, if there is one.
+pub fn find_cargo() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// How a limited program ended.
+#[derive(Debug, PartialEq)]
+pub enum Limited {
+    Ended { ok: bool, out: String },
+    /// The person pressed Stop: the program and everything it started were ended.
+    Stopped,
+    TimedOut,
+    NoStart(String),
+}
+
+/// Runs a program and what it starts for at most `time` and `memory` bytes together, and ends all of it when
+/// `stop` says so. Output is read on its own threads, so a full pipe never holds the program up.
+pub fn limited(program: &Path, args: &[&str], dir: &Path, memory: usize, time: std::time::Duration, stop: &dyn Fn() -> bool) -> Limited {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new(program).args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => return Limited::NoStart(e.to_string()),
+    };
+    // Ends everything the program started once this returns, and holds it to the memory limit.
+    #[cfg(windows)]
+    let _job = match crate::local_model::Job::holding(&child, Some(memory)) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Limited::NoStart(e);
+        }
+    };
+    #[cfg(not(windows))]
+    let _ = memory;
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut all);
+            }
+            String::from_utf8_lossy(&all).into_owned()
+        })
+    }
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let deadline = std::time::Instant::now() + time;
+    let end = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s.success()),
+            Ok(None) if stop() => break None,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Limited::TimedOut;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => return Limited::NoStart(e.to_string()),
+        }
+    };
+    let Some(ok) = end else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Limited::Stopped;
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    Limited::Ended { ok, out: format!("{out}\n{err}") }
+}
+
+/// What the tests of a Rust project said.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RustRun {
+    Passed,
+    /// The names of the tests that failed (none when the project did not build), and the first error line.
+    Failed { tests: Vec<String>, note: String },
+    Stopped,
+    TimedOut,
+    Unavailable(String),
+}
+
+/// The tests of a Rust project: exactly `cargo test --offline` in its folder, nothing else can be asked.
+/// 4 GB of memory for it and everything it starts, 5 minutes, and Stop ends all of it.
+/// shortcut: the project's own build folder is used, so a first run compiles it; add a shared cache when that is slow.
+pub struct RustChecks<'a> {
+    pub cargo: &'a Path,
+    pub dir: &'a Path,
+}
+
+const RUST_MEMORY: usize = 4 << 30;
+const RUST_TIME: std::time::Duration = std::time::Duration::from_secs(300);
+
+impl RustChecks<'_> {
+    pub fn run(&self, stop: &dyn Fn() -> bool) -> RustRun {
+        self.run_within(RUST_MEMORY, RUST_TIME, stop)
+    }
+
+    fn run_within(&self, memory: usize, time: std::time::Duration, stop: &dyn Fn() -> bool) -> RustRun {
+        match limited(self.cargo, &["test", "--offline"], self.dir, memory, time, stop) {
+            Limited::Ended { ok: true, .. } => RustRun::Passed,
+            Limited::Ended { out, .. } => {
+                let tests = out.lines().filter_map(|l| l.trim().strip_prefix("test ")?.strip_suffix(" ... FAILED")).map(str::to_string).collect();
+                let note = out.lines().map(str::trim).find(|l| l.starts_with("error")).unwrap_or("The tests did not pass").chars().take(160).collect();
+                RustRun::Failed { tests, note }
+            }
+            Limited::Stopped => RustRun::Stopped,
+            Limited::TimedOut => RustRun::TimedOut,
+            Limited::NoStart(why) => RustRun::Unavailable(why),
+        }
+    }
+}
+
+const COPY_FILES: usize = 5_000;
+const COPY_BYTES: u64 = 200 << 20;
+
+/// The Rust tests of a project with one file replaced, run in a copy so the real folder is never written.
+/// `None` when this is not a Rust project or the file is not a `.rs` file inside it.
+/// shortcut: the copy has no build folder, so every check compiles from scratch inside the 5 minutes; share a cache when that is slow.
+pub fn rust_check_patched(cargo: &Path, base: &Path, rel: &str, patched: &str, stop: &dyn Fn() -> bool) -> Option<RustRun> {
+    let inside = Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !inside || !rel.ends_with(".rs") || !base.join("Cargo.toml").is_file() {
+        return None;
+    }
+    fn copy(from: &Path, to: &Path, files: &mut usize, bytes: &mut u64) -> Result<(), String> {
+        std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+            let (name, kind) = (entry.file_name(), entry.file_type().map_err(|e| e.to_string())?);
+            if kind.is_symlink() || (kind.is_dir() && (name == "target" || name == ".git")) {
+                continue;
+            }
+            if kind.is_dir() {
+                copy(&entry.path(), &to.join(&name), files, bytes)?;
+            } else {
+                *files += 1;
+                *bytes += entry.metadata().map_or(0, |m| m.len());
+                if *files > COPY_FILES || *bytes > COPY_BYTES {
+                    return Err("the project is too big to test in a copy".into());
+                }
+                std::fs::copy(entry.path(), to.join(&name)).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!("maya_rustcopy_{}_{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let made = copy(base, &dir, &mut 0, &mut 0).and_then(|()| std::fs::write(dir.join(rel), patched).map_err(|e| e.to_string()));
+    let run = match made {
+        Ok(()) => RustChecks { cargo, dir: &dir }.run(stop),
+        Err(why) => RustRun::Unavailable(why),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +343,75 @@ mod tests {
         assert!(matches!(js.run("function f() { return require('fs') }", "f()", "1"), TestOutcome::Crashed { .. }));
         assert!(matches!(js.run("while (true) {}", "1", "1"), TestOutcome::Inconclusive { .. }));
         assert!(js.syntax("function f( {").is_some() && js.syntax("while (true) {}").is_none(), "parsing never runs it");
+    }
+
+    fn crate_with(tag: &str, test_body: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("maya_rustchecks_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[package]\nname = \"tiny\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(d.join("src/lib.rs"), format!("#[cfg(test)]\nmod t {{\n    #[test]\n    fn adds() {{\n        {test_body}\n    }}\n}}\n")).unwrap();
+        d
+    }
+
+    #[test]
+    fn test_rust_checks_pass_fail_by_name_and_never_run_other_commands() {
+        let Some(cargo) = find_cargo() else { return };
+        let ok = crate_with("ok", "assert_eq!(1 + 1, 2);");
+        assert_eq!(RustChecks { cargo: &cargo, dir: &ok }.run(&|| false), RustRun::Passed);
+        let bad = crate_with("bad", "assert_eq!(1 + 1, 3);");
+        let RustRun::Failed { tests, .. } = (RustChecks { cargo: &cargo, dir: &bad }).run(&|| false) else { panic!("should fail") };
+        assert_eq!(tests, vec!["t::adds".to_string()], "the failing test is named");
+        let broken = crate_with("broken", "let x: u8 = \"no\";");
+        let RustRun::Failed { tests, note } = (RustChecks { cargo: &cargo, dir: &broken }).run(&|| false) else { panic!("should fail") };
+        assert!(tests.is_empty() && note.starts_with("error"), "{note}");
+        let gone = RustChecks { cargo: Path::new("no-such-cargo"), dir: &ok }.run(&|| false);
+        assert!(matches!(gone, RustRun::Unavailable(_)));
+        for d in [ok, bad, broken] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn test_a_changed_file_is_tested_in_a_copy_and_the_real_folder_is_untouched() {
+        let Some(cargo) = find_cargo() else { return };
+        let real = crate_with("copy", "assert_eq!(1 + 1, 2);");
+        let lib = real.join("src/lib.rs");
+        let before = std::fs::read_to_string(&lib).unwrap();
+        let broken = before.replace("1 + 1, 2", "1 + 1, 3");
+        let RustRun::Failed { tests, .. } = rust_check_patched(&cargo, &real, "src/lib.rs", &broken, &|| false).unwrap() else { panic!("should fail") };
+        assert_eq!(tests, vec!["t::adds".to_string()]);
+        assert_eq!(std::fs::read_to_string(&lib).unwrap(), before, "the real file is never written");
+        assert!(!real.join("target").exists(), "and no build folder is made in it");
+        assert_eq!(rust_check_patched(&cargo, &real, "src/lib.rs", &before, &|| false), Some(RustRun::Passed));
+        assert_eq!(rust_check_patched(&cargo, &real, "src/lib.rs", &before, &|| true), Some(RustRun::Stopped), "Stop ends it");
+        assert_eq!(rust_check_patched(&cargo, &real, "../x.rs", &before, &|| false), None, "outside the project");
+        assert_eq!(rust_check_patched(&cargo, &real, "notes.py", &before, &|| false), None, "not Rust");
+        let plain = std::env::temp_dir().join(format!("maya_notrust_{}", std::process::id()));
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(rust_check_patched(&cargo, &plain, "a.rs", "", &|| false), None, "no Cargo.toml");
+        for d in [real, plain] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_a_limited_program_ends_on_stop_and_on_time_with_what_it_started() {
+        let cmd = Path::new("cmd.exe");
+        let long = ["/c", "ping -n 60 127.0.0.1 >nul"];
+        let dir = std::env::temp_dir();
+        let t = std::time::Instant::now();
+        let n = std::cell::Cell::new(0);
+        let stop = || {
+            n.set(n.get() + 1);
+            n.get() > 5
+        };
+        assert_eq!(limited(cmd, &long, &dir, 1 << 30, std::time::Duration::from_secs(30), &stop), Limited::Stopped);
+        assert_eq!(limited(cmd, &long, &dir, 1 << 30, std::time::Duration::from_millis(200), &|| false), Limited::TimedOut);
+        assert!(matches!(limited(Path::new("no-such-program"), &[], &dir, 1 << 30, std::time::Duration::from_secs(1), &|| false), Limited::NoStart(_)));
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "Stop does not wait for the program");
+        let Limited::Ended { ok, out } = limited(cmd, &["/c", "echo hi"], &dir, 1 << 30, std::time::Duration::from_secs(10), &|| false) else { panic!("should end") };
+        assert!(ok && out.contains("hi"));
     }
 }

@@ -150,7 +150,7 @@ html[data-rail="closed"] .rail-open, .shell.collapsed .rail-open { display: inli
 .voice-state { color: var(--muted); font-size: var(--fs-12); margin-right: 6px; }
 .voice-caption { color: var(--muted); font-size: var(--fs-12); max-width: 34ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .voice-caption:empty { display: none; }
-main { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 22px 28px 40px; }
+main { flex: 1; min-height: 0; position: relative; overflow-y: auto; overscroll-behavior: contain; padding: 22px 28px 40px; }
 main:focus { outline: none; }
 .view { width: 100%; max-width: 1280px; margin: 0 auto; }
 .view.narrow { max-width: 760px; }
@@ -238,6 +238,10 @@ main:has(.chat-view:not([hidden])) { padding-bottom: 10px; }
 .chat-body { flex: 1; min-height: 0; position: relative; display: flex; }
 .chat-log { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 14px; padding: 6px 30px 18px 2px; }
 .msg .more { margin-top: 8px; padding: 3px 12px; font-size: var(--fs-12); }
+.redact-card { display: grid; gap: 8px; }
+.redact-card p { margin: 0; }
+.redact-preview { margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line-strong); border-radius: 10px; font-size: var(--fs-12); max-height: 200px; overflow: auto; }
+.redact-card .more { justify-self: start; }
 .msg .doc { display: block; font-size: var(--fs-12); color: var(--muted); margin-bottom: 6px; }
 /* Earlier prompts: a thin rail of ticks on the right; hover or focus shows the text. */
 .prompt-nav { position: absolute; right: 0; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 2px; max-height: 80%; overflow-y: auto; overscroll-behavior: contain; padding: 6px 4px; border-radius: 10px; z-index: 2; }

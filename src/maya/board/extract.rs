@@ -156,6 +156,25 @@ pub struct RoutingEnvelope {
     pub node_ids: Vec<String>,
     /// Placeholder → original. Stays on this computer.
     pub map: Vec<(String, String)>,
+    /// What the scrubber found that must not be sent as it was: see `Scrubbed`.
+    pub secrets: usize,
+    pub secret_bytes: usize,
+    pub secret_kinds: Vec<&'static str>,
+    pub unclosed_key: bool,
+}
+
+impl RoutingEnvelope {
+    /// The same text and findings, for the gateway.
+    pub fn scrubbed(&self) -> scrub::Scrubbed {
+        scrub::Scrubbed {
+            text: self.payload.clone(),
+            map: self.map.clone(),
+            secrets: self.secrets,
+            secret_bytes: self.secret_bytes,
+            secret_kinds: self.secret_kinds.clone(),
+            unclosed_key: self.unclosed_key,
+        }
+    }
 }
 
 /// Serialises a view for a model elsewhere, with private identifiers replaced.
@@ -196,7 +215,15 @@ pub fn envelope(v: &View, reply_shape: &str, terms: &[String]) -> Result<Routing
         "reply_shape": reply_shape,
     })
     .to_string();
-    Ok(RoutingEnvelope { payload, node_ids: v.nodes.iter().map(|n| n.id.clone()).collect(), map: clean.map })
+    Ok(RoutingEnvelope {
+        payload,
+        node_ids: v.nodes.iter().map(|n| n.id.clone()).collect(),
+        map: clean.map,
+        secrets: clean.secrets,
+        secret_bytes: clean.secret_bytes,
+        secret_kinds: clean.secret_kinds,
+        unclosed_key: clean.unclosed_key,
+    })
 }
 
 #[cfg(test)]

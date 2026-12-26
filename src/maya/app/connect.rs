@@ -4,7 +4,7 @@
 //! Confidential files and team files are never offered: the app asking may send them anywhere.
 
 use super::goals::internal;
-use super::{app_action, drive, lock, now_unix, parse, refuse, space_dir, write_json, AccountKind, AppState, Ctx, Refusal};
+use super::{app_action, drive, lock, now_unix, parse, refuse, space_dir, write_json, AccountKind, AppState, Ctx, Refusal, Status};
 use crate::maya::crypto::{ct_eq, hex, random_bytes, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,12 +64,12 @@ struct Switch {
 
 /// Turning it on makes a new key; an earlier one stops working.
 pub(super) fn switch(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
-    let req: Switch = parse(body).map_err(|e| refuse("400 Bad Request", &e))?;
+    let req: Switch = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
     if req.on && !app.local_files {
-        return Err(refuse("403 Forbidden", "This works only when Maya runs for this computer alone"));
+        return Err(refuse(Status::Forbidden, "This works only when Maya runs for this computer alone"));
     }
     if req.on && ctx.flagged.is_some() {
-        return Err(refuse("403 Forbidden", "This session is flagged, so no app can be connected"));
+        return Err(refuse(Status::Forbidden, "This session is flagged, so no app can be connected"));
     }
     let key = if req.on { Some(hex(&random_bytes(32).map_err(internal)?)) } else { None };
     {

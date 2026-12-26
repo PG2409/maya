@@ -217,3 +217,11 @@ Import cycles to break in Phase 1 (from the graph report): `model.rs ↔ olmoe.r
 **Not checked:** whether a suggested plan gives better answers than the standard one; a real online provider; a real MCP app; the ∞ pill on the screen (its click rules are tested, its drawing is not); the owner walking through it.
 
 **Limits:** one goal at a time per person; PDF and Word files aren't read by the file agent; a stopped remote server may go on working on its answer; a small model that fails the exam (OLMoE does) never plans.
+
+## Maya v2 (2026-12-25)
+
+See `docs/MAYA_V2_REPORT.md`. Release FULL run: 459 lib tests passed, 0 failed, 4 ignored, every other suite green; both Clippy commands clean; 81 page checks. OLMoE speed 104.1 against 106.4 tokens/s (-2%). Not done: the faster-engine milestone, retiring the old job files, holding a goal step's secret for Send Redacted, a real-browser look at the layout.
+
+### Overnight update (2026-12-26)
+
+See `docs/MAYA_V2_REPORT.md`. Release FULL (GPU, models, python required): 530 passed, 0 failed, 6 ignored; both Clippy commands clean; 82 page checks; `node tests/ui_layout.js` (real browser) passes. Kept: AVX2 Q6_K kernel, `prompt_memory.bin` (first word -81%), looped-plan rule (`loops_by_design`), page scroll fix. Removed on the numbers: processor experts in the engine, drafting, early fetch (`docs/PARETO.md`). Serve speed is inside the 3% noise.

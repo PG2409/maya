@@ -187,7 +187,10 @@ fn test_constraint_planner_no_128mb_floor_override_and_no_640mb_hardcode() {
         pcie_bandwidth_gbps: 24.0,
         is_wddm: true,
     };
-    let plan_4g = ConstraintStrategyPlanner::plan(&meta, &hw_4g);
+    // The looped plan is only offered to a model built to loop, so this one is named like one.
+    let mut looped_meta = meta.clone();
+    looped_meta.architecture_name = "LoopedMoeForCausalLM".into();
+    let plan_4g = ConstraintStrategyPlanner::plan(&looped_meta, &hw_4g);
     let looped = plan_4g
         .candidates
         .iter()

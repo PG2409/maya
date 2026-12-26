@@ -10,31 +10,7 @@ use std::time::Duration;
 /// Longest wait for a helper to load its model or answer once; after that it is stopped.
 const REPLY_LIMIT: Duration = Duration::from_secs(300);
 
-const SIDECAR: &str = r#"
-import sys, json, io, wave
-import numpy as np, torch
-from transformers import pipeline
-torch.set_num_threads(max(1, (torch.get_num_threads() or 4)))
-asr = pipeline("automatic-speech-recognition", model=sys.argv[1], device="cpu", torch_dtype=torch.float32)
-sys.stdout.write(json.dumps({"ready": True}) + "\n"); sys.stdout.flush()
-for line in sys.stdin:
-    try:
-        raw = bytes.fromhex(json.loads(line)["wav_hex"])
-        with wave.open(io.BytesIO(raw)) as w:
-            if w.getsampwidth() != 2 or w.getnchannels() != 1:
-                raise ValueError("need 16-bit mono WAV")
-            rate = w.getframerate()
-            if w.getnframes() > rate * 60:
-                raise ValueError("clip longer than 60 s")
-            x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-        # Timestamps turn on long-form decoding; without them Whisper refuses clips over 30 s.
-        text = asr({"raw": x, "sampling_rate": rate}, return_timestamps=True, return_language=True, generate_kwargs={"task": "transcribe"})
-        # Whisper names the language in English, for example "german".
-        out = {"text": text["text"].strip(), "language": next((c["language"] for c in text.get("chunks", []) if c.get("language")), None)}
-    except Exception as e:
-        out = {"error": type(e).__name__ + ": " + str(e)[:200]}
-    sys.stdout.write(json.dumps(out) + "\n"); sys.stdout.flush()
-"#;
+const SIDECAR: &str = include_str!("whisper.py");
 
 pub struct Sidecar {
     child: Arc<Mutex<Child>>,
@@ -154,7 +130,15 @@ impl Voice {
         res
     }
 
-    fn run(&mut self, cmd: Command, wav: &[u8], now: &InFlight, wanted: impl Fn() -> bool) -> Result<(String, Option<String>), String> {
+    /// Loads the model before there is anything to write down: that takes longer than most clips.
+    pub fn prepare(&mut self, now: &InFlight, wanted: impl Fn() -> bool) -> Result<(), String> {
+        let cmd = Sidecar::command(&self.python, SIDECAR, &[self.model.as_os_str()]);
+        let res = self.start(cmd, now, wanted);
+        let _ = now.lock().map(|mut n| n.take());
+        res
+    }
+
+    fn start(&mut self, cmd: Command, now: &InFlight, wanted: impl Fn() -> bool) -> Result<(), String> {
         let (helper, loaded) = match self.sidecar.take() {
             Some(s) => (s, true),
             None => (Sidecar::spawn(cmd, REPLY_LIMIT)?, false),
@@ -168,6 +152,11 @@ impl Voice {
             return Err(MUTED.into());
         }
         self.sidecar = Some(if loaded { helper } else { helper.ready()? });
+        Ok(())
+    }
+
+    fn run(&mut self, cmd: Command, wav: &[u8], now: &InFlight, wanted: impl Fn() -> bool) -> Result<(String, Option<String>), String> {
+        self.start(cmd, now, wanted)?;
         let reply = self.sidecar.as_mut().ok_or("speech sidecar missing")?.ask(&serde_json::json!({ "wav_hex": crate::maya::crypto::hex(wav) }));
         if reply.is_err() {
             // The helper itself failed (an error it reports is a normal reply): start a new one next time.
@@ -238,7 +227,10 @@ mod tests {
         let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: Some(helper("Start-Sleep 20", REPLY_LIMIT)) };
         assert_eq!(v.transcribe(b"x", &now, || false), Err(MUTED.to_string()));
         assert!(v.sidecar.is_some());
-        // Off while the model is still loading, which takes half a minute for Whisper.
+        // Getting ready keeps the helper for the words that follow, and does nothing when switched off.
+        assert_eq!(v.prepare(&now, || true), Ok(()));
+        assert!(v.sidecar.is_some() && v.prepare(&now, || false).is_err());
+        // Off while the model is still loading, which takes ten seconds or more for Whisper.
         let mut v = Voice { python: "no-such-python".into(), model: "none".into(), sidecar: None };
         let mut slow = Command::new("powershell.exe");
         slow.args(["-NoProfile", "-Command", "Start-Sleep 20"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());

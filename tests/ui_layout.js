@@ -1,0 +1,210 @@
+// Layout checks in a real headless Edge, against the real app on a temporary account folder:
+//   node tests/ui_layout.js            (needs target/release/sri.exe or target/debug/sri.exe, and Edge)
+// Nothing under %LOCALAPPDATA%\Maya is touched: the app gets its own LOCALAPPDATA. Exit code 1 on any failure.
+const assert = require("assert"), fs = require("fs"), os = require("os"), path = require("path"), http = require("http");
+const { spawn } = require("child_process");
+
+const ROOT = path.join(__dirname, "..");
+// `cargo test` passes the binary it just built, so the page embedded in it is the one in the tree.
+const EXE = process.env.SRI_EXE || ["target/release/sri.exe", "target/debug/sri.exe"].map((p) => path.join(ROOT, p)).find((p) => fs.existsSync(p));
+const EDGE = ["C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Microsoft/Edge/Application/msedge.exe", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find((p) => fs.existsSync(p));
+if (!EXE || !EDGE) { console.log("skipped: needs a built sri.exe and Edge or Chrome"); process.exit(0); }
+const PORT = 18770 + (process.pid % 20), DEBUG = 19330 + (process.pid % 20);
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "maya_layout_"));
+let failed = 0;
+const check = (ok, what) => { console.log((ok ? "ok   " : "FAIL ") + what); if (!ok) failed++; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const req = (method, url, body, token) => new Promise((resolve, reject) => {
+  const data = body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body);
+  const r = http.request(url, { method, headers: Object.assign({ "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) }, token ? { Authorization: "Bearer " + token } : {}) }, (res) => {
+    let s = ""; res.on("data", (d) => (s += d)); res.on("end", () => resolve({ status: res.statusCode, body: s }));
+  });
+  r.on("error", reject); r.end(data);
+});
+
+// WCAG contrast of two #rrggbb colours.
+const lum = (h) => { const c = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+
+const VIEWPORTS = [
+  { name: "1280x720", width: 1280, height: 720, scale: 1 },
+  { name: "1920x1080", width: 1920, height: 1080, scale: 1 },
+  { name: "440x620", width: 440, height: 620, scale: 1 },
+  { name: "200% zoom", width: 640, height: 360, scale: 2 },
+];
+const LONG = "A very long name without any break so that it must be cut or wrapped and never push the page sideways ".repeat(3).trim().replace(/ /g, "_");
+
+async function main() {
+  // Palette first: it needs no browser.
+  const css = fs.readFileSync(path.join(ROOT, "ui/app.css"), "utf8");
+  const v = (n) => (css.match(new RegExp("--" + n + ":\\s*(#[0-9A-Fa-f]{6})")) || [])[1];
+  assert.deepStrictEqual([v("bg"), v("surface-1"), v("ink"), v("accent")].map((x) => x.toUpperCase()), ["#000000", "#0D1117", "#E6EDF3", "#58A6FF"]);
+  for (const [fg, bg] of [["ink", "bg"], ["ink", "surface-1"], ["accent", "bg"], ["accent", "surface-1"], ["muted", "bg"], ["muted", "surface-1"]]) {
+    const r = contrast(v(fg), v(bg));
+    check(r >= 4.5, `contrast ${fg} on ${bg} is ${r.toFixed(1)}:1 (needs 4.5)`);
+  }
+  check(contrast(v("accent-ink"), v("accent")) >= 4.5, "text on an accent button is readable");
+
+  const app = spawn(EXE, ["serve", "--ui", "--port", String(PORT)], { env: Object.assign({}, process.env, { LOCALAPPDATA: tmp }), stdio: "ignore" });
+  const edge = spawn(EDGE, ["--headless=new", "--disable-gpu", "--no-first-run", `--remote-debugging-port=${DEBUG}`, `--user-data-dir=${path.join(tmp, "edge")}`, "about:blank"], { stdio: "ignore" });
+  const stop = () => { app.kill(); edge.kill(); try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) {} };
+  process.on("exit", stop);
+  try {
+    for (let i = 0; i < 60; i++) { try { if ((await req("GET", `http://127.0.0.1:${PORT}/api/setup`)).status === 200) break; } catch (_) {} await sleep(250); }
+    const made = await req("POST", `http://127.0.0.1:${PORT}/api/setup`, { name: "layout", password: "layout test password 123", kind: "office" });
+    const token = JSON.parse(made.body).token;
+    assert(token, "setup gave a token: " + made.status + " " + made.body);
+    // A file with a very long name, so the Drive list has one.
+    await req("POST", `http://127.0.0.1:${PORT}/api/drive/upload?area=team&name=${encodeURIComponent(LONG + ".md")}`, "# long", token);
+
+    let tab = null;
+    for (let i = 0; i < 60 && !tab; i++) { try { tab = JSON.parse((await req("GET", `http://127.0.0.1:${DEBUG}/json`)).body).find((t) => t.type === "page"); } catch (_) {} if (!tab) await sleep(250); }
+    assert(tab, "Edge started");
+    const ws = new WebSocket(tab.webSocketDebuggerUrl);
+    await new Promise((r) => (ws.onopen = r));
+    let id = 0; const waiting = new Map();
+    ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); } };
+    const send = (method, params = {}) => new Promise((r) => { waiting.set(++id, r); ws.send(JSON.stringify({ id, method, params })); });
+    const run = async (expression) => {
+      const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (r.result.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails).slice(0, 400));
+      return r.result.result.value;
+    };
+    await send("Page.enable");
+    const open = async (vp) => {
+      await send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: vp.scale, mobile: false });
+      await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/` });
+      await sleep(600);
+      await run(`sessionStorage.setItem("maya_token", ${JSON.stringify(token)}); localStorage.removeItem("maya_rail")`);
+      await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/` });
+      for (let i = 0; i < 40; i++) { if (await run(`!!document.querySelector("#nav button")`)) break; await sleep(250); }
+    };
+    // What a person would call a broken page: the page itself scrolls, or something sticks out of its pane.
+    const PROBE = `(() => {
+      const d = document.documentElement, clipped = (e) => { for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) { const s = getComputedStyle(p); if (s.overflowX !== "visible" || s.overflowY !== "visible") return true; } return false; };
+      const out = [...document.querySelectorAll("body *")].filter((e) => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.position !== "fixed" && !e.classList.contains("skip") && !e.closest("[hidden],dialog:not([open])") && e.offsetParent !== null && (r.right > innerWidth + 1 || r.left < -1) && !clipped(e); });
+      const tall = [...document.querySelectorAll("body *")].filter((e) => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.height > 0 && s.visibility !== "hidden" && !e.classList.contains("skip") && e.offsetParent !== null && r.bottom > innerHeight + 1 && !clipped(e); });
+      const moved = [...document.querySelectorAll("*")].filter((e) => e.scrollTop > 0 && e.tagName !== "MAIN").slice(0, 3).map((e) => e.tagName + "#" + e.id + "." + e.className + " top=" + e.scrollTop);
+      const big = [...document.querySelectorAll("body > *, .shell > *, .stage > *")].map((e) => e.tagName + "#" + e.id + "." + e.className + " h=" + Math.round(e.getBoundingClientRect().height) + " sh=" + e.scrollHeight).slice(0, 8);
+      const abs = [...document.querySelectorAll("body *")].filter((e) => { const s = getComputedStyle(e), r = e.getBoundingClientRect(); return (s.position === "absolute" || s.position === "fixed") && r.bottom > innerHeight + 1 && r.height > 0; }).slice(0, 4).map((e) => e.tagName + "#" + e.id + "." + String(e.className).slice(0, 40) + " b=" + Math.round(e.getBoundingClientRect().bottom) + " vis=" + getComputedStyle(e).visibility + " op=" + getComputedStyle(e).opacity);
+      return { abs, moved, big, root: d.scrollHeight + "/" + innerHeight + " body " + document.body.scrollHeight, tall: tall.slice(0, 3).map((e) => e.tagName + "#" + e.id + "." + e.className + " " + Math.round(e.getBoundingClientRect().bottom)), vertical: Math.max(d.scrollHeight, document.body.scrollHeight) - innerHeight, horizontal: Math.max(d.scrollWidth, document.body.scrollWidth) - innerWidth, out: out.slice(0, 4).map((e) => e.tagName + "#" + e.id + "." + e.className) };
+    })()`;
+    const go = (f) => run(`document.querySelector('#nav button[data-feature="' + ${JSON.stringify(f)} + '"]').click()`);
+    const features = await (async () => { await open(VIEWPORTS[0]); return run(`[...document.querySelectorAll("#nav button")].map((b) => b.dataset.feature)`); })();
+    check(features.length >= 4, "the sidebar lists the pages: " + features.join(", "));
+
+    for (const vp of VIEWPORTS) {
+      await open(vp);
+      for (const f of features) {
+        await go(f);
+        await sleep(250);
+        const p = await run(PROBE);
+        check(p.vertical <= 1 && p.horizontal <= 1 && p.out.length === 0, `${vp.name}, ${f}: no page scroll, nothing sticks out ${JSON.stringify(p)}`);
+      }
+      // The Drive list with the long name: it is cut inside its pane.
+      await go("drive"); await sleep(600);
+      const drive = await run(PROBE);
+      check(drive.vertical <= 1 && drive.horizontal <= 1 && drive.out.length === 0, `${vp.name}: a ${LONG.length}-character file name does not widen the page ${JSON.stringify(drive)}`);
+
+      // A 12-step agent trace, with long names: no two step cards overlap, and the page stays still.
+      const goalFeature = features.find((f) => f === "agents") || features.find((f) => f === "goals");
+      if (goalFeature) {
+        await go(goalFeature);
+        await sleep(300);
+        const trace = await run(`(async () => {
+          const real = window.fetch, json = (o) => new Response(JSON.stringify(o), { status: 200, headers: { "content-type": "application/json" } });
+          const steps = Array.from({ length: 12 }, (_, i) => ({ id: i < 3 ? "part" + i : "s" + i, agent: "Agent number " + i + " ${LONG}", status: ["done", "pending", "done"][i % 3], place: "this computer", after: i < 3 ? [] : [i < 6 ? "part0" : "s" + (i - 3)], problem: i === 5 ? "The check found a problem in ${LONG}" : "", goal: "Do part " + i + " ${LONG}" }));
+          const goal = { id: "g1", text: "A long goal ${LONG}", state: "done", group: "here", mine: true, places: [], steps, held: [], all_tokens: 0, all_notes: 0 };
+          window.fetch = async (url, o) => (String(url).split("?")[0] === "/api/goals" ? json({ goals: [goal], plans: [] }) : String(url).startsWith("/api/goals/g1") ? json(goal) : real(url, o));
+          const away = document.querySelector('#nav button[data-feature="chat"]');
+          away.click();
+          document.querySelector('#nav button[data-feature="${goalFeature}"]').click();
+          const found = () => [...document.querySelectorAll("button")].filter((x) => x.textContent.includes("A long goal"));
+          const buttons = found();
+          for (let i = 0; i < 30 && !buttons.length; i++) { await new Promise((r) => setTimeout(r, 100)); buttons.push(...found()); }
+          buttons[0]?.click();
+          await new Promise((r) => setTimeout(r, 600));
+          window.fetch = real;
+          const r = [...document.querySelectorAll("#goal-steps .step")].map((e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; });
+          let clash = 0;
+          for (let i = 0; i < r.length; i++) for (let j = i + 1; j < r.length; j++) { const a = r[i], c = r[j]; if (a[0] < c[2] - 1 && c[0] < a[2] - 1 && a[1] < c[3] - 1 && c[1] < a[3] - 1) clash++; }
+          return { cards: r.length, clash, buttons: buttons.length };
+        })()`);
+        const p = await run(PROBE);
+        check(trace.cards === 12 && trace.clash === 0, `${vp.name}: 12 step cards with long names, ${trace.clash} overlapping ${JSON.stringify(trace)}`);
+        check(p.vertical <= 1 && p.horizontal <= 1, `${vp.name}: the page stays still with 12 steps ${JSON.stringify(p)}`);
+      }
+    }
+
+    // A 4,000-word answer arrives in pieces and is whole at the end; only the chat pane scrolls; the prompt marks jump.
+    await open(VIEWPORTS[0]);
+    await go("chat");
+    const words = Array.from({ length: 4000 }, (_, i) => "word" + i).join(" ");
+    const got = await run(`(async () => {
+      const real = window.fetch;
+      window.fetch = async (url, o) => {
+        if (String(url).includes("/api/dispatch")) return new Response("{}", { status: 400, headers: { "content-type": "application/json" } });
+        if (!String(url).includes("/api/chat")) return real(url, o);
+        const enc = new TextEncoder(), all = ${JSON.stringify(words)}.split(" ");
+        return new Response(new ReadableStream({ async start(c) {
+          for (let i = 0; i < all.length; i += 500) { c.enqueue(enc.encode("data: " + JSON.stringify({ delta: all.slice(i, i + 500).join(" ") + " " }) + "\\n\\n")); await new Promise((r) => setTimeout(r, 5)); }
+          c.enqueue(enc.encode("data: " + JSON.stringify({ done: true, text: all.join(" "), truncated: false, tok_per_sec: 1 }) + "\\n\\n")); c.close();
+        } }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      };
+      document.getElementById("chat-input").value = "write a long answer";
+      document.getElementById("chat-form").requestSubmit();
+      await new Promise((r) => setTimeout(r, 1500));
+      window.fetch = real;
+      const bots = document.querySelectorAll("#chat-log .msg.bot"), last = bots[bots.length - 1];
+      return { words: last.textContent.trim().split(/\\s+/).filter((w) => w.startsWith("word")).length, ticks: document.querySelectorAll(".prompt-tick, .tick").length };
+    })()`);
+    check(got.words === 4000, `a 4,000-word answer is whole (${got.words} words)`);
+    const p = await run(PROBE);
+    check(p.vertical <= 1 && p.horizontal <= 1, "a 4,000-word answer scrolls inside the chat pane only " + JSON.stringify(p));
+    const pane = await run(`(() => { const l = document.getElementById("chat-log"); return { inner: l.scrollHeight > l.clientHeight, page: document.documentElement.scrollHeight - innerHeight }; })()`);
+    check(pane.inner && pane.page <= 1, "the chat pane scrolls and the page does not " + JSON.stringify(pane));
+
+    // A second question makes the right-edge marks appear; a mark takes the reader back to its question.
+    const jump = await run(`(async () => {
+      const real = window.fetch;
+      window.fetch = async (url, o) => {
+        if (String(url).includes("/api/dispatch")) return new Response("{}", { status: 400, headers: { "content-type": "application/json" } });
+        if (!String(url).includes("/api/chat")) return real(url, o);
+        return new Response('data: {"delta":"ok"}\\n\\ndata: {"done":true,"text":"ok","truncated":false,"tok_per_sec":1}\\n\\n', { status: 200, headers: { "content-type": "text/event-stream" } });
+      };
+      document.getElementById("chat-input").value = "and a short one";
+      document.getElementById("chat-form").requestSubmit();
+      await new Promise((r) => setTimeout(r, 600));
+      window.fetch = real;
+      const log = document.getElementById("chat-log"), nav = document.getElementById("prompt-nav"), marks = nav.querySelectorAll("button");
+      log.scrollTop = log.scrollHeight;
+      marks[0].click();
+      // A smooth scroll over a long answer takes a while.
+      const seen = () => { const f = log.querySelector(".msg.user").getBoundingClientRect(), box = log.getBoundingClientRect(); return f.top >= box.top - 1 && f.bottom <= box.bottom + 1; };
+      for (let i = 0; i < 40 && !seen(); i++) await new Promise((r) => setTimeout(r, 100));
+      return { marks: marks.length, shown: !nav.hidden, inView: seen(), top: log.scrollTop };
+    })()`);
+    check(jump.marks === 2 && jump.shown && jump.inView, "the prompt marks appear and jump back to their question " + JSON.stringify(jump));
+
+    // The sidebar choice is remembered.
+    const before = await run(`document.getElementById("rail-toggle").getAttribute("aria-expanded")`);
+    await run(`document.getElementById("rail-toggle").click()`);
+    await sleep(300);
+    const stored = await run(`localStorage.getItem("maya_rail")`);
+    await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/` });
+    for (let i = 0; i < 40; i++) { if (await run(`!!document.querySelector("#nav button")`)) break; await sleep(250); }
+    const after = await run(`document.getElementById("rail-toggle").getAttribute("aria-expanded")`);
+    check(before === "true" && stored === "closed" && after === "false", `the sidebar stays collapsed after a reload (${before} -> ${stored} -> ${after})`);
+
+    // No placeholder or demo data, and no internal names, on any page.
+    let text = "";
+    for (const f of features) { await go(f); await sleep(250); text += (await run(`document.body.innerText`)) + "\n"; }
+    check(!/lorem ipsum|john doe|jane doe|example\.com|placeholder|TODO|demo data/i.test(text), "no placeholder or demo text on any page");
+    check(!/\b(Bhav|Neel|Vak|Neelvak|Shree|Graph1)\b/.test(text), "no internal names on any page");
+  } finally {
+    stop();
+  }
+  console.log(failed ? `${failed} layout checks FAILED` : "all layout checks passed");
+  process.exit(failed ? 1 : 0);
+}
+main().catch((e) => { console.error("FAIL", e); process.exit(1); });

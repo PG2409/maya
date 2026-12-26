@@ -1,0 +1,707 @@
+// ---------- sign in / out ----------
+
+$("setup-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("setup-error").textContent = "";
+  const r = await api("POST", "/api/setup", {
+    name: $("setup-name").value,
+    password: $("setup-pass").value,
+    kind: $("setup-kind").value,
+  });
+  $("setup-pass").value = "";
+  if (!r.ok) { $("setup-error").textContent = r.data.error || "Could not create account"; return; }
+  $("setup-form").hidden = true;
+  $("login-form").hidden = false;
+  await signedIn(r.data);
+});
+
+$("login-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("login-error").textContent = "";
+  const r = await api("POST", "/api/login", { name: $("login-name").value, password: $("login-pass").value });
+  $("login-pass").value = "";
+  if (!r.ok) { $("login-error").textContent = r.data.error || "Sign-in failed"; return; }
+  await signedIn(r.data);
+});
+
+// The password or passkey was accepted: either a session, or the emailed-code step first.
+let otpTicket = null;
+let resendTimer = null;
+let freshSignIn = false; // the spoken greeting follows a sign-in, not a page reload
+async function signedIn(data) {
+  if (data.otp_required) { showOtp(data); return; }
+  token = data.token;
+  sessionStorage.setItem("maya_token", token);
+  freshSignIn = true;
+  $("otp-form").hidden = true;
+  $("login-form").hidden = false;
+  await enter();
+}
+
+function showOtp(data) {
+  otpTicket = data.ticket;
+  $("otp-to").textContent = data.to;
+  $("otp-error").textContent = "";
+  $("otp-code").value = "";
+  $("login-form").hidden = true;
+  $("otp-form").hidden = false;
+  $("otp-code").focus();
+  resendCooldown(60);
+}
+
+function resendCooldown(secs) {
+  clearInterval(resendTimer);
+  const b = $("otp-resend");
+  const tick = () => {
+    b.disabled = secs > 0;
+    b.textContent = secs > 0 ? "Send a new code (" + secs + " s)" : "Send a new code";
+    if (secs-- <= 0) clearInterval(resendTimer);
+  };
+  tick();
+  resendTimer = setInterval(tick, 1000);
+}
+
+$("otp-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const r = await api("POST", "/api/login/otp", { ticket: otpTicket, code: $("otp-code").value.trim() });
+  if (!r.ok) {
+    $("otp-error").textContent = r.data.error || "That code did not work";
+    $("otp-code").select();
+    if (/expired|Sign in again/.test(r.data.error || "")) setTimeout(otpBack, 2500);
+    return;
+  }
+  otpTicket = null;
+  await signedIn(r.data);
+});
+$("otp-code").addEventListener("input", () => {
+  const v = $("otp-code").value.replace(/\D/g, "").slice(0, 6);
+  $("otp-code").value = v;
+  if (v.length === 6) $("otp-form").requestSubmit();
+});
+$("otp-resend").addEventListener("click", async () => {
+  const r = await api("POST", "/api/login/otp/resend", { ticket: otpTicket });
+  $("otp-error").textContent = r.ok ? "A new code is on its way to " + r.data.to + "." : (r.data.error || "Could not send a new code");
+  if (r.ok) resendCooldown(60);
+});
+function otpBack() {
+  otpTicket = null;
+  clearInterval(resendTimer);
+  $("otp-form").hidden = true;
+  $("login-form").hidden = false;
+  $("login-pass").focus();
+}
+$("otp-back").addEventListener("click", otpBack);
+
+const INITIAL_SHELL_HTML = $("shell").innerHTML;
+let shellEnter = null;
+let shellCleanup = null;
+
+function signedOut(reason) {
+  token = null;
+  me = null;
+  sessionStorage.removeItem("maya_token");
+  if (shellCleanup) shellCleanup();
+  $("shell").innerHTML = INITIAL_SHELL_HTML;
+  initShell();
+  $("shell").hidden = true;
+  $("who").hidden = true;
+  $("login").hidden = false;
+  $("login-error").textContent = reason || "";
+}
+
+async function enter() {
+  if (shellEnter) return shellEnter();
+}
+
+function initShell() {
+  // Listeners on the page itself belong to this shell only; signing out removes them with it.
+  const bound = new AbortController();
+  $("logout").addEventListener("click", async () => {
+    await api("POST", "/api/logout").catch(() => {});
+    pendingUnsent = null;
+    signedOut();
+  });
+
+  async function switchAccount() {
+    await api("POST", "/api/logout").catch(() => {});
+    pendingUnsent = null;
+    signedOut("Sign in to another account.");
+  }
+  $("account-switch").addEventListener("click", switchAccount);
+  $("settings-switch").addEventListener("click", switchAccount);
+  $("settings-btn").addEventListener("click", () => show("settings"));
+
+  function syncChatEmpty() {
+    $("view-chat").classList.toggle("is-empty", $("chat-log").children.length === 0);
+  }
+
+  function showAbilities() {
+    $("code-tests").disabled = !me.python;
+    // The microphone stays visible without a speech model: pressing it says what is missing.
+    document.querySelectorAll(".orb").forEach((o) => { o.title = me.voice ? "Talk (Ctrl+M)" : "Talking is not set up yet. Click to see how."; });
+    $("converse-wrap").hidden = !me.voice;
+    // Only Maya's own window has the shortcut, not a browser tab.
+    $("ask-hint").hidden = QUICK || !(window.chrome && window.chrome.webview);
+    drawOrbs();
+  }
+
+  async function enter() {
+  const r = await api("GET", "/api/me");
+  if (!r.ok) return;
+  me = r.data;
+  $("login").hidden = true;
+  $("shell").hidden = false;
+  $("who").hidden = false;
+  $("who-name").textContent = me.name;
+  $("account-switch").textContent = me.kind + " ▾";
+  $("settings-who").textContent = me.name + " · " + (me.kind === "office" ? "Office" : "Personal") + (me.admin ? " (administrator)" : "");
+  document.body.dataset.kind = me.kind;
+  const hour = new Date().getHours();
+  $("greet").textContent = (hour < 12 ? "Good morning, " : hour < 18 ? "Good afternoon, " : "Good evening, ") + me.name + ".";
+  buildNav();
+  document.querySelectorAll(".personal-only").forEach((e) => { e.hidden = me.kind !== "personal"; });
+  $("chat-cloud-wrap").hidden = !(me.run_mode === "hybrid" && me.cloud);
+  $("details-send").hidden = $("chat-cloud-wrap").hidden;
+  showAbilities();
+  $("people-form").hidden = !me.admin;
+  document.querySelectorAll(".office-only").forEach((e) => { e.hidden = me.kind !== "office"; });
+  micOn = me.mic !== false;
+  setOffline(me.offline && me.offline.on);
+  syncMicSwitch();
+  micLive();
+  $("see-screen").hidden = !(QUICK && me.local_files);
+  setStatusLine();
+  $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
+  setupPasskeyCard();
+  $("style-folder").hidden = $("style-folder-label").hidden = !me.local_files;
+  $("ide-root-folder").hidden = !me.local_files;
+  setupVoices();
+  showFlag(me.flagged);
+  showGpu(me.gpu_error);
+  syncChatEmpty();
+  loadAgents();
+  const first = !QUICK && me.first_run;
+  show(QUICK ? "chat" : first ? "setup" : me.features[0]);
+  if (freshSignIn && !QUICK && !first) greetAloud();
+  freshSignIn = false;
+  if (QUICK) {
+    // Voice first, like a desktop companion: answers are spoken and Maya listens right away.
+    $("greet").textContent = "Ask me anything.";
+    $("chat-input").focus();
+    clearInterval(hudTimer);
+    hudTimer = setInterval(() => hudSync(), 600);
+    if (me.voice) {
+      if (!$("speak").disabled) $("speak").checked = true;
+      $("converse").checked = true;
+      startListening();
+    }
+  }
+  if (pendingUnsent) {
+    const saved = pendingUnsent;
+    pendingUnsent = null;
+    if (saved.user === me.name) {
+      show("chat");
+      const box = $("chat-input");
+      box.value = saved.text;
+      box.focus();
+    }
+  }
+  loadChatHistory();
+  refreshJobs();
+}
+
+// Status line: where the work runs and what it waits for. Never a model name or speed.
+function setStatusLine(ahead) {
+  $("route-pill").textContent = pendingCards.size ? "Waiting for your OK" : ahead ? "Waiting, " + ahead + " ahead" : "On this laptop";
+}
+
+function showFlag(reason) {
+  $("flag").hidden = !reason;
+  $("flag").textContent = reason ? "This session is flagged and can no longer send anything outside this laptop: " + reason : "";
+}
+
+async function recheckFlag() {
+  const m = await api("GET", "/api/me");
+  if (m.ok) showFlag(m.data.flagged);
+}
+
+// Answers on the processor are many times slower, so say why instead of looking broken.
+function showGpu(reason) {
+  $("gpu-banner").hidden = !reason;
+  $("gpu-reason").textContent = reason ? "Answers come from the processor, so they are slow. " + reason : "";
+  // --cpu was a choice, not a fault; in the office only an administrator may reload the model.
+  $("gpu-retry").hidden = !reason || /--cpu/.test(reason) || (me && me.kind === "office" && !me.admin);
+}
+
+$("gpu-retry").addEventListener("click", async () => {
+  const b = $("gpu-retry");
+  b.disabled = true;
+  b.textContent = "Loading the model on the graphics card…";
+  const r = await api("POST", "/api/engine/retry-gpu").catch(() => ({ ok: false, data: {} }));
+  b.disabled = false;
+  b.textContent = "Try the graphics card again";
+  if (r.ok) return showGpu(null);
+  $("gpu-reason").textContent = "Still on the processor. " + (r.data.error || "Maya couldn't reach the graphics card.");
+});
+
+// ---------- navigation ----------
+
+let current = null;
+let goalsLabel = null;
+
+// Goals that ran on a bigger model while nobody looked.
+const markReady = (n) => { if (goalsLabel) goalsLabel.textContent = VIEWS.goals.label + (n ? " (" + n + " ready)" : ""); };
+
+function buildNav() {
+  const nav = $("nav");
+  nav.replaceChildren(...me.features.map((f, i) => {
+    const b = el("button");
+    b.type = "button";
+    b.dataset.feature = f;
+    const label = el("span", VIEWS[f].label);
+    if (f === "goals") goalsLabel = label;
+    b.append(label);
+    if (i < 9) b.title = VIEWS[f].label + " (Alt+" + (i + 1) + ")";
+    b.addEventListener("click", () => show(f));
+    return b;
+  }));
+  markReady(me.ready_goals);
+}
+
+function show(feature) {
+  current = feature;
+  const view = VIEWS[feature].view;
+  document.querySelectorAll(".view").forEach((v) => { v.hidden = v.id !== "view-" + view; });
+  document.querySelectorAll("#nav button").forEach((b) => {
+    const navMatch = b.dataset.feature === feature || (feature === "agents" && b.dataset.feature === "hub");
+    if (navMatch) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  });
+  $("view-title").textContent = $("view-" + view).dataset.title;
+  if (view === "code") ideInit();
+  if (view === "drive") loadDrive();
+  if (view === "goals") { loadGoals(); loadAgents(); if (goalId) openGoal(goalId); }
+  else stopLive();
+  if (view === "code" || (view === "settings" && me.kind === "personal")) loadProfile();
+  if (view === "hub") {
+    loadChannels();
+    requestAnimationFrame(() => { const ml = $("message-list"); if (ml) ml.scrollTop = ml.scrollHeight; });
+  }
+  if (view === "settings" && me.kind === "office") loadOrg();
+  if (view === "settings") { loadActions(); loadGrants(); loadConnect(); }
+  if (view === "models") { loadModels(); watchDownload(); }
+  if (view === "settings" || view === "setup") {
+    $(view === "setup" ? "pc-key-slot" : "mode-key-slot").append($("key-box"));
+    $(view === "setup" ? "pc-slot" : "settings-pc-slot").append($("pc-box"));
+    loadComputer();
+    loadRunMode();
+  }
+  if (view === "settings") loadHardware();
+  if (view === "settings") loadTaste();
+  if (view === "settings" && me.admin) loadPeople();
+  if (document.documentElement.getAttribute("data-rail") === "overlay") {
+    setRailMode("closed");
+  }
+  $("main").focus({ preventScroll: true });
+}
+
+document.addEventListener("keydown", (e) => {
+  if (!me) return;
+  if (e.altKey && /^[1-9]$/.test(e.key)) {
+    const f = me.features[Number(e.key) - 1];
+    if (f) { e.preventDefault(); show(f); }
+  } else if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown") && current === "chat") {
+    const ticks = [...$("prompt-nav").querySelectorAll("button")];
+    if (!ticks.length) return;
+    e.preventDefault();
+    const at = ticks.findIndex((b) => b.getAttribute("aria-current") === "true");
+    const up = e.key === "ArrowUp";
+    const next = at < 0 ? (up ? ticks.length - 1 : 0) : Math.max(0, Math.min(ticks.length - 1, at + (up ? -1 : 1)));
+    ticks[next].click();
+  } else if (e.ctrlKey && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    newTask();
+  } else if (e.ctrlKey && e.key.toLowerCase() === "m") {
+    e.preventDefault();
+    toggleMic();
+  } else if (e.ctrlKey && e.key.toLowerCase() === "b") {
+    e.preventDefault();
+    toggleRail();
+  } else if (e.ctrlKey && e.key.toLowerCase() === "i") {
+    e.preventDefault();
+    toggleInspector();
+  } else if (e.key === "Escape") {
+    // One Esc takes over: the reply, the voice and any computer action waiting for an OK all stop.
+    // With nothing to stop, Esc folds the "Ask Maya" window (a dialog's own Esc does not).
+    if (!stopAll() && QUICK && !e.defaultPrevented) hudSync(true);
+  }
+}, { signal: bound.signal });
+
+async function newTask() {
+  if (!me) return;
+  if (chatAbort) { chatAbort.abort(); }
+  const r = await api("POST", "/api/chat/reset").catch(() => ({ ok: false, data: { error: "Could not start a new chat" } }));
+  if (!r.ok) {
+    $("reset-error").textContent = (r.data && r.data.error) || "Could not start a new chat";
+    $("reset-error").hidden = false;
+    return;
+  }
+  $("reset-error").hidden = true;
+  $("chat-log").replaceChildren();
+  $("prompt-nav").replaceChildren();
+  $("prompt-nav").hidden = true;
+  syncChatEmpty();
+  show("chat");
+  $("chat-input").focus();
+}
+$("new-task").addEventListener("click", newTask);
+
+// Enter sends, Shift+Enter adds a line; blocked while a reply is running.
+document.querySelectorAll(".prompt-bar textarea").forEach((t) => {
+  t.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (t.form && t.form.dataset.busy === "1") return;
+      t.form.requestSubmit();
+    }
+  });
+  t.addEventListener("input", () => { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 200) + "px"; });
+});
+
+// ---------- rail and inspector ----------
+
+function setRailMode(mode) {
+  document.documentElement.setAttribute("data-rail", mode);
+  const open = mode === "open" || mode === "overlay";
+  $("shell").classList.toggle("collapsed", !open);
+  $("rail-toggle").setAttribute("aria-expanded", String(open));
+  $("rail-open").setAttribute("aria-expanded", String(open));
+}
+
+function toggleRail() {
+  const narrow = window.matchMedia && window.matchMedia("(max-width: 860px)").matches;
+  const cur = document.documentElement.getAttribute("data-rail") || (narrow ? "closed" : "open");
+  let next;
+  if (narrow) {
+    next = cur === "overlay" ? "closed" : "overlay";
+  } else {
+    next = cur === "open" ? "closed" : "open";
+    try { localStorage.setItem("maya_rail", next); } catch (_) {}
+  }
+  setRailMode(next);
+  // Keep focus on a visible control: the hidden rail leaves the tab order.
+  if (!$("shell").hidden) (next === "closed" ? $("rail-open") : $("rail-toggle")).focus({ preventScroll: true });
+}
+$("rail-toggle").addEventListener("click", toggleRail);
+$("rail-open").addEventListener("click", toggleRail);
+setRailMode(document.documentElement.getAttribute("data-rail") || "open");
+
+function closeOverlayRail(returnFocus) {
+  if (document.documentElement.getAttribute("data-rail") !== "overlay") return false;
+  setRailMode("closed");
+  if (returnFocus && !$("shell").hidden) $("rail-open").focus({ preventScroll: true });
+  return true;
+}
+
+{
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && closeOverlayRail(true)) e.stopPropagation();
+  }, { signal: bound.signal });
+  document.addEventListener("click", (e) => {
+    if (document.documentElement.getAttribute("data-rail") !== "overlay") return;
+    const t = e.target;
+    if ($("rail").contains(t) || $("rail-open").contains(t)) return;
+    closeOverlayRail(true);
+  }, { signal: bound.signal });
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(max-width: 860px)");
+    const syncRailToWidth = (e) => {
+      if (e.matches) {
+        setRailMode("closed");
+      } else {
+        let saved = null;
+        try { saved = localStorage.getItem("maya_rail"); } catch (_) {}
+        setRailMode(saved === "closed" || saved === "collapsed" ? "closed" : "open");
+      }
+    };
+    mq.addEventListener("change", syncRailToWidth, { signal: bound.signal });
+  }
+}
+
+function toggleInspector() {
+  const open = $("inspector").hidden;
+  $("inspector").hidden = !open;
+  $("inspector-toggle").setAttribute("aria-expanded", String(open));
+  if (open) { refreshScrub(); loadOrgSummary(); }
+}
+$("inspector-toggle").addEventListener("click", toggleInspector);
+
+function inspLog(line) {
+  const log = $("insp-log");
+  log.append(el("li", line, traceClass(line)));
+  while (log.children.length > 40) log.firstChild.remove();
+  log.scrollTop = log.scrollHeight;
+}
+
+async function loadOrgSummary() {
+  if (!me || me.kind !== "office") return;
+  const [n, v] = await Promise.all([api("GET", "/api/team-status"), api("GET", "/api/rules")]);
+  if (!n.ok || !v.ok) return;
+  const tense = n.data.conflicts.length;
+  $("insp-org").textContent = n.data.agents + " agents tracked, " + (tense ? tense + " in conflict" : "no conflicts") + " · " +
+    v.data.rules.length + " company rules, " + v.data.decisions.length + " human approvals logged.";
+}
+
+// Shows, without sending anything, how the current message would look after scrubbing.
+let scrubTimer = null;
+function refreshScrub() {
+  clearTimeout(scrubTimer);
+  scrubTimer = setTimeout(async () => {
+    if ($("inspector").hidden || !me) return;
+    const text = $("chat-input").value;
+    if (!text.trim()) { $("insp-scrub").textContent = ""; $("insp-scrub-count").textContent = "Type a message to preview it."; return; }
+    const r = await api("POST", "/api/scrub", { text });
+    if (!r.ok) return;
+    $("insp-scrub").textContent = r.data.text;
+    $("insp-scrub-count").textContent = r.data.replaced ? r.data.replaced + " private item(s) replaced: " + [...new Set(r.data.kinds)].join(", ") : "Nothing private found.";
+  }, 400);
+}
+$("chat-input").addEventListener("input", refreshScrub);
+
+// ---------- jobs (background agents) ----------
+
+const watched = new Map();   // id -> { next, handlers }
+const progress = new Map();  // id -> model calls so far
+const liveAgent = new Map(); // id -> the agent working right now
+let lastJobs = [];
+let jobsTimer = null;
+
+async function startJob(body, handlers) {
+  let r = await api("POST", "/api/jobs", body);
+  if (r.status === 409 && r.data.waiting_admin) {
+    const msg = r.data.error || "Waiting for an administrator";
+    handlers && handlers.onEvent && handlers.onEvent({ error: msg, waiting_admin: true });
+    refreshJobs();
+    return null;
+  }
+  if (r.status === 409 && r.data.approval_needed) {
+    const rule = r.data.approval_needed.title || "a company rule";
+    if (!(await confirmModal("Company rule: " + rule + "\n\nApprove this task as " + me.name + "?"))) {
+      handlers.onEvent && handlers.onEvent({ error: "Not approved" });
+      return null;
+    }
+    r = await api("POST", "/api/jobs", Object.assign({}, body, { approved: true }));
+  }
+  if (!r.ok) {
+    handlers.onEvent && handlers.onEvent({ error: r.data.error || ("Request failed (" + r.status + ")") });
+    return null;
+  }
+  watch(r.data.job, handlers);
+  refreshJobs();
+  return r.data.job;
+}
+
+function watch(id, handlers) {
+  if (watched.has(id)) return;
+  watched.set(id, { next: 0, handlers: handlers || {} });
+  poll(id);
+}
+
+async function poll(id) {
+  const w = watched.get(id);
+  if (!w || !token) return;
+  const r = await api("GET", "/api/jobs/" + id + "?after=" + w.next);
+  if (!r.ok) {
+    if (r.status === 401 || r.status === 404) { watched.delete(id); return; }
+    w.tries = (w.tries || 0) + 1;
+    $("conn-banner").hidden = false;
+    setTimeout(() => poll(id), Math.min(16000, 1000 * Math.pow(2, Math.min(w.tries, 4))));
+    return;
+  }
+  w.tries = 0;
+  $("conn-banner").hidden = true;
+  w.next = r.data.next;
+  for (const ev of r.data.events.map(cleanEvent)) {
+    if (ev.progress) progress.set(id, ev.progress);
+    if (ev.agent) liveAgent.set(id, ev.agent);
+    if (ev.trace) inspLog(ev.trace);
+    if (w.handlers.onEvent) w.handlers.onEvent(ev);
+  }
+  renderWorkers();
+  const finished = ["done", "failed", "cancelled"].includes(r.data.status);
+  if (finished) {
+    watched.delete(id);
+    refreshJobs();
+    if (w.handlers.onFinish) w.handlers.onFinish(r.data.status);
+  } else {
+    setTimeout(() => poll(id), 1000);
+  }
+}
+
+let lastApprovals = [];
+let lastGoals = [];
+let jobsTries = 0;
+async function refreshJobs() {
+  clearTimeout(jobsTimer);
+  const r = await api("GET", "/api/jobs");
+  if (!r.ok) {
+    if (r.status === 401) return;
+    jobsTries += 1;
+    $("conn-banner").hidden = false;
+    jobsTimer = setTimeout(refreshJobs, Math.min(16000, 1000 * Math.pow(2, Math.min(jobsTries, 4))));
+    return;
+  }
+  jobsTries = 0;
+  $("conn-banner").hidden = true;
+  lastJobs = r.data.jobs;
+  if (me && me.kind === "office") {
+    const ar = await api("GET", "/api/approvals").catch(() => ({ ok: false }));
+    if (ar.ok) lastApprovals = ar.data.approvals || [];
+  } else {
+    lastApprovals = [];
+  }
+  const gr = await api("GET", "/api/goals/running").catch(() => ({ ok: false }));
+  lastGoals = (gr.ok && gr.data.goals) || [];
+  const active = lastJobs.filter((j) => j.status === "queued" || j.status === "running");
+  const running = active.length + lastGoals.length;
+  $("running").hidden = running === 0;
+  $("stop-everything").hidden = running === 0;
+  $("running").textContent = running + " working";
+  $("jobs").hidden = active.length === 0;
+  $("jobs").replaceChildren(...active.map(jobCard));
+  renderWorkers();
+  if (running || lastApprovals.length) jobsTimer = setTimeout(refreshJobs, 2000);
+  else if (lastJobs.some((j) => j.status === "failed")) jobsTimer = setTimeout(refreshJobs, 60000); // let old failures age out
+}
+
+// Sidebar: which agent is working right now on what, plus pending admin approvals.
+function renderWorkers() {
+  const isLive = (j) => j.status === "queued" || j.status === "running";
+  const live = lastJobs.filter(isLive);
+  const recentFail = lastJobs.filter((j) => j.status === "failed" && Date.now() / 1000 - j.created < 15 * 60).slice(0, 3);
+  const rows = live.map((j) => {
+    const queued = j.status === "queued";
+    const li = el("li", null, queued ? "queued" : "working");
+    const dot = el("span", queued ? "○" : "●", "dot");
+    dot.setAttribute("aria-label", queued ? "Queued" : "Working");
+    const who = j.stopping ? "Stopping…" : queued ? "Queued" : liveAgent.get(j.id) || j.agent || "Starting";
+    li.append(dot, el("span", who, "who"), el("span", j.title, "what"), el("span", elapsed(j.created), "time"));
+    if (!j.stopping) {
+      const stop = el("button", "Stop", "ghost small-btn");
+      stop.type = "button";
+      stop.setAttribute("aria-label", "Stop " + j.title);
+      stop.addEventListener("click", () => { stop.disabled = true; stop.textContent = "Stopping…"; api("POST", "/api/jobs/" + j.id + "/cancel").then(refreshJobs); });
+      li.append(stop);
+    }
+    li.title = (KIND_LABEL[j.kind] || j.kind) + ": " + j.title;
+    return li;
+  });
+  for (const g of lastGoals) {
+    const li = el("li", null, "working");
+    const dot = el("span", "●", "dot");
+    dot.setAttribute("aria-label", "Working");
+    const open = el("button", g.text, "what link");
+    open.type = "button";
+    open.addEventListener("click", () => { show("goals"); openGoal(g.id); });
+    const pause = el("button", "Pause", "ghost small-btn");
+    pause.type = "button";
+    pause.setAttribute("aria-label", "Pause " + g.text);
+    pause.addEventListener("click", () => { pause.disabled = true; api("POST", "/api/goals/" + g.id + "/cancel").then(refreshJobs); });
+    li.append(dot, el("span", (AGENT[g.agent] || g.agent || "Starting") + (g.place ? " · " + g.place : ""), "who"), open, el("span", clock(g.seconds), "time"), pause);
+    rows.push(li);
+  }
+  for (const j of recentFail) {
+    const li = el("li", null, "failed");
+    li.append(el("span", "✕", "dot"), el("span", "Stopped", "who"), el("span", j.title, "what"), el("span", plainError(j.error), "why"));
+    rows.push(li);
+  }
+  $("live-agents").replaceChildren(...(rows.length ? rows : [el("li", "Nothing running.", "idle")]));
+  const appEl = $("pending-approvals");
+  appEl.hidden = lastApprovals.length === 0;
+  appEl.replaceChildren(...lastApprovals.map((a) => {
+    const li = el("li");
+    li.append(
+      el("span", a.requester_name + " · " + a.rule_title, "who"),
+      el("span", a.task || "Pending task", "what")
+    );
+    if (a.doc_preview) li.append(el("span", a.doc_preview, "muted small preview-line"));
+    if (me && me.admin) {
+      const row = el("div", null, "approval-actions");
+      const okBtn = el("button", "Approve", "primary");
+      const noBtn = el("button", "Deny", "ghost");
+      okBtn.type = noBtn.type = "button";
+      okBtn.addEventListener("click", async () => { await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/approve"); refreshJobs(); });
+      noBtn.addEventListener("click", async () => { await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/deny"); refreshJobs(); });
+      row.append(okBtn, noBtn);
+      li.append(row);
+    } else {
+      li.append(el("span", "Waiting for an administrator", "muted small"));
+    }
+    return li;
+  }));
+}
+
+function elapsed(created) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - created));
+  return s < 60 ? s + " s" : Math.floor(s / 60) + " min " + (s % 60) + " s";
+}
+console.assert(elapsed(Date.now() / 1000 - 75) === "1 min 15 s", "elapsed");
+
+// A failed job says why in words a non-programmer can act on.
+function plainError(err) {
+  const e = String(err || "");
+  if (/out of memory|cuda|cublas/i.test(e)) return "The graphics card ran out of memory. Close other programs and try again.";
+  if (/no model is loaded/i.test(e)) return "Maya was started without a model.";
+  if (/cancel/i.test(e)) return "Stopped by you.";
+  return e ? e.slice(0, 160) : "Something went wrong. Try again.";
+}
+
+const KIND_LABEL = { agents: "Agent team", code_fix: "Code fix", doc: "Document" };
+
+function jobCard(j) {
+  const card = el("article", null, "job " + j.status);
+  card.append(el("span", KIND_LABEL[j.kind] || j.kind, "kind"), el("span", j.title, "title"), el("span", j.status, "state"));
+  const actions = el("div", null, "actions");
+  if (j.status === "queued" || j.status === "running") {
+    const stop = el("button", "Stop");
+    stop.type = "button";
+    stop.addEventListener("click", () => api("POST", "/api/jobs/" + j.id + "/cancel").then(refreshJobs));
+    actions.append(stop);
+  }
+  const open = el("button", "Show result");
+  open.type = "button";
+  open.addEventListener("click", () => showJob(j));
+  actions.append(open);
+  card.append(actions);
+  return card;
+}
+
+// Re-reads a job's events into the matching view.
+async function showJob(j) {
+  const r = await api("GET", "/api/jobs/" + j.id + "?after=0");
+  if (!r.ok) return;
+  r.data.events.forEach(cleanEvent);
+  if (j.kind === "code_fix") { show(me.kind === "office" ? "ide" : "code"); resetRun(); ide.fix = null; r.data.events.forEach(codeEvent); }
+  else if (j.kind === "agents") {
+    show("chat");
+    const bot = el("div", null, "msg bot");
+    const body = el("span", "");
+    const meta = el("span", j.title, "meta");
+    bot.append(body, meta);
+    $("chat-log").append(bot);
+    syncChatEmpty();
+    r.data.events.forEach((ev) => {
+      if (ev.answer) body.textContent = ev.answer;
+      if (ev.error) body.textContent = ev.error;
+    });
+    if (!body.textContent) body.textContent = "Agent run: " + j.status;
+  }
+  else if (j.kind === "doc") { show("canvas"); r.data.events.forEach(canvasEvent); }
+}
+
+function statusText(ev, target) {
+  if (ev.status) target.textContent = ev.status === "running" ? "Working…" : ev.status + "…";
+  if (ev.progress) target.textContent = "Working… model call " + ev.progress;
+  if (ev.error) target.textContent = "Error: " + ev.error;
+  if (ev.done) target.textContent = "Done.";
+}
+

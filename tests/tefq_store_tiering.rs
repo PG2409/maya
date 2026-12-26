@@ -382,3 +382,66 @@ fn test_the_experts_used_most_before_are_ready_at_the_start() {
     assert!(store.hot_keys().is_empty(), "the counts of another model are ignored");
     let _ = std::fs::remove_file(&path);
 }
+
+/// A card that is busy while the store evicts and refills must never hand a kernel another expert's bytes.
+#[test]
+fn test_evicting_and_refilling_while_kernels_run_keeps_every_expert_whole() {
+    let Ok(rt) = TefqGpuRuntime::new() else {
+        assert!(std::env::var_os("SRI_REQUIRE_GPU").is_none(), "no graphics card");
+        return;
+    };
+    const EXPERTS: usize = 6;
+    let dir = std::env::temp_dir().join("sri_tefq_store_tiering_tests");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join(format!("race_{}.tefq", std::process::id()));
+    // Each pack starts with one Q8_0 row (scale 1, 32 weights of e + 1), so a kernel's result tells which expert it read.
+    let mut file = OpenOptions::new().create(true).write(true).truncate(true).open(&path).expect("create");
+    let mut catalog = Vec::new();
+    for e in 0..EXPERTS {
+        let mut pack: Vec<u8> = (0..PACK_BYTES).map(|i| ((e * 41 + i * 7) & 0xFF) as u8).collect();
+        pack[0] = 0x00;
+        pack[1] = 0x3C;
+        pack[2..34].fill(e as u8 + 1);
+        file.write_all(&pack).expect("write");
+        catalog.push(ExpertCatalogEntry {
+            offset: (e * PACK_BYTES) as u64,
+            size_bytes: PACK_BYTES,
+            w1_offset: 0,
+            w1_bytes: 1024,
+            w1_dtype: WeightDtype::Q4K,
+            w3_offset: 1024,
+            w3_bytes: 1024,
+            w3_dtype: WeightDtype::Q4K,
+            w2_offset: 2048,
+            w2_bytes: 2048,
+            w2_dtype: WeightDtype::Q6K,
+        });
+    }
+    file.flush().expect("flush");
+    let caps = TierCaps { hot_bytes: (2 * PACK_BYTES) as u64, warm_bytes: (2 * PACK_BYTES) as u64, stage_bytes: 64 * 1024 };
+    let mut store = FourTierExpertStore::from_reader(vec![catalog], caps, None, Some(File::open(&path).expect("open")));
+
+    let n = 32 * 1024 * 1024;
+    let (mut a, b) = (rt.alloc_f32(n).expect("alloc"), rt.alloc_f32(n).expect("alloc"));
+    let ones = rt.upload_f32(&[1.0; 32]).expect("upload");
+    let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+    let (mut outs, mut want) = (Vec::new(), Vec::new());
+    for _ in 0..200 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let e = ((state >> 33) as usize) % EXPERTS;
+        // A long kernel is queued first, so a missing wait shows up as the next expert's numbers.
+        for _ in 0..40 {
+            rt.axpy_f32_inplace(&mut a, &b, 0.0, b.len()).expect("busy");
+        }
+        store.ensure_expert_hot(0, e, Some(&rt)).expect("hot");
+        let Some(sri::tefq_store::CachedExpert::Gpu { pack, .. }) = store.hot_expert(0, e) else { panic!("expert {e} is not on the card") };
+        let mut out = rt.alloc_f32(1).expect("alloc");
+        rt.matvec_q8_0_ggml_into(pack.slice(0..34), &ones, &mut out, 1, 32).expect("matvec");
+        outs.push(out);
+        want.push(32.0 * (e as f32 + 1.0));
+    }
+    for (i, (out, want)) in outs.iter().zip(&want).enumerate() {
+        assert_eq!(rt.download_f32(out).expect("download"), vec![*want], "round {i}: a kernel read bytes of another expert");
+    }
+    let _ = std::fs::remove_file(&path);
+}

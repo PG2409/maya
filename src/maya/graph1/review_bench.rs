@@ -7,9 +7,90 @@
 //! - catch rate: wrong answers scored ≤ `ANGER_AT` (would trigger anger + redo),
 //! - false alarms: correct answers scored ≤ `ANGER_AT`.
 
-use crate::maya::graph1::run::{leader_score, ANGER_AT};
 use crate::maya::graph1::Agent;
 use crate::maya::shree::auroc;
+
+/// Leader scores at or above this praise the work.
+pub const PRAISE_AT: u8 = 8;
+/// Leader scores at or below this get an angry, disappointed review and one redo.
+pub const ANGER_AT: u8 = 5;
+
+/// How the Leader reacted to one follower result.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reaction {
+    Appreciation,
+    Neutral,
+    AngerAndDisappointment,
+}
+
+impl Reaction {
+    pub fn from_score(score: u8) -> Self {
+        if score >= PRAISE_AT {
+            Self::Appreciation
+        } else if score <= ANGER_AT {
+            Self::AngerAndDisappointment
+        } else {
+            Self::Neutral
+        }
+    }
+}
+
+/// Short system prompt for grading. The full Leader role prompt derails a small model's
+/// one-word verdicts, so grading uses this plus the Leader's current mood.
+const GRADER_SYS: &str = "You are the Leader of a small team. You check your teammates' work carefully.";
+
+/// True when a verdict reply says the work is wrong: "YES" (it contains an error) or "Incorrect".
+fn flags_error(reply: &str) -> bool {
+    let r = reply.trim().trim_start_matches(|c: char| !c.is_alphabetic()).to_ascii_uppercase();
+    r.starts_with("YES") || r.starts_with("INCORRECT") || r.starts_with("FALSE")
+}
+
+/// Two independent checks → score: both flag an error 2, one flags 4, none 8.
+pub fn verdict_score(compare_reply: &str, direct_reply: &str) -> u8 {
+    match (flags_error(compare_reply), flags_error(direct_reply)) {
+        (true, true) => 2,
+        (true, false) | (false, true) => 4,
+        (false, false) => 8,
+    }
+}
+
+/// Dual-check grading. Small models answer far better than they grade: a direct 1–9 grade
+/// separated right from wrong answers at AUROC 0.59 on OLMoE and never fell to 5 or below.
+/// Check 1 (solve-then-compare): the Leader answers the subtask itself, then says whether the
+/// teammate contradicts it. Check 2: a direct Correct/Incorrect verdict. Probed separately they
+/// catch different errors with no false alarms, so either one flagging lowers the score.
+pub fn leader_score(agent: &mut dyn Agent, mood: &str, goal: &str, work: &str) -> Result<u8, String> {
+    let sys = if mood.is_empty() {
+        GRADER_SYS.to_string()
+    } else {
+        format!("{GRADER_SYS}\nYour current mood: {mood}.")
+    };
+    let own = agent.complete(
+        &sys,
+        &format!("Answer this yourself, briefly and factually, in one or two sentences:\n{goal}"),
+        60,
+    )?;
+    let compare = agent.complete(
+        &sys,
+        &format!(
+            "Task: {goal}\n\nReference answer (yours): {}\n\nTeammate's answer: {work}\n\n\
+             Does the teammate's answer contain a factual error, or contradict the reference on a fact? \
+             Reply YES or NO only.",
+            own.trim()
+        ),
+        3,
+    )?;
+    let direct = agent.complete(
+        &sys,
+        &format!(
+            "Question: {goal}\nProposed answer: {work}\n\n\
+             Is the proposed answer correct? Reply with exactly one word: Correct or Incorrect."
+        ),
+        4,
+    )?;
+    Ok(verdict_score(&compare, &direct))
+}
+
 
 pub struct ReviewItem {
     pub question: &'static str,
@@ -201,6 +282,21 @@ pub fn review_report(results: &[ReviewResult], steering_note: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_reaction_thresholds_and_score_parse() {
+        assert_eq!(Reaction::from_score(9), Reaction::Appreciation);
+        assert_eq!(Reaction::from_score(PRAISE_AT), Reaction::Appreciation);
+        assert_eq!(Reaction::from_score(6), Reaction::Neutral);
+        assert_eq!(Reaction::from_score(ANGER_AT), Reaction::AngerAndDisappointment);
+        assert_eq!(verdict_score("YES, the", "Incorrect."), 2);
+        assert_eq!(verdict_score(" yes", "Correct"), 4);
+        assert_eq!(verdict_score("NO, the", "Incorrect"), 4);
+        assert_eq!(verdict_score("**NO**", "Correct"), 8);
+        assert_eq!(verdict_score("maybe", "unsure"), 8, "unparsable verdicts never flag on their own");
+        assert!(Reaction::from_score(4) == Reaction::AngerAndDisappointment);
+    }
+
     use crate::maya::graph1::FakeAgent;
 
     #[test]

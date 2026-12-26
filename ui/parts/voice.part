@@ -1,0 +1,441 @@
+// ---------- voice: conversation state machine (local Whisper in, offline voices out) ----------
+//
+// idle -> listening -> transcribing -> thinking -> speaking -> (conversation on: listening | off: idle).
+// Speech start and end are found by loudness, so a reply is sent when the user stops talking. In
+// conversation mode the mic stays open while Maya speaks, and talking over her interrupts her.
+
+const VOICE_LABEL = { idle: "", listening: "Listening", transcribing: "Thinking", thinking: "Thinking", speaking: "Speaking (Esc stops)" };
+const SPEECH_RMS = 0.02;        // above this a chunk counts as speech
+const BARGE_IN_RMS = 0.06;      // louder bar while Maya talks, so her own voice does not trigger it
+const END_SILENCE_MS = 1200;
+const MAX_UTTERANCE_MS = 28000; // under Whisper's 30 s window (with the pre-roll), and the upload under 1 MB
+const PREROLL_CHUNKS = 6;       // keep ~0.5 s before speech so the first word is not cut
+let voiceState = "idle";
+let rec = null;
+let voiceRun = 0; // raised by Esc, Stop and sign-out: voice work begun before then must not carry on
+
+function setVoice(state) {
+  voiceState = state;
+  document.body.dataset.voice = state;
+  // In the small window the switch in the message box, right below, already says it.
+  $("voice-state").textContent = state === "idle" && !micOn && !QUICK ? "Mic off" : VOICE_LABEL[state];
+  document.querySelectorAll(".orb").forEach((o) => o.setAttribute("aria-pressed", String(!!rec)));
+}
+
+// The microphone switch lives on the server, one per account: Maya's windows can run in different
+// browsers, and Ctrl+Alt+Esc has to reach them all. Each window hears of a change at once.
+const WINDOW = Math.random().toString(36).slice(2, 12);
+let micOn = true;
+let micSending = 0;   // switched here, not confirmed yet: older news from the server must not undo it
+let haltsSeen = null;
+let micRun = 0;
+let voiceAbort = null; // the speech being written down now
+const micEnabled = () => micOn;
+function syncMicSwitch(state) {
+  const b = $("mic-switch");
+  b.textContent = micOn ? "Mic on" : "Mic off";
+  b.setAttribute("aria-pressed", String(micOn));
+  b.setAttribute("aria-checked", String(micOn));
+  b.dataset.state = micOn ? state || "idle" : "muted";
+  document.body.dataset.mic = micOn ? "on" : "off";
+}
+syncMicSwitch();
+async function switchMic(on) {
+  micSet(on);
+  micSending++;
+  const r = await api("POST", "/api/mic", { on, window: WINDOW });
+  micSending--;
+  // Off stays off here even when Maya can't be reached; on needs Maya's word.
+  if (!r.ok && on) { micSet(false); $("voice-state").textContent = r.data.error || "Could not switch the microphone on"; }
+}
+$("mic-switch").addEventListener("click", () => switchMic(!micOn));
+function micSet(on) {
+  micOn = on;
+  syncMicSwitch();
+  if (!on) {
+    voiceRun++;
+    if (voiceAbort) voiceAbort.abort();
+    stopListening();
+    speechSynthesis.cancel();
+    setVoice("idle");
+  } else if (voiceState === "idle") {
+    setVoice("idle");
+  }
+  drawOrbs();
+}
+function micEvent(e) {
+  // Both windows hear the Offline Lock switch through this feed.
+  if (typeof e.offline === "boolean") setOffline(e.offline);
+  if (typeof e.on !== "boolean") return;
+  if (haltsSeen !== null && e.halts > haltsSeen) stopAll();
+  haltsSeen = e.halts;
+  if (!micSending && e.on !== micOn) micSet(e.on);
+  // One microphone: the window that was asked last listens.
+  if (e.state === "listening" && e.window !== WINDOW && rec) { voiceRun++; stopListening(true); setVoice("idle"); }
+  syncMicSwitch(e.state);
+}
+async function micLive() {
+  const run = ++micRun;
+  while (me && run === micRun && !bound.signal.aborted) {
+    await stream("/api/mic/live", undefined, micEvent, bound.signal, "GET");
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+const micSays = (state) => { if (me && micOn) api("POST", "/api/mic", { state, window: WINDOW }); };
+
+// Offline Lock: while on, nothing of Maya's reaches the internet. Anyone may switch it on; off follows the server's rule.
+let offlineOn = false;
+function setOffline(on) {
+  offlineOn = !!on;
+  const b = $("offline-switch");
+  b.setAttribute("aria-pressed", String(offlineOn));
+  b.textContent = offlineOn ? "Offline Lock: on" : "Offline Lock: off";
+  // A button that would send media online is gone the moment the lock goes on.
+  if (offlineOn) while (mediaButtons.length) mediaButtons.pop().remove();
+}
+$("offline-switch").addEventListener("click", async () => {
+  const r = await api("POST", "/api/offline", { on: !offlineOn });
+  if (r.ok) { setOffline(r.data.on); $("offline-note").textContent = ""; }
+  else $("offline-note").textContent = (r.data && r.data.error) || "Offline Lock could not be changed.";
+  if (!r.ok) $("offline-switch").title = $("offline-note").textContent;
+});
+
+let seeing = false; // "See screen": off whenever the window opens
+$("see-screen").addEventListener("click", () => {
+  seeing = !seeing;
+  $("see-screen").setAttribute("aria-pressed", String(seeing));
+  $("see-screen").textContent = seeing ? "Seeing screen" : "See screen";
+});
+
+document.querySelectorAll(".orb").forEach((o) => o.addEventListener("click", toggleMic));
+$("converse").addEventListener("change", () => {
+  if ($("converse").checked) {
+    // Without a speech model, or muted, it would open the microphone for nothing.
+    if (!me || !me.voice || !micOn) { $("converse").checked = false; toggleMic(); return; }
+    if (localVoice) $("speak").checked = true;
+    if (!rec) startListening();
+  } else if (rec && !rec.speech) {
+    stopListening();
+    setVoice("idle");
+  }
+});
+
+const MIC_ERROR = {
+  NotAllowedError: "Microphone blocked for Maya. Click the icon at the top-left of this window and set Microphone to Allow",
+  SecurityError: "Microphone blocked for Maya. Click the icon at the top-left of this window and set Microphone to Allow",
+  NotFoundError: "No microphone found",
+  NotReadableError: "Another app is using the microphone",
+};
+
+function toggleMic() {
+  if (!me) return;
+  if (!me.voice) { offerTalking(); return; }
+  if (!micEnabled()) {
+    $("voice-state").textContent = "Mic off. Press \u201cMic off\u201d to switch it on";
+    return;
+  }
+  if (rec) finishUtterance(rec.speech); else startListening();
+}
+
+// Talking is not set up: offers what is already on this computer. Nothing is used before the user says so.
+let talkingOffer = null;
+async function offerTalking() {
+  if (talkingOffer) return;
+  talkingOffer = "looking";
+  const r = await api("GET", "/api/voice/setup").catch(() => ({ ok: false }));
+  const voice = r.ok && r.data.can_change && (r.data.voices || [])[0];
+  if (!voice) {
+    talkingOffer = null;
+    $("voice-state").textContent = "Talking needs Python and a speech model: choose them in Settings";
+    if (!QUICK) { show("settings"); jumpTo("settings-pc-slot"); }
+    return;
+  }
+  if (!QUICK) show("chat");
+  const card = talkingOffer = el("div", null, "msg bot");
+  const says = el("span", "Talking is not set up yet, but this computer already has a speech model: " + voice + ". Maya can use it with a Python that is already here. Nothing is downloaded, and your voice stays on this laptop.");
+  const go = el("button", "Turn on talking", "more");
+  go.type = "button";
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    says.textContent = "Checking\u2026";
+    const saved = await api("POST", "/api/voice/setup", { voice }).catch(() => ({ ok: false, data: {} }));
+    if (!saved.ok) { says.textContent = saved.data.error || "Could not turn talking on"; go.disabled = false; return; }
+    await loadAbilities();
+    talkingOffer = null;
+    go.remove();
+    says.textContent = "Talking is on. Press the microphone and speak. You can change this in Settings.";
+    if (!micOn) await switchMic(true);
+  });
+  const row = el("div");
+  row.append(go);
+  card.append(says, row);
+  $("chat-log").append(card);
+  syncChatEmpty();
+  $("chat-log").scrollTop = $("chat-log").scrollHeight;
+}
+
+// One caption line: what Maya heard, then what she is saying.
+function caption(text) {
+  $("voice-caption").textContent = text || "";
+  $("voice-caption").title = text || "";
+}
+
+let speechReady = "";
+const speechWait = () => (speechReady === "starting" ? "Starting speech, only the first time\u2026" : "");
+
+async function startListening() {
+  if (!micEnabled() || rec) return;
+  const run = voiceRun;
+  let media;
+  try { media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+  catch (e) {
+    if (run !== voiceRun) return;
+    const why = MIC_ERROR[e && e.name] || "Microphone unavailable";
+    $("voice-state").textContent = why;
+    $("voice-state").title = why;
+    $("converse").checked = false;
+    setVoice("idle");
+    return;
+  }
+  const ctx = new AudioContext();
+  // Opened by the hotkey (no click in the page), audio may start paused; resume() then waits for a click.
+  if (ctx.state === "suspended") await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 300))]);
+  if (ctx.state !== "running") {
+    media.getTracks().forEach((t) => t.stop());
+    ctx.close();
+    $("voice-state").textContent = "Click the microphone to talk";
+    return;
+  }
+  let proc;
+  try {
+    await ctx.audioWorklet.addModule("/voice-worklet.js");
+    proc = new AudioWorkletNode(ctx, "mic-capture", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+  } catch (_) {
+    media.getTracks().forEach((t) => t.stop());
+    ctx.close();
+    $("voice-state").textContent = "This browser cannot record audio";
+    return;
+  }
+  // Stopped, or clicked a second time, while the microphone was opening.
+  if (rec || run !== voiceRun) { media.getTracks().forEach((t) => t.stop()); ctx.close(); return; }
+  // The first time takes about ten seconds: it starts now, while the user is still talking.
+  if (!speechReady) {
+    speechReady = "starting";
+    api("POST", "/api/voice/ready").then((r) => { speechReady = r.ok && r.data.ready !== false ? "yes" : ""; }, () => { speechReady = ""; });
+  }
+  const src = ctx.createMediaStreamSource(media);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 512;
+  const chunkMs = 4096 / ctx.sampleRate * 1000;
+  rec = { media, ctx, src, proc, analyser, chunks: [], speech: false, loud: 0, silentMs: 0, spokenMs: 0, idleMs: 0, floor: SPEECH_RMS / 4 };
+  const r = rec;
+  proc.port.onmessage = (e) => {
+    if (rec !== r) return;
+    const data = e.data;
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+    const rms = Math.sqrt(sum / data.length);
+    // Bars follow the room's own noise, so a fan or a busy room still has an end of speech.
+    const bar = Math.max(voiceState === "speaking" ? BARGE_IN_RMS : SPEECH_RMS, r.floor * 3);
+    r.chunks.push(data);
+    if (!r.speech) {
+      // Falls fast, rises slowly and is capped, so talking right after the click is not taken as noise.
+      r.floor = rms < r.floor ? (r.floor + rms) / 2 : Math.min(0.03, r.floor * 0.98 + rms * 0.02);
+      r.loud = rms > bar ? r.loud + 1 : 0;
+      if (r.loud >= 2) {
+        r.speech = true;
+        if (voiceState === "speaking") speechSynthesis.cancel();
+        setVoice("listening");
+      } else {
+        if (r.chunks.length > PREROLL_CHUNKS) r.chunks.shift();
+        r.idleMs += chunkMs;
+        // Push-to-talk with nothing said for 10 s: give up quietly.
+        if (!$("converse").checked && r.idleMs > 10000) { stopListening(); setVoice("idle"); }
+      }
+      return;
+    }
+    r.spokenMs += chunkMs;
+    r.silentMs = rms < Math.max(SPEECH_RMS * 0.6, r.floor * 1.8) ? r.silentMs + chunkMs : 0;
+    if (r.silentMs >= END_SILENCE_MS || r.spokenMs >= MAX_UTTERANCE_MS) finishUtterance(true);
+  };
+  src.connect(analyser);
+  src.connect(proc);
+  proc.connect(ctx.destination);
+  speechSynthesis.cancel();
+  setVoice("listening");
+  micSays("listening");
+  drawOrbs();
+}
+
+// Closes the mic and returns the captured chunks and their sample rate. `quiet`: what comes next says it.
+function stopListening(quiet) {
+  const r = rec;
+  rec = null;
+  if (!r) return null;
+  r.proc.port.onmessage = null;
+  r.proc.disconnect(); r.src.disconnect();
+  r.media.getTracks().forEach((t) => t.stop());
+  const rate = r.ctx.sampleRate;
+  r.ctx.close();
+  setVoice(voiceState);
+  if (!quiet) micSays("idle");
+  return { chunks: r.chunks, rate };
+}
+
+async function finishUtterance(send) {
+  const got = stopListening(send);
+  if (!got || !send) { setVoice("idle"); return; }
+  setVoice("transcribing");
+  if (speechWait()) $("voice-state").textContent = speechWait();
+  const run = voiceRun;
+  const mine = voiceAbort = new AbortController();
+  let res, data;
+  try {
+    res = await fetch("/api/voice", { method: "POST", headers: auth({ "Content-Type": "audio/wav" }), body: encodeWav(got.chunks, got.rate, 16000), signal: mine.signal });
+    data = await res.json().catch(() => ({}));
+  } catch (_) {
+    res = { ok: false };
+    data = { error: "Could not reach Maya. Try again" };
+  }
+  if (voiceAbort === mine) voiceAbort = null;
+  // The helper may have ended with it: the next time it is started early again.
+  if (!res.ok) speechReady = "";
+  if (run !== voiceRun) return;
+  if (res.status === 401) { signedOut("Your session ended. Sign in again."); return; }
+  if ($("converse").checked && micEnabled()) startListening();
+  if (!res.ok || !data.text || !data.text.trim()) {
+    setVoice(rec ? "listening" : "idle");
+    $("voice-state").textContent = data.error || "Did not catch that";
+    return;
+  }
+  setVoice("thinking");
+  caption("You: " + data.text.trim());
+  if (current !== "chat") show("chat");
+  heardLanguage = data.language || null;
+  sendChat(data.text, true);
+}
+
+// A microphone in the middle of a `size` wide picture, over a disc that grows with the sound level.
+function micIcon(g, size, level, disc, ink, muted) {
+  const c = size / 2, line = (...p) => { g.beginPath(); g.moveTo(p[0], p[1]); g.lineTo(p[2], p[3]); g.stroke(); };
+  g.clearRect(0, 0, size, size);
+  g.fillStyle = disc;
+  g.beginPath();
+  g.arc(c, c, 15 + Math.min(1, level * 2.5) * 7, 0, Math.PI * 2);
+  g.fill();
+  g.strokeStyle = ink;
+  g.lineCap = "round";
+  g.lineWidth = 8;
+  line(c, c - 7, c, c - 1);
+  g.lineWidth = 2;
+  g.beginPath();
+  g.arc(c, c - 1, 8, 0, Math.PI);
+  g.stroke();
+  line(c, c + 7, c, c + 11);
+  line(c - 5, c + 11, c + 5, c + 11);
+  if (muted) {
+    g.strokeStyle = "#f85149";
+    g.lineWidth = 2.5;
+    line(c - 10, c - 10, c + 10, c + 10);
+  }
+}
+
+// The button shows the live mic level, so the user can see Maya hears them.
+let orbLoop = false;
+function drawOrbs() {
+  if (orbLoop) return;
+  orbLoop = true;
+  const canvases = [...document.querySelectorAll(".orb canvas")];
+  const wave = new Uint8Array(256);
+  const colors = { idle: "#21262d", listening: "#f85149", transcribing: "#d29922", thinking: "#d29922", speaking: "#3fb950" };
+  const frame = () => {
+    let level = 0;
+    if (rec) {
+      rec.analyser.getByteTimeDomainData(wave);
+      for (const v of wave) level = Math.max(level, Math.abs(v - 128) / 128);
+    }
+    for (const c of canvases) micIcon(c.getContext("2d"), c.width, micOn ? level : 0, micOn ? (colors[voiceState] || colors.idle) : "#21262d", micOn ? "#ffffff" : "#8b949e", !micOn);
+    if (micOn && (rec || voiceState !== "idle")) requestAnimationFrame(frame); else orbLoop = false;
+  };
+  requestAnimationFrame(frame);
+}
+
+// Mono 16-bit PCM WAV at `outRate`, averaged down from the capture rate.
+function encodeWav(chunks, inRate, outRate) {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const input = new Float32Array(total);
+  let o = 0;
+  for (const c of chunks) { input.set(c, o); o += c.length; }
+  const ratio = inRate / outRate;
+  const n = Math.floor(total / ratio);
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, outRate, true); v.setUint32(28, outRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const start = Math.floor(i * ratio), end = Math.min(total, Math.floor((i + 1) * ratio));
+    let s = 0;
+    for (let k = start; k < end; k++) s += input[k];
+    const x = Math.max(-1, Math.min(1, s / Math.max(1, end - start)));
+    v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+let localVoice = null;
+let heardLanguage = null; // what Whisper heard, for example "german"; null for typed messages
+
+// The voice for the language just spoken. Without one the answer stays on the page: an English
+// voice reading another language can't be understood.
+function voiceFor(language) {
+  if (!language || language === "english") return localVoice;
+  const names = new Intl.DisplayNames(["en"], { type: "language" });
+  return speechSynthesis.getVoices().find((v) => v.localService && names.of(v.lang.split(/[-_]/)[0]).toLowerCase() === language);
+}
+
+// Only voices that run on this computer: online voices would send the text away.
+function setupVoices() {
+  const pick = () => {
+    const voices = speechSynthesis.getVoices().filter((v) => v.localService && v.lang.startsWith("en"));
+    localVoice = voices[0] || null;
+    $("speak").disabled = !localVoice;
+    $("speak").parentElement.title = localVoice ? "Read replies aloud with " + localVoice.name + " (offline)" : "No offline voice is installed";
+  };
+  pick();
+  speechSynthesis.onvoiceschanged = () => { pick(); if (greetSoon && localVoice) greetAloud(); };
+}
+
+// One short sentence after signing in. Turning "Voice replies" off keeps Maya quiet next time too.
+let greetSoon = false; // the browser finds its voices a moment after the page opens
+function greetAloud() {
+  greetSoon = !localVoice;
+  if (!localVoice || localStorage.getItem("maya_quiet")) return;
+  $("speak").checked = true;
+  speak($("greet").textContent + " What shall we do?");
+}
+$("speak").addEventListener("change", () => {
+  if ($("speak").checked) localStorage.removeItem("maya_quiet");
+  else { localStorage.setItem("maya_quiet", "1"); speechSynthesis.cancel(); }
+});
+
+function speak(text) {
+  const voice = voiceFor(heardLanguage);
+  if (!micOn || !$("speak").checked || !voice || !text) return;
+  speechSynthesis.cancel();
+  const said = brief(text);
+  const u = new SpeechSynthesisUtterance(said);
+  u.voice = voice;
+  u.lang = voice.lang;
+  caption(said.startsWith("Maya ") ? said : "Maya: " + said);
+  u.onstart = () => {
+    if (!micOn) { speechSynthesis.cancel(); setVoice("idle"); return; }
+    setVoice("speaking");
+    drawOrbs();
+  };
+  u.onend = u.onerror = () => { if (voiceState === "speaking") setVoice(rec ? "listening" : "idle"); };
+  speechSynthesis.speak(u);
+}
+

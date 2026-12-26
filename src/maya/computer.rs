@@ -4,7 +4,7 @@
 //! and for personal accounts remembers opening folders, apps and websites, and looking at the
 //! screen, after Allow. Sending anything is asked for every time, with the words that go out.
 
-use crate::maya::jobs::url_encode;
+use crate::maya::dispatch::url_encode;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -56,7 +56,8 @@ const POLITE: [&str; 26] = [
     "you need to ", "i want to ",
 ];
 /// Common misspellings, fixed word by word before matching ("serch youtube").
-const TYPOS: [(&str, &str); 22] = [
+const TYPOS: [(&str, &str); 28] = [
+    ("discribe", "describe"), ("decribe", "describe"), ("discription", "description"), ("discribtion", "description"), ("pictue", "picture"), ("picure", "picture"),
     ("anlyze", "analyze"), ("analize", "analyze"), ("analyse", "analyze"), ("anlayze", "analyze"), ("analysis", "analyze"), ("analaysis", "analyze"), ("anaylsis", "analyze"), ("analsis", "analyze"),
     ("sayning", "saying"), ("sayin", "saying"), ("sreen", "screen"), ("scren", "screen"),
     ("serch", "search"), ("seach", "search"), ("searh", "search"), ("sarch", "search"), ("youtub", "youtube"),
@@ -165,7 +166,8 @@ fn clean_text(text: &str) -> String {
         .map(|w| TYPOS.iter().find(|(bad, _)| w.eq_ignore_ascii_case(bad)).map_or(w, |(_, good)| good))
         .collect::<Vec<_>>()
         .join(" ")
-        .replace("whats app", "whatsapp");
+        .replace("whats app", "whatsapp")
+        .replace("note pad", "notepad");
     let fixed = if fixed.to_ascii_lowercase().contains("whatsapp") {
         fixed.split(' ').map(|w| if MESSAGE_TYPOS.iter().any(|m| w.eq_ignore_ascii_case(m)) { "message" } else { w }).collect::<Vec<_>>().join(" ")
     } else {
@@ -187,37 +189,96 @@ fn about_screen(t: &str) -> bool {
 
 /// Where a new part of a request can begin.
 const PART_ENDS: [&str; 9] = [", and then ", ", then ", ", and ", " and then ", " and ", " then ", ". ", "; ", ", "];
-/// "find ... in Chrome", "draft a WhatsApp message": one of these words first, and one of these places.
-const PART_VERBS: [&str; 15] = ["find", "search", "look", "google", "draft", "write", "send", "message", "text", "type", "reply", "paste", "save", "go", "post"];
-const PART_PLACES: [&str; 14] = ["whatsapp", "telegram", "chrome", "browser", "google", "internet", "online", "web", "youtube", "gmail", "outlook", "notepad", "slack", "discord"];
+/// Finding happens in any of these places, writing only where one can write.
+const FIND: [&str; 4] = ["find", "search", "look", "go"];
+const WRITE: [&str; 9] = ["draft", "write", "send", "message", "text", "type", "reply", "paste", "save"];
+const WRITE_IN: [&str; 7] = ["whatsapp", "telegram", "gmail", "outlook", "notepad", "slack", "discord"];
+const FIND_IN: [&str; 6] = ["chrome", "browser", "google", "internet", "web", "youtube"];
+/// "describe this save it into notepad": such a word starts a new part, unless one of these stands before it.
+const STARTS: [&str; 7] = ["save", "draft", "send", "paste", "type", "write", "open"];
+const NOT_BEFORE: [&str; 34] = [
+    "to", "can", "could", "do", "does", "did", "don't", "not", "never", "i", "you", "we", "they", "he", "she", "how", "the", "a", "an", "my", "your", "that", "which", "who", "will", "would", "should", "must", "it", "is", "are", "be", "was", "already",
+];
+
+/// "in Chrome", "into my notepad", "on the web". A chat app needs no "on": "a WhatsApp message".
+fn names_place(w: &[String], places: &[&str]) -> bool {
+    let is = |i: usize, list: &[&str]| w.get(i).is_some_and(|x| list.contains(&x.as_str()));
+    let prep = |i: usize| is(i, &["in", "into", "on", "to", "with", "via", "using", "from", "through"]);
+    (1..w.len()).any(|j| is(j, places) && (is(j, &["whatsapp", "telegram"]) || prep(j - 1) || (j >= 2 && is(j - 1, &["my", "the", "a", "new"]) && prep(j - 2))))
+}
 
 /// Whether this part of a request is work in another window: words alone can't answer it.
 fn needs_computer(part: &str) -> bool {
     let fixed = clean_text(part);
     let w = words(strip_polite(&fixed, &["then ", "also "]));
-    let Some(first) = w.first() else { return false };
-    (first == "open" && w.len() > 1) || (PART_VERBS.contains(&first.as_str()) && w.iter().any(|x| PART_PLACES.contains(&x.as_str())))
+    let Some(first) = w.first().map(String::as_str) else { return false };
+    let all = || names_place(&w, &WRITE_IN) || names_place(&w, &FIND_IN) || w.iter().any(|x| x == "online");
+    let opens = || w.iter().skip(1).take(3).any(|x| WRITE_IN.contains(&x.as_str()) || FIND_IN[..3].contains(&x.as_str()) || APPS.iter().any(|a| a.0 == x) || FOLDERS.iter().any(|f| f.0 == x));
+    (first == "open" && opens()) || (first == "google" && w.len() > 1) || (FIND.contains(&first) && all()) || (WRITE.contains(&first) && names_place(&w, &WRITE_IN))
 }
 
 /// Splits a request at its first part that needs the computer: (what comes before it, the rest).
 fn split_rest(text: &str) -> Option<(&str, &str)> {
     let (text, lower) = (text.trim(), text.trim().to_ascii_lowercase());
-    let end_at = |i: usize| PART_ENDS.iter().find(|e| lower[i..].starts_with(**e)).map(|e| e.len());
+    let end_at = |i: usize| {
+        PART_ENDS.iter().find(|e| lower[i..].starts_with(**e)).map(|e| e.len()).or_else(|| {
+            let next = lower[i..].strip_prefix(' ')?.split(' ').next()?;
+            let last = lower[..i].rsplit(' ').next()?;
+            (STARTS.contains(&next) && !NOT_BEFORE.contains(&last)).then_some(1)
+        })
+    };
     let ends: Vec<(usize, usize)> = lower.char_indices().filter_map(|(i, _)| end_at(i).map(|n| (i, i + n))).collect();
-    let starts = std::iter::once((0, 0)).chain(ends.iter().copied());
-    starts.into_iter().find_map(|(before, start)| {
+    std::iter::once((0, 0)).chain(ends.iter().copied()).find_map(|(before, start)| {
         let stop = ends.iter().map(|e| e.0).find(|&e| e >= start).unwrap_or(text.len());
         needs_computer(&text[start..stop]).then(|| (text[..before].trim(), &text[start..]))
     })
 }
 
+fn fits(task: &str) -> bool {
+    task.chars().count() <= crate::maya::control::MAX_TASK_CHARS
+}
+
 /// "Scan the PDF on my screen, find similar papers in Chrome and ...": what the look at the screen
 /// answers, and what is left to do on the computer after it.
 pub fn after_look(text: &str) -> Option<(String, String)> {
-    let (first, rest) = split_rest(text)?;
-    // "search the web for x" was that work: its results are what was just read.
-    let done = first.is_empty() && parse(text).is_some_and(|a| reads_back(&a));
-    (!done && rest.chars().count() <= crate::maya::control::MAX_TASK_CHARS).then(|| (first.to_string(), rest.to_string()))
+    split_rest(text).filter(|(first, rest)| !first.is_empty() && fits(rest)).map(|(first, rest)| (first.to_string(), rest.to_string()))
+}
+
+/// The whole message is work in another window: there is nothing to answer first.
+pub fn whole_task(text: &str) -> Option<String> {
+    let fixed = clean_text(text);
+    let t = strip_polite(&fixed, &[]);
+    split_rest(t).filter(|(first, rest)| first.is_empty() && fits(rest)).map(|(_, rest)| rest.to_string())
+}
+
+/// Maya's own words, not the answer's: they never go into what she writes for the user.
+pub const NOTHING_DONE: &str = "(This is only an answer: nothing was saved, opened or sent on your computer.)";
+
+/// An answer in words does nothing on the computer. Small models still say "I have saved it in
+/// Notepad": such sentences are taken out and the truth is said. None: the answer claims nothing.
+pub fn honest(asked: &str, answer: &str) -> Option<String> {
+    const DID: [&str; 15] = ["saved", "opened", "sent", "written", "typed", "created", "drafted", "added", "put", "stored", "copied", "pasted", "searched", "launched", "placed"];
+    let place = |w: &[String]| w.iter().any(|x| WRITE_IN.contains(&x.as_str()) || FIND_IN.contains(&x.as_str()) || APPS.iter().any(|a| a.0 == x));
+    // The user must have asked for it: a letter that says "I have sent the report" is no claim.
+    if !place(&words(&clean_text(asked))) {
+        return None;
+    }
+    let claims = |s: &str| {
+        let w = words(&s.replace('\u{2019}', "'"));
+        let at = |i: usize| w.get(i).map(String::as_str).unwrap_or_default();
+        let did = |i: usize| DID.contains(&at(i));
+        let me = (0..w.len()).any(|i| (at(i) == "i" && (did(i + 1) || (matches!(at(i + 1), "have" | "just") && did(i + 2)) || (at(i + 2) == "just" && did(i + 3)))) || (at(i) == "i've" && (did(i + 1) || did(i + 2))));
+        let it = (0..w.len()).any(|i| (at(i) == "been" || at(i) == "successfully") && did(i + 1));
+        (me || it) && !w.iter().any(|x| x == "not") && (place(&w) || w.iter().any(|x| x == "file"))
+    };
+    let (mut kept, mut found) = (String::new(), false);
+    // Sentences keep their own line breaks, so the rest of the answer looks as it did.
+    for line in answer.split_inclusive('\n') {
+        for s in line.split_inclusive(". ").flat_map(|s| s.split_inclusive("! ")) {
+            if claims(s) { found = true } else { kept.push_str(s) }
+        }
+    }
+    found.then(|| format!("{}\n\n{NOTHING_DONE}", kept.trim()).trim().to_string())
 }
 
 /// "What is this?" and the like: about the screen when it is asked over another app.
@@ -381,7 +442,7 @@ pub fn parse(text: &str) -> Option<Action> {
         }
     }
     // Words like "send" in a later part don't make the first part less of a look.
-    if about_screen(t) || split_rest(text).is_some_and(|(first, _)| about_screen(first)) {
+    if about_screen(t) || split_rest(text).is_some_and(|(first, _)| about_screen(&clean_text(first))) {
         return Some(Action::Screen);
     }
     if let Some(d) = email_draft(t) {
@@ -442,7 +503,7 @@ pub fn parse(text: &str) -> Option<Action> {
 /// "search youtube for vyuk", "open youtube and search vyuk", "play lofi on youtube", "youtube search cats".
 fn youtube(t: &str) -> Option<String> {
     // A time budget ("ML videos for 3 hours") or a second request is a Learn playlist, not one search.
-    if crate::maya::jobs::time_budget(t).is_some() || t.to_ascii_lowercase().contains(" also ") {
+    if crate::maya::dispatch::time_budget(t).is_some() || t.to_ascii_lowercase().contains(" also ") {
         return None;
     }
     const LEADS: [&str; 10] = [
@@ -943,7 +1004,8 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
         for (ask, rest) in [
             ("look at my screen and then search for it on google", "search for it on google"),
             ("read my screen, then send mom the summary on whatsapp", "send mom the summary on whatsapp"),
-            ("find similar papers in chrome and draft a whatsapp message to mom", "find similar papers in chrome and draft a whatsapp message to mom"),
+            // No comma, and the user's own spelling: Maya answered that it had saved the file.
+            ("discribe this pictue on screen in sort save discription of this picture into notepad new file", "save discription of this picture into notepad new file"),
             ("can you summarize this page. Open notepad and type the summary", "Open notepad and type the summary"),
         ] {
             assert_eq!(after_look(ask).map(|(_, r)| r).as_deref(), Some(rest), "{ask}");
@@ -955,6 +1017,42 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
         }
     }
 
+    /// Work in another window is offered as such; writing about something is not.
+    #[test]
+    fn test_a_message_that_is_all_computer_work_is_a_task() {
+        for (ask, task) in [
+            ("open note pad i need to see that", "open notepad i need to see that"),
+            ("find similar papers in chrome and draft a whatsapp message to mom", "find similar papers in chrome and draft a whatsapp message to mom"),
+            ("save this into my notepad", "save this into my notepad"),
+        ] {
+            assert_eq!(whole_task(ask).as_deref(), Some(task), "{ask}");
+            assert_eq!(after_look(ask), None, "there is nothing to answer first: {ask}");
+        }
+        for chat in ["write a poem about google", "write an essay on the web", "find the edge cases in this code", "open the discussion with a question", "how do I save a file in notepad", "tell me how to open whatsapp", "find a rhyme for chrome", "send my regards"] {
+            assert_eq!(whole_task(chat), None, "{chat}");
+            assert_eq!(after_look(chat), None, "{chat}");
+        }
+    }
+
+    /// The user's screenshot of 25 Dec 2026: "I have saved ... Screen_Description.txt". Nothing was.
+    #[test]
+    fn test_an_answer_never_claims_work_on_the_computer() {
+        let ask = "discribe this pictue on screen in sort save discription of this picture into notepad new file";
+        let lie = "The image shows a video page. It has a pool table.\n\nI have saved a short description of this picture into a new Notepad file named \"Screen_Description.txt\".";
+        let told = honest(ask, lie).unwrap();
+        assert!(told.starts_with("The image shows a video page. It has a pool table.") && !told.contains("I have saved") && told.contains("nothing was saved"), "{told}");
+        assert!(honest("message mom hi on whatsapp", "Done! I've sent the message to Mom on WhatsApp.").unwrap().contains("nothing was saved, opened or sent"));
+        assert!(honest("save it to notepad", "The text has been saved in a new file.").is_some());
+        for (ask, fine) in [
+            ("write an email that says I have sent the report", "Hi Sam,\nI have sent the report file."),
+            ("what is notepad", "Notepad is a text editor. I have used it as an example."),
+            ("save it to notepad", "I have not saved anything yet."),
+            ("describe this", "A cat."),
+        ] {
+            assert_eq!(honest(ask, fine), None, "{fine}");
+        }
+    }
+
     /// More of the user's own messages: these got "I can't directly open your email".
     #[test]
     fn test_emails_are_drafted_with_what_the_user_said_and_nothing_else() {
@@ -962,12 +1060,12 @@ Windows PowerShell\t{1AC14E77}\\WindowsPowerShell\\v1.0\\powershell.exe\nCommand
             Some(Action::Draft(d)) => d,
             other => panic!("{t}: {other:?}"),
         };
-        let own = d("open email form parthgohil249@gmail.com and draft mail sayning i am at home");
-        assert_eq!((own.from.as_deref(), own.to.as_deref(), own.body.as_str()), (Some("parthgohil249@gmail.com"), None, "i am at home"));
+        let own = d("open email form someone.else@gmail.com and draft mail sayning i am at home");
+        assert_eq!((own.from.as_deref(), own.to.as_deref(), own.body.as_str()), (Some("someone.else@gmail.com"), None, "i am at home"));
         let to = d("open email draft to a.b+c@example.co.in saying I am at home");
         assert_eq!((to.from.as_deref(), to.to.as_deref(), to.body.as_str()), (None, Some("a.b+c@example.co.in"), "I am at home"));
         assert_eq!(compose_url(&to), "https://mail.google.com/mail/?view=cm&fs=1&to=a.b%2Bc%40example.co.in&su=&body=I%20am%20at%20home");
-        assert!(compose_url(&own).contains("&authuser=parthgohil249%40gmail.com&to=&"));
+        assert!(compose_url(&own).contains("&authuser=someone.else%40gmail.com&to=&"));
         let s = d("write an email to a@b.com with subject Trip plan saying see you & bye");
         assert_eq!((s.subject.as_str(), s.body.as_str()), ("Trip plan", "see you & bye"));
         assert!(compose_url(&s).ends_with("&su=Trip%20plan&body=see%20you%20%26%20bye"));

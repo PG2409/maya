@@ -60,6 +60,57 @@ The build before this one, with the same questions: 7.7 tok/s, then 12.5 tok/s (
 - While a prompt is read, experts are not swapped in and out of the card.
 - The experts used most are noted in `uses.json` in the model's folder (counts only, no text) and loaded at the start.
 
+## Milestone 2 experiments (Dec 2026)
+
+Noise floor: the same build against a copy of itself, 3 rounds, Qwen3-30B: all questions 20.34 against 20.22 tokens/s
+(-1%), first word after a fresh start -3%, RAM peak +4%. The keep rule needs 10% and more than that.
+
+- **Run RAM experts on the processor: removed.** One 30B-sized expert (about 3 MB, W1 and W3 Q4_K, W2 Q6_K), 200
+  times each way, median: copy to the card and run 344 to 384 µs; run on the processor 150 to 253 µs, ratio 0.39 to 0.67
+  (4, 6, 8 threads on the P-cores 0,2,4,...). The gate (at most 0.7) passed, the results agree (worst relative gap 8e-5).
+  Built into the layer loop (input read back once, card experts started first, RAM experts on the pool meanwhile, one
+  8 KB copy added): 8 threads 18.74 → 9.37 tokens/s (-50%); 4 threads 3 rounds 20.70 → 18.79 (-9%), same text, disk MB/token
+  +7%, RAM peak -1%. Another 2-round run showed +15%, but its baseline was 15.3 (the computer was busy): not trusted.
+  Why it loses in the loop: the pool's spinning workers compete with the disk reader and the driver's thread, the layer waits
+  for the slowest of card and processor, and the copy to the card was already hidden behind the card's own work.
+  The AVX2 Q6_K kernel (`matvec_q6_k_avx2_range`, equal to the scalar one within 1e-4) stays: it makes the processor-only
+  mode faster and no card path changes. The measuring test is `tests/expert_cpu_vs_card.rs` (`--ignored`).
+- **Draft from the text already there: removed.** Built as `draft::propose` (newest 3 tokens, else 2, find the last earlier
+  place, up to 4 tokens that followed), `prefill_gpu` returning the logits of every token of a batch, and a decode loop that
+  checks the draft in one batch and cuts the card's memory back to the accepted part. The tests passed: batched logits equal
+  single steps within 1e-3 of the scale, and the tokens equal plain decoding for greedy and for temperatures 0.8 and 1.3.
+  Speed, 30B, 3 rounds, against before-milestone-2: all questions 20.19 → 16.43 tokens/s (-19%); with drafts of fewer than 2
+  tokens skipped, 20.05 → 17.32 (-14%); disk MB/token +22 to +30%. The notes in the speed questions repeat a lot, yet most
+  drafts were wrong and a batch of 5 tokens reads more experts from disk than one step. The keep rule asks for at most 3%
+  slower on normal questions, so it is out. The 60-line edit comparison was not run, because the rule is a pair and the
+  first half already failed. The code is not in the tree.
+- **Fetch the next layer's experts early: removed.** Built as a guess for layer l+1 (its router run on the state after layer
+  l's attention, one more expert when the K-th and next were within 0.08), read from disk while the card works, scored as
+  "guessed and used" over "guessed", paused for 2,048 tokens under 60% over the last 512 guesses. The placement-only tests
+  passed (a wrong guess changes no output; the pause rule). Speed, 30B, 3 rounds, against before-milestone-2: all questions
+  14.64 → 11.61 (-21%), disk MB/token +43%; limited to the 4 surest experts: 13.92 → 12.79 (-8%), disk +5%. A guess made
+  before the layer's own attention and experts is not good enough, and every wrong one takes disk time a right one needs.
+  The keep rule asks +10%. The code is not in the tree.
+- **Keep the memory of the fixed opening words (`prompt_memory.bin`): kept.** `src/kv_file.rs` saves only the model's memory
+  of the fixed `IDENTITY` opening (never the user's text, name, taste or chat) beside the model: format number, hash of
+  manifest.json, token ids, F16 values, checksum, written to a temporary file and renamed. A damaged, short, foreign or
+  other-manifest file is ignored and deleted; a changed `IDENTITY` (other tokens) deletes it too. The last token of the
+  opening is left out, because the words after it can join with it. Measured on the real 30B in the engine
+  (`tests/prompt_memory_live.rs`, 3 rounds, same words as Maya sends): first word after a fresh start 2.65 s → 0.51 s (-81%),
+  same tokens: True. Through `sri serve` (the speed script) the prompt starts with the server's own preamble, so the file is
+  never used there: 30B all questions 20.28 → 20.18 tokens/s (-0%), OLMoE 112.23 → 113.22 (+1%), memory peaks unchanged.
+- **Final comparison, 3 rounds, baseline.exe / before-milestone-2.exe / final.exe.**
+  30B, all questions tokens/s: 19.84 / 20.92 / 19.16. The third exe in a round runs after the card has been busy longest, so
+  the same pair was run again in the other order (final first): final 20.80, before-milestone-2 21.03 (+1% for the older one,
+  inside the noise floor of ±3%). First word on a fresh start 5.34 / 5.40 / 5.41 s; memory peaks 6492 MiB card on all three,
+  RAM 5753 / 5819 / 5783 MiB. OLMoE, all questions: 111.81 / 112.60 / 112.02 tokens/s; first word 1.35 / 1.28 / 1.28 s.
+  Same text every time: True on both models. What changed for speed since baseline: nothing on the serve path; the gains of
+  this milestone are the first word after a fresh start in Maya (-81%, see the prompt memory above) and the processor-only
+  Q6_K kernel.
+- **Looped plan (Task 12).** `inspect::loops_by_design` reads the names only. Qwen3, OLMoE and Mixtral files are listed under
+  `rejected` with "it runs all of its own layers"; a looped model is allowed only if its weights fit card plus RAM. The
+  model list no longer hides the looped plan by name.
+
 ## What to choose
 
 - **Speed:** OLMoE. **Better answers:** Qwen3-30B-A3B, at about a quarter of the speed.
@@ -69,3 +120,16 @@ The build before this one, with the same questions: 7.7 tok/s, then 12.5 tok/s (
 
 Quality was not measured here. The simulated study that used to be on this page is in
 [PARETO_SIMULATED.md](PARETO_SIMULATED.md).
+
+## Final run (Task 25, 3 rounds, rebuilt exe with the CSS fix)
+
+Noise floor +-3% (a copy of the same build against itself; the third exe in a run is 5 to 8% slower after the card has been busy, so each comparison was also run in the reverse order).
+
+| Qwen3-30B | baseline | before-milestone-2 | final |
+|---|---|---|---|
+| all questions, tokens/s (order b / bm2 / f) | 19.46 | 19.24 | 20.30 |
+| all questions, tokens/s (order f / bm2 / b) | 20.33 | 20.53 | 20.01 |
+| first word after a fresh start, s | 5.45 | 5.39 | 5.46 |
+| disk MB/token, question 2 | 20.76 | 19.55 | 16.65 |
+
+OLMoE (256 tokens): 113.63 / 113.22 / 112.02 tokens/s; first word 1.29 / 1.27 / 1.29 s. Card peak 6460 MiB (30B) and 4252 MiB (OLMoE) on all three. Same text every time: True. Result: no speed change through `sri serve` (inside the noise); the kept gain is the first word after a fresh start in Maya chat (-81%, Task 11) and 4 to 15% less disk per token on 30B question 2 (not a claim; one run).

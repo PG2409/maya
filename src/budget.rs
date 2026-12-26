@@ -659,8 +659,15 @@ impl ConstraintStrategyPlanner {
             let vram_headroom = effective_vram as i64 - vram_req as i64;
             // Minimum host RAM scales with model scale for shard buffers (1 GB per 70B params + KV)
             let min_ram_required = min_kv_ram + ((meta.total_parameters as f64 / 70_000_000_000.0).max(1.0) * 1024.0 * 1024.0 * 1024.0) as usize;
-            let is_feasible = vram_headroom >= 0 && available_ram >= min_ram_required;
-            let reason = if !is_feasible {
+            let looped = crate::inspect::loops_by_design(meta);
+            // A looped model's weights have to be held by the card and RAM together.
+            let fits = est.weight_bytes_iq2 <= effective_vram + available_ram;
+            let is_feasible = looped && fits && vram_headroom >= 0 && available_ram >= min_ram_required;
+            let reason = if !looped {
+                Some("This model was not built to run a few layers again and again: it runs all of its own layers.".to_string())
+            } else if !fits {
+                Some("The model is bigger than the graphics card and RAM together.".to_string())
+            } else if !is_feasible {
                 Some("RAM or VRAM exceeded for Looped MoE".to_string())
             } else {
                 None
@@ -941,6 +948,50 @@ pub fn run_can_run_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_the_looped_plan_is_rejected_with_a_plain_reason_for_a_model_not_built_to_loop() {
+        let mut meta = crate::inspect::ModelMetadata {
+            model_id: "Qwen/Qwen3-30B-A3B".into(),
+            format: "safetensors".into(),
+            architecture_name: "Qwen3MoeForCausalLM".into(),
+            arch_family: crate::inspect::ArchitectureFamily::MoE { num_routed_experts: 8, num_shared_experts: 0, top_k: 2 },
+            attention_type: crate::inspect::AttentionType::GQA { num_query_heads: 16, num_kv_heads: 4 },
+            num_layers: 8,
+            hidden_dim: 512,
+            intermediate_dim: 1024,
+            vocab_size: 8192,
+            context_length: 4096,
+            total_parameters: 600_000_000,
+            active_parameters_per_token: 150_000_000,
+            is_tied_embeddings: false,
+            head_dim: None,
+            lora_ranks: vec![],
+            tensors: vec![],
+        };
+        let hw = HardwareInfo {
+            vram_total_bytes: 8 << 30,
+            vram_free_bytes: 8 << 30,
+            ram_total_bytes: 16 << 30,
+            ram_free_bytes: 14 << 30,
+            wddm_reserve_bytes: 0,
+            os_ram_reserve_bytes: 0,
+            pcie_bandwidth_gbps: 24.0,
+            is_wddm: true,
+        };
+        let plan = ConstraintStrategyPlanner::plan(&meta, &hw);
+        let looped = plan.candidates.iter().find(|c| c.id == "tefq_looped_moe_bsm").unwrap();
+        assert!(!looped.is_feasible);
+        assert!(looped.rejection_reason.as_deref().unwrap().contains("runs all of its own layers"));
+        assert!(plan.rejected_strategies.iter().any(|(id, why)| id == "looped_moe_bsm" && why.contains("all of its own layers")));
+        // Built to loop and small enough: allowed. Too big for card plus RAM: refused, with its reason.
+        meta.architecture_name = "LoopedMoeForCausalLM".into();
+        assert!(ConstraintStrategyPlanner::plan(&meta, &hw).candidates.iter().find(|c| c.id == "tefq_looped_moe_bsm").unwrap().is_feasible);
+        let tiny = HardwareInfo { vram_total_bytes: 64 << 20, vram_free_bytes: 64 << 20, ram_total_bytes: 64 << 20, ram_free_bytes: 64 << 20, ..hw };
+        let plan = ConstraintStrategyPlanner::plan(&meta, &tiny);
+        let c = plan.candidates.iter().find(|c| c.id == "tefq_looped_moe_bsm").unwrap();
+        assert!(!c.is_feasible);
+    }
 
     #[test]
     fn test_constraint_planner_recommends_iq2_4tier_for_mixtral_on_8gb() {

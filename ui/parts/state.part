@@ -1,0 +1,192 @@
+"use strict";
+// Maya App client. Model and user text is always inserted with textContent, never as HTML.
+
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem("maya_token");
+// The small always-on-top "Ask Maya" window (Ctrl+Shift+Space): the same app, chat only. The
+// desktop shell finds that window by this exact title.
+const QUICK = new URLSearchParams(location.search).has("quick");
+if (QUICK) { document.documentElement.classList.add("quick"); document.title = "Ask Maya"; }
+// Esc stops whatever Maya is doing; rebuilt by each initShell so it sees the current state.
+let stopAll = () => false;
+// The desktop app's see-through status pill mirrors the "Ask Maya" window (rebuilt per initShell).
+let hudSync = async () => {};
+let hudTimer = null;
+let me = null;
+let pendingUnsent = null; // In-memory only: restores unsent chat input for the same user after 401 re-login.
+
+const VIEWS = {
+  chat: { label: "Chat", view: "chat" },
+  goals: { label: "Agent space", view: "goals" },
+  drive: { label: "Files", view: "drive" },
+  code: { label: "Code", view: "code" },
+  canvas: { label: "Canvas", view: "canvas" },
+  ide: { label: "Code", view: "code" },
+  hub: { label: "Team", view: "hub" },
+  agents: { label: "Agent team", view: "agents" },
+  models: { label: "Models", view: "models" },
+  settings: { label: "Settings", view: "settings" },
+  setup: { label: "Set up Maya", view: "setup" },
+};
+
+// ---------- helpers ----------
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined && text !== null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function auth(extra) {
+  return Object.assign({ Authorization: "Bearer " + token }, extra || {});
+}
+
+const UNREACHABLE = "Can't reach Maya. Check that it is still running, then try again.";
+async function api(method, url, body) {
+  const opts = { method, headers: auth({ "Content-Type": "application/json" }) };
+  if (body !== undefined) opts.body = JSON.stringify(body);
+  let res;
+  // Never throws: a button must say what went wrong, not stay on "Opening…" for ever.
+  try { res = await fetch(url, opts); } catch (_) { return { ok: false, status: 0, data: { error: UNREACHABLE } }; }
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && url !== "/api/login" && url !== "/api/setup") signedOut("Your session ended. Sign in again.");
+  return { ok: res.ok, status: res.status, data };
+}
+
+// A request answered with server-sent events. Returns { completed, aborted, error }.
+async function stream(url, body, onEvent, signal, method = "POST") {
+  let completed = false;
+  let streamError = null;
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: auth({ "Content-Type": "application/json" }),
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    });
+    if (res.status === 401) { signedOut("Your session ended. Sign in again."); return { completed: false, aborted: false, error: "unauthorized" }; }
+    if (!(res.headers.get("content-type") || "").includes("event-stream")) {
+      const j = await res.json().catch(() => ({ error: res.statusText }));
+      const msg = j.error || res.statusText || "Request failed";
+      onEvent({ error: msg, media_online: j.media_online });
+      return { completed: true, aborted: false, error: msg };
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        if (chunk.startsWith("data: ")) {
+          try {
+            const ev = JSON.parse(chunk.slice(6));
+            if (ev.done || ev.error) completed = true;
+            if (ev.error) streamError = ev.error;
+            // An answer is complete before the server has finished tidying up after it.
+            if (onEvent(ev) === "end") {
+              if (reader.cancel) reader.cancel().catch(() => {});
+              return { completed, aborted: false, error: streamError };
+            }
+          } catch (_) { /* skip a malformed event */ }
+        }
+      }
+    }
+    return { completed, aborted: false, error: streamError };
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      return { completed: false, aborted: true, error: null };
+    }
+    return { completed: false, aborted: false, error: (err && err.message) || "Connection lost" };
+  }
+}
+
+function traceClass(line) {
+  if (/anger|angry|disappoint|reject|dismissed/i.test(line)) return "anger";
+  if (/apprecia|praise|innovative|well done/i.test(line)) return "praise";
+  return "";
+}
+
+// Agents in `names`, the active one pulsing, finished ones ticked; an unknown active name is appended.
+function renderAgentList(ul, names, active, done) {
+  const all = active && !names.includes(active) ? [...names, active] : names;
+  ul.replaceChildren(...all.map((n) => el("li", n, n === active ? "active" : done.has(n) ? "done" : "")));
+}
+
+// Team-log lines as the user sees them: internal scoring is dropped, rule codes become words.
+function userLine(line) {
+  if (/^\[(LEADERBOARD|RANKS)\b/.test(line)) return null;
+  return line.replace(/\s*\(G-3( irreversible step)?\)/g, "").replace(/--approve not provided/g, "needs a person's approval");
+}
+function cleanEvent(ev) {
+  if (ev.trace) { const t = userLine(ev.trace); if (t === null) delete ev.trace; else ev.trace = t; }
+  return ev;
+}
+console.assert(userLine("[LEADERBOARD] a 3") === null && userLine("refused: --approve not provided (G-3)") === "refused: needs a person's approval", "userLine");
+
+// What is worth saying aloud: the first one or two sentences, without code or markdown.
+function brief(text) {
+  const plain = String(text).replace(/```[\s\S]*?```/g, " ").replace(/^\s*([-*•]|\d+\.)\s+/gm, "").replace(/[#*_`>|]+/g, " ").replace(/\s+/g, " ").trim();
+  const sentences = plain.match(/[^.!?]+[.!?]+/g) || [plain];
+  return sentences.slice(0, 2).join("").trim().slice(0, 240);
+}
+console.assert(brief("Hi there. Second one! Third.") === "Hi there. Second one!", "brief");
+console.assert(brief("- **Step** one\n```py\nx\n```\nDone.") === "Step one Done.", "brief markdown");
+
+function showDialog({ title, message, showInput, initial, okLabel, showCancel }) {
+  return new Promise((resolve) => {
+    const dlg = $("modal-dialog");
+    const prevFocus = document.activeElement;
+    $("modal-title").textContent = title || "";
+    $("modal-msg").textContent = message || "";
+    $("modal-msg").hidden = !message;
+    $("modal-input").hidden = !showInput;
+    $("modal-input").value = initial || "";
+    $("modal-ok").textContent = okLabel || "OK";
+    $("modal-cancel").hidden = !showCancel;
+
+    const cleanup = (val) => {
+      dlg.removeEventListener("cancel", onCancel);
+      dlg.removeEventListener("keydown", onKey);
+      $("modal-form").removeEventListener("submit", onSubmit);
+      $("modal-cancel").removeEventListener("click", onCancel);
+      if (dlg.open) dlg.close();
+      if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus({ preventScroll: true });
+      resolve(val);
+    };
+    const onSubmit = (ev) => {
+      ev.preventDefault();
+      cleanup(showInput ? $("modal-input").value : true);
+    };
+    const onCancel = (ev) => {
+      if (ev) ev.preventDefault();
+      cleanup(showInput ? null : false);
+    };
+    const onKey = (ev) => {
+      if (ev.key === "Escape") { ev.preventDefault(); onCancel(); return; }
+      if (ev.key === "Tab") {
+        const focusables = [...dlg.querySelectorAll("input:not([hidden]), button:not([hidden])")];
+        if (!focusables.length) return;
+        const idx = focusables.indexOf(document.activeElement);
+        const next = ev.shiftKey ? (idx <= 0 ? focusables.length - 1 : idx - 1) : (idx === focusables.length - 1 ? 0 : idx + 1);
+        ev.preventDefault();
+        focusables[next].focus();
+      }
+    };
+    $("modal-form").addEventListener("submit", onSubmit);
+    $("modal-cancel").addEventListener("click", onCancel);
+    dlg.addEventListener("cancel", onCancel);
+    dlg.addEventListener("keydown", onKey);
+    dlg.showModal();
+    (showInput ? $("modal-input") : $("modal-ok")).focus();
+  });
+}
+const askModal = (title, initial, message) => showDialog({ title, message, showInput: true, initial, okLabel: "OK", showCancel: true });
+const confirmModal = (message, title) => showDialog({ title: title || "Confirm", message, showInput: false, okLabel: "OK", showCancel: true });
+const alertModal = (message, title) => showDialog({ title: title || "Notice", message, showInput: false, okLabel: "OK", showCancel: false });
+

@@ -1,0 +1,150 @@
+// ---------- passkeys (personal accounts, Windows Hello) ----------
+
+const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+// WebAuthn allows plain http only on localhost.
+const passkeyHere = !!window.PublicKeyCredential && location.hostname === "localhost";
+
+$("passkey-login").hidden = !passkeyHere;
+if (!passkeyHere && window.PublicKeyCredential) {
+  $("passkey-hint").hidden = false;
+  $("passkey-link").href = "http://localhost:" + location.port + "/";
+  $("passkey-link").textContent = $("passkey-link").href;
+}
+
+$("passkey-login").addEventListener("click", async () => {
+  const name = $("login-name").value.trim();
+  $("login-error").textContent = "";
+  if (!name) { $("login-error").textContent = "Type your name first."; $("login-name").focus(); return; }
+  const begin = await api("POST", "/api/passkey/login/begin", { name });
+  if (!begin.ok) { $("login-error").textContent = begin.data.error || "Passkey sign-in is not available"; return; }
+  let cred;
+  try {
+    cred = await navigator.credentials.get({ publicKey: {
+      challenge: unb64u(begin.data.challenge), rpId: begin.data.rp_id, userVerification: "required", timeout: 60000,
+      allowCredentials: begin.data.allow.map((id) => ({ type: "public-key", id: unb64u(id) })),
+    } });
+  } catch (_) { $("login-error").textContent = "Passkey sign-in was cancelled."; return; }
+  const r = await api("POST", "/api/passkey/login/finish", {
+    name, id: b64u(cred.rawId), client_data: b64u(cred.response.clientDataJSON),
+    authenticator_data: b64u(cred.response.authenticatorData), signature: b64u(cred.response.signature),
+  });
+  if (!r.ok) { $("login-error").textContent = r.data.error || "Passkey sign-in failed"; return; }
+  await signedIn(r.data);
+});
+
+function setupPasskeyCard() {
+  const usable = me.kind === "personal" && me.passkey_origin && location.origin === me.passkey_origin && !!window.PublicKeyCredential;
+  $("passkey-add").hidden = !usable;
+  $("passkey-count").textContent = (me.passkeys ? me.passkeys + " passkey(s) added." : "No passkey yet.") +
+    (usable ? "" : me.passkey_origin ? " To add one, open Maya at " + me.passkey_origin + "." : " Passkeys need Maya running on this computer.");
+}
+
+$("passkey-add").addEventListener("click", async () => {
+  $("passkey-msg").textContent = "";
+  const begin = await api("POST", "/api/passkey/register/begin");
+  if (!begin.ok) { $("passkey-msg").textContent = begin.data.error || "Not available"; return; }
+  let cred;
+  try {
+    cred = await navigator.credentials.create({ publicKey: {
+      challenge: unb64u(begin.data.challenge), rp: { id: begin.data.rp_id, name: "Maya" },
+      user: { id: unb64u(begin.data.user_id), name: begin.data.name, displayName: begin.data.name },
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }], attestation: "none", timeout: 60000,
+      authenticatorSelection: { userVerification: "required", residentKey: "preferred" },
+    } });
+  } catch (_) { $("passkey-msg").textContent = "Cancelled."; return; }
+  const r = await api("POST", "/api/passkey/register/finish", {
+    id: b64u(cred.rawId), public_key: b64u(cred.response.getPublicKey()), alg: cred.response.getPublicKeyAlgorithm(),
+    client_data: b64u(cred.response.clientDataJSON), authenticator_data: b64u(cred.response.getAuthenticatorData()),
+  });
+  $("passkey-msg").textContent = r.ok ? "Passkey added. Next time, sign in with it." : (r.data.error || "Could not add the passkey");
+  if (r.ok) { me.passkeys = r.data.passkeys; setupPasskeyCard(); }
+});
+
+async function loadPeople() {
+  const r = await api("GET", "/api/accounts").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  $("people-list").replaceChildren(...r.data.accounts.map((a) => el("li", a.name + " \u00b7 " + (a.kind === "office" ? "Office" : "Personal") + (a.admin ? " (administrator)" : ""))));
+}
+
+$("people-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const name = $("people-name").value.trim();
+  $("people-status").textContent = "Adding\u2026";
+  const r = await api("POST", "/api/accounts", { name, password: $("people-pass").value, kind: $("people-kind").value });
+  $("people-pass").value = "";
+  if (r.ok) $("people-name").value = "";
+  $("people-status").textContent = r.ok ? name + " can sign in now." : (r.data.error || "Could not add the account");
+  if (r.ok) loadPeople();
+});
+
+$("pw-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("pw-status").textContent = "";
+  const r = await api("POST", "/api/password", { current: $("pw-current").value, next: $("pw-next").value });
+  $("pw-current").value = "";
+  $("pw-next").value = "";
+  $("pw-status").textContent = r.ok ? "Password updated. Other sessions signed out." : (r.data.error || "Could not update password");
+});
+
+  let hudOn = true, hudStopSeen = null;
+  hudSync = async (fold) => {
+    if (!hudOn || !me) return;
+    const card = [...pendingCards].pop();
+    let state;
+    if (card && card.d.review) {
+      // The pill has no room for the words that go out, so approving happens in the window.
+      state = { phase: "thinking", caption: "Click to check and approve" };
+    } else if (card) {
+      state = { phase: "confirm", caption: "", confirm: { proposal: card.d.proposal, summary: card.d.summary, expires_in: Math.max(0, Math.ceil((card.end - Date.now()) / 1000)) } };
+    } else {
+      const phase = voiceState === "speaking" ? "speaking" : voiceState === "listening" ? "listening" : chatAbort || voiceState !== "idle" ? "thinking" : "ready";
+      let caption = $("voice-caption").textContent;
+      if (!caption && chatAbort && hudBody && hudBody.textContent !== "…") caption = hudBody.textContent.slice(-160);
+      state = { phase, caption: caption.slice(0, 300) };
+    }
+    if (fold) state.fold = true;
+    const r = await api("POST", "/api/hud", state).catch(() => ({ ok: false, status: 0 }));
+    if (!r.ok) { if (r.status === 403 || r.status === 404) hudOn = false; return; }
+    if (hudStopSeen === null) hudStopSeen = r.data.stop;
+    else if (r.data.stop > hudStopSeen) { hudStopSeen = r.data.stop; stopAll(); }
+    for (const d of r.data.decide || []) {
+      const c = [...pendingCards].find((x) => x.d.proposal === d.proposal);
+      if (c) c.decide(!!d.allow);
+    }
+  };
+  if (QUICK) {
+    // A double click on empty space folds the window into the floating sign.
+    document.addEventListener("dblclick", (e) => {
+      if (!e.target.closest("button, textarea, input, select, label, a, summary, .msg, .modal-dialog")) hudSync(true);
+    }, { signal: bound.signal });
+  }
+  stopAll = () => {
+    const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking;
+    voiceRun++;
+    if (voiceAbort) voiceAbort.abort();
+    greetSoon = false;
+    if (chatAbort) chatAbort.abort();
+    for (const c of [...pendingCards]) c.cancel();
+    $("converse").checked = false;
+    stopListening();
+    speechSynthesis.cancel();
+    setVoice("idle");
+    return busy;
+  };
+  shellEnter = enter;
+  shellCleanup = () => {
+    bound.abort();
+    voiceRun++;
+    if (voiceAbort) voiceAbort.abort();
+    if (chatAbort) chatAbort.abort();
+    clearInterval(hudTimer);
+    stopLive();
+    clearTimeout(jobsTimer);
+    clearTimeout(hubTimer);
+    clearTimeout(agentTimer);
+    stopListening();
+    speechSynthesis.cancel();
+  };
+}
+

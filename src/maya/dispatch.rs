@@ -1,14 +1,11 @@
-//! Background agent jobs (the UI never blocks on a long run), the intent dispatcher for typed or
-//! spoken commands, and the learning-playlist parser.
+//! Intent classification for typed/spoken commands, time-budget parsing, and learning-playlist parsing.
 
 use serde::Serialize;
-use serde_json::Value;
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
-    /// Office: Graph1 Leader / Auditor / Follower.
+    /// Office: Leader / Auditor / Follower team.
     Agents,
     /// Code team (both spaces).
     CodeFix,
@@ -32,136 +29,6 @@ impl JobKind {
             Self::CodeFix => "code_fix",
             Self::Doc => "doc",
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JobStatus {
-    Queued,
-    Running,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-pub struct Job {
-    pub user_id: String,
-    pub kind: JobKind,
-    pub title: String,
-    pub status: JobStatus,
-    pub events: Vec<Value>,
-    pub created: u64,
-    pub approved_by: Option<String>,
-    cancel: bool,
-    /// Same request (kind, task and inputs): a repeat while it runs joins this job instead.
-    key: u64,
-}
-
-const MAX_EVENTS: usize = 2_000;
-const KEEP_PER_USER: usize = 30;
-
-#[derive(Default)]
-pub struct Jobs {
-    map: HashMap<String, Job>,
-}
-
-impl Jobs {
-    /// This user's queued or running job for the same request, if any. A double submit (Enter
-    /// twice, voice plus typing, a client retry) then returns the existing job, never a second run.
-    pub fn active_with_key(&self, user_id: &str, key: u64) -> Option<String> {
-        self.map
-            .iter()
-            .find(|(_, j)| j.user_id == user_id && j.key == key && !j.cancel && matches!(j.status, JobStatus::Queued | JobStatus::Running))
-            .map(|(id, _)| id.clone())
-    }
-
-    pub fn create(&mut self, id: &str, user_id: &str, kind: JobKind, title: &str, created: u64, key: u64) {
-        // Forget the oldest finished jobs of this user beyond the limit.
-        let mut mine: Vec<(u64, String)> = self
-            .map
-            .iter()
-            .filter(|(_, j)| j.user_id == user_id && !matches!(j.status, JobStatus::Queued | JobStatus::Running))
-            .map(|(k, j)| (j.created, k.clone()))
-            .collect();
-        mine.sort();
-        for (_, k) in mine.iter().take(mine.len().saturating_sub(KEEP_PER_USER)) {
-            self.map.remove(k);
-        }
-        let title: String = title.chars().take(80).collect();
-        self.map.insert(
-            id.to_string(),
-            Job { user_id: user_id.to_string(), kind, title, status: JobStatus::Queued, events: Vec::new(), created, approved_by: None, cancel: false, key },
-        );
-    }
-
-    pub fn set_approved_by(&mut self, id: &str, admin_name: &str) {
-        if let Some(j) = self.map.get_mut(id) {
-            j.approved_by = Some(admin_name.to_string());
-        }
-    }
-
-    /// Adds an event; `false` tells the runner to stop (job cancelled or gone).
-    pub fn push(&mut self, id: &str, ev: Value) -> bool {
-        match self.map.get_mut(id) {
-            Some(j) if !j.cancel => {
-                if j.events.len() < MAX_EVENTS {
-                    j.events.push(ev);
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub fn set_status(&mut self, id: &str, status: JobStatus) {
-        if let Some(j) = self.map.get_mut(id) {
-            j.status = if j.cancel { JobStatus::Cancelled } else { status };
-        }
-    }
-
-    pub fn cancel(&mut self, user_id: &str, id: &str) -> bool {
-        match self.map.get_mut(id) {
-            Some(j) if j.user_id == user_id => {
-                j.cancel = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Stops this user's jobs, or everyone's.
-    pub fn cancel_all(&mut self, user_id: Option<&str>) {
-        for j in self.map.values_mut().filter(|j| user_id.is_none_or(|u| u == j.user_id) && matches!(j.status, JobStatus::Queued | JobStatus::Running)) {
-            j.cancel = true;
-        }
-    }
-
-    /// This user's jobs, newest first, without their events.
-    pub fn list(&self, user_id: &str) -> Vec<Value> {
-        let mut v: Vec<(&String, &Job)> = self.map.iter().filter(|(_, j)| j.user_id == user_id).collect();
-        v.sort_by_key(|(_, j)| std::cmp::Reverse(j.created));
-        v.iter()
-            .map(|(id, j)| {
-                // Which agent holds the model right now, for the live "agents running" view.
-                let last = |key: &str| j.events.iter().rev().find_map(|e| e.get(key).cloned());
-                let live = matches!(j.status, JobStatus::Queued | JobStatus::Running);
-                serde_json::json!({
-                    "id": id, "kind": j.kind, "title": j.title, "status": j.status, "events": j.events.len(), "created": j.created,
-                    "approved_by": j.approved_by,
-                    "agent": if live { last("agent") } else { None }, "calls": last("progress"),
-                    "error": if matches!(j.status, JobStatus::Failed) { last("error") } else { None },
-                    // Stop is honoured between model calls; until then the user sees "Stopping".
-                    "stopping": live && j.cancel,
-                })
-            })
-            .collect()
-    }
-
-    /// Events after index `after` of one of this user's jobs.
-    pub fn events(&self, user_id: &str, id: &str, after: usize) -> Option<Value> {
-        let j = self.map.get(id).filter(|j| j.user_id == user_id)?;
-        Some(serde_json::json!({ "status": j.status, "kind": j.kind, "next": j.events.len(), "events": j.events.get(after..).unwrap_or(&[]) }))
     }
 }
 
@@ -344,23 +211,5 @@ mod tests {
         assert_eq!(time_budget("a 2hr course"), Some(120));
         assert_eq!(time_budget("in 45 minutes"), Some(45));
         assert_eq!(time_budget("top 5 videos"), None);
-    }
-
-    #[test]
-    fn test_jobs_are_private_and_cancellable() {
-        let mut j = Jobs::default();
-        j.create("a", "u1", JobKind::Doc, "learn ml", 1, 7);
-        assert_eq!(j.active_with_key("u1", 7).as_deref(), Some("a"), "a repeat joins the running job");
-        assert!(j.active_with_key("u2", 7).is_none() && j.active_with_key("u1", 8).is_none());
-        assert!(j.push("a", serde_json::json!({"x": 1})));
-        assert!(j.events("u2", "a", 0).is_none(), "another user cannot read the job");
-        assert_eq!(j.events("u1", "a", 0).unwrap()["events"].as_array().unwrap().len(), 1);
-        assert!(!j.cancel("u2", "a"));
-        assert!(j.cancel("u1", "a"));
-        assert!(!j.push("a", serde_json::json!({})), "runner is told to stop");
-        assert!(j.active_with_key("u1", 7).is_none(), "a cancelled job is not joined");
-        j.set_status("a", JobStatus::Done);
-        assert_eq!(j.list("u1")[0]["status"], "cancelled");
-        assert!(j.list("u2").is_empty());
     }
 }

@@ -1,0 +1,44 @@
+initShell();
+
+async function checkSetup() {
+  const r = await api("GET", "/api/setup").catch(() => ({ ok: false }));
+  if (r.ok && r.data.empty && r.data.local) {
+    $("login-form").hidden = true;
+    $("setup-form").hidden = false;
+    $("setup-name").focus();
+  }
+}
+
+// Keep chat history and the active conversation in sync between Maya and Ask Maya windows.
+const chatChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("maya-chat") : null;
+if (chatChannel) {
+  chatChannel.onmessage = async (e) => {
+    if (!e.data || e.data.from === WINDOW || !token || e.data.type !== "sync") return;
+    await loadChatHistory();
+    if (!chatAbort && current === "chat") {
+      const r = await api("GET", "/api/chats").catch(() => ({ ok: false }));
+      const latest = r.ok && r.data && r.data.chats && r.data.chats[0];
+      if (latest && latest.id) await openSavedChat(latest.id);
+    }
+  };
+}
+
+// sessionStorage is per window, so the "Ask Maya" window borrows the sign-in of an open Maya window
+// over a same-origin channel instead of asking for the password again.
+const signInChannel = new BroadcastChannel("maya-signin");
+signInChannel.onmessage = (e) => {
+  if (e.data === "who?" && token) signInChannel.postMessage({ token });
+  else if (QUICK && !token && e.data && typeof e.data.token === "string") {
+    token = e.data.token;
+    sessionStorage.setItem("maya_token", token);
+    enter();
+  }
+};
+
+if (token) enter(); else { checkSetup(); if (QUICK) signInChannel.postMessage("who?"); }
+
+// Closing the "Ask Maya" window hides the status pill at once (it also hides after 5 s of silence).
+addEventListener("pagehide", () => {
+  if (!QUICK || !token) return;
+  fetch("/api/hud", { method: "POST", keepalive: true, headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ phase: "off" }) }).catch(() => {});
+});

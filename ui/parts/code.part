@@ -1,0 +1,649 @@
+// ---------- code: agent-first IDE (explorer | editor | agent, changes below) ----------
+
+const ide = { root: "drive:my", files: [], tabs: [], active: null, fix: null, opened: false, search: null, pending: null, outlineTimer: 0 };
+const CODE_AGENTS = ["Indexer", "coder-1", "coder-2", "Inspector", "Leader"];
+const PLAN = ["Find the file", "Read your code and style", "Coders write fixes", "Inspector reviews", "Leader picks the best", "Ready to apply"];
+const codeDone = new Set();
+let codeActive = null;
+
+function ideInit() {
+  if (!ide.opened) { ide.opened = true; openProject(); }
+  if (!codeActive) renderAgentList($("ide-agents"), CODE_AGENTS, null, codeDone);
+  if (!$("ide-plan").children.length) renderPlan(-1);
+}
+
+function renderPlan(step) {
+  $("ide-plan").replaceChildren(...PLAN.map((p, i) => el("li", p, i < step ? "done" : i === step ? "doing" : "")));
+}
+
+$("ide-root").addEventListener("change", () => {
+  const folder = $("ide-root").value === "folder";
+  $("ide-folder").hidden = !folder;
+  if (folder) $("ide-folder").focus(); else openProject();
+});
+$("ide-open").addEventListener("click", openProject);
+$("ide-folder").addEventListener("keydown", (e) => { if (e.key === "Enter") openProject(); });
+
+async function openProject() {
+  const root = $("ide-root").value === "folder" ? $("ide-folder").value.trim() : $("ide-root").value;
+  if (!root) return false;
+  if (ide.tabs.some((t) => t.text !== t.saved) && !(await confirmModal("Open this project? Changes you have not saved are lost."))) {
+    const inDrive = ide.root.startsWith("drive:");
+    $("ide-root").value = inDrive ? ide.root : "folder";
+    $("ide-folder").hidden = inDrive;
+    if (!inDrive) $("ide-folder").value = ide.root;
+    return false;
+  }
+  const r = await api("GET", "/api/project/tree?root=" + encodeURIComponent(root));
+  if (!r.ok) { $("ide-project").textContent = r.data.error || "Could not open"; return false; }
+  // A fix belongs to the project it was made in.
+  Object.assign(ide, { root, files: r.data.files, tabs: [], active: null, search: null, fix: null, pending: null });
+  $("ide-apply").hidden = $("ide-undo").hidden = $("plan-run").hidden = true;
+  $("ide-search").value = "";
+  countFiles();
+  renderFiles();
+  renderTabs();
+  showEditor(null);
+  return true;
+}
+
+function countFiles() {
+  $("ide-project").textContent = ide.files.length + (ide.files.length === 1 ? " file" : " files");
+}
+
+function renderSearch() {
+  const items = ide.search.hits.map((h) => {
+    const li = el("li");
+    const b = el("button");
+    b.type = "button";
+    b.title = h.path + ":" + h.line + "  " + h.text;
+    b.append(el("span", h.path.split("/").pop() + ":" + h.line, "ln"), document.createTextNode(h.text));
+    b.addEventListener("click", async () => { if (await openFile(h.path)) goToLine(h.line); });
+    li.append(b);
+    return li;
+  });
+  $("ide-files").replaceChildren(...(items.length ? items : [el("li", "No matches for “" + ide.search.q + "”.", "muted small")]));
+}
+
+$("ide-search").addEventListener("keydown", async (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  const q = $("ide-search").value.trim();
+  if (!q) { ide.search = null; renderFiles(); return; }
+  if (q.length < 2) return;
+  const r = await api("GET", "/api/project/search?root=" + encodeURIComponent(ide.root) + "&q=" + encodeURIComponent(q));
+  if (!r.ok) { $("code-status").textContent = r.data.error || "Search failed"; return; }
+  ide.search = { q, hits: r.data.hits };
+  renderSearch();
+});
+$("ide-search").addEventListener("input", () => { if (!$("ide-search").value && ide.search) { ide.search = null; renderFiles(); } });
+
+// Selects line n (1-based) in the editor and scrolls it into view.
+function goToLine(n) {
+  const ed = $("ide-editor");
+  const lines = ed.value.split("\n");
+  n = Math.min(Math.max(1, n), lines.length);
+  const start = lines.slice(0, n - 1).reduce((a, l) => a + l.length + 1, 0);
+  ed.focus();
+  ed.setSelectionRange(start, start + lines[n - 1].length);
+  ed.scrollTop = Math.max(0, (n - 4) * (parseFloat(getComputedStyle(ed).lineHeight) || 18));
+  updateGutter();
+}
+
+// Functions and types in the open file, found by per-language patterns (no parser, no model).
+const NOT_NAMES = new Set(["if", "for", "while", "switch", "return", "else", "catch", "sizeof", "new", "delete"]);
+const OUTLINE_RE = {
+  py: /^\s*(?:async\s+def|def|class)\s+([A-Za-z_]\w*)/,
+  rs: /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*(?:fn|struct|enum|trait|impl|mod)\s+([A-Za-z_][\w<>, :]*?)\s*(?:[({<;]|for\b|where\b|$)/,
+  js: /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?\s+([A-Za-z_$][\w$]*)|class\s+([A-Za-z_$][\w$]*)|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)/,
+  c: /^\s*(?:func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(|(?:class|struct|interface|enum)\s+([A-Za-z_]\w*)|[\w:<>,*&\s]+?[\s*&]([A-Za-z_]\w*(?:::~?\w+)?)\s*\([^;]*$)/,
+};
+const OUTLINE_LANG = { py: "py", rs: "rs", js: "js", mjs: "js", jsx: "js", ts: "js", tsx: "js", c: "c", h: "c", cc: "c", cpp: "c", cxx: "c", hpp: "c", java: "c", cs: "c", go: "c", php: "c" };
+function outlineOf(text, ext) {
+  const re = OUTLINE_RE[OUTLINE_LANG[ext]];
+  if (!re) return [];
+  const out = [];
+  text.split("\n").forEach((l, i) => {
+    const m = re.exec(l);
+    const name = m && m.slice(1).find(Boolean);
+    if (name && !NOT_NAMES.has(name.trim())) out.push({ name: name.trim(), line: i + 1 });
+  });
+  return out.slice(0, 300);
+}
+console.assert(JSON.stringify(outlineOf("class A:\n    def run(self):\n        pass", "py")) === '[{"name":"A","line":1},{"name":"run","line":2}]', "outline py");
+console.assert(outlineOf("int main() {\n  if (x) {\n  return f(x);\n}", "cpp").map((o) => o.name).join() === "main", "outline c");
+console.assert(outlineOf("pub struct Unit;\nimpl Foo for Bar {\nfn main() {", "rs").map((o) => o.name).join() === "Unit,Foo,main", "outline rs");
+console.assert(outlineOf("export const add = (a, b) => a + b;\nfunction go() {}", "js").map((o) => o.name).join() === "add,go", "outline js");
+
+function renderOutline() {
+  const t = activeTab();
+  const ext = t ? t.path.split(".").pop().toLowerCase() : "py";
+  const items = outlineOf($("ide-editor").value, ext).map((o) => {
+    const li = el("li");
+    const b = el("button", o.name);
+    b.type = "button";
+    b.prepend(el("span", String(o.line), "ln"));
+    b.addEventListener("click", () => goToLine(o.line));
+    li.append(b);
+    return li;
+  });
+  $("ide-outline").replaceChildren(...(items.length ? items : [el("li", "Nothing to outline.", "muted small")]));
+}
+
+const collapsedDirs = new Set();
+
+function renderFiles(hits) {
+  if (ide.search && !hits) { renderSearch(); return; }
+  const f = $("ide-filter").value.toLowerCase();
+  const hot = new Set(hits || []);
+  const filtered = ide.files.filter((p) => p.toLowerCase().includes(f)).slice(0, 400);
+  if (!filtered.length) {
+    $("ide-files").replaceChildren(el("li", ide.root.startsWith("drive:") ? "No code here yet. Upload your project in Files, or open a folder." : "No code files found.", "muted small"));
+    return;
+  }
+  const tree = { dirs: new Map(), files: [] };
+  for (const p of filtered) {
+    const parts = p.split("/");
+    let node = tree;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!node.dirs.has(parts[i])) node.dirs.set(parts[i], { dirs: new Map(), files: [] });
+      node = node.dirs.get(parts[i]);
+    }
+    node.files.push({ name: parts[parts.length - 1], full: p });
+  }
+  function buildTree(node, prefix) {
+    const out = [];
+    for (const [dir, sub] of [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const key = prefix ? prefix + "/" + dir : dir;
+      const closed = collapsedDirs.has(key);
+      const li = el("li");
+      const btn = el("button", (closed ? "▸ " : "▾ ") + dir, "tree-dir");
+      btn.type = "button";
+      btn.setAttribute("aria-expanded", String(!closed));
+      btn.addEventListener("click", () => {
+        if (collapsedDirs.has(key)) collapsedDirs.delete(key); else collapsedDirs.add(key);
+        renderFiles(hits);
+      });
+      li.append(btn);
+      if (!closed) {
+        const ul = el("ul", null, "tree-kids");
+        ul.append(...buildTree(sub, key));
+        li.append(ul);
+      }
+      out.push(li);
+    }
+    for (const file of node.files) {
+      const li = el("li");
+      const b = el("button", file.name, hot.has(file.full) ? "hit" : "");
+      b.type = "button";
+      b.title = file.full;
+      if (ide.active === file.full) b.setAttribute("aria-current", "true");
+      b.addEventListener("click", () => openFile(file.full));
+      li.append(b);
+      out.push(li);
+    }
+    return out;
+  }
+  $("ide-files").replaceChildren(...buildTree(tree, ""));
+}
+$("ide-filter").addEventListener("input", () => renderFiles());
+
+function activeTab() { return ide.tabs.find((t) => t.path === ide.active) || null; }
+
+async function openFile(path) {
+  let tab = ide.tabs.find((t) => t.path === path);
+  if (!tab) {
+    const r = await api("GET", "/api/project/file?root=" + encodeURIComponent(ide.root) + "&path=" + encodeURIComponent(path));
+    if (!r.ok || r.data.binary) { $("code-status").textContent = r.data.error || r.data.detail || "This file cannot be opened as text."; return null; }
+    tab = { path, text: r.data.text, saved: r.data.text };
+    ide.tabs.push(tab);
+  }
+  ide.active = path;
+  renderTabs();
+  renderFiles();
+  showEditor(tab);
+  return tab;
+}
+
+function renderTabs() {
+  $("ide-tabs").replaceChildren(...ide.tabs.map((t) => {
+    const b = el("button", t.path.split("/").pop() + (t.text !== t.saved ? " ●" : ""));
+    b.type = "button";
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(t.path === ide.active));
+    b.title = t.path;
+    b.addEventListener("click", () => { ide.active = t.path; renderTabs(); renderFiles(); showEditor(t); });
+    const x = el("span", "✕", "x");
+    x.setAttribute("aria-label", "Close " + t.path);
+    x.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (t.text !== t.saved && !(await confirmModal("Close " + t.path + " without saving?"))) return;
+      ide.tabs = ide.tabs.filter((o) => o !== t);
+      if (ide.active === t.path) ide.active = ide.tabs.length ? ide.tabs[ide.tabs.length - 1].path : null;
+      renderTabs();
+      showEditor(activeTab());
+    });
+    b.append(x);
+    return b;
+  }));
+}
+
+const LANG = { cpp: "C++", cc: "C++", hpp: "C++", c: "C", h: "C", cs: "C#", rb: "Ruby", php: "PHP", py: "Python", js: "JavaScript", mjs: "JavaScript", jsx: "JavaScript", ts: "TypeScript", tsx: "TypeScript", rs: "Rust", html: "HTML", css: "CSS", json: "JSON", md: "Markdown", go: "Go", java: "Java" };
+
+function showEditor(tab) {
+  $("ide-editor").value = tab ? tab.text : "";
+  $("ide-path").textContent = tab ? tab.path : "Scratch";
+  const ext = tab ? tab.path.split(".").pop().toLowerCase() : "py";
+  $("ide-lang").textContent = LANG[ext] || ext.toUpperCase();
+  $("ide-save").disabled = tab ? tab.text === tab.saved : !$("ide-editor").value.trim();
+  $("ide-run").hidden = ext !== "py";
+  updateGutter();
+  renderOutline();
+}
+
+function updateGutter() {
+  const n = $("ide-editor").value.split("\n").length;
+  $("ide-gutter").textContent = Array.from({ length: n }, (_, i) => i + 1).join("\n");
+  $("ide-gutter").scrollTop = $("ide-editor").scrollTop;
+}
+
+$("ide-editor").addEventListener("input", () => {
+  const t = activeTab();
+  if (t) {
+    const wasClean = t.text === t.saved;
+    t.text = $("ide-editor").value;
+    if (wasClean !== (t.text === t.saved)) renderTabs();
+    $("ide-save").disabled = t.text === t.saved;
+  } else {
+    $("ide-save").disabled = !$("ide-editor").value.trim();
+  }
+  updateGutter();
+  clearTimeout(ide.outlineTimer);
+  ide.outlineTimer = setTimeout(renderOutline, 400);
+});
+$("ide-editor").addEventListener("scroll", () => { $("ide-gutter").scrollTop = $("ide-editor").scrollTop; });
+$("ide-editor").addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveTab(); }
+});
+$("ide-save").addEventListener("click", saveTab);
+
+async function askFileName(suggest) {
+  const raw = await askModal("File name", suggest || "", "Path inside the project");
+  const name = (raw || "").trim().replace(/^\/+/, "");
+  if (!name) return null;
+  if (!/^[\w .()\/-]+\.[A-Za-z0-9]+$/.test(name) || name.split("/").some((p) => !p || p === "..")) {
+    await alertModal("Use a simple name with an extension, like app.py");
+    return null;
+  }
+  return name;
+}
+
+// A new, empty file: it exists on disk after the first save or applied fix.
+$("ide-new").addEventListener("click", async () => {
+  const path = await askFileName();
+  if (!path) return;
+  if (ide.files.includes(path) || ide.tabs.some((t) => t.path === path)) { openFile(path); return; }
+  const t = { path, text: "", saved: "", isNew: true };
+  ide.tabs.push(t);
+  ide.active = path;
+  renderTabs();
+  showEditor(t);
+  $("code-task").focus();
+});
+
+async function saveScratchAs() {
+  const text = $("ide-editor").value;
+  if (!text.trim()) return;
+  const path = await askFileName(ide.fix && ide.fix.path);
+  if (!path) return;
+  const t = { path, text, saved: "", isNew: true };
+  if (!(await writeFile(t, text))) return;
+  ide.tabs.push(t);
+  ide.active = path;
+  ide.files = [...new Set([...ide.files, path])].sort();
+  renderTabs();
+  renderFiles();
+  showEditor(t);
+  $("code-status").textContent = "Saved " + path + ".";
+}
+
+// "make bubble sort in C++": the coders write new code instead of hunting for a file to fix.
+const CREATE_WORDS = /\b(write|make|create|build|generate|implement|new file|from scratch)\b/i;
+function guessExt(task) {
+  const t = " " + task.toLowerCase() + " ";
+  const table = [[/c\+\+|\bcpp\b/, "cpp"], [/\brust\b/, "rs"], [/typescript|\bts\b/, "ts"], [/javascript|\bjs\b|node/, "js"], [/\bjava\b/, "java"],
+    [/\bgo\b|golang/, "go"], [/c#|csharp/, "cs"], [/\bhtml\b/, "html"], [/\bcss\b/, "css"], [/\bphp\b/, "php"], [/\bruby\b/, "rb"], [/ in c\b| c code\b/, "c"]];
+  const hit = table.find(([re]) => re.test(t));
+  return hit ? hit[1] : "py";
+}
+console.assert(guessExt("make bubble sort in c++") === "cpp" && guessExt("write it in rust") === "rs" && guessExt("sort a list") === "py", "guessExt");
+
+// Writes only if the file on disk still matches what was opened, so nothing is overwritten blindly.
+async function writeFile(t, text) {
+  const r = await api("POST", "/api/project/write", { root: ide.root, path: t.path, text, expect: t.saved });
+  if (!r.ok) { $("code-status").textContent = r.data.error || "Could not save"; return false; }
+  t.saved = text;
+  t.text = text;
+  if (t.isNew) {
+    t.isNew = false;
+    ide.files = [...new Set([...ide.files, t.path])].sort();
+    renderFiles();
+    countFiles();
+  }
+  return true;
+}
+
+async function saveTab() {
+  const t = activeTab();
+  if (!t) { saveScratchAs(); return; }
+  if (t.text === t.saved) return;
+  if (await writeFile(t, t.text)) { $("code-status").textContent = "Saved " + t.path + "."; renderTabs(); showEditor(t); }
+}
+
+document.querySelectorAll("#view-code .tab").forEach((t) => t.addEventListener("click", () => codePane(t.dataset.pane)));
+
+function bottomPanel(open) {
+  $("ide-bottom").classList.toggle("collapsed", !open);
+  $("ide-panel").setAttribute("aria-expanded", String(open));
+}
+$("ide-panel").addEventListener("click", () => bottomPanel($("ide-bottom").classList.contains("collapsed")));
+
+function codePane(name) {
+  bottomPanel(true);
+  document.querySelectorAll("#view-code .tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.pane === name)));
+  $("code-diff").hidden = name !== "diff";
+  $("code-tests-pane").hidden = name !== "tests";
+  $("code-trace").hidden = name !== "trace";
+  $("code-walk").hidden = name !== "walk";
+  $("code-plan").hidden = name !== "plan";
+  $("code-term").hidden = name !== "term";
+}
+
+function renderCodeTests(checksText, testsArr) {
+  const pane = $("code-tests-pane");
+  if (Array.isArray(testsArr) && testsArr.length) {
+    const passed = testsArr.filter((t) => t.passed).length;
+    const failed = testsArr.length - passed;
+    const rows = [el("div", passed + " passed, " + failed + " failed", "muted small")];
+    for (const t of testsArr) {
+      rows.push(el("div", (t.passed ? "✓ " : "✗ ") + t.name, t.passed ? "test-pass" : "test-fail"));
+    }
+    pane.replaceChildren(...rows);
+    return;
+  }
+  const text = (checksText || "").trim();
+  if (!text) { pane.replaceChildren(el("div", "No tests run yet.", "muted small")); return; }
+  const lines = text.split(/\r?\n/).filter(Boolean);
+  const rows = lines.map((l) => {
+    const pass = /\bpass(ed)?\b|\bok\b|✓/i.test(l) && !/\bfail(ed)?\b|✗/i.test(l);
+    const fail = /\bfail(ed)?\b|✗|error/i.test(l);
+    return el("div", (fail ? "✗ " : pass ? "✓ " : "") + l, fail ? "test-fail" : pass ? "test-pass" : "");
+  });
+  pane.replaceChildren(...rows);
+}
+
+// Proof of work after a run (plan, who did what, how it was checked, what changed), like a walkthrough.
+const walk = {};
+function renderWalk(update) {
+  Object.assign(walk, update);
+  const rows = Object.entries(walk).filter(([, v]) => v);
+  $("code-walk").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", k), el("dd", v)]));
+}
+
+function resetRun() {
+  $("code-trace").replaceChildren();
+  $("code-diff").replaceChildren();
+  $("code-tests-pane").replaceChildren();
+  for (const k of Object.keys(walk)) delete walk[k];
+  renderWalk({});
+  $("code-status").textContent = "";
+  $("ide-apply").hidden = $("ide-undo").hidden = true;
+  codeDone.clear();
+  codeActive = null;
+  renderAgentList($("ide-agents"), CODE_AGENTS, null, codeDone);
+  renderPlan(-1);
+  $("ide-idle").hidden = true;
+  $("ide-run-view").hidden = false;
+}
+
+function setCodeAgent(name) {
+  if (codeActive && codeActive !== name) codeDone.add(codeActive);
+  codeActive = name;
+  renderAgentList($("ide-agents"), CODE_AGENTS, name, codeDone);
+  const step = name === "Indexer" ? 0 : /^coder/.test(name) ? 2 : name === "Inspector" ? 3 : name === "Leader" ? 4 : 1;
+  renderPlan(step);
+}
+
+$("code-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const task = $("code-task").value.trim();
+  if (!task) return;
+  resetRun();
+  codePane("trace");
+  $("code-run").disabled = true;
+  try {
+    let tab = activeTab();
+    const creating = (!tab && CREATE_WORDS.test(task)) || (tab && tab.isNew && !tab.text.trim());
+    // No file open: the Indexer ranks the project's files against the description, on this laptop.
+    if (!tab && !creating && ide.files.length) {
+      setCodeAgent("Indexer");
+      const r = await api("POST", "/api/project/locate", { root: ide.root, query: task });
+      const matches = r.ok ? r.data.matches : [];
+      renderFiles(matches.map((m) => m.path));
+      if (!matches.length) { $("code-status").textContent = "I could not tell which file has the bug. Open it in the explorer and try again."; return; }
+      $("code-trace").append(el("li", "Likely files: " + matches.map((m) => m.path).join(", ")));
+      tab = await openFile(matches[0].path);
+      if (!tab) return;
+    }
+    const code = creating ? (tab ? tab.text : "") : tab ? tab.text : $("ide-editor").value;
+    if (!code.trim() && !creating) { $("code-status").textContent = "Open a file, paste code, or describe the new code to write."; return; }
+    if (new Blob([code]).size > 8000) { $("code-status").textContent = "The model reads up to 8 KB at once. Open a smaller file, or paste just the part with the bug."; return; }
+    codeDone.add("Indexer");
+    renderPlan(1);
+    const jobPath = tab ? tab.path : creating ? "untitled." + guessExt(task) : "";
+    if ($("code-planfirst").checked) {
+      // Plan first: the planner writes steps; the user edits or approves them before any code is written.
+      ide.pending = { task, code, path: jobPath, tab, creating, run_tests: $("code-tests").checked };
+      $("plan-empty").hidden = false;
+      $("plan-empty").textContent = "The planner is writing the plan…";
+      $("plan-text").hidden = $("plan-run").hidden = true;
+      codePane("plan");
+      await startJob({ kind: "code_fix", task, code, path: jobPath, plan_only: true }, { onEvent: planEvent });
+      return;
+    }
+    ide.fix = { tab, original: code, best: null, path: jobPath };
+    renderWalk({ Task: task, File: (jobPath || "Scratch") + (creating ? " (new code)" : ""), Plan: PLAN.join(" → ") });
+    await startJob({ kind: "code_fix", task, code, path: jobPath, run_tests: $("code-tests").checked }, { onEvent: codeEvent });
+  } finally {
+    $("code-run").disabled = false;
+  }
+});
+
+function planEvent(ev) {
+  statusText(ev, $("code-status"));
+  if (ev.error) { $("plan-empty").textContent = "No plan: " + ev.error; return; }
+  if (!ev.done) return;
+  $("plan-empty").textContent = "Review or edit the plan, then run it. The coders follow it.";
+  $("plan-text").value = ev.plan || "";
+  $("plan-text").hidden = $("plan-run").hidden = false;
+  $("code-status").textContent = "Plan ready for your review.";
+  $("plan-text").focus();
+}
+
+$("plan-run").addEventListener("click", async () => {
+  const p = ide.pending;
+  const plan = $("plan-text").value.trim();
+  if (!p || !plan) return;
+  const task = (p.task + "\n\nFollow this plan:\n" + plan).slice(0, 4000);
+  resetRun();
+  codePane("trace");
+  renderPlan(1);
+  $("plan-run").hidden = true;
+  ide.fix = { tab: p.tab, original: p.code, best: null, path: p.path };
+  renderWalk({ Task: p.task, File: (p.path || "Scratch") + (p.creating ? " (new code)" : ""), Plan: "Your reviewed plan (" + plan.split("\n").filter((l) => l.trim()).length + " steps)" });
+  $("code-run").disabled = true;
+  try {
+    await startJob({ kind: "code_fix", task, code: p.code, path: p.path, run_tests: p.run_tests }, { onEvent: codeEvent });
+  } finally {
+    $("code-run").disabled = false;
+  }
+});
+
+// Run: the user's own Python, in the same sandbox as the tests (no files, network or programs; 5 s).
+$("ide-run").addEventListener("click", async () => {
+  const t = activeTab();
+  const code = $("ide-editor").value;
+  if (!code.trim()) return;
+  const name = t ? t.path : "scratch.py";
+  if (!(await confirmModal("Run " + name + " in the Python sandbox?\n\nFiles, network and other programs are blocked, and it stops after 5 seconds."))) return;
+  codePane("term");
+  const term = $("code-term");
+  term.append(el("div", "$ python " + name + "   (sandbox)", "note"));
+  const r = await api("POST", "/api/project/run", { code });
+  if (!r.ok) term.append(el("div", r.data.error || "Could not run", "err"));
+  else {
+    if (r.data.stdout) term.append(el("div", r.data.stdout));
+    if (r.data.status !== "ok") term.append(el("div", r.data.error + (r.data.line ? " (line " + r.data.line + ")" : ""), "err"));
+    term.append(el("div", r.data.status === "ok" ? "Finished." : r.data.status === "timeout" ? "Stopped after 5 s." : "Failed.", "note"));
+    if (r.data.status === "error" && r.data.line) goToLine(r.data.line);
+  }
+  term.scrollTop = term.scrollHeight;
+});
+
+function codeEvent(ev) {
+  statusText(ev, $("code-status"));
+  if (ev.agent) setCodeAgent(ev.agent);
+  if (ev.trace) $("code-trace").append(el("li", ev.trace, traceClass(ev.trace)));
+  if (!ev.done) return;
+  CODE_AGENTS.forEach((a) => codeDone.add(a));
+  codeActive = null;
+  renderAgentList($("ide-agents"), CODE_AGENTS, null, codeDone);
+  const b = ev.best;
+  if (!b) {
+    renderPlan(4);
+    renderCodeTests(ev.checks, ev.tests);
+    renderWalk({ Checks: ev.checks, Result: "No fix passed review. Nothing was changed." });
+    $("code-status").textContent = "No fix passed review. See the team log.";
+    return;
+  }
+  renderPlan(5);
+  if (!ide.fix) ide.fix = { tab: null, original: ev.original || "" };
+  ide.fix.chosen = null; // a new fix starts with every part on
+  const stats = renderDiff(ev.original || "", b.code);
+  renderCodeTests(ev.checks, ev.tests);
+  renderWalk({
+    Agents: (ev.coders || 2) + " coders wrote versions; the Inspector reviewed them; the Leader picked " + b.coder,
+    Checks: ev.checks,
+    "Open issues": b.open_bugs.length ? b.open_bugs.join("; ") : "None found",
+    Changes: "+" + stats.add + " / −" + stats.del + " lines",
+    Status: "Ready. Not applied yet.",
+  });
+  codePane("diff");
+  if (!ide.fix) ide.fix = { tab: null, original: ev.original || "" };
+  // The model drops the file's final newline; keep it so Apply changes only what was fixed.
+  ide.fix.best = ide.fix.original.endsWith("\n") && !b.code.endsWith("\n") ? b.code + "\n" : b.code;
+  $("ide-apply").hidden = false;
+  $("code-status").textContent = "Best fix by " + b.coder + (b.open_bugs.length ? ". Open issues: " + b.open_bugs.join("; ") : ". No open bugs") + (b.innovative ? ". Praised as innovative." : ".");
+  const where = ide.fix.tab ? " for " + ide.fix.tab.path.split("/").pop() : "";
+  speak("The fix is ready" + where + ".");
+}
+
+// Puts a fix, or the code before it, where it belongs. False when what is there now stays.
+async function placeFix(f, text, was) {
+  // The file may have been closed, or closed and opened again, since the fix was asked for.
+  if (f.tab) f.tab = ide.tabs.find((t) => t.path === f.tab.path) || f.tab;
+  const now = f.tab ? f.tab.text : ide.active ? was : $("ide-editor").value;
+  if (now !== was && !(await confirmModal("This code was changed since. Replace it and lose those changes?"))) return false;
+  if (f.tab) {
+    if (!(await writeFile(f.tab, text))) return false;
+    if (!ide.tabs.includes(f.tab)) ide.tabs.push(f.tab);
+  }
+  ide.active = f.tab ? f.tab.path : null;
+  renderTabs();
+  showEditor(f.tab);
+  if (!f.tab) {
+    $("ide-editor").value = text;
+    $("ide-save").disabled = !text.trim();
+    updateGutter();
+  }
+  return true;
+}
+
+$("ide-apply").addEventListener("click", async () => {
+  const f = ide.fix;
+  if (!f || !f.best) return;
+  // Only the parts left on are applied; the file's final newline stays as the fix had it.
+  if (f.rows && f.chosen && !f.chosen.every(Boolean)) {
+    const text = composeParts(f.rows, f.chosen);
+    f.best = f.original.endsWith("\n") && !text.endsWith("\n") ? text + "\n" : text;
+  }
+  const before = f.original.split("\n").length, after = f.best.split("\n").length;
+  // A small model can return only part of a file; never replace a file with a fragment silently.
+  if (after < before * 0.6 && !(await confirmModal("The fix has " + after + " lines and your code has " + before + ". It may be only part of the file. Apply anyway?"))) return;
+  if (!(await placeFix(f, f.best, f.original))) return;
+  if (f.tab) {
+    $("code-status").textContent = "Applied to " + f.tab.path + ". Undo puts your version back.";
+    renderWalk({ Status: "Applied to " + f.tab.path + " and saved." });
+  } else {
+    $("code-status").textContent = "Applied to the editor. Save to keep it as a file.";
+    renderWalk({ Status: "Applied to the editor (not saved yet)." });
+  }
+  $("ide-apply").hidden = true;
+  $("ide-undo").hidden = false;
+});
+
+$("ide-undo").addEventListener("click", async () => {
+  const f = ide.fix;
+  if (!f || !(await placeFix(f, f.original, f.best))) return;
+  $("code-status").textContent = "Your version is back.";
+  renderWalk({ Status: "Undone. Your version is back." });
+  $("ide-undo").hidden = true;
+  $("ide-apply").hidden = false;
+});
+
+// Line diff (longest common subsequence); fine for files of a few hundred lines.
+function renderDiff(a, b) {
+  const x = a ? a.split("\n") : [];
+  const y = b.split("\n");
+  const n = x.length, m = y.length;
+  const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const rows = [];
+  let i = 0, j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && x[i] === y[j]) { rows.push(["same", "  " + x[i]]); i++; j++; }
+    else if (j < m && (i >= n || L[i][j + 1] >= L[i + 1][j])) { rows.push(["add", "+ " + y[j]]); j++; }
+    else { rows.push(["del", "- " + x[i]]); i++; }
+  }
+  // Each run of changed lines is one part the person can take or leave.
+  let part = -1;
+  rows.forEach((r, k) => { r[2] = r[0] !== "same" ? (rows[k - 1] && rows[k - 1][0] !== "same" ? part : ++part) : -1; });
+  const parts = part + 1;
+  const chosen = ide.fix && ide.fix.chosen && ide.fix.chosen.length === parts ? ide.fix.chosen : Array(parts).fill(true);
+  if (ide.fix) { ide.fix.rows = rows; ide.fix.chosen = chosen; }
+  const out = [];
+  rows.forEach(([cls, text, p], k) => {
+    if (p >= 0 && !(rows[k - 1] && rows[k - 1][2] === p)) {
+      const bar = el("div", null, "hunk-bar");
+      const take = el("button", chosen[p] ? "Apply this part" : "Apply this part", chosen[p] ? "primary" : "ghost");
+      const leave = el("button", "Reject this part", chosen[p] ? "ghost" : "primary");
+      take.type = leave.type = "button";
+      take.setAttribute("aria-pressed", String(chosen[p]));
+      leave.setAttribute("aria-pressed", String(!chosen[p]));
+      const set = (v) => { chosen[p] = v; renderDiff(a, b); };
+      take.addEventListener("click", () => set(true));
+      leave.addEventListener("click", () => set(false));
+      bar.append(el("span", "Part " + (p + 1) + " of " + parts, "muted small"), take, leave);
+      out.push(bar);
+    }
+    out.push(el("div", text, cls));
+  });
+  $("code-diff").replaceChildren(...out);
+  return { add: rows.filter((r) => r[0] === "add").length, del: rows.filter((r) => r[0] === "del").length, parts };
+}
+
+// The text with only the chosen parts applied: a rejected part keeps the person's own lines.
+function composeParts(rows, chosen) {
+  return rows.filter(([cls, , p]) => cls === "same" || (cls === "add" ? chosen[p] : !chosen[p])).map(([, text]) => text.slice(2)).join("\n");
+}
+

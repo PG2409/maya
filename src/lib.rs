@@ -14,6 +14,7 @@ pub mod adaptive;
 pub mod budget;
 pub mod convert;
 pub mod doctor;
+pub mod kv_file;
 pub mod gpu_runtime;
 pub mod guardrail;
 pub mod inspect;

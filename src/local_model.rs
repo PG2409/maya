@@ -163,6 +163,8 @@ pub fn program() -> Option<PathBuf> {
 pub const NO_PROGRAM: &str = "This model runs in llama.cpp. Choose the file llama-server.exe in Settings, under This computer, then try again";
 /// A big model is read from disk at the start, and Windows checks new files first.
 const START_LIMIT: Duration = Duration::from_secs(600);
+/// One test token must come within this long.
+const PROBE_LIMIT: Duration = Duration::from_secs(120);
 /// How long an answer may show no sign of life before the caller is asked whether to go on.
 const TICK: Duration = Duration::from_millis(500);
 
@@ -234,6 +236,8 @@ pub struct LlamaServer {
     gpu_error: Option<String>,
     log: PathBuf,
     source: Option<(Gguf, bool)>,
+    /// Bigger than the card and the memory together: one token can take minutes, so only /health is asked.
+    too_big_to_probe: bool,
 }
 
 /// Leaves a gigabyte for the screen and the chat's memory.
@@ -258,6 +262,9 @@ fn launch_args(bytes: u64, vram: u64, force_cpu: bool, has_reader: bool) -> Vec<
     }
     if force_cpu {
         args.extend(["-ngl", "0", "--no-mmproj-offload"]);
+    } else {
+        // llama.cpp chooses what goes on the card; this leaves 1.5 GB for the screen and Maya's own work.
+        args.extend(["--fit-target", "1536"]);
     }
     args.into_iter().map(str::to_string).collect()
 }
@@ -280,7 +287,9 @@ impl LlamaServer {
         use std::sync::atomic::{AtomicU64, Ordering};
         static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
         let program = program().ok_or(NO_PROGRAM)?;
-        let vram = crate::doctor::DoctorEngine::probe().memory.total_vram_bytes as u64;
+        let memory = crate::doctor::DoctorEngine::probe().memory;
+        let vram = memory.total_vram_bytes as u64;
+        let too_big_to_probe = files.bytes > vram + memory.total_ram_bytes as u64;
         let context = context_for(on_card(files.bytes, vram, force_cpu));
         // The port is free now and taken again at once; if another program is quicker, the start fails.
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
@@ -312,7 +321,7 @@ impl LlamaServer {
         #[cfg(not(windows))]
         let run = Running { child };
         let gpu_error = if force_cpu { Some(crate::tefq_engine::STARTED_WITH_CPU.to_string()) } else { None };
-        let mut s = Self { run, port, key, context, gpu_error, log, source: Some((files.clone(), force_cpu)) };
+        let mut s = Self { run, port, key, context, gpu_error, log, source: Some((files.clone(), force_cpu)), too_big_to_probe };
         let began = Instant::now();
         while !s.ready() {
             if s.run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
@@ -342,6 +351,23 @@ impl LlamaServer {
         )
         .map_err(gone)?;
         Ok(s)
+    }
+
+    fn check_within(&mut self, limit: Duration) -> Result<(), String> {
+        if self.run.child.try_wait().is_ok_and(|s| s.is_some()) {
+            return Err(format!("llama.cpp has stopped: {}", self.last_error()));
+        }
+        if !self.ready() {
+            return Err("llama.cpp is not ready: /health does not say 200".into());
+        }
+        if self.too_big_to_probe {
+            return Ok(());
+        }
+        let body = serde_json::json!({ "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 1, "stream": false }).to_string();
+        let s = self.connect("POST", "/v1/chat/completions", &body)?;
+        let _ = s.set_read_timeout(Some(limit));
+        let (status, _) = read_head(&mut BufReader::new(s)).map_err(|e| format!("llama.cpp gave no token within {} s: {e}", limit.as_secs()))?;
+        if status == 200 { Ok(()) } else { Err(format!("llama.cpp answered {status} to a test question")) }
     }
 
     fn ready(&self) -> bool {
@@ -502,9 +528,9 @@ impl LocalModel for LlamaServer {
     fn set_steering(&mut self, steering: Vec<SteeringDelta>) -> Result<(), String> {
         if steering.is_empty() { Ok(()) } else { Err("steering works only with converted models".into()) }
     }
-    /// llama.cpp checks the file as it loads it, and a test answer could take minutes.
+    /// `/health`, then one real token, so a server that is up but can't answer is found now and not in the first chat.
     fn check(&mut self) -> Result<(), String> {
-        Ok(())
+        self.check_within(PROBE_LIMIT)
     }
 
     fn chat(&mut self, msgs: &[OpenAiChatMessage], seen: Option<&Seen>, cfg: &TefqGenerateConfig, mut on_text: OnText) -> Result<TefqGenerateResult, String> {
@@ -633,7 +659,65 @@ pub(crate) mod tests {
         });
         let child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         let run = Running { child, #[cfg(windows)] _job: None };
-        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, log: "none".into(), source: None }, t)
+        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
+    }
+
+    /// A stand-in that answers /health with `health` and anything else only after `chat_wait`.
+    fn probe_server(health: &'static str, chat_wait: Duration, ended: bool) -> (LlamaServer, std::thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = l.accept() else { return };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if let Some(n) = line.strip_prefix("Content-Length: ") {
+                        len = n.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                std::io::copy(&mut r.by_ref().take(len), &mut std::io::sink()).unwrap();
+                if first.contains("/health") {
+                    let _ = write!(s, "HTTP/1.1 {health}\r\n\r\n");
+                } else {
+                    std::thread::sleep(chat_wait);
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\n\r\n{{}}");
+                    return;
+                }
+            }
+        });
+        let child = Command::new("cmd").args(["/c", if ended { "exit" } else { "ping -n 20 127.0.0.1 >nul" }]).spawn().unwrap();
+        let run = Running { child, #[cfg(windows)] _job: None };
+        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
+    }
+
+    #[test]
+    fn test_check_asks_health_then_one_token_and_fails_when_either_is_missing() {
+        let (mut m, t) = probe_server("200 OK", Duration::ZERO, false);
+        assert_eq!(m.check_within(Duration::from_secs(5)), Ok(()));
+        t.join().unwrap();
+        let (mut m, t) = probe_server("503 Loading", Duration::ZERO, false);
+        assert!(m.check_within(Duration::from_secs(5)).unwrap_err().contains("/health"));
+        drop(t);
+        let (mut m, _t) = probe_server("200 OK", Duration::ZERO, true);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(m.check_within(Duration::from_secs(5)).unwrap_err().contains("stopped"));
+        let (mut m, _t) = probe_server("200 OK", Duration::from_secs(3), false);
+        let began = Instant::now();
+        assert!(m.check_within(Duration::from_millis(300)).unwrap_err().contains("no token"));
+        assert!(began.elapsed() < Duration::from_secs(2), "the limit is kept");
+        // A model too big for card and memory together is asked /health only.
+        let (mut m, _t) = probe_server("200 OK", Duration::from_secs(3), false);
+        m.too_big_to_probe = true;
+        assert_eq!(m.check_within(Duration::from_millis(300)), Ok(()));
+        assert_eq!(PROBE_LIMIT, Duration::from_secs(120));
     }
 
     const OK: &str = "200 OK";
@@ -709,9 +793,11 @@ pub(crate) mod tests {
     fn test_what_llama_cpp_is_started_with() {
         let args = |gb: u64, cpu, reader| launch_args(gb << 30, 8 << 30, cpu, reader).join(" ");
         let same = "-np 1 --cache-ram 0 --offline --no-ui --reasoning-budget 0";
-        assert_eq!(args(4, false, true), format!("-c 16384 {same} --image-min-tokens 1024 --image-max-tokens 2048"));
-        assert_eq!(args(4, false, false), format!("-c 16384 {same}"));
-        assert_eq!(args(68, false, true), format!("-c 8192 {same} --image-min-tokens 256 --image-max-tokens 1024"));
+        let fit = "--fit-target 1536";
+        assert_eq!(args(4, false, true), format!("-c 16384 {same} --image-min-tokens 1024 --image-max-tokens 2048 {fit}"));
+        assert_eq!(args(4, false, false), format!("-c 16384 {same} {fit}"));
+        assert_eq!(args(68, false, true), format!("-c 8192 {same} --image-min-tokens 256 --image-max-tokens 1024 {fit}"));
+        assert!(!args(4, true, false).contains("fit-target") && args(4, false, false).matches("-ngl").count() == 0, "no fixed layer count; --cpu gives -ngl 0 and no reserve");
         assert_eq!(args(4, true, false), format!("-c 8192 {same} -ngl 0 --no-mmproj-offload"));
     }
 

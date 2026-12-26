@@ -527,6 +527,39 @@ impl GpuKvCache {
         })
     }
 
+    /// The first `n` tokens' keys then values, head by head, as the file keeps them.
+    fn read_prefix(&self, rt: &TefqGpuRuntime, n: usize) -> Result<Vec<u16>, String> {
+        let mut out = vec![0u16; 2 * self.num_kv_heads * n * self.head_dim];
+        let per = n * self.head_dim;
+        for (i, part) in out.chunks_mut(per.max(1)).enumerate() {
+            let (src, h) = if i < self.num_kv_heads { (&self.k, i) } else { (&self.v, i - self.num_kv_heads) };
+            let at = h * self.cap * self.head_dim;
+            rt.compute_stream().memcpy_dtoh(&src.slice(at..at + per), part).map_err(|e| e.to_string())?;
+        }
+        Ok(out)
+    }
+
+    /// A cache already holding `n` tokens read from the file.
+    fn from_prefix(rt: &TefqGpuRuntime, num_kv_heads: usize, head_dim: usize, max_context_len: usize, n: usize, values: &[u16]) -> Result<Self, String> {
+        let mut c = Self::new(rt, num_kv_heads, head_dim, max_context_len)?;
+        if n > c.cap {
+            c.cap = n;
+            c.k = rt.alloc_u16(num_kv_heads * n * head_dim)?;
+            c.v = rt.alloc_u16(num_kv_heads * n * head_dim)?;
+        }
+        let per = n * head_dim;
+        if values.len() != 2 * num_kv_heads * per {
+            return Err("prompt memory has the wrong size".into());
+        }
+        for (i, part) in values.chunks(per.max(1)).enumerate() {
+            let (dst, h) = if i < num_kv_heads { (&mut c.k, i) } else { (&mut c.v, i - num_kv_heads) };
+            let at = h * c.cap * head_dim;
+            rt.compute_stream().memcpy_htod(part, &mut dst.slice_mut(at..at + per)).map_err(|e| e.to_string())?;
+        }
+        c.len = n;
+        Ok(c)
+    }
+
     /// Tokens the cache must hold to take `n` more: at least doubled, so growing stays rare.
     fn grown_cap(&self, n: usize) -> usize {
         (self.cap * 2).min(self.max_context_len).max(self.len + n)
@@ -605,6 +638,54 @@ pub fn gpu_hint(err: &str) -> String {
     }
 }
 
+/// The one log line that says why the card is missing: the error, the driver, whether `nvcuda.dll` loads, and the power source.
+pub fn gpu_diagnosis(err: &str, driver: Option<&str>, nvcuda_loads: bool, on_battery: Option<bool>) -> String {
+    format!(
+        "the graphics card can't be used, answers come from the processor: {} | driver version: {} | nvcuda.dll loads: {} | on battery: {}",
+        err.chars().take(300).collect::<String>(),
+        driver.unwrap_or("unknown"),
+        if nvcuda_loads { "yes" } else { "no" },
+        on_battery.map_or("unknown", |b| if b { "yes" } else { "no" }),
+    )
+}
+
+/// Reads what `gpu_diagnosis` needs from this computer; each part is "unknown" when it can't be read.
+fn gpu_diagnosis_here(err: &str) -> String {
+    let driver = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=driver_version", "--format=csv,noheader"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    #[cfg(windows)]
+    let (nvcuda, battery) = {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let name: Vec<u16> = "nvcuda.dll\0".encode_utf16().collect();
+        // SAFETY: the name is NUL-ended; a library that loaded is released at once.
+        let loads = unsafe {
+            let h = LoadLibraryW(name.as_ptr());
+            if !h.is_null() {
+                FreeLibrary(h);
+            }
+            !h.is_null()
+        };
+        // SAFETY: plain data filled in by the call.
+        let power = unsafe {
+            let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
+            (GetSystemPowerStatus(&mut s) != 0 && s.ACLineStatus != 255).then_some(s.ACLineStatus == 0)
+        };
+        (loads, power)
+    };
+    #[cfg(not(windows))]
+    let (nvcuda, battery) = (false, None);
+    gpu_diagnosis(err, driver.as_deref(), nvcuda, battery)
+}
+
 /// Graphics memory left for cached experts. The staging ring is not in this sum: it lives in RAM.
 fn hot_budget_bytes(vram: usize, resident: usize, largest: usize, kv: usize, ctx: usize, scratch: usize) -> usize {
     vram.saturating_sub(resident + STAGE_SLOTS * largest + kv + ctx + scratch)
@@ -655,6 +736,12 @@ pub struct TefqMoeEngine {
     capture: Option<Vec<Vec<f32>>>,
     /// The last text conversation, so the next request only reads what is new in its prompt.
     kv_memory: Option<KvMemory>,
+    /// Where `prompt_memory.bin` lives and what the manifest hashed to when this model was loaded.
+    dir: PathBuf,
+    manifest_hash: u64,
+    /// The fixed opening words' tokens, and whether their memory is already on file (or can't be).
+    fixed: Option<Vec<u32>>,
+    fixed_done: bool,
     /// Where the use counts of the experts are kept, and when that was last done.
     uses_file: PathBuf,
     uses_saved: Option<Instant>,
@@ -1159,7 +1246,7 @@ impl TefqMoeEngine {
             match TefqGpuRuntime::new() {
                 Ok(rt) => (Some(rt), None),
                 Err(e) => {
-                    crate::maya::log::error(&format!("the graphics card can't be used, answers come from the processor: {e}"));
+                    crate::maya::log::error(&gpu_diagnosis_here(&e));
                     (None, Some(gpu_hint(&e)))
                 }
             }
@@ -1636,6 +1723,10 @@ impl TefqMoeEngine {
             steering: Vec::new(),
             capture: None,
             kv_memory: None,
+            dir: dir.to_path_buf(),
+            manifest_hash: crate::kv_file::fnv64(manifest_raw.as_bytes()),
+            fixed: None,
+            fixed_done: false,
             uses_file,
             uses_saved: None,
             kv_room,
@@ -2875,6 +2966,66 @@ impl TefqMoeEngine {
         self.generate_tokens(mm.ids.clone(), Some(mm), cfg, on_text)
     }
 
+    /// The tokens of the fixed opening words, less the last one: the words that follow may join with it into one token.
+    fn fixed_tokens(&mut self) -> Option<&[u32]> {
+        if self.fixed.is_none() {
+            let text = crate::kv_file::identity()?;
+            let sys = crate::server::OpenAiChatMessage { role: "system".into(), content: text.to_string() };
+            let head = crate::server::format_chat_prompt(&[sys], &self.manifest.model_type);
+            let head = &head[..head.find(text)? + text.len()];
+            let mut ids = self.tokenizer.encode(head, false).ok()?.get_ids().to_vec();
+            if let (true, Some(bos)) = (self.add_bos_token, self.bos_token_id) {
+                if ids.first() != Some(&bos) {
+                    ids.insert(0, bos);
+                }
+            }
+            ids.pop();
+            self.fixed = Some(ids);
+        }
+        self.fixed.as_deref().filter(|f| !f.is_empty())
+    }
+
+    /// The saved memory of the fixed opening words when this prompt starts with them: how many tokens, and their values.
+    fn fixed_prefix_memory(&mut self, prompt: &[u32], have: usize) -> Option<(usize, Vec<u16>)> {
+        if self.fixed_done {
+            return None;
+        }
+        let fixed = self.fixed_tokens()?.to_vec();
+        if have >= fixed.len() || !prompt.starts_with(&fixed) {
+            return None;
+        }
+        let (tokens, values) = crate::kv_file::read(&self.dir, self.manifest_hash)?;
+        // A changed `IDENTITY` or tokenizer gives other tokens: that file is of no use any more.
+        if tokens != fixed {
+            let _ = std::fs::remove_file(self.dir.join(crate::kv_file::FILE_NAME));
+            return None;
+        }
+        self.fixed_done = true;
+        Some((fixed.len(), values))
+    }
+
+    /// Writes the memory of the fixed opening words, once, after a first prompt that began with them.
+    fn save_fixed_prefix(&mut self, prompt: &[u32], kv: &[GpuKvCache], reused: usize) {
+        if self.fixed_done {
+            return;
+        }
+        let Some(fixed) = self.fixed_tokens().map(<[u32]>::to_vec) else { return };
+        if reused >= fixed.len() || !prompt.starts_with(&fixed) || kv.iter().any(|c| c.len < fixed.len()) {
+            return;
+        }
+        self.fixed_done = true;
+        let Some(rt) = self.gpu.as_ref() else { return };
+        let mut all = Vec::new();
+        for c in kv {
+            match c.read_prefix(rt, fixed.len()) {
+                Ok(v) => all.extend(v),
+                Err(_) => return,
+            }
+        }
+        // shortcut: a write that fails is dropped, the next start reads the words again.
+        let _ = crate::kv_file::write(&self.dir, self.manifest_hash, &fixed, &all);
+    }
+
     /// Prefill and decode shared by text and multimodal prompts.
     fn generate_tokens(
         &mut self,
@@ -2905,6 +3056,10 @@ impl TefqMoeEngine {
             self.kv_room = self.kv_room_at_start;
         }
         let mut reused = 0usize;
+        // The memory left by the last chat (or the start-up check) only counts for the part it shares with this prompt.
+        let have = memory.as_ref().map_or(0, |m| m.tokens.iter().zip(&prompt_tokens).take_while(|(a, b)| a == b).count());
+        let from_file = if self.gpu.is_some() && mm.is_none() && self.steering.is_empty() { self.fixed_prefix_memory(&prompt_tokens, have) } else { None };
+        let memory = if from_file.is_some() { None } else { memory };
         if let Some(rt) = self.gpu.as_ref() {
             let mut gpu_kv = match memory {
                 Some(m) => {
@@ -2914,9 +3069,19 @@ impl TefqMoeEngine {
                     kv.iter_mut().for_each(|c| c.len = reused);
                     kv
                 }
-                None => (0..self.num_layers)
-                    .map(|_| GpuKvCache::new(rt, self.num_kv_heads, self.head_dim, self.context_len))
-                    .collect::<Result<Vec<_>, _>>()?,
+                None => match from_file {
+                    Some((n, values)) => {
+                        // The same rows for every layer's part of the file, in layer order.
+                        let per_layer = values.len() / self.num_layers.max(1);
+                        reused = n;
+                        (0..self.num_layers)
+                            .map(|l| GpuKvCache::from_prefix(rt, self.num_kv_heads, self.head_dim, self.context_len, n, &values[l * per_layer..(l + 1) * per_layer]))
+                            .collect::<Result<Vec<_>, _>>()?
+                    }
+                    None => (0..self.num_layers)
+                        .map(|_| GpuKvCache::new(rt, self.num_kv_heads, self.head_dim, self.context_len))
+                        .collect::<Result<Vec<_>, _>>()?,
+                },
             };
 
             let prefill_start = Instant::now();
@@ -2948,6 +3113,9 @@ impl TefqMoeEngine {
             let read = self.prefill_gpu(&prompt_tokens, mm, &mut gpu_kv, &mut logits, PREFILL_CHUNK, &mut keep_going, &mut times);
             self.store.sweeping = false;
             read?;
+            if mm.is_none() && self.steering.is_empty() {
+                self.save_fixed_prefix(&prompt_tokens, &gpu_kv, reused);
+            }
             pos = prompt_tokens.len();
             prefill_secs = prefill_start.elapsed().as_secs_f64().max(1e-6);
             if do_prof {
@@ -3480,6 +3648,10 @@ pub(crate) mod tests {
 
     #[test]
     fn test_gpu_errors_become_reasons_the_user_can_act_on() {
+        let line = gpu_diagnosis("CUDA_ERROR_NO_DEVICE", Some("572.16"), true, Some(true));
+        assert_eq!(line, "the graphics card can't be used, answers come from the processor: CUDA_ERROR_NO_DEVICE | driver version: 572.16 | nvcuda.dll loads: yes | on battery: yes");
+        assert!(gpu_diagnosis("e", None, false, None).ends_with("driver version: unknown | nvcuda.dll loads: no | on battery: unknown"));
+        assert!(gpu_diagnosis_here("x").contains("nvcuda.dll loads:"), "reads this computer without failing");
         assert!(gpu_hint(r#"DriverError(CUDA_ERROR_NO_DEVICE, "no CUDA-capable device is detected")"#).contains("Restart the laptop"));
         assert!(gpu_hint(r#"Unable to dynamically load the "cuda" shared library - searched for library names: ["nvcuda.dll"]"#).contains("driver"));
         assert!(gpu_hint("DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")").contains("memory is full"));
@@ -3531,6 +3703,42 @@ pub(crate) mod tests {
         let opts = TefqLoadOptions { force_cpu: true, ..Default::default() };
         let err = TefqMoeEngine::load(&dir, opts).err().expect("a cut-off file must not load");
         assert!(err.contains("incomplete"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_the_fixed_opening_is_saved_once_and_read_back_after_a_fresh_start_with_the_same_answer() {
+        let dir = std::env::temp_dir().join(format!("sri_synth_prompt_memory_{}", std::process::id()));
+        write_synthetic_pack(&dir, 1024);
+        let opts = || TefqLoadOptions { vram_cap_mb: Some(64), ram_cap_mb: Some(64), ..Default::default() };
+        let Ok(mut g) = TefqMoeEngine::load(&dir, opts()) else { return };
+        if g.gpu.is_none() {
+            return;
+        }
+        let file = dir.join(crate::kv_file::FILE_NAME);
+        let cfg = TefqGenerateConfig { max_tokens: 12, greedy: true, temperature: 0.0, seed: 1 };
+        let prompt: Vec<u32> = (0..70u32).map(|i| i * 7 % 15).collect();
+        g.fixed = Some(prompt[..40].to_vec());
+        let first = g.generate_tokens(prompt.clone(), None, &cfg, None).unwrap();
+        assert!(file.is_file(), "written after the first prompt");
+        assert_eq!(first.telemetry.reused_tokens, 0);
+        // Another user text after the same opening: a fresh start reads the opening from the file.
+        let mut other = prompt[..40].to_vec();
+        other.extend([3, 1, 4, 1, 5, 9, 2, 6]);
+        let plain = g.generate_tokens(other.clone(), None, &cfg, None).unwrap().tokens;
+        drop(g);
+        let mut g = TefqMoeEngine::load(&dir, opts()).unwrap();
+        g.fixed = Some(prompt[..40].to_vec());
+        let warm = g.generate_tokens(other.clone(), None, &cfg, None).unwrap();
+        assert_eq!(warm.telemetry.reused_tokens, 40);
+        assert_eq!(warm.tokens, plain);
+        // A changed opening makes the file useless, and it goes.
+        drop(g);
+        let mut g = TefqMoeEngine::load(&dir, opts()).unwrap();
+        g.fixed = Some(prompt[..30].to_vec());
+        let cold = g.generate_tokens(other, None, &cfg, None).unwrap();
+        assert_eq!(cold.telemetry.reused_tokens, 0);
+        assert_eq!(cold.tokens, plain);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

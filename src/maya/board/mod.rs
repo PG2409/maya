@@ -2,6 +2,8 @@
 //! so replaying a goal's event file rebuilds it exactly.
 
 pub mod extract;
+pub mod graph;
+pub mod run;
 pub mod store;
 
 use crate::maya::graph1::graph::{TaskGraph, TaskNode};
@@ -124,6 +126,9 @@ pub struct GoalNode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerNode {
     pub agent_id: String,
+    /// Random, so it can't be guessed from the step or the order. Empty in old boards.
+    #[serde(default)]
+    pub id: String,
     pub owner_user_id: String,
     pub workspace_kind: String,
     pub role: Role,
@@ -165,6 +170,15 @@ pub enum Event {
     Rejected { task: String, reason: String },
     Worker(WorkerNode),
     Action(Action),
+    /// A password or key was about to leave in this step: a distinct find, counted for the whole goal.
+    SecretFound { task: String, hash: String },
+    /// The person pressed Continue: the count starts at zero.
+    SecretCleared,
+    /// A step waits for the person to see the redacted text and say Send Redacted or Cancel.
+    Held { task: String, preview: String, key: String, to: String, kinds: Vec<String> },
+    HeldAnswer { task: String, key: String, accepted: bool },
+    /// The step went on, or ended: nothing is held for it any more.
+    HeldDone { task: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -184,7 +198,22 @@ pub struct Board {
     pub workers: BTreeMap<String, WorkerNode>,
     /// With the time of each.
     pub actions: Vec<(u64, Action)>,
+    /// Distinct finds of a password or key since the last Continue.
+    pub secret_finds: Vec<String>,
+    /// Steps that wait for the person's answer about a redacted text.
+    pub held: BTreeMap<String, Held>,
     pub next_seq: u64,
+}
+
+/// What the person is shown before a step's text goes out with a password or key hidden.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub preview: String,
+    pub key: String,
+    pub to: String,
+    pub kinds: Vec<String>,
+    /// `None` until the person answers.
+    pub answer: Option<bool>,
 }
 
 impl Board {
@@ -241,6 +270,28 @@ impl Board {
                     return Err(format!("nobody called '{}' works on '{}'", a.worker, a.task));
                 }
                 self.actions.push((r.unix_time, a.clone()));
+            }
+            Event::SecretFound { task, hash } => {
+                if !self.tasks.contains_key(task) {
+                    return Err(format!("no step '{task}'"));
+                }
+                if !self.secret_finds.contains(hash) {
+                    self.secret_finds.push(hash.clone());
+                }
+            }
+            Event::SecretCleared => self.secret_finds.clear(),
+            Event::Held { task, preview, key, to, kinds } => {
+                if !self.tasks.contains_key(task) {
+                    return Err(format!("no step '{task}'"));
+                }
+                self.held.insert(task.clone(), Held { preview: preview.clone(), key: key.clone(), to: to.clone(), kinds: kinds.clone(), answer: None });
+            }
+            Event::HeldAnswer { task, key, accepted } => match self.held.get_mut(task) {
+                Some(h) if h.key == *key => h.answer = Some(*accepted),
+                _ => return Err(format!("nothing is held for '{task}' with that key")),
+            },
+            Event::HeldDone { task } => {
+                self.held.remove(task);
             }
         }
         self.next_seq += 1;

@@ -1,0 +1,709 @@
+// ---------- chat (merged home + chat + saved history) ----------
+
+// A desktop action is a proposal: it runs only after the user allows exactly what is shown, at
+// most once, before it expires. A newer request replaces it (the server enforces all of this too).
+const pendingCards = new Set();
+function desktopCard(parent, d, onAnswer) {
+  const secs = d.expires_in || 60;
+  const end = Date.now() + secs * 1000;
+  parent.classList.add("action-card");
+  if (d.review) {
+    // Exactly what goes out, and from where.
+    const text = el("p", d.review.text || "", "review-text");
+    text.tabIndex = 0;
+    if (d.review.to) parent.append(el("p", "To: " + d.review.to, "small"));
+    parent.append(el("p", "In: " + d.review.window, "muted small"));
+    if (d.review.text) parent.append(text);
+  }
+  parent.prepend(el("span", d.review ? "Review and approve" : d.auto ? "Maya is using your computer" : "Maya wants to use your computer", "action-head"));
+  const finish = (note, r) => {
+    note.textContent = r.ok ? r.data.message : r.data.error || "Could not do that";
+    parent.classList.add("settled");
+    parent.classList.toggle("ok", !!(r.ok && r.data.status === "done"));
+    // "What's on my screen?": once allowed, ask the same question again so Maya answers from what she read.
+    if (r.ok && r.data.answer && onAnswer) {
+      // The answer says that Maya looked; a second card for it would only push it down.
+      if (d.auto) parent.remove();
+      onAnswer();
+    }
+    if (r.ok && r.data.control) runControl(parent, d.proposal);
+    if (/flagged/.test(note.textContent)) recheckFlag();
+  };
+  if (d.auto) {
+    const note = el("span", "One moment\u2026", "muted small");
+    parent.append(note);
+    api("POST", "/api/desktop/decide", { proposal: d.proposal, allow: true }).then((r) => finish(note, r));
+    return;
+  }
+  const row = el("div", null, "confirm");
+  const yes = el("button", d.review ? "Approve" : d.remembers ? "Allow" : "Allow once", "primary");
+  const change = d.review && d.review.text ? el("button", "Edit", "ghost") : null;
+  const no = el("button", "Cancel", "ghost");
+  yes.type = no.type = "button";
+  if (change) change.type = "button";
+  const note = el("span", "Expires in " + secs + " s", "muted small");
+  const hint = d.remembers ? el("p", "Maya won't ask again for " + (d.name || "this"), "muted small") : null;
+  const bar = el("span", null, "action-bar");
+  const fill = el("i");
+  fill.style.animationDuration = secs + "s";
+  bar.append(fill);
+  const tick = setInterval(() => { note.textContent = "Expires in " + Math.max(0, Math.ceil((end - Date.now()) / 1000)) + " s"; }, 1000);
+  const card = {
+    d, end,
+    settle(msg, ok) {
+      yes.remove(); no.remove(); if (change) change.remove(); if (hint) hint.remove(); note.textContent = msg;
+      parent.classList.add("settled");
+      parent.classList.toggle("ok", !!ok);
+      pendingCards.delete(card); clearTimeout(card.timer); clearInterval(tick);
+      setStatusLine();
+    },
+  };
+  const decide = async (allow, edit) => {
+    yes.disabled = no.disabled = true;
+    if (change) change.disabled = true;
+    const r = await api("POST", "/api/desktop/decide", { proposal: d.proposal, allow, edit });
+    card.settle(r.ok ? r.data.message : r.data.error || "Could not do that", r.ok && r.data.status === "done");
+    if (r.ok && r.data.answer && onAnswer) onAnswer();
+    if (r.ok && r.data.control) runControl(parent, d.proposal);
+    if (/flagged/.test(note.textContent)) recheckFlag();
+  };
+  // Only a real click or key press on this laptop approves; a script-made click does nothing.
+  yes.addEventListener("click", (e) => { if (e.isTrusted) decide(true); });
+  no.addEventListener("click", () => decide(false));
+  if (change) change.addEventListener("click", () => decide(false, true));
+  card.cancel = () => { if (!no.disabled) decide(false); };
+  // A click on the status pill's Confirm/Cancel: a real click in Maya's own window on this laptop.
+  card.decide = (allow) => { if (!no.disabled) decide(allow); };
+  card.timer = setTimeout(() => card.settle("Expired. Ask again if you still want it."), secs * 1000);
+  pendingCards.add(card);
+  setStatusLine();
+  row.append(yes, ...(change ? [change] : []), no, note);
+  // No auto-focus: an Enter meant for the next message must never approve an action.
+  if (hint) parent.append(row, hint, bar); else parent.append(row, bar);
+}
+const asks = (d) => d.summary + (d.review || d.auto ? "." : "?");
+// What comes next after an answer or a task, in a message of its own.
+function offerCard(d) {
+  const next = el("div", null, "msg bot");
+  next.append(el("span", asks(d)));
+  $("chat-log").append(next);
+  desktopCard(next, d);
+}
+// Asks for the rest of a stopped task. Maya then shows it and waits for Allow once again.
+function continueButton(bot) {
+  const go = el("button", "Continue", "more");
+  go.type = "button";
+  go.addEventListener("click", () => { go.remove(); sendChat("continue"); });
+  bot.append(go);
+}
+
+// "Use my computer to ...": after the one OK, Maya works step by step and shows each step here.
+// Esc anywhere, the pill's Stop, or Stop in this window ends it at once.
+async function runControl(bot, proposal) {
+  const steps = el("ol", null, "control-steps");
+  const status = el("span", "Starting\u2026 Press Esc to stop.", "meta");
+  const log = $("chat-log");
+  const rows = new Map();
+  let shot = null;
+  bot.append(steps, status);
+  hudBody = status;
+  const mine = chatAbort = new AbortController();
+  setVoice("thinking");
+  const res = await stream("/api/control", { proposal }, (e) => {
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    if (e.queue) status.textContent = "Waiting, " + e.queue + " ahead";
+    if (e.step) {
+      const li = el("li", e.did);
+      // Show the model's reasoning for each step, so the user sees why Maya does it.
+      if (e.thought) li.append(el("span", e.thought, "step-thought"));
+      steps.append(li);
+      rows.set(e.step, li);
+      status.textContent = "Step " + e.step + ": " + e.did + " \u00b7 Esc to stop";
+    }
+    if (e.waiting) status.textContent = e.waiting;
+    if (e.check && rows.has(e.check)) {
+      rows.get(e.check).append(el("span", (e.ok ? "\u2713 Checked: " : "Not confirmed: ") + e.seen, "step-check " + (e.ok ? "ok" : "no")));
+      // Only the newest picture stays, so a long task is still a list one can read.
+      if (shot) shot.remove();
+      if (e.shot) {
+        shot = document.createElement("img");
+        shot.src = e.shot;
+        shot.alt = "The window after this step";
+        shot.className = "step-shot";
+        // It gets its height only now, after the log was scrolled.
+        shot.addEventListener("load", () => { if (atBottom || pendingCards.size) log.scrollTop = log.scrollHeight; });
+        rows.get(e.check).append(shot);
+      }
+    }
+    if (e.done) {
+      status.textContent = e.text;
+      bot.classList.toggle("error", e.status === "blocked" || e.status === "failed");
+      speak(e.text);
+      if (e.can_continue) continueButton(bot);
+      if (e.status === "blocked") recheckFlag();
+      if (e.desktop) offerCard(e.desktop);
+    }
+    if (e.error) { status.textContent = e.error; bot.classList.add("error"); }
+    // A card that waits for an answer is always brought into view.
+    if (atBottom || e.desktop) log.scrollTop = log.scrollHeight;
+  }, mine.signal);
+  if (res.aborted) {
+    status.textContent = "Stopped. You have the mouse and keyboard back.";
+    continueButton(bot);
+  }
+  if (chatAbort !== mine) return; // a newer message has taken over
+  chatAbort = null;
+  if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+  setStatusLine();
+}
+// A message that held a password or key is not sent as it is: the person sees what would go and decides.
+function redactCard(bot, body, bubble, r, text, fromVoice) {
+  body.textContent = "";
+  const card = el("div", null, "redact-card");
+  card.setAttribute("role", "group");
+  card.setAttribute("aria-label", "Review before sending");
+  card.append(el("p", "This message holds a password or key, so Maya will not send it as it is. This is what would go to " + r.to + ":"));
+  card.append(el("pre", r.preview, "redact-preview"));
+  const send = el("button", "Send Redacted", "more");
+  const cancel = el("button", "Cancel", "more");
+  send.type = cancel.type = "button";
+  const listening = new AbortController();
+  const close = () => { card.remove(); listening.abort(); };
+  const onKey = (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); doCancel(); } };
+  const doCancel = () => {
+    close();
+    // Nothing was sent or saved: the words go back into the box.
+    if (bubble) bubble.remove();
+    bot.remove();
+    $("chat-input").value = text;
+    $("chat-input").focus();
+    syncChatEmpty();
+  };
+  send.addEventListener("click", () => {
+    close();
+    bot.remove();
+    sendChat(text, fromVoice, true, { redacted: r.key });
+  });
+  cancel.addEventListener("click", doCancel);
+  card.addEventListener("keydown", onKey);
+  document.addEventListener("keydown", onKey, { capture: true, signal: listening.signal });
+  card.append(send, cancel);
+  body.append(card);
+  send.focus();
+}
+
+function supersedeCards() {
+  for (const c of [...pendingCards]) c.settle("Replaced by your newer request. Nothing was " + (c.d.review ? "sent." : "opened."));
+}
+
+function handlersFor(kind) {
+  if (kind === "code_fix") return { onEvent: codeEvent };
+  if (kind === "agents") return { onEvent: agentsEvent };
+  return {};
+}
+
+// ---------- chat ----------
+
+// Right-edge ticks, one per message the user sent; hover or focus shows it, click jumps back to it.
+function addPromptTick(msg, text) {
+  const nav = $("prompt-nav");
+  const b = el("button");
+  b.type = "button";
+  b.title = text;
+  b.append(el("span", text, "txt"), el("span", null, "tick"));
+  b.setAttribute("aria-label", "Go to: " + text.slice(0, 80));
+  b.addEventListener("click", () => {
+    nav.querySelectorAll("button").forEach((o) => o.removeAttribute("aria-current"));
+    b.setAttribute("aria-current", "true");
+    msg.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    msg.classList.add("flash");
+    setTimeout(() => msg.classList.remove("flash"), 1200);
+  });
+  nav.append(b);
+  nav.hidden = nav.children.length < 2;
+}
+
+let chatAbort = null;
+let hudBody = null; // the reply being written, for the status pill
+
+// Pictures for the next chat message, as small JPEG data URLs (the model sees no more than this).
+let chatPics = [];
+const PIC_MAX_AREA = 1024 * 1024;
+function shrinkPicture(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, Math.sqrt(PIC_MAX_AREA / (img.naturalWidth * img.naturalHeight)));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.naturalWidth * k));
+      c.height = Math.max(1, Math.round(img.naturalHeight * k));
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL("image/jpeg", 0.85));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("not a picture")); };
+    img.src = url;
+  });
+}
+// A video becomes up to 8 small frames plus its sound; a sound file becomes a 16 kHz mono WAV.
+// Both are made here in the browser, and the 1 MB request limit caps the sound at 20 s.
+let chatVideo = null; // { frames: [dataURL], secs: [number] }
+let chatClip = null; // { wav: dataURL, secs: number }
+const FRAME_MAX_AREA = 256 * 256, MAX_FRAMES = 8, CLIP_MAX_SECS = 20;
+async function toWav(file) {
+  const audio = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(await file.arrayBuffer());
+  const n = Math.min(audio.length, CLIP_MAX_SECS * 16000);
+  const mix = new Float32Array(n);
+  for (let c = 0; c < audio.numberOfChannels; c++) {
+    const d = audio.getChannelData(c);
+    for (let i = 0; i < n; i++) mix[i] += d[i] / audio.numberOfChannels;
+  }
+  const v = new DataView(new ArrayBuffer(44 + n * 2));
+  const tag = (o, t) => { for (let i = 0; i < 4; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  tag(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); tag(8, "WAVE"); tag(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true);
+  v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); tag(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, mix[i])) * 32767, true);
+  const wav = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(new Blob([v.buffer], { type: "audio/wav" })); });
+  return { wav, secs: Math.round(n / 1600) / 10 };
+}
+async function videoFrames(file) {
+  const url = URL.createObjectURL(file);
+  const v = document.createElement("video");
+  v.muted = true;
+  v.preload = "auto";
+  try {
+    await new Promise((ok, bad) => { v.onloadeddata = ok; v.onerror = () => bad(new Error("not a video")); v.src = url; });
+    const dur = Number.isFinite(v.duration) ? v.duration : 0;
+    const n = Math.max(1, Math.min(MAX_FRAMES, Math.ceil(dur / 2)));
+    const k = Math.min(1, Math.sqrt(FRAME_MAX_AREA / (v.videoWidth * v.videoHeight)));
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(v.videoWidth * k));
+    c.height = Math.max(1, Math.round(v.videoHeight * k));
+    const frames = [], secs = [];
+    for (let i = 0; i < n; i++) {
+      const t = dur * (i + 0.5) / n;
+      await new Promise((ok) => { v.onseeked = ok; v.currentTime = t; });
+      c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+      frames.push(c.toDataURL("image/jpeg", 0.8));
+      secs.push(Math.round(t * 10) / 10);
+    }
+    return { frames, secs };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+// What the user picked, for the preview: "photo.png · 340 KB".
+const picInfo = new Map();
+const chatPrep = []; // files still being made ready: { name, stop }
+const fileInfo = (f) => (f.name || "pasted file") + (f.size ? " · " + (f.size >= 1048576 ? (f.size / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(f.size / 1024)) + " KB") : "");
+function picNote(text) {
+  const n = $("chat-pic-note");
+  n.textContent = text || "";
+  n.hidden = !text;
+}
+function thumb(src, label, onRemove) {
+  const wrap = el("span", null, "pic-thumb");
+  if (picInfo.has(src)) wrap.title = picInfo.get(src);
+  const im = document.createElement("img");
+  im.src = src;
+  im.alt = label;
+  const x = el("button", "×", "pic-x");
+  x.type = "button";
+  x.setAttribute("aria-label", "Remove " + label.toLowerCase());
+  x.addEventListener("click", () => { onRemove(); drawPics(); });
+  wrap.append(im, x);
+  return wrap;
+}
+function drawPics() {
+  const box = $("chat-pics");
+  const items = chatPrep.map((p) => {
+    const chip = el("span", "Preparing " + p.name + "…", "pic-thumb pic-clip");
+    const x = el("button", "×", "pic-x");
+    x.type = "button";
+    x.setAttribute("aria-label", "Cancel " + p.name);
+    x.addEventListener("click", () => { p.stop = true; chatPrep.splice(chatPrep.indexOf(p), 1); drawPics(); });
+    chip.append(x);
+    return chip;
+  }).concat(chatPics.map((src, i) => thumb(src, "Picture " + (i + 1), () => chatPics.splice(i, 1))));
+  if (chatVideo) {
+    const t = thumb(chatVideo.frames[0], "Video", () => { chatVideo = null; });
+    t.append(el("span", "\u25b6 " + chatVideo.frames.length, "pic-tag"));
+    items.push(t);
+  }
+  if (chatClip) {
+    const chip = el("span", "\u266a " + chatClip.secs + " s", "pic-thumb pic-clip");
+    const x = el("button", "×", "pic-x");
+    x.type = "button";
+    x.setAttribute("aria-label", "Remove sound clip");
+    x.addEventListener("click", () => { chatClip = null; drawPics(); });
+    chip.append(x);
+    items.push(chip);
+  }
+  box.replaceChildren(...items);
+  box.hidden = !items.length;
+}
+const MEDIA_MAX_BYTES = 25 * 1048576;
+async function addPictures(files) {
+  if (!me) return;
+  const notes = [];
+  for (const f of files) {
+    const name = f.name || "A pasted file";
+    const prep = { name, stop: false };
+    try {
+      if (f.size > MEDIA_MAX_BYTES) {
+        notes.push(name + " is bigger than 25 MB, so it was left out.");
+        continue;
+      }
+      if (/^image\/(png|jpeg|webp)$/.test(f.type)) {
+        if (chatPics.length >= 2) { notes.push("Only two pictures fit in one message: " + name + " was left out."); continue; }
+        chatPrep.push(prep); drawPics();
+        const src = await shrinkPicture(f);
+        if (prep.stop) continue;
+        chatVideo = null; // a message carries pictures or one video
+        picInfo.set(src, fileInfo(f));
+        chatPics.push(src);
+      } else if (f.type.startsWith("video/")) {
+        chatPrep.push(prep); drawPics();
+        const v = await videoFrames(f);
+        const clip = await toWav(f).catch(() => null); // a silent video has no sound track
+        if (prep.stop) continue;
+        chatPics = [];
+        chatVideo = v;
+        picInfo.set(v.frames[0], fileInfo(f));
+        chatClip = clip;
+        if (!clip) notes.push(name + " has no sound that Maya could read, so only its pictures are used.");
+      } else if (f.type.startsWith("audio/")) {
+        chatPrep.push(prep); drawPics();
+        const c = await toWav(f);
+        if (!prep.stop) chatClip = c;
+      } else {
+        notes.push(name + " is not a PNG, JPEG or WebP picture, a video or a sound file.");
+      }
+    } catch {
+      notes.push("Maya couldn't read " + name + ". Try another file, or a PNG, JPEG, MP4 or WAV.");
+    } finally {
+      const at = chatPrep.indexOf(prep);
+      if (at >= 0) chatPrep.splice(at, 1);
+    }
+  }
+  picNote(notes.join(" "));
+  drawPics();
+}
+$("chat-pic").addEventListener("click", () => $("chat-pic-file").click());
+$("chat-pic-file").addEventListener("change", (ev) => { addPictures(ev.target.files); ev.target.value = ""; });
+$("chat-input").addEventListener("paste", (ev) => {
+  const files = [...(ev.clipboardData ? ev.clipboardData.files : [])].filter((f) => /^(image|audio|video)\//.test(f.type));
+  if (files.length && me) { ev.preventDefault(); addPictures(files); }
+});
+$("chat-form").addEventListener("drop", (ev) => {
+  const files = [...(ev.dataTransfer ? ev.dataTransfer.files : [])].filter((f) => /^(image|audio|video)\//.test(f.type));
+  if (files.length && me) { ev.preventDefault(); addPictures(files); }
+});
+$("chat-form").addEventListener("dragover", (ev) => { if (me) ev.preventDefault(); });
+$("chat-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  if (chatAbort) { chatAbort.abort(); return; }
+  sendChat($("chat-input").value);
+});
+
+async function loadChatHistory() {
+  const r = await api("GET", "/api/chats").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const list = $("history-list");
+  list.replaceChildren(...(r.data.chats || []).map((c) => {
+    const li = el("li");
+    const open = el("button", c.title, "hist-open");
+    open.type = "button";
+    open.title = c.title;
+    open.addEventListener("click", () => openSavedChat(c.id));
+    const ren = el("button", "✎", "hist-act");
+    ren.type = "button";
+    ren.title = "Rename chat";
+    ren.setAttribute("aria-label", "Rename " + c.title);
+    ren.addEventListener("click", async () => {
+      const next = await askModal("Rename chat", c.title, "Enter a new title");
+      if (!next || !next.trim()) return;
+      const rr = await api("POST", "/api/chats/" + encodeURIComponent(c.id) + "/rename", { title: next.trim() });
+      if (rr.ok) loadChatHistory();
+    });
+    const del = el("button", "✕", "hist-act");
+    del.type = "button";
+    del.title = "Delete chat";
+    del.setAttribute("aria-label", "Delete " + c.title);
+    del.addEventListener("click", async () => {
+      if (!(await confirmModal("Delete “" + c.title + "” from this laptop?"))) return;
+      const dr = await api("DELETE", "/api/chats/" + encodeURIComponent(c.id));
+      if (dr.ok) {
+        if ($("chat-log").dataset.chatId === c.id) {
+          $("chat-log").replaceChildren();
+          delete $("chat-log").dataset.chatId;
+          $("prompt-nav").replaceChildren();
+          $("prompt-nav").hidden = true;
+          syncChatEmpty();
+        }
+        loadChatHistory();
+      }
+    });
+    li.append(open, ren, del);
+    return li;
+  }));
+}
+
+async function openSavedChat(id) {
+  const r = await api("GET", "/api/chats/" + encodeURIComponent(id));
+  if (!r.ok) return;
+  const log = $("chat-log");
+  log.replaceChildren();
+  log.dataset.chatId = r.data.id;
+  $("prompt-nav").replaceChildren();
+  $("prompt-nav").hidden = true;
+  for (const m of r.data.messages || []) {
+    const cls = m.role === "user" ? "msg user" : "msg bot";
+    const div = el("div", m.role === "user" ? m.content : null, cls);
+    if (m.role === "user") {
+      log.append(div);
+      addPromptTick(div, m.content);
+    } else {
+      div.append(el("span", m.content));
+      log.append(div);
+    }
+  }
+  syncChatEmpty();
+  show("chat");
+  log.scrollTop = log.scrollHeight;
+}
+
+// `again`: the same question re-asked after the user allowed a screen look; no second bubble.
+// `kept`: the pictures, video and sound of a message that is sent once more.
+// The "send online once" buttons on the page. They live in memory only and are gone after a reload.
+const mediaButtons = [];
+function mediaOnlineButton(bot, o, label, text, fromVoice, media) {
+  const box = el("div", null, "media-online");
+  const go = el("button", label, "more");
+  go.type = "button";
+  box.append(go, el("span", " " + o.what + " go to " + o.to + ". Maya can't hide names or passwords inside a picture or recording.", "muted small"));
+  mediaButtons.push(box);
+  go.addEventListener("click", () => {
+    box.remove();
+    mediaButtons.splice(mediaButtons.indexOf(box), 1);
+    sendChat(text, fromVoice, true, Object.assign({ mediaKey: o.key }, media));
+  });
+  bot.append(box);
+}
+
+async function sendChat(text, fromVoice, again, kept) {
+  text = text.trim();
+  // A picture, video or sound sent without words still asks something.
+  if (!text && !again && !kept && (chatPics.length || chatVideo || chatClip)) {
+    text = chatVideo ? "What happens in this video?" : chatPics.length ? "What is in this picture?" : "What is said in this recording?";
+  }
+  if (!text) return;
+  if (!fromVoice) heardLanguage = null;
+  if (!again) picNote("");
+  if (!again && !kept) { $("chat-input").value = ""; $("chat-input").style.height = ""; }
+  supersedeCards();
+  const btn = $("chat-send");
+  btn.textContent = "■";
+  btn.classList.add("stop");
+  btn.title = "Stop";
+  btn.setAttribute("aria-label", "Stop");
+  $("chat-form").dataset.busy = "1";
+  // Talking to Maya during an answer replaces that answer: Stop can only ever hold one.
+  if (chatAbort) chatAbort.abort();
+  const mine = chatAbort = new AbortController();
+
+  const log = $("chat-log");
+  const reuse = !!(kept && kept.mediaKey); // the same media again, for the one press of an online button
+  const vid = again && !reuse ? null : kept ? kept.vid : chatVideo;
+  const clip = again && !reuse ? null : kept ? kept.clip : chatClip;
+  const pics = again && !reuse ? [] : kept ? kept.pics : vid ? vid.frames : chatPics.splice(0);
+  if (!again && !kept) { chatVideo = null; chatClip = null; }
+  drawPics();
+  let bubble = null;
+  if (!again) {
+    bubble = el("div", text, "msg user");
+    if (clip) bubble.prepend(el("span", "\u266a Sound clip, " + clip.secs + " s", "msg-clip"));
+    for (const src of vid ? pics.slice(0, 1) : pics) {
+      const im = document.createElement("img");
+      im.src = src;
+      im.alt = vid ? "Your video" : "Your picture";
+      im.className = "msg-pic";
+      bubble.prepend(im);
+    }
+    log.append(bubble);
+    addPromptTick(bubble, text);
+  }
+  syncChatEmpty();
+  log.scrollTop = log.scrollHeight;
+  const bot = el("div", null, "msg bot");
+  const body = el("span", "…");
+  hudBody = body;
+  const meta = el("span", "", "meta");
+  bot.append(body, meta);
+  log.append(bot);
+  let started = false;
+  setVoice("thinking");
+
+  let slowTimer = setTimeout(() => {
+    if (!started) {
+      meta.textContent = (meta.textContent ? meta.textContent + " · " : "") + "This is taking longer than usual. Another program may be using the GPU.";
+    }
+  }, 20000);
+  const clearSlow = () => { if (slowTimer) { clearTimeout(slowTimer); slowTimer = null; } };
+
+  const senderName = me ? me.name : null;
+  try {
+    let chatText = text;
+    if (!$("chat-cloud").checked && !pics.length && !clip) {
+      const d = await api("POST", "/api/dispatch", { text, over: QUICK, see: seeing }).catch(() => ({ ok: false }));
+      if (d.ok && d.data) {
+        if (d.data.desktop) {
+          clearSlow();
+          body.textContent = asks(d.data.desktop);
+          desktopCard(bot, d.data.desktop, () => sendChat(text, fromVoice, true));
+          log.scrollTop = log.scrollHeight;
+          if (!d.data.desktop.auto) speak(asks(d.data.desktop));
+          if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+          return;
+        }
+        if (d.data.agent) {
+          clearSlow();
+          const { made, run } = d.data.agent;
+          body.textContent = made ? "Made the agent “" + made.name + "”. " + agentTime(made) : "Running “" + run.name + "”: " + run.text;
+          loadAgents();
+          if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+          // After this message has finished, as if the user typed the agent's words.
+          if (run) setTimeout(() => sendChat(run.text, fromVoice), 0);
+          else speak(body.textContent);
+          return;
+        }
+        for (const j of d.data.jobs || []) watch(j.id, handlersFor(j.kind));
+        for (const g of d.data.goals || []) learnFromChat(g.id, bot);
+        const probs = (d.data.problems || []).map((p) => (p.detail && p.detail.error) || p.status);
+        if ((d.data.jobs && d.data.jobs.length) || (d.data.problems && d.data.problems.some((p) => p.detail && p.detail.waiting_admin))) refreshJobs();
+        if (!d.data.chat || !d.data.chat.length) {
+          clearSlow();
+          if (d.data.jobs && d.data.jobs.length) {
+            body.textContent = "Started " + d.data.jobs.length + " agent(s). Watch them under Running now.";
+            speak(d.data.jobs.length === 1 ? "On it." : "On it. " + d.data.jobs.length + " agents started.");
+          } else if (d.data.goals && d.data.goals.length) {
+            body.textContent = "Making your learning plan…";
+            speak("On it.");
+          } else if (probs.length) {
+            body.textContent = probs.join("\n");
+            bot.classList.add("error");
+          }
+          if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+          return;
+        }
+        chatText = d.data.chat.join("\n");
+        if (probs.length) meta.textContent = probs.join(" · ");
+      }
+    }
+
+    const res = await stream("/api/chat", { message: chatText, cloud: $("chat-cloud").checked, voice: !!fromVoice, images: pics, audio: clip ? [clip.wav] : [], video_secs: vid ? vid.secs : [], send_redacted: (kept && kept.redacted) || undefined, media_online: (kept && kept.mediaKey) || undefined }, (e) => {
+      // Follow the answer only while the user is at the bottom; never yank them back while they read.
+      const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+      if (e.queue) { meta.textContent = "Waiting, " + e.queue + " ahead"; setStatusLine(e.queue); }
+      if (e.saw) {
+        const old = bot.querySelector(".saw");
+        if (old) old.remove();
+        bot.prepend(el("span", e.saw, "doc saw"));
+      }
+      if (e.redact) {
+        clearSlow();
+        started = true;
+        redactCard(bot, body, bubble, e.redact, text, fromVoice);
+      }
+      if (e.doc) bot.prepend(el("span", e.readable ? "Read " + e.doc + " on this laptop" : "Could not read " + e.doc, "doc"));
+      if (e.reading) { clearSlow(); if (meta.textContent.startsWith("Waiting, ")) meta.textContent = ""; meta.textContent = e.reading === "your screen" ? "Looking at your screen…" : "Reading " + e.reading + " in parts…"; }
+      if (e.desktop && !e.done) desktopCard(bot, e.desktop, () => sendChat(text, fromVoice, true));
+      if (e.delta) {
+        clearSlow();
+        setStatusLine();
+        if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
+        if (!started) { body.textContent = ""; started = true; if (/^(Looking at|Reading) /.test(meta.textContent)) meta.textContent = ""; }
+        // Blank lines a model puts before its answer would show as a gap.
+        body.textContent = (body.textContent + e.delta).trimStart();
+      }
+      if (e.done) {
+        clearSlow();
+        if (meta.textContent.startsWith("Waiting, ")) meta.textContent = "";
+        body.textContent = (e.text || "").trim();
+        if (e.truncated) {
+          const more = el("button", "Continue", "more");
+          more.type = "button";
+          more.addEventListener("click", () => { more.remove(); sendChat("Continue exactly where you stopped."); });
+          bot.append(more);
+        }
+        if (e.media_online && !reuse) mediaOnlineButton(bot, e.media_online, "Retry online once", text, fromVoice, { vid, clip, pics });
+        speak(e.text);
+        loadChatHistory();
+        if (chatChannel) chatChannel.postMessage({ type: "sync", from: WINDOW });
+        if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+        // The rest of a request that began with a look at the screen.
+        if (e.desktop) offerCard(e.desktop);
+      }
+      if (e.error) {
+        clearSlow();
+        body.textContent = e.error;
+        bot.classList.add("error");
+        // Online answers never see media. In hybrid mode one press asks the model on this computer instead.
+        if (/stay on this laptop/.test(e.error) && $("chat-cloud").checked) {
+          const here = el("button", "Use the model on this computer", "more");
+          here.type = "button";
+          here.addEventListener("click", () => { here.remove(); $("chat-cloud").checked = false; sendChat(text, fromVoice, false, { vid, clip, pics }); });
+          bot.append(here);
+        }
+        // Nothing was answered: the words and the media go back into the box to try again.
+        if (!started && !again && !kept && (pics.length || clip) && !mine.signal.aborted) {
+          $("chat-input").value = text;
+          if (vid) chatVideo = vid; else chatPics = pics.slice();
+          chatClip = clip;
+          drawPics();
+        }
+        if (e.media_online && !reuse) mediaOnlineButton(bot, e.media_online, "Send this media online once", text, fromVoice, { vid, clip, pics });
+        if (/flagged/.test(e.error)) recheckFlag();
+      }
+      // A card that waits for an answer is always brought into view.
+      if (atBottom || (e.done && e.desktop)) log.scrollTop = log.scrollHeight;
+      return e.done ? "end" : undefined;
+    }, mine.signal);
+
+    if (res && res.error === "unauthorized") {
+      clearSlow();
+      if (senderName) pendingUnsent = { user: senderName, view: "chat", text };
+    } else if (res && res.aborted) {
+      clearSlow();
+      if (!started) body.textContent = "";
+      meta.textContent = (meta.textContent ? meta.textContent + " · " : "") + "Stopped";
+      if (voiceState === "thinking" && chatAbort === mine) setVoice(rec ? "listening" : "idle");
+    } else if (res && !res.completed) {
+      clearSlow();
+      if (senderName) pendingUnsent = { user: senderName, view: "chat", text };
+      if (!started) body.textContent = "";
+      meta.textContent = "Connection lost. Your message is kept.";
+      const retry = el("button", "Try again", "retry-btn");
+      retry.type = "button";
+      retry.addEventListener("click", () => { retry.remove(); sendChat(text, fromVoice, false, { vid, clip, pics }); });
+      bot.append(retry);
+      if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+    }
+  } finally {
+    clearSlow();
+    if (chatAbort === mine) {
+      chatAbort = null;
+      // Also after an error, or the top bar would say "Thinking" for ever.
+      if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
+      setStatusLine();
+      delete $("chat-form").dataset.busy;
+      btn.textContent = "↑";
+      btn.classList.remove("stop");
+      btn.title = "Send (Enter)";
+      btn.setAttribute("aria-label", "Send");
+    }
+  }
+}
+

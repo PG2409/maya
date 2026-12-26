@@ -1,0 +1,207 @@
+use super::*;
+use crate::maya::graph1::code_team::PythonChecks;
+
+// ---------- profile ----------
+
+#[derive(Deserialize)]
+pub(super) struct LearningReq {
+    pub(super) learning: LearningProfile,
+}
+
+pub(super) fn save_learning(ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: LearningReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
+    req.learning.validate().map_err(|e| refuse(Status::BadRequest, &e))?;
+    let mut p = style::load(&ctx.space);
+    p.learning = req.learning;
+    style::save(&ctx.space, &p).map_err(|e| refuse(Status::Internal, &e))?;
+    Ok(json!(p))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ScanReq {
+    #[serde(default)]
+    pub(super) code: String,
+    #[serde(default)]
+    pub(super) folder: String,
+}
+
+pub(super) fn scan_style(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: ScanReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
+    let mut sources = Vec::new();
+    if !req.code.trim().is_empty() {
+        sources.push(req.code.clone());
+    }
+    if !req.folder.trim().is_empty() {
+        let safe_dir = check_safe_local_folder(app, req.folder.trim())?;
+        sources.extend(style::collect_sources(&safe_dir, 200).map_err(|e| refuse(Status::BadRequest, &e))?);
+    }
+    if sources.is_empty() {
+        return Err(refuse(Status::BadRequest, "Paste some of your code or choose a folder with source files"));
+    }
+    let coding = style::analyze(&sources);
+    let mut p = style::load(&ctx.space);
+    p.coding = Some(coding.clone());
+    style::save(&ctx.space, &p).map_err(|e| refuse(Status::Internal, &e))?;
+    Ok(json!({ "coding": coding, "summary": coding.summary() }))
+}
+
+
+// ---------- drive and project files ----------
+
+/// A query parameter, percent-decoded ("+" is a space). Missing means empty.
+pub(super) fn arg(uri: &str, key: &str) -> String {
+    let raw = query(uri, key).unwrap_or_default();
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(super) fn write_bytes<W: Write>(w: &mut W, body: &[u8]) -> Result<(), String> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n",
+        body.len()
+    );
+    w.write_all(head.as_bytes()).and_then(|()| w.write_all(body)).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+/// Drive root for `area`: "my" is the account's own files, "team" the office's shared folders.
+pub(super) fn drive_base(app: &AppState, ctx: &Ctx, uri: &str) -> Result<PathBuf, Refusal> {
+    let base = match arg(uri, "area").as_str() {
+        "team" if ctx.kind == AccountKind::Office => app.org_dir().join("drive"),
+        "team" => return Err(refuse(Status::Forbidden, "Team folders are part of the office space")),
+        _ => ctx.space.join("drive"),
+    };
+    std::fs::create_dir_all(&base).map_err(|e| refuse(Status::Internal, &format!("Cannot create drive: {e}")))?;
+    Ok(base)
+}
+
+pub(super) fn drive_file(app: &AppState, base: &Path, rel: &str) -> Result<Value, Refusal> {
+    if let (true, Some(py)) = (drive::is_document(rel), app.python()) {
+        let p = drive::resolve(base, rel).map_err(|e| refuse(Status::BadRequest, &e))?;
+        if !p.is_file() {
+            return Err(refuse(Status::NotFound, "File not found"));
+        }
+        return Ok(match drive::document_text(&py, &p, 20_000) {
+            Ok(text) => json!({ "text": text, "extracted": true }),
+            Err(e) => json!({ "binary": true, "detail": e }),
+        });
+    }
+    match drive::read_bytes(base, rel, drive::MAX_TEXT_BYTES) {
+        Ok(b) => Ok(match String::from_utf8(b) {
+            Ok(text) => json!({ "text": text }),
+            Err(e) => json!({ "binary": true, "size": e.as_bytes().len() }),
+        }),
+        // Too large to preview, but it exists: the client offers a download instead.
+        Err(e) if e.starts_with("File is larger") => Ok(json!({ "binary": true, "detail": e })),
+        Err(e) => Err(refuse(Status::NotFound, &e)),
+    }
+}
+
+pub(super) fn is_local_disk_path(p: &Path) -> bool {
+    matches!(
+        p.components().next(),
+        Some(std::path::Component::Prefix(pre))
+            if matches!(pre.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+    )
+}
+
+pub(super) fn check_safe_local_folder(app: &AppState, folder: &str) -> Result<PathBuf, Refusal> {
+    if !app.local_files {
+        return Err(refuse(Status::Forbidden, "Opening folders on this computer works only when Maya runs on this computer"));
+    }
+    let p = std::fs::canonicalize(folder).map_err(|_| refuse(Status::NotFound, "Folder not found"))?;
+    if !is_local_disk_path(&p) {
+        return Err(refuse(Status::Forbidden, "Network folders can't be opened here. Choose a folder on this computer."));
+    }
+    if !p.is_dir() {
+        return Err(refuse(Status::BadRequest, "Not a folder"));
+    }
+    let root_canon = std::fs::canonicalize(&app.root).unwrap_or_else(|_| app.root.clone());
+    if p == root_canon || p.starts_with(&root_canon) || root_canon.starts_with(&p) {
+        return Err(refuse(Status::Forbidden, "Choose a more specific folder. Maya's own data can't be opened here."));
+    }
+    Ok(p)
+}
+
+/// Root folder of the IDE: the drive ("drive:my" / "drive:team") or, on a loopback server, any
+/// folder on this computer.
+pub(super) fn project_base(app: &AppState, ctx: &Ctx, root: &str) -> Result<PathBuf, Refusal> {
+    match root {
+        "" | "drive:my" => drive_base(app, ctx, "?area=my"),
+        "drive:team" => drive_base(app, ctx, "?area=team"),
+        folder => check_safe_local_folder(app, folder),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct LocateReq {
+    pub(super) root: String,
+    pub(super) query: String,
+}
+
+pub(super) fn project_locate(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: LocateReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
+    let base = project_base(app, ctx, &req.root)?;
+    let hits = drive::locate(&base, &req.query, 5);
+    Ok(json!({ "matches": hits.into_iter().map(|(path, score, terms)| json!({ "path": path, "score": score, "terms": terms })).collect::<Vec<_>>() }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct WriteReq {
+    pub(super) root: String,
+    pub(super) path: String,
+    pub(super) text: String,
+    /// The content the user saw; the write is refused if the file changed since.
+    pub(super) expect: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RunReq {
+    pub(super) code: String,
+}
+
+/// Runs a Python program in the test sandbox (no files, network or other programs; 5 s). The user
+/// confirmed the run; the model never starts one.
+pub(super) fn project_run(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    if !app.local_files && !is_admin(app, ctx) {
+        return Err(refuse(Status::Forbidden, "Programs run only when Maya is open on this computer, or for an administrator"));
+    }
+    let req: RunReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
+    if req.code.len() > drive::MAX_TEXT_BYTES as usize {
+        return Err(refuse(Status::BadRequest, "The program is too large to run here"));
+    }
+    let python = app.python().ok_or_else(|| refuse(Status::Unavailable, "Running code needs Python. Choose it in Settings, under This computer"))?;
+    PythonChecks { python, run_tests: true }.run_program(&req.code).map_err(|e| refuse(Status::Internal, &e))
+}
+
+pub(super) fn project_write(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
+    let req: WriteReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
+    if req.text.len() as u64 > drive::MAX_TEXT_BYTES {
+        return Err(refuse(Status::BadRequest, "File too large"));
+    }
+    let base = project_base(app, ctx, &req.root)?;
+    drive::resolve(&base, &req.path).map_err(|e| refuse(Status::BadRequest, &e))?;
+    if req.root == "drive:team" && drive::confidential(&base, &req.path) && !is_admin(app, ctx) {
+        return Err(refuse(Status::Forbidden, CONFIDENTIAL_EDIT));
+    }
+    drive::write_text(&base, &req.path, &req.text, &req.expect).map_err(|e| refuse(Status::Conflict, &e))?;
+    Ok(json!({ "ok": true }))
+}

@@ -1,0 +1,402 @@
+// ---------- model downloads ----------
+
+let offer = null, dlTimer = null;
+const gb = (b) => (b / 1e9).toFixed(1) + " GB";
+
+async function watchDownload() {
+  clearTimeout(dlTimer);
+  const r = await api("GET", "/api/models/download").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const d = r.data;
+  const part = d.running && d.total ? " " + Math.floor((100 * d.done) / d.total) + "% of " + gb(d.total) : "";
+  if (d.message) $("dl-status").textContent = d.message + part;
+  $("dl-stop").hidden = !(d.running && d.total);
+  if (d.running) dlTimer = setTimeout(watchDownload, 1000);
+  else await loadModels();
+}
+
+$("dl-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  offer = null;
+  $("dl-start").hidden = true;
+  $("dl-variants").replaceChildren();
+  $("dl-status").textContent = "Looking…";
+  const repo = $("dl-repo").value.trim();
+  const r = await api("POST", "/api/models/download/check", { repo }).catch(() => ({ ok: false, data: {} }));
+  const found = (r.ok && r.data.variants) || [];
+  $("dl-status").textContent = !r.ok ? (r.data.error || "Could not look that up") : found.length ? "Choose one. Smaller ones are faster, bigger ones are more exact." : "There is no .gguf model in that repository.";
+  $("dl-variants").replaceChildren(...found.map((v) => {
+    const li = el("li", "", "row");
+    const b = el("button", "Choose", "ghost");
+    b.type = "button";
+    b.setAttribute("aria-label", "Choose " + v.name);
+    b.addEventListener("click", () => checkDownload(repo, v.name));
+    li.append(el("span", v.name + " · " + gb(v.bytes) + " · " + RUNS[v.runs_from]), b);
+    return li;
+  }));
+});
+
+async function checkDownload(repo, variant) {
+  offer = null;
+  $("dl-start").hidden = true;
+  $("dl-status").textContent = "Checking the size…";
+  const r = await api("POST", "/api/models/download/check", { repo, variant }).catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) {
+    $("dl-status").textContent = r.data.error || "Could not check that model";
+    return;
+  }
+  offer = r.data;
+  const rest = offer.needed < offer.bytes ? " " + gb(offer.needed) + " of it is still to come." : "";
+  const warn = offer.checkable ? "" : " The site gives no check value, so a damaged download can't be detected.";
+  $("dl-status").textContent = variant + " is " + gb(offer.bytes) + " (" + gb(offer.free_bytes) + " free)." + rest + " " + RUNS[offer.runs_from] + "." + warn;
+  $("dl-start").hidden = false;
+}
+
+$("dl-start").addEventListener("click", async () => {
+  if (!offer) return;
+  $("dl-start").hidden = true;
+  const r = await api("POST", "/api/models/download/start", { token: offer.token, unchecked_ok: !offer.checkable }).catch(() => ({ ok: false, data: {} }));
+  offer = null;
+  if (!r.ok) $("dl-status").textContent = r.data.error || "Could not start";
+  else await watchDownload();
+});
+
+$("dl-stop").addEventListener("click", () => api("POST", "/api/models/download/stop"));
+
+// Converts the typed .gguf path, or else the file just downloaded.
+$("convert-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const r = await api("POST", "/api/models/convert", { path: $("models-path").value.trim() }).catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) $("dl-status").textContent = r.data.error || "Could not convert";
+  else await watchDownload();
+});
+
+// ---------- where AI runs ----------
+
+let modelKeys = 0;
+async function loadRunMode() {
+  const r = await api("GET", "/api/run-mode").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const can = r.data.can_change;
+  $("mode-select").value = r.data.mode;
+  $("mode-select").disabled = !can;
+  $("mode-no-internet").checked = !!r.data.no_internet;
+  $("mode-no-internet").disabled = !can;
+  $("key-form").hidden = !can;
+  const rows = (r.data.keys || []).map((k) => {
+    const li = el("li", "", "row");
+    li.append(el("span", k.label + " · " + k.model + (k.last4 ? " · key ending " + k.last4 : " · no key")));
+    if (can) {
+      const b = el("button", "Remove", "ghost");
+      b.type = "button";
+      b.addEventListener("click", async () => {
+        await api("DELETE", "/api/keys/" + k.id);
+        await loadRunMode();
+      });
+      li.append(b);
+    }
+    return li;
+  });
+  modelKeys = (r.data.keys || []).filter((k) => k.kind !== "videos").length;
+  $("key-list").replaceChildren(...(rows.length ? rows : [el("li", "No keys yet. Without one, Maya works offline.")]));
+  await Promise.all([loadPlacement(), loadSpend(), loadDoctor(), loadTrust()]);
+}
+
+let trustTimer = null;
+
+function showTrust(t) {
+  const test = !t.test ? "The check test has not been run." : "Check test " + (t.test.passed ? "passed" : "not passed") + ": it caught " + Math.round(t.test.caught * 100) + "% of the wrong answers and refused " + Math.round(t.test.false_alarms * 100) + "% of the right ones.";
+  $("trust-state").textContent = t.model
+    ? t.model + ": " + (t.earned ? "trusted. " : "not trusted yet. ") + Math.min(t.runs, t.needed) + " of " + t.needed + " clean runs in a row. " + test
+    : "Choose a model on this computer first. Online models can't earn trust.";
+  $("trust-apply").checked = t.apply && t.earned;
+  $("trust-apply").disabled = !t.earned;
+  $("trust-test").hidden = !t.model || !t.can_test;
+  $("trust-test").disabled = t.testing;
+  $("trust-status").textContent = t.testing ? "Testing. This takes about 5 minutes with a small model and much longer with a large one. Answers may be slower." : t.note;
+  clearTimeout(trustTimer);
+  if (t.testing) trustTimer = setTimeout(() => { if (current === "settings") loadTrust(); }, 3000);
+}
+
+async function loadTrust() {
+  const r = await api("GET", "/api/trust").catch(() => ({ ok: false }));
+  if (r.ok && "needed" in r.data) showTrust(r.data);
+}
+
+async function changeTrust(url, body) {
+  const r = await api("POST", url, body).catch(() => ({ ok: false, data: {} }));
+  if (r.ok) return showTrust(r.data);
+  await loadTrust();
+  $("trust-status").textContent = r.data.error || "Could not change that";
+}
+$("trust-apply").addEventListener("change", () => changeTrust("/api/trust", { apply: $("trust-apply").checked }));
+$("trust-test").addEventListener("click", () => changeTrust("/api/trust/test", {}));
+
+async function loadPlacement() {
+  const r = await api("GET", "/api/placement").catch(() => ({ ok: false }));
+  if (!r.ok || !r.data.roles) return;
+  const picks = { ...r.data.agents };
+  $("agent-places").replaceChildren(...r.data.roles.map((role) => {
+    const row = el("label", role[0].toUpperCase() + role.slice(1) + " ", "row");
+    const select = placeSelect(r.data.places, picks[role], "Model for " + role, async (v) => {
+      picks[role] = v;
+      const saved = await api("POST", "/api/placement", picks).catch(() => ({ ok: false, data: {} }));
+      $("agent-status").textContent = saved.ok ? "Saved." : (saved.data.error || "Could not save");
+    });
+    select.disabled = !r.data.can_change;
+    row.append(select);
+    return row;
+  }));
+}
+
+async function loadSpend() {
+  const r = await api("GET", "/api/spend").catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) {
+    $("spend-status").textContent = (r.data && r.data.error) || "";
+    return;
+  }
+  $("spend-goal").value = r.data.per_goal_cents ?? "";
+  $("spend-month").value = r.data.per_month_cents ?? "";
+  for (const id of ["spend-goal", "spend-month", "spend-save"]) $(id).disabled = !r.data.can_change;
+  if (typeof r.data.spent_cents === "number") $("spend-status").textContent = "About " + Math.round(r.data.spent_cents * 10) / 10 + " cents spent in the last 30 days.";
+}
+
+async function loadDoctor() {
+  const r = await api("GET", "/api/doctor").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  for (const id of ["doctor-advice", "pc-advice"]) $(id).replaceChildren(...(r.data.advice || []).map((line) => el("li", line)));
+  for (const mode of MODES) $("pc-tip-" + mode).hidden = mode !== r.data.mode;
+  // On the first run the suggestion is ticked; later the page shows what is already chosen.
+  const tick = me.first_run ? r.data.mode : $("mode-select").value;
+  for (const input of modeInputs()) input.checked = input.value === tick;
+}
+
+async function loadHardware() {
+  const r = await api("GET", "/api/hardware").catch(() => ({ ok: false }));
+  if (!r.ok || !r.data.ram_mb) return;
+  const h = r.data, size = (mb) => (mb / 1024).toFixed(1) + " GB";
+  $("hardware").replaceChildren(
+    el("li", h.gpu ? "Graphics card: " + size(h.vram_mb) + ", " + size(h.vram_free_mb) + " free" : "No graphics card that Maya can use"),
+    el("li", "Memory: " + size(h.ram_mb) + ", " + size(h.ram_free_mb) + " free"),
+    el("li", "Processor: " + h.cpu_threads + " threads"),
+    el("li", "Answers run on the " + h.device));
+}
+
+// ---------- setting up this computer ----------
+
+const MODES = ["offline", "hybrid", "online"];
+const modeInputs = () => [...document.querySelectorAll("input[name=pc-mode]")];
+
+function showSpeech(d) {
+  $("speech-form").hidden = !d.can_change;
+  if (!d.can_change) return;
+  const options = (list) => list.map((p) => { const o = el("option"); o.value = p; return o; });
+  $("pc-voice").value = d.voice || "";
+  $("pc-voices").replaceChildren(...options(d.voices || []));
+  $("pc-voice").placeholder = !d.voice && (d.voices || []).length ? "Found: " + d.voices[0] : "C:\\onep\\models\\whisper-large-v3-turbo";
+}
+
+function showComputer(d) {
+  $("pc-form").hidden = !d.can_change;
+  $("pc-locked").hidden = d.can_change;
+  $("pc-models-list").hidden = current === "settings"; // the Models page has them
+  if (!d.can_change) return;
+  const options = (list) => list.map((p) => { const o = el("option"); o.value = p; return o; });
+  $("pc-models").value = d.models_dir || "";
+  $("pc-python").value = d.python || "";
+  $("pc-llama").value = d.llama || "";
+  $("pc-pythons").replaceChildren(...options(d.pythons || []));
+  $("pc-llamas").replaceChildren(...options(d.llamas || []));
+  if (!d.llama && (d.llamas || []).length) $("pc-llama").placeholder = "Found: " + d.llamas[0];
+  // Offers what was found; nothing is used before it is saved.
+  if (!d.python && (d.pythons || []).length) $("pc-python").placeholder = "Found: " + d.pythons[0];
+}
+
+async function loadComputer() {
+  const [r, v] = await Promise.all([
+    api("GET", "/api/computer").catch(() => ({ ok: false })),
+    api("GET", "/api/voice/setup").catch(() => ({ ok: false })),
+  ]);
+  if (v.ok) showSpeech(v.data);
+  if (!r.ok) return;
+  showComputer(r.data);
+  if (r.data.can_change) await loadModels();
+}
+
+async function loadAbilities() {
+  const m = await api("GET", "/api/me").catch(() => ({ ok: false }));
+  if (m.ok) { me.python = m.data.python; me.voice = m.data.voice; showAbilities(); }
+}
+
+$("speech-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("speech-status").textContent = "Checking…";
+  const r = await api("POST", "/api/voice/setup", { voice: $("pc-voice").value }).catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) { $("speech-status").textContent = r.data.error || "Could not save speech model"; return; }
+  showSpeech(r.data);
+  $("speech-status").textContent = r.data.voice ? "Speech saved and ready." : "Speech turned off.";
+  await loadAbilities();
+  await loadDoctor();
+});
+
+$("pc-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("pc-status").textContent = "Checking…";
+  const r = await api("POST", "/api/computer", { models_dir: $("pc-models").value, python: $("pc-python").value, voice: $("pc-voice").value, llama: $("pc-llama").value }).catch(() => ({ ok: false, data: {} }));
+  if (!r.ok) { $("pc-status").textContent = r.data.error || "Could not save"; return; }
+  showComputer(r.data);
+  const p = r.data.packages, notes = ["Saved."];
+  if (p && !p.voice) notes.push("This Python can't do speech: it lacks torch, transformers or numpy.");
+  if (p && !p.documents) notes.push("It can't read PDF, Word and Excel files: it lacks PyMuPDF, python-docx or openpyxl.");
+  $("pc-status").textContent = notes.join(" ");
+  await loadAbilities();
+  await Promise.all([loadModels(), loadDoctor()]);
+});
+
+$("pc-mode-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const chosen = modeInputs().find((i) => i.checked);
+  const mode = chosen ? chosen.value : "offline";
+  if (mode !== "offline" && !modelKeys) {
+    $("pc-key-details").open = true;
+    $("pc-mode-status").textContent = "To work online, add a key or a server above first. Or choose Offline.";
+    return;
+  }
+  await finishSetup(mode);
+});
+// Skipping never goes online: the first time it means offline, later it changes nothing.
+$("pc-skip").addEventListener("click", () => finishSetup(me.first_run ? "offline" : null));
+// A plain #link would scroll the whole window, top bar included; only the page itself may move.
+function jumpTo(id) {
+  const top = (e) => e.getBoundingClientRect().top;
+  $("main").scrollTop += top($(id)) - top($("main")) - 16;
+}
+document.querySelectorAll(".jump a").forEach((a) => a.addEventListener("click", (ev) => {
+  ev.preventDefault();
+  jumpTo(a.getAttribute("href").slice(1));
+}));
+$("pc-switch").addEventListener("click", () => $("settings-switch").click());
+
+async function finishSetup(mode) {
+  $("pc-mode-status").textContent = "";
+  if (mode) {
+    $("mode-select").value = mode;
+    if (!(await saveRunMode())) { $("pc-mode-status").textContent = $("mode-status").textContent; return; }
+  }
+  const first = me.first_run;
+  me.first_run = false;
+  show(first ? me.features[0] : "settings");
+  if (first) greetAloud();
+}
+
+$("spend-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const cents = (id) => ($(id).value === "" ? null : Number($(id).value));
+  const r = await api("POST", "/api/spend", { per_goal_cents: cents("spend-goal"), per_month_cents: cents("spend-month") }).catch(() => ({ ok: false, data: {} }));
+  $("spend-status").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
+});
+
+// A server on this computer usually needs no key.
+$("key-kind").addEventListener("change", () => {
+  const local = $("key-kind").value === "local_server";
+  $("key-value").required = !local;
+  // Video searches have one fixed address and no model.
+  for (const id of ["key-url", "key-model", "key-price"]) $(id).disabled = $("key-kind").value === "videos";
+  $("key-url").placeholder = local ? "http://127.0.0.1:11434/v1" : "https://api.example.com/v1";
+});
+
+async function saveRunMode() {
+  const r = await api("POST", "/api/run-mode", { mode: $("mode-select").value, no_internet: $("mode-no-internet").checked }).catch(() => ({ ok: false, data: {} }));
+  $("mode-status").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
+  if (r.ok) {
+    me.run_mode = $("mode-select").value;
+    const m = await api("GET", "/api/me").catch(() => ({ ok: false }));
+    if (m.ok) me.cloud = m.data.cloud;
+    $("chat-cloud-wrap").hidden = !(me.run_mode === "hybrid" && me.cloud);
+  }
+  return r.ok;
+}
+
+$("mode-select").addEventListener("change", saveRunMode);
+$("mode-no-internet").addEventListener("change", saveRunMode);
+
+$("key-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const price = $("key-price").value === "" ? null : Number($("key-price").value);
+  const body = { kind: $("key-kind").value, label: $("key-label").value, base_url: $("key-url").value, model: $("key-model").value, key: $("key-value").value, price };
+  // The key leaves the page only in this request.
+  $("key-value").value = "";
+  const r = await api("POST", "/api/keys", body).catch(() => ({ ok: false, data: {} }));
+  $("mode-status").textContent = r.ok ? "Key saved." : (r.data.error || "Could not save the key");
+  await loadRunMode();
+});
+
+// ---------- org: team status and company rules (office) ----------
+
+let currentRules = [];
+
+async function loadOrg() {
+  const [n, v, t] = await Promise.all([api("GET", "/api/team-status"), api("GET", "/api/rules"), api("GET", "/api/org/terms")]);
+  if (n.ok) {
+    $("team-conflicts").replaceChildren(...(n.data.conflicts.length
+      ? n.data.conflicts.map((c) => el("li", c.agent + ": " + c.cause))
+      : [el("li", "Nothing needs a person right now.")]));
+  }
+  if (v.ok) {
+    currentRules = v.data.rules || [];
+    $("rules-list").replaceChildren(...currentRules.map((r, idx) => {
+      const li = el("li");
+      const info = el("div");
+      info.append(el("b", r.title), el("span", r.severity, "sev " + r.severity), el("div", r.then.replace("_", " ") + " · " + (r.source || r.id), "muted small"));
+      li.append(info);
+      if (me && me.admin) {
+        const rm = el("button", "Remove", "ghost");
+        rm.type = "button";
+        rm.addEventListener("click", async () => {
+          const next = currentRules.filter((_, i) => i !== idx);
+          const sr = await api("POST", "/api/rules", { rules: next });
+          $("rules-msg").textContent = sr.ok ? "Removed." : (sr.data.error || "Could not save");
+          if (sr.ok) loadOrg();
+        });
+        li.append(rm);
+      }
+      return li;
+    }));
+    $("rules-decisions").replaceChildren(...(v.data.decisions.length
+      ? v.data.decisions.slice().reverse().map((d) => el("li", new Date(d.unix_time * 1000).toLocaleString() + " · " + d.approver + " approved “" + d.task + "” (" + d.rule + ")"))
+      : [el("li", "No approvals yet.")]));
+  }
+  if (t.ok) $("terms").value = t.data.terms.join("\n");
+  $("rules-form").hidden = !me.admin;
+  $("terms-save").hidden = !me.admin;
+  $("terms").readOnly = !me.admin;
+}
+
+$("rules-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const title = $("rule-title").value.trim();
+  const whenVal = $("rule-when").value.trim();
+  const action = $("rule-action").value;
+  if (!title || !whenVal) return;
+  const rule = {
+    id: "rule_" + Date.now(),
+    title,
+    when: { field: "text", op: "contains", value: whenVal },
+    then: action,
+    severity: action === "deny" ? "high" : "medium",
+    source: "settings",
+  };
+  const r = await api("POST", "/api/rules", { rules: [...currentRules, rule] });
+  $("rules-msg").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
+  if (r.ok) {
+    $("rule-title").value = "";
+    $("rule-when").value = "";
+    loadOrg();
+  }
+});
+
+$("terms-save").addEventListener("click", async () => {
+  const r = await api("POST", "/api/org/terms", { terms: $("terms").value.split("\n") });
+  $("terms-msg").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
+});
+

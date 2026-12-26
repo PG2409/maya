@@ -49,6 +49,16 @@ pub enum AttentionType {
     },
 }
 
+/// Whether the model was built to run a few core layers again and again. Read from its names only: the architecture, the
+/// model id and its tensor names. A converted Qwen3, OLMoE or Mixtral runs all its own layers and is not looped.
+pub fn loops_by_design(meta: &ModelMetadata) -> bool {
+    let looped = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        ["looped", "recurrent_depth", "recurrent-depth", "ouro"].iter().any(|w| s.contains(w))
+    };
+    looped(&meta.architecture_name) || looped(&meta.model_id) || meta.tensors.iter().any(|t| looped(&t.name))
+}
+
 /// Metadata description of a single tensor extracted from binary headers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TensorMeta {
@@ -1462,6 +1472,38 @@ pub fn run_inspect_cli(target: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn named(architecture: &str, model_id: &str, tensor: &str) -> ModelMetadata {
+        ModelMetadata {
+            model_id: model_id.into(),
+            format: "safetensors".into(),
+            architecture_name: architecture.into(),
+            arch_family: ArchitectureFamily::Dense,
+            attention_type: AttentionType::MHA { num_heads: 8 },
+            num_layers: 4,
+            hidden_dim: 64,
+            intermediate_dim: 128,
+            vocab_size: 100,
+            context_length: 128,
+            total_parameters: 1,
+            active_parameters_per_token: 1,
+            is_tied_embeddings: false,
+            head_dim: None,
+            lora_ranks: vec![],
+            tensors: vec![TensorMeta { name: tensor.into(), shape: vec![1], dtype: "F16".into(), size_bytes: 2, offset: 0 }],
+        }
+    }
+
+    #[test]
+    fn test_only_models_built_to_loop_are_looped_by_design() {
+        let plain = "model.layers.0.mlp.experts.0.gate_proj.weight";
+        for (arch, id) in [("Qwen3MoeForCausalLM", "Qwen/Qwen3-30B-A3B"), ("OlmoeForCausalLM", "allenai/OLMoE-1B-7B"), ("MixtralForCausalLM", "mistralai/Mixtral-8x7B"), ("", "")] {
+            assert!(!loops_by_design(&named(arch, id, plain)), "{arch} {id}");
+        }
+        assert!(loops_by_design(&named("LoopedMoeForCausalLM", "x/y", plain)));
+        assert!(loops_by_design(&named("X", "someone/Ouro-2.6B", plain)));
+        assert!(loops_by_design(&named("X", "x/y", "model.recurrent_depth.core.0.weight")));
+    }
 
     #[test]
     fn test_safetensors_synthetic_header_inspection() {

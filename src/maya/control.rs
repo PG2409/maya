@@ -17,6 +17,8 @@ pub const MAX_TASK_CHARS: usize = 500;
 const MAX_TYPE_CHARS: usize = 500;
 /// Items shown to the model per step: UI Automation items first, then OCR lines.
 const MAX_ELEMENTS: usize = 80;
+/// Most places the pencil goes to in one drawing: about 40 seconds.
+const MAX_POINTS: usize = 5000;
 const MAX_UIA: usize = 60;
 /// How often Maya looks again for something that needs time: a page, a sent message.
 const LOOKS: usize = 10;
@@ -94,6 +96,8 @@ pub enum Step {
     OpenChat(String),
     Switch(usize),
     Wait,
+    /// What to draw in Paint; once the model has planned it, the plan itself (see `strokes`).
+    Draw(String),
     /// Words kept for a later step, in another window.
     Note(String),
     Done(String),
@@ -199,6 +203,13 @@ pub fn parse_reply(reply: &str) -> Result<(String, Step), Problem> {
         }
         "switch" | "focus" => Step::Switch(num(&arg)?),
         "wait" => Step::Wait,
+        "draw" | "sketch" => {
+            let s = text(&arg)?;
+            if s.trim().is_empty() {
+                return Err(Problem::Unclear("draw needs to know what to draw".into()));
+            }
+            Step::Draw(short(s.trim(), MAX_TYPE_CHARS))
+        }
         "note" | "remember" => {
             let s = text(&arg)?;
             if s.trim().is_empty() {
@@ -214,6 +225,64 @@ pub fn parse_reply(reply: &str) -> Result<(String, Step), Problem> {
         _ => return Err(Problem::Unclear(format!("{name} is not one of the actions"))),
     };
     Ok((thought, step))
+}
+
+/// The picture to draw on. Only Paint's: elsewhere a drag can move the user's files or words.
+fn canvas(obs: &Observation) -> Option<&Element> {
+    obs.elements.iter().find(|e| e.kind == "Canvas").filter(|_| program(&obs.process) == "mspaint")
+}
+
+/// How high the picture is when it counts as 100 wide. One measure for both ways keeps circles round.
+fn drawing_height(rect: [i32; 4]) -> i32 {
+    (100 * rect[3] / rect[2].max(1)).max(1)
+}
+
+/// The model's plan, "roof: line 30 20 50 5 70 20; box 1 2 3 4" on each line -> one list of points in
+/// pixels for each stroke of the pencil. A line that can't be read is left out; the rest is still a picture.
+fn strokes(plan: &str, width: i32, height: i32) -> Vec<Vec<(i32, i32)>> {
+    let unit = f64::from(width) / 100.0;
+    let at = |x: f64, y: f64| ((x * unit).round().clamp(0.0, f64::from(width - 1)) as i32, (y * unit).round().clamp(0.0, f64::from(height - 1)) as i32);
+    let mut out: Vec<Vec<(i32, i32)>> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let shapes = plan.lines().filter(|l| strip_ci(l.trim(), "plan:").is_none()).flat_map(|l| l.split_once(':').map_or(l, |(_, shapes)| shapes).split(';'));
+    for shape in shapes.map(|s| s.trim().to_lowercase()) {
+        let name: String = shape.chars().take_while(|c| c.is_alphabetic()).collect();
+        let n: Vec<f64> = shape[name.len()..].split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter_map(|s| s.parse().ok()).collect();
+        // A model that lost its way writes the same shape again and again.
+        if !seen.insert(shape.clone()) {
+            continue;
+        }
+        match (name.as_str(), &n[..]) {
+            ("line", p) if p.len() >= 4 => out.push(p.as_chunks::<2>().0.iter().map(|c| at(c[0], c[1])).collect()),
+            ("box", &[x1, y1, x2, y2]) => out.push(vec![at(x1, y1), at(x2, y1), at(x2, y2), at(x1, y2), at(x1, y1)]),
+            ("circle" | "oval", &[x, y, rx, ..]) => {
+                let ry = n.get(3).copied().unwrap_or(rx);
+                out.push((0..=36).map(|i| (f64::from(i) * std::f64::consts::TAU / 36.0).sin_cos()).map(|(s, c)| at(x + rx * c, y + ry * s)).collect());
+            }
+            ("board", &[x1, y1, x2, y2, cols, rows]) if (1.0..=20.0).contains(&cols) && (1.0..=20.0).contains(&rows) => {
+                let (cols, rows) = (cols.round(), rows.round());
+                // The far side is narrower. u goes right and v comes nearer, each counted in squares.
+                let on = |u: f64, v: f64| {
+                    let slant = (x2 - x1) * 0.2 * (1.0 - v / rows);
+                    at(x1 + slant + (x2 - x1 - 2.0 * slant) * u / cols, y1 + (y2 - y1) * v / rows)
+                };
+                out.extend((0..=rows as i32).map(f64::from).map(|v| vec![on(0.0, v), on(cols, v)]));
+                out.extend((0..=cols as i32).map(f64::from).map(|u| vec![on(u, 0.0), on(u, rows)]));
+                // Dark squares are shaded with one zigzag: paint poured in could run out over the picture.
+                for (v, u) in (0..rows as i32).flat_map(|v| (0..cols as i32).map(move |u| (v, u))).filter(|(v, u)| (v + u) % 2 == 1) {
+                    let (u, v) = (f64::from(u), f64::from(v));
+                    let lines = ((on(u, v + 1.0).1 - on(u, v).1).abs() / 3).clamp(2, 40);
+                    out.push((0..=lines).flat_map(|i| {
+                        let v = v + f64::from(i) / f64::from(lines);
+                        if i % 2 == 0 { [on(u, v), on(u + 1.0, v)] } else { [on(u + 1.0, v), on(u, v)] }
+                    }).collect());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut points = 0;
+    out.into_iter().take_while(|s| { points += s.len(); points <= MAX_POINTS }).collect()
 }
 
 enum Arg {
@@ -452,6 +521,10 @@ pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
             }
             Ok(())
         }),
+        Step::Draw(_) => window().and_then(|()| match canvas(obs) {
+            Some(_) => Ok(()),
+            None => Err(Problem::Refused("Maya draws only on the picture in Paint; open(\"paint\") or switch to it first".into())),
+        }),
         Step::Switch(k) => match obs.windows.get(k.wrapping_sub(1)) {
             None => Err(Problem::Refused(format!("there is no window {k}"))),
             Some(t) if off_limits(t, "") => Err(Problem::Refused(format!("\u{201c}{}\u{201d} is off limits", short(t, 60)))),
@@ -521,6 +594,24 @@ fn shows(obs: &Observation, words: &str) -> bool {
     !want.is_empty() && (obs.elements.iter().any(|e| plain(&e.value).contains(&want) || plain(&e.name).contains(&want)) || read().contains(&want))
 }
 
+/// In a chat app the message box is at the bottom and the search at the top. Typed words that can
+/// only be read up there never reached a chat.
+fn in_search(obs: &Observation, typed: &str) -> bool {
+    let want = plain(typed);
+    let bottom = obs.elements.iter().map(|e| e.rect[1] + e.rect[3]).max().unwrap_or(0);
+    let mut held = obs.elements.iter().filter(|e| plain(&e.value).contains(&want) || plain(&e.name).contains(&want)).peekable();
+    is_chat_app(obs) && !want.is_empty() && held.peek().is_some() && held.all(|e| (e.kind == "Edit" && !is_box(e)) || (e.kind == "Text" && e.center().1 < bottom / 4))
+}
+
+/// Whether the window in front carries this app's or folder's name.
+fn is_named(name: &str, obs: &Observation) -> bool {
+    let front = format!("{} {}", obs.windows.first().map(String::as_str).unwrap_or_default(), obs.process).to_lowercase();
+    let name = name.to_lowercase();
+    let mut long = name.split_whitespace().filter(|w| w.chars().count() >= 3 && *w != "microsoft").peekable();
+    // A name like "R" is in every title: it can't tell anything.
+    long.peek().is_none() || long.any(|w| front.contains(w))
+}
+
 /// Everything in the box that holds `known`: exactly what Send would send. When the user has changed
 /// it, the box that is named like a message's.
 fn draft_words(obs: &Observation, known: &str) -> Option<String> {
@@ -559,6 +650,7 @@ pub fn verify(step: &Step, before: &Observation, after: &Observation) -> (bool, 
     let front = after.windows.first().map(|t| short(t, 60)).unwrap_or_default();
     let changed = before != after;
     match step {
+        Step::Type(s) if in_search(after, s) => (false, format!("the words went into the search box of \u{201c}{front}\u{201d}, not into a message; clear it and open the chat first")),
         Step::Type(s) if shows(after, s) => {
             let place = boxes(after).find(|e| plain(&e.value).contains(&plain(s))).filter(|e| !e.name.is_empty()).map(|e| format!("\u{201c}{}\u{201d} of ", short(&e.name, 40))).unwrap_or_default();
             (true, format!("the words are in {place}\u{201c}{front}\u{201d}"))
@@ -570,7 +662,11 @@ pub fn verify(step: &Step, before: &Observation, after: &Observation) -> (bool, 
             (ok, format!("in front now: \u{201c}{front}\u{201d}"))
         }
         Step::Open(_) if !changed => (false, "no new window can be seen".into()),
+        // An app that was asked for by name shows it in its title or program.
+        Step::Open(Action::App(name, ..) | Action::Folder(name, _)) if !is_named(name, after) => (false, format!("in front now: \u{201c}{front}\u{201d}, not {name}")),
+        Step::Open(Action::Installed(name, _)) if !is_named(name, after) => (false, format!("in front now: \u{201c}{front}\u{201d}, not {name}")),
         Step::Open(_) => (true, format!("in front now: \u{201c}{front}\u{201d}")),
+        Step::Draw(_) if after.picture.is_none() && before.handles.first() == after.handles.first() => (true, "drawn; this model can't see pictures, so look at it yourself".into()),
         Step::Wait => (true, format!("in front: \u{201c}{front}\u{201d}")),
         _ if changed => (true, format!("\u{201c}{front}\u{201d} changed")),
         _ => (false, NOTHING.into()),
@@ -590,6 +686,7 @@ pub fn describe(step: &Step, obs: &Observation) -> String {
         Step::RightClick(n) => format!("Right-click {}", item(n)),
         Step::Type(s) => format!("Type \u{201c}{}\u{201d}", short(s, 60)),
         Step::Key(k) => format!("Press {k}"),
+        Step::Draw(s) => format!("Draw {}", short(s, 120)),
         Step::Scroll(down) => format!("Scroll {}", if *down { "down" } else { "up" }),
         Step::Open(a) => computer::describe(a),
         Step::OpenChat(who) => format!("Open the WhatsApp chat with \u{201c}{}\u{201d}", short(who, 40)),
@@ -615,6 +712,7 @@ fn in_actions(step: &Step, obs: &Observation) -> String {
         Step::RightClick(n) => on("right_click", n),
         Step::Type(s) => format!("type(\"{}\")", quoted(s)),
         Step::Key(k) => format!("key(\"{k}\")"),
+        Step::Draw(s) => format!("draw(\"{}\")", quoted(&short(s, 120))),
         Step::Scroll(down) => format!("scroll(\"{}\")", if *down { "down" } else { "up" }),
         Step::Open(Action::Folder(name, _) | Action::App(name, ..)) => format!("open(\"{name}\")"),
         Step::Open(Action::Installed(name, _) | Action::Url(name)) => format!("open(\"{}\")", quoted(name)),
@@ -666,6 +764,38 @@ Example with two windows:\nTask: find a flat in Pune online and write it to Ravi
 (next turn, with that in the notes)\nThought: My notes have the flat, so the search is finished and I go to Ravi's chat.\nAction: open_chat(\"Ravi\")\n\
 (next turn, the chat is open)\nThought: I write the message from my notes.\nAction: type(\"I found a sunny flat: flats.example/12\")";
 
+/// Said only while there is a picture to draw on: every word here is read again at each step.
+const DRAWING: &str = "\nThe Canvas is the picture. To draw, use draw(\"the whole picture\"): Maya plans all its parts herself and draws them in one go with the pencil. \
+Give it the whole picture in the task's own words, never one part of it: for the task \"draw a beach party\", draw(\"a beach party\"). \
+Clicking a tool only chooses that tool. When the picture shows what the task asks for, use done.\n";
+
+const DRAW_RULES: &str = "You plan simple pencil drawings. The picture is 100 wide and {H} high: x goes from 0 (left) to 100 (right), y from 0 (top) to {H} (bottom).\n\
+Shapes:\n\
+line x y x y x y ...  - joined points; end at the first point to close a form\n\
+box x1 y1 x2 y2\n\
+circle x y r\n\
+oval x y rx ry\n\
+board x1 y1 x2 y2 columns rows  - a chequered board lying flat, seen in 3D; a chess board has 8 8\n\
+First write one line \"Plan:\" with the parts, where each one goes and how large it is. Then write one line for each part: its name, a colon, and its shapes with ; between them. Use most of the picture. Parts that belong together must touch. Draw every part that makes the thing easy to recognise, with 5 to 25 lines in all. Write nothing else.\n\
+Example for \"a sailing boat on the sea\":\n\
+Plan: hull in the middle at the bottom, mast up from it, two sails beside the mast, sun top right, waves below.\n\
+hull: line 28 38 72 38 64 47 36 47 28 38\n\
+mast: line 50 38 50 8\n\
+left sail: line 48 10 48 35 31 35 48 10\n\
+right sail: line 52 14 52 35 67 35 52 14\n\
+sun: circle 86 10 5\n\
+waves: line 5 50 15 48 25 50 35 48 45 50 55 48 65 50 75 48 85 50 95 48\n\
+Example for \"two candles on a table\":\n\
+Plan: table top across the lower half, one candle on its left, one on its right, each with a foot, a body and a flame.\n\
+table top: line 25 28 75 28 95 50 5 50 25 28\n\
+left candle: oval 35 40 5 2; line 33 40 33 22 37 22 37 40; oval 35 19 1 3\n\
+right candle: oval 65 40 5 2; line 63 40 63 22 67 22 67 40; oval 65 19 1 3";
+
+/// Room for the reply: two short lines, or the plan of a drawing with its many numbers.
+pub fn reply_tokens(system: &str) -> usize {
+    if system.starts_with(&DRAW_RULES[..30]) { 1000 } else { 300 }
+}
+
 /// (system, user) messages for one step.
 pub fn prompt(task: &str, history: &[String], obs: &Observation) -> (String, String) {
     let mut u = format!("Task: {task}\n");
@@ -691,6 +821,9 @@ pub fn prompt(task: &str, history: &[String], obs: &Observation) -> (String, Str
     }
     if obs.picture.is_some() {
         u.push_str("\nThe picture shows the active window.\n");
+    }
+    if canvas(obs).is_some() {
+        u.push_str(DRAWING);
     }
     u.push_str("\nDone so far:\n");
     // Old steps drop out, notes never do. They stand among the steps: in a list of their own, the
@@ -775,15 +908,27 @@ fn is_whatsapp(obs: &Observation) -> bool {
     obs.process.to_ascii_lowercase().contains("whatsapp") || obs.windows.first().is_some_and(|t| t.to_ascii_lowercase().contains("whatsapp"))
 }
 
+/// Where the name was just typed. Results stand under it, the open chat to its right.
+fn search_box(name: &str, obs: &Observation) -> Option<[i32; 4]> {
+    let edits = || obs.elements.iter().filter(|e| e.kind == "Edit");
+    if let Some(e) = edits().find(|e| e.name.to_lowercase().contains("search")).or_else(|| edits().filter(|e| !e.name.to_lowercase().contains("message")).min_by_key(|e| e.rect[1])) {
+        return Some(e.rect);
+    }
+    // WhatsApp often lists no fields. The topmost place that reads as the name is then the box itself.
+    let typed = obs.elements.iter().filter(|e| e.kind == "Text" && plain(&e.name) == plain(name)).min_by_key(|e| e.rect[1])?;
+    // shortcut: the width of the chat list at 100-125% scaling, measure the window when a wider one misses chats.
+    Some([typed.rect[0] - 60, typed.rect[1], 510, typed.rect[3]])
+}
+
 /// Which listed item is the chat called `name`? Only items under the search box, in its column, count
 /// (not the box itself, nor the open chat's header). An exact name wins; several different near
 /// matches mean the user must choose.
 fn pick_chat(name: &str, obs: &Observation) -> Result<usize, String> {
     let want = name.trim().to_lowercase();
-    let search = obs.elements.iter().find(|e| e.kind == "Edit" && e.name.to_lowercase().contains("search")).or_else(|| obs.elements.iter().filter(|e| e.kind == "Edit").min_by_key(|e| e.rect[1]));
+    let search = search_box(name, obs);
     let below = |e: &Element| {
         let (x, y) = e.center();
-        search.is_none_or(|s| x >= s.rect[0] && x <= s.rect[0] + s.rect[2] && y > s.rect[1] + s.rect[3])
+        search.is_none_or(|[left, top, w, h]| x >= left && x <= left + w && y > top + h)
     };
     // "Mom" matches "Mom" and "Mom, 10:47 am" but not "Mommy", nor group preview subtitles
     // ("Anuj Dau is also in this group" under "Groups in common").
@@ -832,9 +977,21 @@ fn open_chat(name: &str, host: &mut dyn Host) -> Result<String, String> {
         obs = host.observe()?;
     }
     let i = pick_chat(name, &obs)?;
+    // Everything right of the list belongs to the open chat, whose name stands on top of it.
+    let list_ends = search_box(name, &obs).map_or(0, |[left, _, w, _]| left + w);
+    let is_open = |o: &Observation| {
+        let named = |e: &Element| e.center().0 > list_ends && e.kind != "ListItem" && plain(&e.name).starts_with(&plain(name));
+        is_whatsapp(o) && o.elements.iter().filter(|e| named(e)).min_by_key(|e| e.rect[1]).is_some_and(|e| o.elements.iter().map(|x| x.rect[1] + x.rect[3]).max().is_some_and(|b| e.center().1 < b / 4))
+    };
     host.act(&Step::Click(i + 1), &obs)?;
-    host.act(&Step::Wait, &obs)?;
-    Ok(format!("Opened the chat with {name}"))
+    for _ in 0..3 {
+        host.act(&Step::Wait, &obs)?;
+        obs = host.observe()?;
+        if is_open(&obs) {
+            return Ok(format!("Opened the chat with {name}"));
+        }
+    }
+    Err(format!("Maya clicked \u{201c}{name}\u{201d} in WhatsApp, but the chat did not open, so nothing was typed. Open the chat yourself, then say \u{201c}continue\u{201d}."))
 }
 
 /// What Maya is told when a task goes on after the user had the mouse and keyboard.
@@ -870,6 +1027,9 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
     let mut typed = String::new();
     let (mut sure, mut doubted) = (true, false);
     let mut open_fails = 0usize;
+    let mut told_new_file = false;
+    // The plan of what Maya drew, for a step that adds to it.
+    let mut drawn = String::new();
     for n in 1..=MAX_STEPS {
         if host.stopped() {
             return End::Stopped;
@@ -961,7 +1121,38 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
             history.push("(not done: first open the right chat with open_chat(\"name\"); typing now could reach the wrong person)".into());
             continue;
         }
+        // Notepad opens with the user's last file in it. Said once: the task may really mean that file.
+        let theirs = |e: &Element| !e.value.trim().is_empty() && (typed.is_empty() || !plain(&e.value).contains(&plain(&typed)));
+        if !told_new_file && matches!(step, Step::Type(_)) && program(&obs.process) == "notepad" && boxes(&obs).any(theirs) {
+            told_new_file = true;
+            history.push("(not done: this Notepad file already has the user's own words in it. Press key(\"ctrl+n\") for a new file, unless the task says to add to this one)".into());
+            continue;
+        }
+        // The same for a picture that has a file.
+        if !told_new_file && matches!(step, Step::Draw(_)) && obs.windows.first().is_some_and(|t| !t.trim_start_matches('*').starts_with("Untitled")) {
+            told_new_file = true;
+            history.push("(not done: this is a picture the user already has. Press key(\"ctrl+n\") for a new one, unless the task says to draw on this one)".into());
+            continue;
+        }
         let done = in_actions(&step, &obs);
+        // The whole picture is planned at once: line by line, a small model loses the thread.
+        let step = match (step, canvas(&obs)) {
+            (Step::Draw(what), Some(c)) => {
+                let ask = if drawn.is_empty() { format!("Draw this: {what}") } else { format!("Already in the picture:\n{drawn}\n\nAdd only this: {what}") };
+                let plan = match host.think(&DRAW_RULES.replace("{H}", &drawing_height(c.rect).to_string()), &ask, None) {
+                    Ok(p) => p,
+                    Err(_) if host.stopped() => return End::Stopped,
+                    Err(e) => return End::Failed(format!("the model could not answer ({e})")),
+                };
+                if strokes(&plan, c.rect[2], c.rect[3]).is_empty() {
+                    history.push("(not done: no shapes came out of that. Say in simple words what to draw)".into());
+                    continue;
+                }
+                drawn = short(&plan, 1500);
+                Step::Draw(plan)
+            }
+            (step, _) => step,
+        };
         let acted = match host.act(&step, &obs) {
             Ok(()) => {
                 let (after, ok, seen) = match look_after(&step, &obs, host) {
@@ -1191,10 +1382,12 @@ $A = [Windows.Automation.AutomationElement]; $C = [Windows.Automation.ControlTyp
 Add-Type -AssemblyName UIAutomationClientsideProviders; \
 [Windows.Automation.ClientSettings]::RegisterClientSideProviders([UIAutomationClientsideProviders.UIAutomationClientSideProviders]::ClientSideProviderDescriptionTable); \
 $conds = @($C::Button, $C::Edit, $C::MenuItem, $C::ListItem, $C::TabItem, $C::Hyperlink, $C::CheckBox, $C::RadioButton, $C::ComboBox, $C::TreeItem, $C::SplitButton, $C::DataItem, $C::Document, $C::Text) | ForEach-Object { New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty, $_) }; \
+if ((Get-Process -Id {PID}).ProcessName -eq 'mspaint') { $conds += New-Object Windows.Automation.PropertyCondition($A::AutomationIdProperty, 'image') }; \
 $cond = New-Object Windows.Automation.AndCondition((New-Object Windows.Automation.OrCondition(,[Windows.Automation.Condition[]]$conds)), (New-Object Windows.Automation.PropertyCondition($A::IsOffscreenProperty, $false))); \
 $n = 0; foreach ($e in $A::FromHandle([IntPtr]{HWND}).FindAll([Windows.Automation.TreeScope]::Descendants, $cond)) { \
 $r = $e.Current.BoundingRectangle; if ($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4) { continue }; \
 $kind = $e.Current.ControlType.ProgrammaticName -replace 'ControlType\\.', ''; $name = Clean $e.Current.Name; \
+if ($kind -eq 'Group') { $kind = 'Canvas'; $r.Intersect([Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($e).Current.BoundingRectangle); if ($r.IsEmpty) { continue } }; \
 if (-not $name -and $kind -ne 'Edit' -and $kind -ne 'Document') { continue }; \
 $val = ''; if (($kind -eq 'Edit' -or $kind -eq 'Document') -and -not $e.Current.IsPassword) { $p = $null; \
 if ($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $val = $p.Current.Value } \
@@ -1263,7 +1456,7 @@ fn parse_observation(raw: &str) -> (String, Vec<Element>, Option<Vec<u8>>) {
     // A browser lists its own buttons first: the fields and Send of the page must not fall off the end.
     let mut spare = uia.len().saturating_sub(MAX_UIA);
     for i in (0..uia.len()).rev() {
-        if spare > 0 && uia[i].kind != "Edit" && !is_final(&uia[i]) {
+        if spare > 0 && uia[i].kind != "Edit" && uia[i].kind != "Canvas" && !is_final(&uia[i]) {
             uia.remove(i);
             spare -= 1;
         }
@@ -1335,11 +1528,11 @@ mod win {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_ESCAPE,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_ESCAPE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetAncestor, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        SetCursorPos, SetForegroundWindow, SetProcessDPIAware, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, SW_MINIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW,
+        BringWindowToTop, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        SetCursorPos, SetForegroundWindow, SetProcessDPIAware, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW,
     };
 
     /// Windows a task may see: at most this many in the list.
@@ -1593,6 +1786,24 @@ mod win {
                         Ok(())
                     })?;
                 }
+                Step::Draw(shapes) => {
+                    let c = super::canvas(obs).ok_or("there is no picture to draw on")?;
+                    // Paint names the tool in use. With a shape or the eraser the same strokes do something else.
+                    let tool = c.name.to_lowercase();
+                    if !tool.contains("pencil") && !tool.contains("brush") {
+                        if let Some(pencil) = obs.elements.iter().find(|e| e.name == "Pencil") {
+                            click(pencil, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1)?;
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                    }
+                    let h = obs.handles.first().map_or(std::ptr::null_mut(), |&h| h as HWND);
+                    for points in super::strokes(shapes, c.rect[2], c.rect[3]) {
+                        let points: Vec<(i32, i32)> = points.iter().map(|p| (c.rect[0] + p.0, c.rect[1] + p.1)).collect();
+                        if !stroke(h, &points, || self.esc.load(Ordering::SeqCst))? {
+                            return Ok(());
+                        }
+                    }
+                }
                 Step::Key(combo) => {
                     let codes: Vec<(u16, bool)> = combo.split('+').filter_map(vk).collect();
                     let ext = |e: bool| if e { KEYEVENTF_EXTENDEDKEY } else { 0 };
@@ -1631,6 +1842,51 @@ mod win {
             std::thread::sleep(Duration::from_millis(if matches!(step, Step::Open(_)) { 2500 } else { 700 }));
             Ok(())
         }
+    }
+
+    /// Moves the mouse as a hand would: apps that draw follow these moves, not a cursor that jumps.
+    fn mouse_to(x: i32, y: i32) -> Result<(), String> {
+        // SAFETY: reads the size of all screens together; no pointers.
+        let [left, top, w, h] = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| unsafe { GetSystemMetrics(m) });
+        // Windows counts 65536 places across; half a pixel more lands inside the pixel.
+        let place = |v: i32, from: i32, size: i32| ((i64::from(v - from) * 2 + 1) * 32768 / i64::from(size.max(1))) as i32;
+        let mut m = mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0);
+        m.Anonymous.mi.dx = place(x, left, w);
+        m.Anonymous.mi.dy = place(y, top, h);
+        send(&[m])
+    }
+
+    /// The button never stays down, whatever ends the stroke.
+    struct Pressed;
+    impl Drop for Pressed {
+        fn drop(&mut self) {
+            let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
+        }
+    }
+
+    /// One line of the pencil in window `h`; false when the user stopped it.
+    fn stroke(h: HWND, points: &[(i32, i32)], stopped: impl Fn() -> bool) -> Result<bool, String> {
+        let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let Some(&(x, y)) = points.first() else { return Ok(true) };
+        // SAFETY: plain values; reads which window is in front and which lies at this point.
+        let clear = unsafe { GetForegroundWindow() == h && GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == h };
+        if !clear {
+            return Err(format!("something is in front of \u{201c}{}\u{201d}, so Maya stopped drawing", title(h)));
+        }
+        mouse_to(x, y)?;
+        pause(8);
+        send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
+        let _pressed = Pressed;
+        pause(8);
+        for &(x, y) in &points[1..] {
+            // SAFETY: reads the foreground window; no pointers.
+            if stopped() || unsafe { GetForegroundWindow() } != h {
+                return Ok(false);
+            }
+            mouse_to(x, y)?;
+            pause(8);
+        }
+        Ok(true)
     }
 
     /// Clicks the middle of an item, but only if what is there now is not Maya or an off-limits window.
@@ -2095,6 +2351,13 @@ mod tests {
                 (Step::Click(_) | Step::Key(_) | Step::Open(_), Some(e)) => e.rect[3] += 1,
                 _ => {}
             }
+            // WhatsApp shows the name of the chat that was clicked over it.
+            if let Step::Click(n) = step {
+                let picked = self.screen.elements[n - 1].clone();
+                if let Some(head) = self.screen.elements.iter_mut().find(|e| e.kind == "Text" && e.rect[0] == 500).filter(|_| picked.kind == "ListItem") {
+                    head.name = picked.name.split(',').next().unwrap_or_default().into();
+                }
+            }
             if matches!(step, Step::Scroll(_)) && self.page_ends > 0 {
                 self.page_ends -= 1;
                 self.screen.elements[0].rect[1] -= 10;
@@ -2206,6 +2469,80 @@ mod tests {
         assert!(can_continue(&End::OutOfSteps) && end_message(&End::OutOfSteps).1.contains("continue"));
         assert!(!can_continue(&End::Done(String::new())) && !can_continue(&End::Blocked(String::new())));
         assert!(end_message(&End::Blocked("x".into())).1.contains("flagged"));
+    }
+
+    /// The user's screenshot: "Open Notepad, checked: in front now: Home - File Explorer".
+    #[test]
+    fn test_opening_is_checked_by_name_and_the_users_notes_are_not_written_over() {
+        let at = |title: &str, process: &str| Observation { windows: vec![title.into()], process: process.into(), ..Default::default() };
+        let open = Step::Open(Action::App("Notepad", "notepad.exe", ""));
+        let (ok, seen) = verify(&open, &at("x", "x"), &at("Home - File Explorer", "explorer"));
+        assert!(!ok && seen.contains("not Notepad"), "{seen}");
+        assert!(verify(&open, &at("x", "x"), &at("Untitled - Notepad", "Notepad")).0);
+        assert!(verify(&Step::Open(Action::Installed("Visual Studio Code".into(), "id".into())), &at("x", "x"), &at("app.js", "Code")).0);
+        assert!(verify(&Step::Open(Action::Installed("R".into(), "id".into())), &at("x", "x"), &at("Console", "gui")).0);
+        assert!(verify(&Step::Open(Action::Url("https://a.org".into())), &at("x", "x"), &at("A page - Chrome", "chrome")).0);
+
+        // Notepad opens with the user's last file in it.
+        let mut f = fake(vec!["Action: type(\"a man at a table\")", "Action: key(\"ctrl+n\")", "Action: type(\"a man at a table\")", "Action: done(\"ok\")"]);
+        f.screen = at("ogcore.txt - Notepad", "Notepad");
+        f.screen.elements = vec![Element { kind: "Document".into(), name: "Text editor".into(), value: "my own notes".into(), rect: [0, 0, 100, 100] }];
+        assert!(matches!(run_task("save the description into a new notepad file", &mut f), End::Done(_)));
+        assert_eq!(f.acted[0], Step::Key("ctrl+n".into()), "nothing was typed into the user's file: {:?}", f.acted);
+    }
+
+    /// The user's screenshot: "draw 3d chess game" ended in three clicks on Paint's Line button.
+    #[test]
+    fn test_drawing_in_paint() {
+        let el = |kind: &str, name: &str, rect: [i32; 4]| Element { kind: kind.into(), name: name.into(), rect, ..Default::default() };
+        let paint = Observation { windows: vec!["Untitled - Paint".into()], process: "mspaint".into(), elements: vec![el("Button", "Line", [563, 93, 25, 25]), el("Canvas", "Using Line tool on Canvas", [384, 300, 1000, 500])], ..Default::default() };
+        let step = |r: &str| parse_reply(r).map(|(_, s)| s);
+        let house = step("Action: draw(\"a house with a sun\")").unwrap();
+        assert!(house == Step::Draw("a house with a sun".into()) && check(&house, &paint).is_ok());
+        assert!(step("Action: draw(\"\")").is_err());
+        // Only on a picture in Paint; anywhere else a drag could move the user's things.
+        let folder = Observation { windows: vec!["Downloads".into()], process: "explorer".into(), elements: paint.elements.clone(), ..Default::default() };
+        assert!(matches!(check(&house, &folder), Err(Problem::Refused(_))));
+        assert_eq!(strokes("Plan: a line 1 2 3 4\nroof: line 0 0 50 25", 1000, 560), vec![vec![(0, 0), (500, 250)]]);
+        assert_eq!(strokes("house: box 10 20 30 40; castle 1 2 3; circle 5", 100, 56)[0].len(), 5, "closed, and what can't be read is left out");
+        assert_eq!(strokes("a: line 0 0 9 9\nb: line 0 0 9 9", 100, 56).len(), 1);
+        assert!(strokes("I can't draw that.", 100, 56).is_empty());
+        // Round on a wide picture too, and nothing leaves the picture.
+        let c = &strokes("sun: circle 50 28 20", 1000, 560)[0];
+        let (w, h) = (c.iter().map(|p| p.0).max().unwrap() - c.iter().map(|p| p.0).min().unwrap(), c.iter().map(|p| p.1).max().unwrap() - c.iter().map(|p| p.1).min().unwrap());
+        assert_eq!((w, h), (400, 400));
+        assert!(strokes("sun: circle 0 0 50", 1000, 560)[0].iter().all(|p| (0..1000).contains(&p.0) && (0..560).contains(&p.1)));
+        // A board in 3D: 9 lines each way, 32 dark squares, and a far side that is narrower.
+        let board = strokes("board: board 10 10 90 50 8 8", 1000, 560);
+        assert_eq!((board.len(), board[0].clone(), board[8].clone()), (18 + 32, vec![(260, 100), (740, 100)], vec![(100, 500), (900, 500)]));
+        assert!(strokes(&(0..900).map(|i| format!("p{i}: circle {} {} 5\n", i % 100, i / 20)).collect::<String>(), 1000, 560).len() < 150, "ends in good time");
+
+        // How to draw is said only where there is a picture to draw on.
+        assert!(prompt("draw a house", &[], &paint).1.contains("draw(\""));
+        assert!(!prompt("draw a house", &[], &folder).1.contains("draw(\""));
+        assert!(verify(&house, &paint, &paint).0, "without a picture Maya can't tell, and says so");
+        let seen = |p: u8| Observation { picture: Some(vec![p]), ..paint.clone() };
+        assert!(!verify(&house, &seen(1), &seen(1)).0);
+        assert!(verify(&house, &seen(1), &seen(2)).0);
+
+        // The model plans the whole picture in one answer, and that plan is drawn.
+        let plan = "Plan: a house.\nwalls: box 30 20 70 50\nroof: line 30 20 50 5 70 20";
+        let mut f = fake(vec!["Action: draw(\"a house\")", plan, "Action: done(\"drew it\")"]);
+        f.screen = paint.clone();
+        assert_eq!(run_task("open paint and draw a house", &mut f), End::Done("drew it".into()));
+        assert_eq!(f.acted, vec![Step::Draw(plan.into())]);
+        assert!(reply_tokens(&DRAW_RULES.replace("{H}", "56")) > reply_tokens(RULES));
+
+        // A picture of the user's own is not drawn over without a word.
+        let mut f = fake(vec!["Action: draw(\"a house\")", "Action: done(\"ok\")"]);
+        f.screen = Observation { windows: vec!["holiday.png - Paint".into()], ..paint.clone() };
+        assert!(matches!(run_task("open paint and draw a house", &mut f), End::Done(_)));
+        assert!(f.acted.is_empty(), "{:?}", f.acted);
+
+        // The picture stands last in Paint's long list and must not fall off its end.
+        let many: String = (0..90).map(|i| format!("E\tButton\tb{i}\t1\t1\t9\t9\t\n")).collect();
+        let (_, items, _) = parse_observation(&format!("P\tmspaint\n{many}E\tCanvas\tUsing Brush tool on Canvas\t384\t300\t1152\t648\t\n"));
+        assert!(items.iter().any(|e| e.kind == "Canvas"));
     }
 
     #[test]
@@ -2354,6 +2691,25 @@ mod tests {
         let end = run_task("reply to gudii on whatsapp", &mut f);
         assert!(matches!(&end, End::Review(g) if g.text == "see you"), "{end:?}");
         assert!(!f.acted.contains(&Step::Click(6)), "never sends");
+
+        // The user's screenshot: WhatsApp lists no fields, only words read off the picture. The name in
+        // the search box is not a chat; clicking it put "good morning" in the search.
+        let words = |name: &str, x: i32, y: i32| el("Text", name, [x, y, 60, 20]);
+        let bare = |items: Vec<Element>| Observation { windows: vec!["WhatsApp".into()], process: "WhatsApp.Root".into(), elements: items, ..Observation::default() };
+        let none = bare(vec![words("Chats", 85, 60), words("mom", 133, 115), words("No chats, contacts or messages found", 90, 690)]);
+        assert_eq!(pick_chat("mom", &none).map_err(|e| e.contains("couldn't find")), Err(true));
+        let found = bare(vec![words("Chats", 85, 60), words("mom", 133, 115), words("Mom", 165, 260), words("mom", 900, 500)]);
+        assert_eq!(pick_chat("mom", &found), Ok(2), "the result, not the box or a message");
+        // Clicking opened nothing: Maya says so and types nothing.
+        let mut f = fake(vec!["Action: open_chat(\"mom\")", "Action: type(\"good morning\")"]);
+        f.screen = found;
+        f.dead = true;
+        assert!(matches!(run_task("open whatsapp and find mom chat and send good morning message to her", &mut f), End::Question(q) if q.contains("did not open")));
+        assert!(!f.acted.contains(&Step::Type("good morning".into())));
+        // Words in the search box are not words in the chat.
+        let after = bare(vec![words("mogood morningm", 133, 115), words("No chats, contacts or messages found", 90, 690), words("Send document", 980, 590)]);
+        let (ok, seen) = verify(&Step::Type("good morning".into()), &none, &after);
+        assert!(!ok && seen.contains("search"), "{seen}");
 
         // Enter on a written message means "send it": the user is asked, and the model isn't told off
         // until its steps are gone (a 9B model pressed Enter again and again).

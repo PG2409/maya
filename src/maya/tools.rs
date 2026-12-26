@@ -28,6 +28,8 @@ pub enum Decision {
     Approved,
     /// Under way. Left like this by a crash, nobody knows whether it happened.
     Started,
+    /// Maya closed while it was under way: the user looks first, then says it happened or does it again.
+    NeedsReview,
     Done,
     Failed,
     Refused,

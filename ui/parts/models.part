@@ -1,0 +1,179 @@
+// ---------- settings: computer action history ----------
+
+const ACTION_WORD = { done: "Allowed", declined: "Refused", stale: "Replaced", expired: "Expired", blocked: "Blocked", failed: "Failed" };
+async function loadActions() {
+  const r = await api("GET", "/api/actions").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const items = r.data.actions || [];
+  const grouped = [];
+  for (const a of items) {
+    const prev = grouped[grouped.length - 1];
+    if (prev && prev.status === a.status && prev.summary === a.summary) {
+      prev.count++;
+    } else {
+      grouped.push({ ...a, count: 1 });
+    }
+  }
+  const summary = $("actions-details") && $("actions-details").querySelector("summary");
+  if (summary) summary.textContent = grouped.length ? "Show history (" + items.length + ")" : "Show history";
+  $("actions-list").replaceChildren(...(grouped.length
+    ? grouped.map((a) => el("li", new Date(a.unix_time * 1000).toLocaleString() + " · " + (ACTION_WORD[a.status] || a.status) + " · " + a.summary + (a.count > 1 ? " (×" + a.count + ")" : ""), "action-" + a.status))
+    : [el("li", "No computer actions yet.")]));
+}
+
+// ---------- other apps on this computer ----------
+
+function showConnect(c) {
+  $("connect-card").hidden = !c.available;
+  $("connect-state").textContent = c.on ? "On since " + new Date(c.since * 1000).toLocaleString() + "." : "Off. No app can read your files through Maya.";
+  $("connect-on").textContent = c.on ? "Make a new key" : "Turn on";
+  $("connect-off").hidden = !c.on;
+  $("connect-key-box").hidden = !c.key;
+  $("connect-key").value = c.key || "";
+  $("connect-address").value = location.origin + "/mcp";
+}
+
+async function loadConnect() {
+  const r = await api("GET", "/api/connect");
+  if (r.ok) showConnect(r.data);
+}
+
+async function setConnect(on) {
+  const r = await api("POST", "/api/connect", { on });
+  if (r.ok) showConnect(r.data);
+  $("connect-status").textContent = !r.ok ? r.data.error || "Could not change this" : on ? "On. An earlier key no longer works." : "Turned off.";
+}
+$("connect-on").addEventListener("click", () => setConnect(true));
+$("connect-off").addEventListener("click", () => setConnect(false));
+
+$("stop-everything").addEventListener("click", async () => {
+  $("stop-everything").disabled = true;
+  await api("POST", "/api/stop-all", {});
+  $("stop-everything").disabled = false;
+  await refreshJobs();
+});
+
+function renderGrants(items) {
+  const rows = (items || []).map((g) => {
+    const li = el("li", "", "row");
+    li.append(el("span", g.name || g.key));
+    const b = el("button", "Remove", "ghost");
+    b.type = "button";
+    b.addEventListener("click", async () => {
+      const res = await api("POST", "/api/grants/forget", { key: g.key }).catch(() => ({ ok: false }));
+      if (res.ok) renderGrants(res.data.grants);
+    });
+    li.append(b);
+    return li;
+  });
+  $("grants-list").replaceChildren(...(rows.length ? rows : [el("li", "Nothing remembered yet.")]));
+}
+
+async function loadGrants() {
+  const card = $("grants-card");
+  if (me.kind !== "personal") {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  const r = await api("GET", "/api/grants").catch(() => ({ ok: false }));
+  if (r.ok) renderGrants(r.data.grants);
+}
+
+// ---------- models ----------
+
+const RUNS = { card: "Runs on the graphics card", memory: "Uses the card and memory", disk: "Reads from the disk while it answers: expect minutes, not seconds" };
+const runsText = (m) => m.fit === "Won't fit" ? "This computer can't run it" : RUNS[m.runs_from] || "";
+const speedText = (m) => m.speed ? "Last answer here: " + m.speed.toFixed(1) + " tokens a second" : "";
+const modelText = (m) => [m.id, gb(m.bytes), runsText(m), speedText(m)].filter(Boolean).join(" · ");
+
+async function loadModels() {
+  const r = await api("GET", "/api/models").catch(() => ({ ok: false }));
+  if (!r.ok) return;
+  const can = r.data.can_change;
+  for (const id of ["models-form", "convert-form", "idle-form"]) $(id).hidden = !can;
+  $("dl-card").hidden = !(can && r.data.can_download);
+  $("idle-minutes").value = r.data.idle_minutes || 0;
+  $("apps-card").hidden = !r.data.address;
+  $("api-address").textContent = r.data.address || "";
+  const button = (text, run) => {
+    const b = el("button", text, "ghost");
+    b.type = "button";
+    b.addEventListener("click", run);
+    return b;
+  };
+  const models = r.data.models || [];
+  const row = (m) => {
+    const li = el("li", "", "row");
+    li.append(el("span", modelText(m)));
+    if (m.in_use && !m.loaded) li.append(el("span", "Its memory is free. The next question loads it again.", "muted small"));
+    if (!can) return li;
+    if (m.in_use && m.loaded) li.append(button("Free the memory", () => changeModel("unload", {}, "Freeing the memory…")));
+    if (m.in_use) return li;
+    li.append(button("Use", () => changeModel("use", { id: m.id }, "Loading the model…")));
+    if (m.added) li.append(button("Remove from list", () => changeModel("remove", { id: m.id }, "Removing…")));
+    if (m.downloaded && r.data.can_download) li.append(button("Delete", () => deleteModel(m)));
+    return li;
+  };
+  const fill = (id, list, none) => $(id).replaceChildren(...(list.length ? list.map(row) : [el("li", none)]));
+  fill("models-current", models.filter((m) => m.in_use), "No model is in use. Choose one below.");
+  fill("models-list", models.filter((m) => !m.in_use), models.length ? "No other models." : "No models found yet. Add a folder, or download one: its size is shown first.");
+  fill("pc-models-list", models, "No models found yet. Choose your models folder above, or download one later on the Models page.");
+}
+
+async function deleteModel(m) {
+  const name = await askModal("Delete this model?", "", "This removes the " + gb(m.bytes) + " Maya downloaded from the disk. To delete it, type its name: " + m.id);
+  if (name) await changeModel("delete", { id: m.id, name_again: name }, "Deleting…");
+}
+
+async function changeModel(action, body, waiting) {
+  const say = (text) => { $("models-status").textContent = $("pc-model-status").textContent = text; };
+  say(waiting);
+  const r = await api("POST", "/api/models/" + action, body).catch(() => ({ ok: false, data: {} }));
+  say(r.ok ? "" : (r.data.error || "That didn't work."));
+  if (r.ok && action === "add") $("models-path").value = "";
+  await loadModels();
+}
+
+$("idle-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  changeModel("idle", { minutes: Number($("idle-minutes").value) }, "Saving…");
+});
+
+$("models-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  changeModel("add", { path: $("models-path").value }, "Adding…");
+});
+
+// ---------- what Maya has learned ----------
+
+function showTaste(t) {
+  $("taste-length").value = t.length;
+  $("taste-avoid").value = t.avoid;
+  $("taste-paused").checked = !!t.paused;
+  const rows = (t.topics || []).map((topic) => {
+    const li = el("li", "", "row");
+    const b = el("button", "Forget", "ghost");
+    b.type = "button";
+    b.addEventListener("click", () => changeTaste("DELETE", "/api/taste/" + topic));
+    li.append(el("span", topic), b);
+    return li;
+  });
+  $("taste-topics").replaceChildren(...(rows.length ? rows : [el("li", "No topics yet.")]));
+}
+
+async function changeTaste(method, url, body) {
+  const r = await api(method, url, body).catch(() => ({ ok: false, data: {} }));
+  $("taste-status").textContent = r.ok ? "" : (r.data.error || "That didn't work.");
+  if (r.ok) showTaste(r.data);
+}
+
+const loadTaste = () => changeTaste("GET", "/api/taste");
+
+$("taste-form").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  changeTaste("POST", "/api/taste", { length: $("taste-length").value, avoid: $("taste-avoid").value, paused: $("taste-paused").checked });
+});
+
+$("taste-forget").addEventListener("click", () => changeTaste("DELETE", "/api/taste"));
+

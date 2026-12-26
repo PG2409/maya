@@ -1,14 +1,12 @@
 //! Graph1: governed multi-agent task graphs (`GRAPH1_ROADMAP.md` §0–§5).
 
-pub mod bench;
-pub mod graph;
+pub use crate::maya::board::graph;
 pub mod ledger;
 pub mod code_team;
-pub mod mood;
+pub(crate) mod mood;
 pub mod reputation;
 pub mod review_bench;
 pub mod roles;
-pub mod run;
 
 use crate::maya::shree::ShreeProfile;
 use crate::server::OpenAiChatMessage;

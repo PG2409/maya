@@ -7,6 +7,16 @@ use std::sync::Mutex;
 const DAY: i64 = 86_400;
 const MAX: usize = 20;
 
+/// What a goal waits for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Wait {
+    /// A set time on this computer's clock.
+    #[default]
+    At,
+    /// The internet: it is tried when the Offline Lock goes off, then 1, 5 and 15 minutes later, then every 15.
+    Online,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Later {
     pub goal: String,
@@ -21,6 +31,11 @@ pub struct Later {
     /// It ran, and the user hasn't looked at it yet.
     #[serde(default)]
     pub ready: bool,
+    #[serde(default)]
+    pub wait: Wait,
+    /// Tries made so far, for a goal that waits for the internet.
+    #[serde(default)]
+    pub tries: u32,
 }
 
 /// The next time this computer's clock shows `minutes` after midnight; now when there is none.
@@ -61,7 +76,7 @@ pub fn put(space: &Path, goal: &str, at: i64, model: Option<String>) -> Result<(
         if all.iter().filter(|l| !l.ready).count() >= MAX {
             return Err(format!("{MAX} goals are already waiting"));
         }
-        all.push(Later { goal: goal.into(), at, problem: String::new(), model, ready: false });
+        all.push(Later { goal: goal.into(), at, problem: String::new(), model, ready: false, wait: Wait::At, tries: 0 });
         Ok(())
     })
 }
@@ -70,7 +85,7 @@ pub fn put(space: &Path, goal: &str, at: i64, model: Option<String>) -> Result<(
 pub fn finish(space: &Path, goal: &str) -> Result<(), String> {
     change(space, |all| {
         all.retain(|l| l.goal != goal);
-        all.push(Later { goal: goal.into(), at: 0, problem: String::new(), model: None, ready: true });
+        all.push(Later { goal: goal.into(), at: 0, problem: String::new(), model: None, ready: true, wait: Wait::At, tries: 0 });
         Ok(())
     })
 }
@@ -102,7 +117,56 @@ pub fn fail(space: &Path, goal: &str, why: &str) -> Result<(), String> {
 
 /// The one that has waited longest.
 pub fn due(space: &Path, now: i64) -> Result<Option<Later>, String> {
-    Ok(load(space)?.into_iter().filter(|l| !l.ready && l.problem.is_empty() && l.at <= now).min_by_key(|l| l.at))
+    Ok(load(space)?.into_iter().filter(|l| l.wait == Wait::At && !l.ready && l.problem.is_empty() && l.at <= now).min_by_key(|l| l.at))
+}
+
+/// Seconds to wait after `tries` failed tries: none the first time, then 1, 5 and 15 minutes, then every 15.
+pub fn backoff(tries: u32) -> i64 {
+    match tries {
+        0 => 0,
+        1 => 60,
+        2 => 300,
+        _ => 900,
+    }
+}
+
+/// A goal that waits for the internet. Only goals that wait are ever tried again.
+pub fn put_online(space: &Path, goal: &str, now: i64) -> Result<(), String> {
+    change(space, |all| {
+        if all.iter().any(|l| l.goal == goal && l.wait == Wait::Online) {
+            return Ok(());
+        }
+        all.retain(|l| l.goal != goal);
+        if all.iter().filter(|l| !l.ready).count() >= MAX {
+            return Err(format!("{MAX} goals are already waiting"));
+        }
+        all.push(Later { goal: goal.into(), at: now, problem: String::new(), model: None, ready: false, wait: Wait::Online, tries: 0 });
+        Ok(())
+    })
+}
+
+/// The Offline Lock went off: everything that waits for the internet is tried now, and counts from the start.
+pub fn lock_off(space: &Path, now: i64) -> Result<(), String> {
+    change(space, |all| {
+        all.iter_mut().filter(|l| l.wait == Wait::Online).for_each(|l| (l.at, l.tries) = (now, 0));
+        Ok(())
+    })
+}
+
+/// The one waiting for the internet that is due.
+pub fn due_online(space: &Path, now: i64) -> Result<Option<Later>, String> {
+    Ok(load(space)?.into_iter().filter(|l| l.wait == Wait::Online && l.at <= now).min_by_key(|l| l.at))
+}
+
+/// A try failed again: the next one comes later.
+pub fn tried_again(space: &Path, goal: &str, now: i64) -> Result<(), String> {
+    change(space, |all| {
+        for l in all.iter_mut().filter(|l| l.goal == goal && l.wait == Wait::Online) {
+            l.tries += 1;
+            l.at = now + backoff(l.tries);
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -138,6 +202,30 @@ mod tests {
         assert_eq!(due(&dir, 30).unwrap().unwrap().model, None, "a list from an earlier Maya");
         remove(&dir, "old").unwrap();
         assert_eq!(load(&dir), Ok(Vec::new()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_a_goal_waiting_for_the_internet_is_tried_when_the_lock_goes_off_then_later_and_later() {
+        let dir = std::env::temp_dir().join(format!("maya_later_online_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!([0, 1, 2, 3, 9].map(backoff), [0, 60, 300, 900, 900]);
+        put_online(&dir, "g", 1_000).unwrap();
+        put(&dir, "timed", 50, None).unwrap();
+        assert_eq!(due(&dir, 2_000).unwrap().unwrap().goal, "timed", "a goal waiting for the internet never starts by the clock");
+        assert_eq!(due_online(&dir, 1_000).unwrap().unwrap().goal, "g");
+        tried_again(&dir, "g", 1_000).unwrap();
+        assert_eq!(due_online(&dir, 1_059), Ok(None));
+        tried_again(&dir, "g", 1_060).unwrap();
+        assert_eq!(due_online(&dir, 1_359), Ok(None));
+        assert_eq!(due_online(&dir, 1_360).unwrap().unwrap().tries, 2);
+        lock_off(&dir, 5_000).unwrap();
+        let again = due_online(&dir, 5_000).unwrap().unwrap();
+        assert_eq!((again.tries, again.at), (0, 5_000), "the lock going off starts the count again");
+        put_online(&dir, "g", 6_000).unwrap();
+        assert_eq!(load(&dir).unwrap().len(), 2, "put twice, waits once");
+        std::fs::write(dir.join("later.json"), r#"[{"goal":"old","at":5}]"#).unwrap();
+        assert_eq!(load(&dir).unwrap()[0].wait, Wait::At, "a list from an earlier Maya");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

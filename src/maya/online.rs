@@ -3,7 +3,7 @@
 use crate::maya::board::extract::RoutingEnvelope;
 use crate::maya::board::Thinking;
 use crate::maya::download::{self, Fetch};
-use crate::maya::gateway::{self, EgressEntry, FlagReason, Outbound};
+use crate::maya::gateway::{self, Caller, EgressEntry, FlagReason, GatewayError, Outbound};
 use crate::maya::keys;
 use crate::maya::run_mode::{self, RunSettings};
 use crate::maya::scrub::Scrubbed;
@@ -20,12 +20,57 @@ pub trait Transport {
     }
 }
 
+/// A request that isn't waited for any longer once `stop` says so: the person stops or pauses its step, or
+/// Offline Lock goes on. A reader that is slow to notice may go on working on it; the person doesn't wait.
+// shortcut: the connection is left to time out on its own, close it at once when a provider is slow to notice.
+pub struct Stoppable {
+    to: std::sync::Arc<dyn Transport + Send + Sync>,
+    stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    dropped: std::sync::atomic::AtomicBool,
+}
+
+impl Stoppable {
+    pub fn new(to: std::sync::Arc<dyn Transport + Send + Sync>, stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self { to, stop, dropped: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    pub fn dropped(&self) -> bool {
+        self.dropped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Transport for Stoppable {
+    fn post(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let (done, answer) = std::sync::mpsc::channel();
+        let (to, url, key, body) = (self.to.clone(), url.to_string(), key.to_string(), body.to_string());
+        std::thread::spawn(move || done.send(to.post(&url, &key, &body)));
+        loop {
+            match answer.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(r) => return r,
+                Err(RecvTimeoutError::Disconnected) => return Err("The request stopped unexpectedly".into()),
+                Err(RecvTimeoutError::Timeout) if (self.stop)() => {
+                    self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err("Stopped".into());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum SendError {
     /// The run mode or a missing key says no. Not a violation.
     NotAllowed(String),
     /// The payload broke a rule; the caller must flag the session.
     Flagged(FlagReason),
+    /// A password or key was found and replaced. Nothing was sent; it goes only after the person accepts `preview`.
+    NeedsReview { preview: String, key: String, provider: String, kinds: Vec<String> },
+    /// A private key block with no end: not redactable, not sendable.
+    UnclosedKey,
+    /// The provider answered 400, 401 or 403: another place gets the same answer, so the step stops with this reason.
+    Rejected(String),
     Failed(String),
 }
 
@@ -35,6 +80,92 @@ pub struct Reply {
     pub tokens: u32,
 }
 
+/// Pictures (or video frames) and one sound clip that go with one message, as the page made them.
+#[derive(Clone, Debug, Default)]
+pub struct MediaSet {
+    pub images: Vec<Vec<u8>>,
+    pub audio: Vec<Vec<u8>>,
+}
+
+const MAX_MEDIA_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MEDIA_IMAGES: usize = 8;
+
+impl MediaSet {
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.audio.is_empty()
+    }
+
+    /// Why this media may not leave, if it may not: too many, too big, or a camera's data block inside.
+    pub fn problem(&self) -> Option<&'static str> {
+        let size: usize = self.images.iter().chain(&self.audio).map(Vec::len).sum();
+        if self.images.len() > MAX_MEDIA_IMAGES || self.audio.len() > 1 {
+            Some("At most 2 pictures or 8 video frames and one sound clip can go online")
+        } else if size > MAX_MEDIA_BYTES {
+            Some("This media is over 4 MiB, too big to send online")
+        } else if self.images.iter().any(|i| i.windows(6).take(65_536).any(|w| w == b"Exif\0\0")) {
+            Some("A picture still holds its camera data (where and how it was taken), so it can't be sent. Send it again from the page, which redraws it")
+        } else {
+            None
+        }
+    }
+
+    /// What stands for exactly this media: a hash, never the bytes.
+    pub fn fingerprint(&self) -> String {
+        let mut all = Vec::new();
+        for m in self.images.iter().chain(&self.audio) {
+            all.extend(crate::maya::crypto::sha256(m).unwrap_or_default());
+        }
+        crate::maya::crypto::sha256(&all).map(|h| crate::maya::crypto::hex(&h)).unwrap_or_default()
+    }
+}
+
+/// The person's "yes, this once": the only way media gets into a request. Made only by `redeem`.
+pub struct MediaGrant(());
+
+/// What a "Send this media online once" button stands for: the person, the place, the exact text and media.
+pub fn media_key(owner: &str, to: &str, message: &str, media: &MediaSet) -> String {
+    let h = crate::maya::crypto::sha256(format!("media\u{1f}{owner}\u{1f}{to}\u{1f}{message}\u{1f}{}", media.fingerprint()).as_bytes())
+        .map(|h| crate::maya::crypto::hex(&h))
+        .unwrap_or_default();
+    h.chars().take(32).collect()
+}
+
+/// Takes the button's key out of `held` (so it works once) if it is still fresh and stands for this exact message.
+pub fn redeem(held: &mut std::collections::HashMap<String, std::time::Instant>, key: &str, expected: &str, life: std::time::Duration) -> Option<MediaGrant> {
+    let made = held.remove(key)?;
+    (made.elapsed() < life && key == expected).then_some(MediaGrant(()))
+}
+
+fn request_body_media(model: &str, max_tokens: u32, payload: &str, media: &MediaSet) -> String {
+    let mime = |b: &[u8]| if b.starts_with(&[0xFF, 0xD8, 0xFF]) { "image/jpeg" } else if b.starts_with(b"\x89PNG") { "image/png" } else { "image/webp" };
+    let b64 = crate::maya::omni::base64_std::encode;
+    let mut parts = vec![serde_json::json!({ "type": "text", "text": payload })];
+    parts.extend(media.images.iter().map(|i| serde_json::json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", mime(i), b64(i)) } })));
+    parts.extend(media.audio.iter().map(|a| serde_json::json!({ "type": "input_audio", "input_audio": { "data": b64(a), "format": "wav" } })));
+    serde_json::json!({ "model": model, "max_tokens": max_tokens, "messages": [{ "role": "user", "content": parts }] }).to_string()
+}
+
+/// As `send`, with pictures or a sound clip. The grant is the person's yes for this message only.
+#[allow(clippy::too_many_arguments)]
+pub fn send_media(
+    space: &Path,
+    keys_dir: &Path,
+    settings: &RunSettings,
+    to: &Thinking,
+    env: &RoutingEnvelope,
+    caller: &Caller,
+    ok: Option<&str>,
+    max_tokens: u32,
+    _grant: MediaGrant,
+    media: &MediaSet,
+    transport: &dyn Transport,
+) -> Result<Reply, SendError> {
+    if let Some(why) = media.problem() {
+        return Err(SendError::NotAllowed(why.into()));
+    }
+    send_inner(space, keys_dir, settings, to, env, caller, ok, max_tokens, Some(media), transport)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn send(
     space: &Path,
@@ -42,8 +173,25 @@ pub fn send(
     settings: &RunSettings,
     to: &Thinking,
     env: &RoutingEnvelope,
+    caller: &Caller,
+    ok: Option<&str>,
     max_tokens: u32,
-    already_flagged: bool,
+    transport: &dyn Transport,
+) -> Result<Reply, SendError> {
+    send_inner(space, keys_dir, settings, to, env, caller, ok, max_tokens, None, transport)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_inner(
+    space: &Path,
+    keys_dir: &Path,
+    settings: &RunSettings,
+    to: &Thinking,
+    env: &RoutingEnvelope,
+    caller: &Caller,
+    ok: Option<&str>,
+    max_tokens: u32,
+    media: Option<&MediaSet>,
     transport: &dyn Transport,
 ) -> Result<Reply, SendError> {
     run_mode::allows(settings, to).map_err(|e| SendError::NotAllowed(e.into()))?;
@@ -56,24 +204,57 @@ pub fn send(
     };
     let info = keys::find(keys_dir, key_id).ok_or_else(|| SendError::NotAllowed("That key has been removed".into()))?;
 
-    let out = Outbound { task: env.payload.clone(), context: Vec::new(), tools: Vec::new() };
-    if let Err(reason) = gateway::check(&out, already_flagged) {
-        let mut entry = EgressEntry::new(&info.label, &env.payload, Some(&reason)).map_err(SendError::Failed)?;
-        entry.nodes.clone_from(&env.node_ids);
-        gateway::log_egress(space, &entry).map_err(SendError::Failed)?;
-        return Err(SendError::Flagged(reason));
-    }
+    // The one door: nothing below runs unless `authorize` cleared this text.
+    let finding = |verdict: &str, e: &mut EgressEntry| {
+        let s = env.scrubbed();
+        e.nodes.clone_from(&env.node_ids);
+        e.redacted_bytes = s.secret_bytes;
+        e.secrets = s.secrets;
+        e.secret_kinds = s.secret_kinds.iter().map(|k| (*k).to_string()).collect();
+        e.verdict = verdict.into();
+    };
+    let cleared = match gateway::authorize_scrubbed(caller, to, &[], env.scrubbed(), ok) {
+        Ok(c) => c,
+        Err(e) => {
+            // Every find is on record when it is found, also when the person then cancels. If it
+            // can't be recorded, no preview is shown.
+            let (verdict, flag, shown) = match &e {
+                GatewayError::NeedsRedactionOk { preview, .. } => ("waiting_for_review", None, preview.as_str()),
+                GatewayError::UnclosedKey => ("blocked", None, ""),
+                GatewayError::Flagged(r) => ("blocked", Some(r), env.payload.as_str()),
+                _ => ("", None, ""),
+            };
+            if !verdict.is_empty() {
+                let mut entry = EgressEntry::new(&info.label, shown, flag).map_err(SendError::Failed)?;
+                finding(verdict, &mut entry);
+                entry.allowed = false;
+                entry.agent.clone_from(&caller.agent_id);
+                gateway::log_egress(space, &entry).map_err(|e| SendError::Failed(format!("The record of what leaves this computer can't be written, so nothing was sent: {e}")))?;
+            }
+            return Err(match e {
+                GatewayError::NeedsRedactionOk { preview, key, kinds, .. } => SendError::NeedsReview { preview, key, provider: info.label.clone(), kinds },
+                GatewayError::UnclosedKey => SendError::UnclosedKey,
+                GatewayError::Flagged(r) => SendError::Flagged(r),
+                GatewayError::OfflineLocked => SendError::NotAllowed(gateway::OFFLINE_LOCKED.into()),
+                GatewayError::NotAllowed(m) => SendError::NotAllowed(m),
+                GatewayError::Confidential(n) => SendError::NotAllowed(format!("'{n}' is confidential and stays on this computer")),
+                GatewayError::OverBudget { asked, most } => SendError::NotAllowed(format!("This needs about {asked} tokens but only {most} are allowed")),
+            });
+        }
+    };
     let key = keys::secret(keys_dir, key_id).map_err(SendError::NotAllowed)?;
-    let body = request_body(&info.model, max_tokens, &env.payload);
+    let body = match media {
+        Some(m) => request_body_media(&info.model, max_tokens, cleared.payload(), m),
+        None => request_body(&info.model, max_tokens, cleared.payload()),
+    };
     // Logged before sending: if it can't be recorded, it doesn't leave.
-    let mut entry = EgressEntry::new(&info.label, &body, None).map_err(SendError::Failed)?;
-    entry.nodes.clone_from(&env.node_ids);
+    let entry = cleared.log_entry(&info.label, &body, &caller.agent_id).map_err(SendError::Failed)?;
     gateway::log_egress(space, &entry).map_err(SendError::Failed)?;
 
     let url = format!("{}/chat/completions", info.base_url);
     let (status, text) = transport.post(&url, &key, &body).map_err(SendError::Failed)?;
-    let mut reply = read_reply(status, &text).map_err(SendError::Failed)?;
-    reply.text = Scrubbed { text: String::new(), map: env.map.clone() }.restore(&reply.text);
+    let mut reply = read_reply(status, &text)?;
+    reply.text = Scrubbed { map: env.map.clone(), ..Scrubbed::default() }.restore(&reply.text);
     Ok(reply)
 }
 
@@ -88,8 +269,12 @@ pub fn videos(
     paths: &[String],
     words: &str,
     already_flagged: bool,
+    lock: &gateway::OfflineLock,
     transport: &(dyn Transport + Send + Sync),
 ) -> Result<Vec<serde_json::Value>, SendError> {
+    if lock.is_on() {
+        return Err(SendError::NotAllowed(gateway::OFFLINE_LOCKED.into()));
+    }
     let info = keys::find(keys_dir, key_id)
         .filter(|k| k.kind == keys::ProviderKind::Videos)
         .ok_or_else(|| SendError::NotAllowed("That key has been removed".into()))?;
@@ -142,7 +327,7 @@ pub fn ask_local(
     .to_string();
     let url = format!("{}/chat/completions", info.base_url);
     let (status, text) = transport.post(&url, &key, &body).map_err(SendError::Failed)?;
-    read_reply(status, &text).map_err(SendError::Failed)
+    read_reply(status, &text)
 }
 
 /// The exact bytes sent, so "what was sent" can be rebuilt and checked against the log's hash.
@@ -156,23 +341,35 @@ pub fn request_body(model: &str, max_tokens: u32, payload: &str) -> String {
 }
 
 /// Plain messages only: a provider's error body is not shown, as it may echo the request.
-fn read_reply(status: u16, body: &str) -> Result<Reply, String> {
+fn read_reply(status: u16, body: &str) -> Result<Reply, SendError> {
+    let failed = |m: &str| SendError::Failed(m.to_string());
     match status {
         200 => {}
-        401 | 403 => return Err("The provider refused the key. Check it in Settings.".into()),
-        404 => return Err("The provider has no model or address like that. Check them in Settings.".into()),
-        429 => return Err("The provider says to slow down, or the account is out of credit.".into()),
-        s => return Err(format!("The provider answered with error {s}.")),
+        400 => return Err(SendError::Rejected("The provider didn't accept this request (error 400).".into())),
+        401 | 403 => return Err(SendError::Rejected("The provider refused the key. Check it in Settings.".into())),
+        404 => return Err(failed("The provider has no model or address like that. Check them in Settings.")),
+        429 => return Err(failed("The provider says to slow down, or the account is out of credit.")),
+        s => return Err(SendError::Failed(format!("The provider answered with error {s}."))),
     }
-    let v: serde_json::Value = serde_json::from_str(body).map_err(|_| "The provider's answer was cut off or unreadable.".to_string())?;
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|_| failed("The provider's answer was cut off or unreadable."))?;
     let text = v["choices"][0]["message"]["content"].as_str().filter(|t| !t.is_empty());
     let tokens = v["usage"]["total_tokens"].as_u64().and_then(|t| u32::try_from(t).ok()).unwrap_or(0);
-    text.map(|t| Reply { text: t.to_string(), tokens }).ok_or_else(|| "The provider sent an empty answer.".into())
+    text.map(|t| Reply { text: t.to_string(), tokens }).ok_or_else(|| failed("The provider sent an empty answer."))
 }
 
 /// HTTPS through Windows' own library: certificates are checked and redirects are not followed
 /// (a redirect could carry the key to another host).
-pub struct WinHttp;
+#[derive(Clone, Default)]
+pub struct WinHttp {
+    lock: gateway::OfflineLock,
+}
+
+impl WinHttp {
+    /// Every request it makes first asks `lock`, so with Offline Lock on nothing leaves.
+    pub fn new(lock: gateway::OfflineLock) -> Self {
+        Self { lock }
+    }
+}
 
 /// Downloads follow redirects (model hosts use a second address) and carry no key.
 #[cfg(windows)]
@@ -206,9 +403,11 @@ mod http {
         request: Handle,
         _connect: Handle,
         _session: Handle,
+        lock: super::gateway::OfflineLock,
+        local: bool,
     }
 
-    pub fn request(verb: &str, url: &str, headers: &str, body: &[u8], follow: bool) -> Result<Response, String> {
+    pub fn request(lock: &super::gateway::OfflineLock, verb: &str, url: &str, headers: &str, body: &[u8], follow: bool) -> Result<Response, String> {
         let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(rest), _) => (true, rest),
             (None, Some(rest)) => (false, rest),
@@ -219,6 +418,10 @@ mod http {
             Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "Bad port in the address")?),
             None => (authority, if secure { 443 } else { 80 }),
         };
+        // Before any address lookup: with Offline Lock on, only this computer can be reached.
+        if lock.is_on() && (secure || !matches!(host, "127.0.0.1" | "localhost")) {
+            return Err(super::gateway::OFFLINE_LOCKED.into());
+        }
         // Plain http would show the prompt and key to the network, so it stays on this computer.
         if !secure && (follow || !matches!(host, "127.0.0.1" | "localhost")) {
             return Err("Only https:// addresses are used".into());
@@ -251,7 +454,7 @@ mod http {
             {
                 return Err(DOWN.into());
             }
-            Ok(Response { request, _connect: connect, _session: session })
+            Ok(Response { request, _connect: connect, _session: session, lock: lock.clone(), local: !secure })
         }
     }
 
@@ -271,6 +474,10 @@ mod http {
         pub fn read(&self, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
             let mut chunk = vec![0u8; 64 * 1024];
             loop {
+                // Switched on during a download or an answer: it stops here, and what arrived stays.
+                if !self.local && self.lock.is_on() {
+                    return Err(super::gateway::OFFLINE_LOCKED.into());
+                }
                 let mut got = 0u32;
                 // SAFETY: the buffer is 64 KiB, the length passed.
                 if unsafe { w::WinHttpReadData(self.request.0, chunk.as_mut_ptr().cast(), 64 * 1024, &mut got) } == 0 {
@@ -304,11 +511,11 @@ impl Transport for WinHttp {
     fn post(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String> {
         let auth = if key.is_empty() { String::new() } else { format!("\r\nAuthorization: Bearer {key}") };
         let headers = format!("Content-Type: application/json{auth}");
-        read_text(&http::request("POST", url, &headers, body.as_bytes(), false)?)
+        read_text(&http::request(&self.lock, "POST", url, &headers, body.as_bytes(), false)?)
     }
 
     fn lookup(&self, url: &str, key: &str) -> Result<(u16, String), String> {
-        read_text(&http::request("GET", url, &format!("X-Goog-Api-Key: {key}"), &[], false)?)
+        read_text(&http::request(&self.lock, "GET", url, &format!("X-Goog-Api-Key: {key}"), &[], false)?)
     }
 }
 
@@ -316,7 +523,7 @@ impl Transport for WinHttp {
 impl Fetch for WinHttp {
     fn get(&self, url: &str, from: u64, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
         let range = if from > 0 { format!("Range: bytes={from}-") } else { String::new() };
-        let response = http::request("GET", url, &range, &[], true)?;
+        let response = http::request(&self.lock, "GET", url, &range, &[], true)?;
         match (response.status()?, from) {
             (206, 1..) | (200, 0) => response.read(sink),
             (200, _) => Err(download::NO_RESUME.into()),
@@ -381,12 +588,39 @@ pub(crate) mod tests {
     }
 
     fn env(payload: &str) -> RoutingEnvelope {
-        RoutingEnvelope { payload: payload.into(), node_ids: vec!["c1".into()], map: vec![("EMAIL_1".into(), "a@b.com".into())] }
+        RoutingEnvelope {
+            payload: payload.into(),
+            node_ids: vec!["c1".into()],
+            map: vec![("EMAIL_1".into(), "a@b.com".into())],
+            secrets: 0,
+            secret_bytes: 0,
+            secret_kinds: Vec::new(),
+            unclosed_key: false,
+        }
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            owner_user_id: "asha".into(),
+            workspace_kind: crate::maya::accounts::AccountKind::Personal,
+            agent_id: String::new(),
+            privacy_tier: gateway::PrivacyTier::Normal,
+            token_budget: usize::MAX,
+            online_allowed: true,
+            session_flagged: false,
+            lock: gateway::OfflineLock::default(),
+        }
+    }
+
+    /// What the scrubber makes of a message, as `online_chat` hands it over.
+    fn scrubbed_env(text: &str) -> RoutingEnvelope {
+        let s = crate::maya::scrub::scrub(text, &[]);
+        RoutingEnvelope { payload: s.text, node_ids: Vec::new(), map: s.map, secrets: s.secrets, secret_bytes: s.secret_bytes, secret_kinds: s.secret_kinds, unclosed_key: s.unclosed_key }
     }
 
     fn go(s: &Set, mode: RunMode, payload: &str, stub: &Stub) -> Result<Reply, SendError> {
         let settings = RunSettings { mode, no_internet: false };
-        send(&s.dir, &s.dir, &settings, &s.to, &env(payload), 64, false, stub)
+        send(&s.dir, &s.dir, &settings, &s.to, &env(payload), &caller(), None, 64, stub)
     }
 
     #[test]
@@ -405,6 +639,92 @@ pub(crate) mod tests {
         assert!(stub.calls.borrow().is_empty());
         let log = std::fs::read_to_string(s.dir.join("egress.jsonl")).unwrap();
         assert!(log.contains(r#""allowed":false"#) && log.contains("c1") && !log.contains("hunter2"), "{log}");
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    fn send_text(s: &Set, text: &str, ok: Option<&str>, stub: &Stub) -> Result<Reply, SendError> {
+        let settings = RunSettings { mode: RunMode::Online, no_internet: false };
+        send(&s.dir, &s.dir, &settings, &s.to, &scrubbed_env(text), &caller(), ok, 64, stub)
+    }
+
+    /// A connection that must never be used.
+    struct Never;
+
+    impl Transport for Never {
+        fn post(&self, _: &str, _: &str, _: &str) -> Result<(u16, String), String> {
+            panic!("a request reached the transport while Offline Lock was on");
+        }
+        fn lookup(&self, _: &str, _: &str) -> Result<(u16, String), String> {
+            panic!("a search reached the transport while Offline Lock was on");
+        }
+    }
+
+    #[test]
+    fn test_with_the_lock_on_nothing_reaches_the_transport_or_the_real_http() {
+        let s = set("locked");
+        let lock = gateway::OfflineLock::load(&s.dir);
+        lock.set(&s.dir, true, "me", "page").unwrap();
+        let on = Caller { lock: lock.clone(), ..caller() };
+        let settings = RunSettings { mode: RunMode::Online, no_internet: false };
+        let r = send(&s.dir, &s.dir, &settings, &s.to, &env("hello"), &on, None, 64, &Never);
+        assert!(matches!(r, Err(SendError::NotAllowed(m)) if m == gateway::OFFLINE_LOCKED));
+        let k = keys::add(&s.dir, ProviderKind::Videos, "Tube", "https://www.googleapis.com/youtube/v3", "videos", KEY).unwrap();
+        let r = videos(&s.dir, &s.dir, &settings, &k.id, &["search".to_string()], "cats", false, &lock, &Never);
+        assert!(matches!(r, Err(SendError::NotAllowed(m)) if m == gateway::OFFLINE_LOCKED));
+        // The real transport refuses before any address lookup; this computer stays reachable.
+        let real = WinHttp::new(lock.clone());
+        assert_eq!(real.post("https://api.example.invalid/v1", "k", "{}").unwrap_err(), gateway::OFFLINE_LOCKED);
+        assert_eq!(real.get("https://huggingface.co/x", 0, &mut |_| Ok(())).unwrap_err(), gateway::OFFLINE_LOCKED);
+        assert_ne!(real.post("http://127.0.0.1:1/v1", "", "{}").unwrap_err(), gateway::OFFLINE_LOCKED, "loopback is not the internet");
+        assert!(gateway::read_egress(&s.dir, 9).is_empty(), "nothing was logged as leaving");
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[test]
+    fn test_a_secret_waits_for_send_redacted_and_nothing_is_sent_by_itself() {
+        let (s, stub) = (set("review"), Stub::answering("fine"));
+        let text = "my login is password=hunter2 please check";
+        let Err(SendError::NeedsReview { preview, key, kinds, .. }) = send_text(&s, text, None, &stub) else { panic!("no preview") };
+        assert!(stub.calls.borrow().is_empty(), "nothing is sent without the person's answer");
+        assert_eq!(preview, "my login is password=SECRET_1 please check", "the preview is the text that would be sent");
+        assert_eq!(kinds, ["password"]);
+        // Found, then cancelled: one line, with the kind but never the secret or the preview.
+        let log = std::fs::read_to_string(s.dir.join("egress.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("waiting_for_review") && log.contains("password") && !log.contains("hunter2") && !log.contains("SECRET_1"), "{log}");
+        // Another message, another person, a wrong key: each is a new preview and nothing is sent.
+        assert!(matches!(send_text(&s, "other password=hunter2", Some(&key), &stub), Err(SendError::NeedsReview { .. })));
+        assert!(matches!(send_text(&s, text, Some("not-the-key"), &stub), Err(SendError::NeedsReview { .. })));
+        let other = Caller { owner_user_id: "ravi".into(), ..caller() };
+        let settings = RunSettings { mode: RunMode::Online, no_internet: false };
+        assert!(matches!(send(&s.dir, &s.dir, &settings, &s.to, &scrubbed_env(text), &other, Some(&key), 64, &stub), Err(SendError::NeedsReview { .. })));
+        assert!(stub.calls.borrow().is_empty());
+        // The accepted preview goes, once; what goes holds SECRET_1 and not the password.
+        assert!(send_text(&s, text, Some(&key), &stub).is_ok());
+        let sent = stub.calls.borrow()[0].2.clone();
+        assert!(sent.contains("SECRET_1") && !sent.contains("hunter2"), "{sent}");
+        let last = gateway::read_egress(&s.dir, 1).remove(0);
+        assert_eq!((last.verdict.as_str(), last.secrets, last.allowed), ("sent_after_review", 1, true));
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[test]
+    fn test_an_unclosed_key_block_has_no_way_to_be_sent() {
+        let (s, stub) = (set("unclosed"), Stub::answering("x"));
+        let text = "see -----BEGIN RSA PRIVATE KEY-----\nMIIE";
+        assert!(matches!(send_text(&s, text, None, &stub), Err(SendError::UnclosedKey)));
+        assert!(matches!(send_text(&s, text, Some("anything"), &stub), Err(SendError::UnclosedKey)));
+        assert!(stub.calls.borrow().is_empty());
+        assert!(std::fs::read_to_string(s.dir.join("egress.jsonl")).unwrap().contains("blocked"));
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[test]
+    fn test_no_preview_is_shown_when_the_find_cannot_be_logged() {
+        let (s, stub) = (set("nolog2"), Stub::answering("x"));
+        std::fs::create_dir_all(s.dir.join("egress.jsonl")).unwrap();
+        assert!(matches!(send_text(&s, "password=hunter2", None, &stub), Err(SendError::Failed(_))));
+        assert!(stub.calls.borrow().is_empty());
         let _ = std::fs::remove_dir_all(&s.dir);
     }
 
@@ -438,14 +758,14 @@ pub(crate) mod tests {
         let s = set("local");
         let k = keys::add(&s.dir, ProviderKind::LocalServer, "Ollama", &format!("http://127.0.0.1:{port}/v1"), "llama3", "").unwrap();
         let offline = RunSettings { mode: RunMode::Offline, no_internet: true };
-        let reply = ask_local(&s.dir, &offline, &k.id, "be short", "hello", 16, &WinHttp).unwrap();
+        let reply = ask_local(&s.dir, &offline, &k.id, "be short", "hello", 16, &WinHttp::default()).unwrap();
         assert_eq!(reply.text, "hi");
         let sent = served.join().unwrap();
         assert!(sent.starts_with("POST /v1/chat/completions") && !sent.contains("Authorization"), "{sent}");
         assert!(gateway::read_egress(&s.dir, 9).is_empty(), "nothing left the computer");
         let online = RunSettings { mode: RunMode::Online, no_internet: false };
-        assert!(matches!(ask_local(&s.dir, &online, &k.id, "a", "b", 16, &WinHttp), Err(SendError::NotAllowed(_))));
-        assert!(WinHttp.post("http://example.com/v1", "", "{}").is_err(), "plain http stays on this computer");
+        assert!(matches!(ask_local(&s.dir, &online, &k.id, "a", "b", 16, &WinHttp::default()), Err(SendError::NotAllowed(_))));
+        assert!(WinHttp::default().post("http://example.com/v1", "", "{}").is_err(), "plain http stays on this computer");
         let _ = std::fs::remove_dir_all(&s.dir);
     }
 
@@ -461,11 +781,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_400_and_401_stop_and_429_or_5xx_may_change_place() {
+        for status in [400, 401, 403] {
+            assert!(matches!(read_reply(status, "x"), Err(SendError::Rejected(_))), "{status}");
+        }
+        for status in [429, 500, 502, 503] {
+            assert!(matches!(read_reply(status, "x"), Err(SendError::Failed(_))), "{status}");
+        }
+    }
+
+    #[test]
     fn test_bad_answers_become_plain_messages_without_the_key() {
         let s = set("bad");
         for (status, body) in [(401, KEY), (429, "x"), (500, "x"), (200, "{\"choices\":[{\"mess"), (200, ""), (200, "{}")] {
             let stub = Stub { status, body: body.into(), calls: RefCell::default() };
-            let Err(SendError::Failed(msg)) = go(&s, RunMode::Online, "hello", &stub) else { panic!("{status} {body}") };
+            let (Err(SendError::Failed(msg)) | Err(SendError::Rejected(msg))) = go(&s, RunMode::Online, "hello", &stub) else { panic!("{status} {body}") };
             assert!(!msg.is_empty() && !msg.contains(KEY), "{msg}");
         }
         let _ = std::fs::remove_dir_all(&s.dir);
@@ -475,19 +805,19 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "uses the internet"]
     fn test_the_real_site_gives_size_hash_and_parts() {
-        let found = download::list(&WinHttp, "unsloth/Qwen3-0.6B-GGUF").unwrap();
+        let found = download::list(&WinHttp::default(), "unsloth/Qwen3-0.6B-GGUF").unwrap();
         found.iter().for_each(|v| println!("{} {} {}", v.name, v.bytes, v.parts.len()));
         assert!(found.len() > 3 && found[0].bytes > 100_000_000 && found.iter().all(download::Variant::checkable));
         let small = download::hf_url("openai/whisper-tiny", "config.json").unwrap();
         let mut all = Vec::new();
-        WinHttp.get(&small, 0, &mut |c| {
+        WinHttp::default().get(&small, 0, &mut |c| {
             all.extend_from_slice(c);
             Ok(())
         })
         .unwrap();
         assert!(all.starts_with(b"{"));
         let mut rest = Vec::new();
-        WinHttp.get(&small, 10, &mut |c| {
+        WinHttp::default().get(&small, 10, &mut |c| {
             rest.extend_from_slice(c);
             Ok(())
         })

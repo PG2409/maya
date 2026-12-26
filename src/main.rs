@@ -826,168 +826,6 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    if command == "graph1-bench" {
-        let mut model_opt: Option<std::path::PathBuf> = None;
-        let mut n_per_cell = 20usize;
-        let mut out_md = std::path::PathBuf::from("docs/graph1_bench.md");
-        let mut shree_opt: Option<std::path::PathBuf> = None;
-        let mut vram_cap_mb: Option<usize> = None;
-        let mut ram_cap_mb: Option<usize> = None;
-        let mut i = 0;
-        while i < raw_args.len() {
-            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
-                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
-                i += 2;
-            } else if raw_args[i] == "--n" && i + 1 < raw_args.len() {
-                if let Ok(n) = raw_args[i + 1].parse::<usize>() {
-                    n_per_cell = n.max(1);
-                }
-                i += 2;
-            } else if raw_args[i] == "--out" && i + 1 < raw_args.len() {
-                out_md = std::path::PathBuf::from(&raw_args[i + 1]);
-                i += 2;
-            } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
-                shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
-                i += 2;
-            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
-                vram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
-                i += 2;
-            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
-                ram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-        let model_dir = model_opt.ok_or_else(|| {
-            "Usage: sri graph1-bench --model <dir> [--n 20] [--out docs/graph1_bench.md] [--shree <profile.json>]".to_string()
-        })?;
-        let mut engine = sri::tefq_engine::TefqMoeEngine::load(
-            &model_dir,
-            sri::tefq_engine::TefqLoadOptions {
-                vram_cap_mb,
-                ram_cap_mb,
-                force_cpu: false,
-            },
-        )?;
-        let model_label = model_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tefq-model")
-            .to_string();
-        let jsonl_path = sri::maya::graph1::bench::default_bench_jsonl_path();
-        let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.2);
-        if let Some(path) = &shree_opt {
-            agent = agent.with_profile(sri::maya::shree::ShreeProfile::load(path)?)?;
-        }
-        let md = sri::maya::graph1::bench::run_graph1_bench(
-            &mut agent,
-            &model_label,
-            n_per_cell,
-            &jsonl_path,
-            &out_md,
-        )?;
-        println!("{md}");
-        return Ok(());
-    }
-
-    if command == "graph1" {
-        let mut model_opt: Option<std::path::PathBuf> = None;
-        let mut task_opt: Option<String> = None;
-        let mut emotion_on = true;
-        let mut steering_on = true;
-        let mut force_emotions = false;
-        let mut shree_opt: Option<std::path::PathBuf> = None;
-        let mut approve = false;
-        let mut vram_cap_mb: Option<usize> = None;
-        let mut ram_cap_mb: Option<usize> = None;
-        let mut i = 0;
-        while i < raw_args.len() {
-            if raw_args[i] == "--model" && i + 1 < raw_args.len() {
-                model_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
-                i += 2;
-            } else if raw_args[i] == "--task" && i + 1 < raw_args.len() {
-                task_opt = Some(raw_args[i + 1].clone());
-                i += 2;
-            } else if raw_args[i] == "--no-emotion" {
-                emotion_on = false;
-                i += 1;
-            } else if raw_args[i] == "--no-steer" {
-                steering_on = false;
-                i += 1;
-            } else if raw_args[i] == "--force-emotions" {
-                force_emotions = true;
-                i += 1;
-            } else if raw_args[i] == "--shree" && i + 1 < raw_args.len() {
-                shree_opt = Some(std::path::PathBuf::from(&raw_args[i + 1]));
-                i += 2;
-            } else if raw_args[i] == "--approve" {
-                approve = true;
-                i += 1;
-            } else if raw_args[i] == "--vram-cap-mb" && i + 1 < raw_args.len() {
-                vram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
-                i += 2;
-            } else if raw_args[i] == "--ram-cap-mb" && i + 1 < raw_args.len() {
-                ram_cap_mb = raw_args[i + 1].parse::<usize>().ok();
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-        let model_dir = model_opt.ok_or_else(|| {
-            "Usage: sri graph1 --model <dir> --task \"<text>\" [--shree <profile.json>] [--force-emotions] [--no-emotion] [--no-steer] [--approve]"
-                .to_string()
-        })?;
-        let task = task_opt.ok_or_else(|| {
-            "Usage: sri graph1 --model <dir> --task \"<text>\" [--shree <profile.json>] [--force-emotions] [--no-emotion] [--no-steer] [--approve]"
-                .to_string()
-        })?;
-        let mut engine = sri::tefq_engine::TefqMoeEngine::load(
-            &model_dir,
-            sri::tefq_engine::TefqLoadOptions {
-                vram_cap_mb,
-                ram_cap_mb,
-                force_cpu: false,
-            },
-        )?;
-        let mut agent = sri::maya::graph1::EngineAgent::new(&mut engine, 0.0);
-        if let Some(path) = &shree_opt {
-            agent = agent.with_profile(sri::maya::shree::ShreeProfile::load(path)?)?;
-        }
-        if force_emotions {
-            println!("WARNING: --force-emotions applies Shree vectors that did not pass every gate (research/demo only).");
-            agent.allow_unverified = true;
-        }
-        let steering_on = steering_on && sri::maya::graph1::Agent::steering_available(&agent, &["calm", "care", "vigilance"]);
-        let board_path = sri::maya::graph1::reputation::Leaderboard::default_path();
-        let mut board = sri::maya::graph1::reputation::Leaderboard::load(&board_path)?;
-        let res = sri::maya::graph1::run::run_graph1(
-            &mut agent,
-            &task,
-            &sri::maya::graph1::run::Graph1RunOptions {
-                emotion_on,
-                steering_on,
-                approve_irreversible: approve,
-                simulate_lease_expiry_first_node: false,
-            },
-            &mut board,
-        )?;
-        board.save(&board_path)?;
-        println!("```mermaid\n{}```", res.mermaid);
-        println!(
-            "\n--- Trace ({} nodes, emotion framing={}, Shree steering={}) ---",
-            res.node_count, emotion_on, steering_on
-        );
-        for line in &res.trace_lines {
-            println!("{line}");
-        }
-        if let Some(lp) = &res.log_path {
-            println!("[LOG] {}", lp.display());
-        }
-        println!("\n--- Final Answer ---\n{}", res.final_answer);
-        return Ok(());
-    }
-
     if command == "user" {
         let usage = "Usage:\n  sri user add --kind office|personal --name <name> [--email <address>] [--admin]   (asks for the password)\n  sri user set --name <name> [--email <address> | --no-email] [--admin | --no-admin]\nWith an email set, every sign-in also needs the code emailed to it (needs SRI_SMTP_USER and SRI_SMTP_PASS on the server).";
         let mut kind = None;
@@ -1159,6 +997,10 @@ fn run() -> Result<(), String> {
             out.report.display()
         );
         return Ok(());
+    }
+
+    if command == "offline" {
+        return offline_command(raw_args.first().map(String::as_str));
     }
 
     if command == "list" || command == "pull" {
@@ -1608,6 +1450,36 @@ fn say(text: &str) {
 }
 
 /// `sri list` and `sri pull <owner/name> [variant]`: the Models page without the page.
+/// `sri offline on|off|status`: the same rule as the page, with a name and password and no emailed code.
+fn offline_command(what: Option<&str>) -> Result<(), String> {
+    use sri::maya::{accounts::AccountStore, app::AppState, gateway};
+    let root = AppState::default_root();
+    let lock = gateway::OfflineLock::load(&root);
+    let file = gateway::read_lock(&root);
+    match what {
+        Some("status") => {
+            println!("Offline Lock is {}.", if lock.is_on() { "on" } else { "off" });
+            if let gateway::LockFile::Set { by, at, .. } = &file {
+                println!("Last switched by account {by} at {at} (seconds since 1970).");
+            }
+            Ok(())
+        }
+        Some(w @ ("on" | "off")) => {
+            let store = AccountStore::load(&AppState::accounts_path(&root))?;
+            let mut name = String::new();
+            print!("Account name: ");
+            io::stdout().flush().map_err(|e| e.to_string())?;
+            io::stdin().read_line(&mut name).map_err(|e| e.to_string())?;
+            let pw = sri::maya::accounts::read_password("Password: ")?;
+            let who = store.verify(name.trim(), &pw).ok_or("Wrong name or password")?;
+            gateway::switch_lock(&root, &lock, w == "on", who, &store, "command")?;
+            println!("Offline Lock is now {w}.{}", if w == "off" { " Start Maya again." } else { "" });
+            Ok(())
+        }
+        _ => Err("Usage: sri offline on|off|status".into()),
+    }
+}
+
 fn models_command(pull: bool, args: &[String]) -> Result<(), String> {
     use sri::maya::{download, models};
     let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
@@ -1635,7 +1507,7 @@ fn models_command(pull: bool, args: &[String]) -> Result<(), String> {
     if sri::maya::run_mode::cut_off(&root)? {
         return Err("\"No internet at all\" is on for an account here, so nothing can be downloaded".into());
     }
-    let site = sri::maya::online::WinHttp;
+    let site = sri::maya::online::WinHttp::new(sri::maya::gateway::OfflineLock::load(&root));
     let found = download::list(&site, repo)?;
     let one = if found.len() == 1 { found.first() } else { None };
     let Some(variant) = args.get(1).map_or(one, |name| found.iter().find(|v| &v.name == name)) else {

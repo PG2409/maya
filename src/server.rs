@@ -13,13 +13,43 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TEFQ_MAX_BODY_BYTES: usize = 1024 * 1024;
-/// For routes that carry sound or pictures: about two minutes of 16 kHz mono sound.
-const MEDIA_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Largest request body a route accepts.
+/// For the sound routes: about two minutes of 16 kHz mono sound.
+const SOUND_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// For chat with pictures and video, but only from a signed-in person or a caller with the API key.
+const MEDIA_MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+/// Chat requests this large that are read at the same time; a third is told to wait.
+const BIG_AT_ONCE: usize = 2;
+static BIG_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Holds one of the `BIG_AT_ONCE` places while a large request is read and answered.
+struct BigPlace;
+
+impl BigPlace {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        BIG_NOW.try_update(SeqCst, SeqCst, |n| (n < BIG_AT_ONCE).then_some(n + 1)).ok().map(|_| Self)
+    }
+}
+
+impl Drop for BigPlace {
+    fn drop(&mut self) {
+        BIG_NOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Largest request body a route accepts from someone who hasn't proved who they are.
 fn max_body(uri: &str) -> usize {
     match uri.split('?').next().unwrap_or(uri) {
-        "/api/chat" | "/api/voice" | "/v1/audio/transcriptions" | "/v1/chat/completions" => MEDIA_MAX_BODY_BYTES,
+        "/api/voice" | "/v1/audio/transcriptions" => SOUND_MAX_BODY_BYTES,
         _ => TEFQ_MAX_BODY_BYTES,
+    }
+}
+
+/// The same, once the caller has a session or the API key.
+fn max_body_signed_in(uri: &str) -> usize {
+    match uri.split('?').next().unwrap_or(uri) {
+        "/api/chat" | "/v1/chat/completions" => MEDIA_MAX_BODY_BYTES,
+        _ => max_body(uri),
     }
 }
 
@@ -57,6 +87,12 @@ fn last_message_images(body: &[u8]) -> Vec<String> {
     last_message_parts(&v, |p| p["image_url"]["url"].as_str().or_else(|| p["image_url"].as_str()))
 }
 
+/// The `data:` addresses of videos in the last message. A web address is never fetched.
+fn last_message_video(body: &[u8]) -> Vec<String> {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    last_message_parts(&v, |p| p["video_url"]["url"].as_str().or_else(|| p["video_url"].as_str()))
+}
+
 /// The sound clip payloads in the last message of a chat request.
 fn last_message_audio(body: &[u8]) -> Vec<String> {
     let v: Value = serde_json::from_slice(body).unwrap_or_default();
@@ -79,7 +115,7 @@ fn extract_openai_content_value(val: &Value) -> String {
                     continue;
                 }
                 let ty = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if matches!(ty, "image_url" | "input_image") || part.get("image_url").is_some() {
+                if matches!(ty, "image_url" | "input_image" | "video_url") || part.get("image_url").is_some() || part.get("video_url").is_some() {
                     has_image = true;
                 } else if ty == "input_audio" || part.get("input_audio").is_some() {
                     has_audio = true;
@@ -567,7 +603,11 @@ pub fn validate_tefq_request_limits(
     if content_length > limit {
         return Err((
             "413 Payload Too Large",
-            if limit == MEDIA_MAX_BODY_BYTES { r#"{"error":"Request body exceeds 4 MiB limit"}"# } else { r#"{"error":"Request body exceeds 1 MiB limit"}"# },
+            match limit {
+                MEDIA_MAX_BODY_BYTES => r#"{"error":"Request body exceeds 25 MiB limit"}"#,
+                SOUND_MAX_BODY_BYTES => r#"{"error":"Request body exceeds 4 MiB limit"}"#,
+                _ => r#"{"error":"Request body exceeds 1 MiB limit"}"#,
+            },
         ));
     }
     if let Some(mt) = max_tokens {
@@ -656,7 +696,31 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
         }
     }
 
-    if let Err((status, err_json)) = validate_tefq_request_limits(uri, content_length, None) {
+    // Large pictures and videos are read only from someone who has signed in or sent the API key.
+    let signed_in = if uri.starts_with("/api/") {
+        app.is_some_and(|a| crate::maya::app::signed_in(a, authorization.as_deref()))
+    } else {
+        api.is_some_and(|a| match &a.api_key {
+            Some(key) => bearer_matches(authorization.as_deref(), key),
+            None => origin_hdr.is_none(),
+        })
+    };
+    let limit_uri = |signed: bool| if signed { max_body_signed_in(uri) } else { max_body(uri) };
+    if content_length > limit_uri(signed_in) {
+        if !signed_in && content_length <= limit_uri(true) {
+            return write_http_json(&mut writer, "401 Unauthorized", r#"{"error":"Sign in, or send the API key, to send a request this large"}"#);
+        }
+        return write_http_json(&mut writer, "413 Payload Too Large", validate_tefq_request_limits(uri, content_length, None).err().map_or(r#"{"error":"Request body is too large"}"#, |e| e.1));
+    }
+    let _big = if content_length > max_body(uri) {
+        match BigPlace::take() {
+            Some(place) => Some(place),
+            None => return write_http_json(&mut writer, "503 Service Unavailable", r#"{"error":"Maya is reading other large requests. Try again in a moment"}"#),
+        }
+    } else {
+        None
+    };
+    if let Err((status, err_json)) = validate_tefq_request_limits(uri, content_length.min(max_body(uri)), None) {
         return write_http_json(&mut writer, status, err_json);
     }
 
@@ -708,7 +772,7 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
         let wav = extract_multipart_file(content_type.as_deref(), &body).unwrap_or(body);
         return match app_state.transcribe_wav(&wav) {
             Ok((text, _)) => write_http_json(&mut writer, "200 OK", &json!({ "text": text }).to_string()),
-            Err((status, msg)) => write_http_json(&mut writer, status, &json!({ "error": msg }).to_string()),
+            Err((status, msg)) => write_http_json(&mut writer, status.line(), &json!({ "error": msg }).to_string()),
         };
     }
 
@@ -757,7 +821,7 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let refused = |(status, body): crate::maya::app::Refusal| (status, body.to_string());
+        let refused = |r: crate::maya::app::Refusal| (r.status.line(), r.body.to_string());
         let current = api.model();
         let named = match asked_model(req.model.as_deref(), &current, &[]) {
             Asked::Any => None,
@@ -814,11 +878,40 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
         }
         // Pictures and sound clips are read before the model is taken, so others can use it meanwhile.
         let eyes = app.filter(|a| a.pictures());
-        let urls = if eyes.is_some() { last_message_images(&body) } else { Vec::new() };
+        let mut urls = if eyes.is_some() { last_message_images(&body) } else { Vec::new() };
+        let videos = last_message_video(&body);
+        // Nobody is here to press a button, so media never goes online and a model that can't see says so.
+        if eyes.is_none() && (!videos.is_empty() || !last_message_images(&body).is_empty()) {
+            return write_http_json(
+                &mut writer,
+                "400 Bad Request",
+                r#"{"error":"The model in use can't see pictures or video. Ask for one that can (GET /v1/models lists them); media is never sent online"}"#,
+            );
+        }
+        let mut video_note = None;
+        if let (Some(app), false) = (eyes, videos.is_empty()) {
+            if videos.len() > 1 || !urls.is_empty() {
+                return write_http_json(&mut writer, "400 Bad Request", r#"{"error":"Send pictures or one video in a message, not both"}"#);
+            }
+            let Some(bytes) = videos[0].strip_prefix("data:").and_then(|d| d.split_once(";base64,")).and_then(|(_, b)| crate::maya::app::decode_b64_public(b)) else {
+                return write_http_json(&mut writer, "400 Bad Request", r#"{"error":"A video must be sent as a data: URL"}"#);
+            };
+            let Some(python) = app.python() else {
+                return write_http_json(&mut writer, "503 Service Unavailable", r#"{"error":"Video needs Python, which is not set up"}"#);
+            };
+            match crate::maya::media::video_frames(&bytes, &python) {
+                Ok(frames) => {
+                    let at: Vec<String> = frames.iter().map(|(t, _)| format!("{t:.1} s")).collect();
+                    video_note = Some(format!("(The pictures are frames of one video, at {}.)", at.join(", ")));
+                    urls = frames.iter().map(|(_, j)| format!("data:image/jpeg;base64,{}", crate::maya::passkey::b64url(j).replace('-', "+").replace('_', "/"))).collect();
+                }
+                Err(e) => return write_http_json(&mut writer, "400 Bad Request", &json!({ "error": e }).to_string()),
+            }
+        }
         let clips = if eyes.is_some() { last_message_audio(&body) } else { Vec::new() };
         let seen = match eyes {
             Some(app) if !urls.is_empty() || !clips.is_empty() => {
-                let images = match crate::maya::app::decode_images(&urls, crate::maya::app::MAX_CHAT_IMAGES) {
+                let images = match crate::maya::app::decode_images(&urls, if video_note.is_some() { 8 } else { crate::maya::app::MAX_CHAT_IMAGES }) {
                     Ok(i) => i,
                     Err(e) => return write_http_json(&mut writer, "400 Bad Request", &json!({ "error": format!("{e} (as a data: URL)") }).to_string()),
                 };
@@ -838,6 +931,9 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
                         }
                     }
                     last.1 = s.to_string();
+                    if let Some(n) = &video_note {
+                        last.1 = format!("{n}\n{}", last.1);
+                    }
                 }
                 match app.look(turns, images, audio, &mut || !writer.gone()) {
                     Ok(look) => Some((app, look)),
@@ -1559,13 +1655,51 @@ mod tefq_server_tests {
     }
 
     #[test]
+    fn test_a_large_request_needs_the_key_and_only_two_are_read_at_once() {
+        let (state, _port) = api("bigkey", 256);
+        let api = ApiState { api_key: Some("0123456789abcdef".into()), ..ApiState::new(Arc::clone(&state), None) };
+        let post = |len: usize, auth: &str| {
+            let head = format!("POST /v1/chat/completions HTTP/1.1\r\n{auth}Content-Length: {len}\r\n\r\n");
+            let mut out = Vec::new();
+            // Only the header is supplied: a refusal must come before the body is read.
+            let _ = handle_tefq_http_connection(&api, None, Cursor::new(head.into_bytes()), &mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let twenty = 20 * 1024 * 1024;
+        assert!(post(twenty, "").contains("401 Unauthorized"), "no key, no 20 MiB");
+        assert!(post(twenty, "Authorization: Bearer wrongwrongwrong12\r\n").contains("401 Unauthorized"));
+        assert!(post(26 * 1024 * 1024, "Authorization: Bearer 0123456789abcdef\r\n").contains("413"), "26 MiB is too much even with the key");
+        assert!(post(2 * 1024 * 1024, "").contains("401"), "a stranger's 2 MiB asks for the key before a byte is read");
+        assert!(post(26 * 1024 * 1024, "").contains("413"));
+        let (a, b) = (BigPlace::take(), BigPlace::take());
+        assert!(a.is_some() && b.is_some());
+        assert!(post(twenty, "Authorization: Bearer 0123456789abcdef\r\n").contains("503"), "a third waits");
+        drop((a, b));
+        assert!(BigPlace::take().is_some(), "places are given back");
+    }
+
+    #[test]
+    fn test_a_model_that_cannot_see_says_so_instead_of_getting_a_note() {
+        let (_state, port) = api("noeyes", 256);
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        let body = json!({ "messages": [{ "role": "user", "content": [{ "type": "text", "text": "what?" }, { "type": "image_url", "image_url": { "url": png } }] }], "max_tokens": 4 });
+        let r = ask(port, "POST", "/v1/chat/completions", body.to_string().as_bytes());
+        assert!(r.starts_with("HTTP/1.1 400") && r.contains("can't see pictures or video"), "{r}");
+        let video = json!({ "messages": [{ "role": "user", "content": [{ "type": "video_url", "video_url": { "url": "data:video/mp4;base64,AAAA" } }] }], "max_tokens": 4 });
+        let r = ask(port, "POST", "/v1/chat/completions", video.to_string().as_bytes());
+        assert!(r.starts_with("HTTP/1.1 400") && r.contains("media is never sent online"), "{r}");
+    }
+
+    #[test]
     fn test_only_media_routes_take_large_bodies() {
         let (_state, port) = api("large", 256);
         let two_mib = vec![b'x'; 2 * 1024 * 1024];
         let r = ask(port, "POST", "/v1/audio/transcriptions", &two_mib);
         assert!(r.starts_with("HTTP/1.1 503"), "a 60 s recording must reach the voice check: {r}");
-        assert_eq!(max_body("/v1/chat/completions"), MEDIA_MAX_BODY_BYTES, "it can carry screenshots");
-        assert_eq!(max_body("/api/chat"), max_body("/v1/audio/transcriptions"));
+        assert_eq!(max_body_signed_in("/v1/chat/completions"), MEDIA_MAX_BODY_BYTES, "it can carry pictures and video");
+        assert_eq!(max_body_signed_in("/api/chat"), MEDIA_MAX_BODY_BYTES);
+        assert_eq!(max_body("/v1/chat/completions"), TEFQ_MAX_BODY_BYTES, "but not for a stranger");
+        assert_eq!(max_body("/api/voice"), max_body("/v1/audio/transcriptions"));
         assert_eq!(max_body("/api/chats/x/rename"), TEFQ_MAX_BODY_BYTES);
     }
 

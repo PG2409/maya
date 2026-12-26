@@ -110,13 +110,19 @@ pub fn find_voices(models_dir: &Path) -> Vec<PathBuf> {
     folders(models_dir).into_iter().filter(|d| is_voice(d)).collect()
 }
 
-/// The Pythons installed in the usual places. Nothing is started.
-pub fn find_pythons() -> Vec<PathBuf> {
+/// The Pythons installed in the usual places, then those of projects beside the models folder. Nothing is started.
+pub fn find_pythons(models_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
     // Windows' own "python.exe" there only opens the Store.
     dirs.retain(|d| !d.ends_with("WindowsApps"));
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         dirs.extend(folders(&PathBuf::from(local).join("Programs").join("Python")));
+    }
+    // Not at the top of a drive: every user of the computer may put folders there.
+    if let Some(home) = models_dir.and_then(Path::parent).filter(|p| p.parent().is_some()) {
+        let near = folders(home);
+        let deeper: Vec<PathBuf> = near.iter().flat_map(|d| folders(d)).collect();
+        dirs.extend(near.into_iter().chain(deeper).map(|d| d.join(".venv").join("Scripts")));
     }
     let mut out: Vec<PathBuf> = Vec::new();
     for exe in dirs.into_iter().filter(|d| d.is_absolute()).map(|d| d.join("python.exe")).filter(|p| p.is_file()) {
@@ -130,6 +136,20 @@ pub fn find_pythons() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's Python for speech stood in a project beside the models folder, and was never found.
+    #[test]
+    fn test_a_project_python_beside_the_models_is_found() {
+        let top = std::env::temp_dir().join(format!("maya_py_{}", std::process::id()));
+        let models = top.join("models");
+        let exe = top.join("new").join("mlquant").join(".venv").join("Scripts").join("python.exe");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "x").unwrap();
+        assert!(find_pythons(Some(&models)).contains(&exe));
+        assert!(!find_pythons(None).contains(&exe));
+        let _ = std::fs::remove_dir_all(&top);
+    }
 
     #[test]
     fn test_setup_is_kept_and_a_damaged_file_means_not_set_up() {

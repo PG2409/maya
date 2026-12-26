@@ -1,7 +1,15 @@
-// Loads the real ui/app.js against a small fake page and drives it: node tests/ui_shell.js (also run by tests/ui.rs).
+// Loads the real page script (ui/parts/*.part, joined as the server serves them) against a small fake page and drives it: node tests/ui_shell.js (also run by tests/ui.rs).
 const assert = require("assert"), fs = require("fs"), path = require("path"), vm = require("vm");
 const ui = (f) => fs.readFileSync(path.join(__dirname, "../ui", f), "utf8");
-const src = ui("app.js");
+const PARTS = ["state", "shell", "chat", "code", "drive", "models", "agents", "setup", "voice", "hud", "start"];
+// The server joins the same parts, in the same order, into the one /app.js it serves.
+assert.deepStrictEqual(fs.readdirSync(path.join(__dirname, "../ui/parts")).map((f) => f.replace(/\.part$/, "")).sort(), [...PARTS].sort(), "ui/parts holds exactly the listed parts");
+const served = [...fs.readFileSync(path.join(__dirname, "../src/maya/app.rs"), "utf8").matchAll(/ui\/parts\/(\w+)\.part/g)].map((m) => m[1]);
+assert.deepStrictEqual(served, PARTS, "src/maya/app.rs serves the parts in this order");
+let src = PARTS.map((p) => ui("parts/" + p + ".part")).join("");
+// The page may never run text as code.
+assert(!/\beval\(|new Function/.test(src), "app.js contains eval or new Function");
+new vm.Script(src, { filename: "app.js" });
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 // On a busy computer the time can be up before the page had its turn, so it always gets some turns.
 const sleep = async (ms) => { await pause(ms); for (let i = 0; i < 10; i++) await pause(0); };
@@ -62,6 +70,7 @@ function world(meExtra = {}, search = "") {
       if (url === "/api/chat") { const c = { ...JSON.parse(o.body), signal: o.signal }; log.chats.push(c); return chatReply(c); }
       if (url === "/api/voice") { log.voiceSignal = o.signal; return voiceReply(o); }
       if (url === "/api/mic/live") return { ok: true, status: 200, headers: { get: () => "text/event-stream" }, body: { getReader: () => ({ read: () => new Promise((r) => { ctx.live = (e) => r({ value: new TextEncoder().encode("data: " + JSON.stringify(e) + "\n\n"), done: false }); }) }) } };
+      if (url === "/api/offline") { const on = JSON.parse(o.body).on; log.offline = (log.offline || []).concat(on); if (me.offline_refuse && !on) return json({ error: "Only the person who switched Offline Lock on, or an administrator, can switch it off" }, 403); me.offline = { on, by_me: on, may_unlock: true }; return json(me.offline); }
       if (url === "/api/mic") { const b = JSON.parse(o.body); log.mic.push(b); if (typeof b.on === "boolean") me.mic = b.on; return json({}); }
       return json({});
     },
@@ -93,6 +102,24 @@ const open = async (meExtra) => { const w = world(meExtra); await sleep(50); ret
 const mic = async (w) => { w.key({ key: "m", ctrlKey: true }); await sleep(50); };
 
 const tests = {
+  async "signing out leaves nothing of the last person"() {
+    const w = await open();
+    w.setChatReply(() => sse([{ delta: "reply for ravi" }, { done: true, text: "reply for ravi" }]));
+    w.get("chat-input").value = "my private question";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+    assert.ok(all(w.get("chat-log")).some((e) => /private question/.test(e.textContent)), "the question was shown");
+    w.get("logout").L.click[0](); await sleep(60);
+    assert.equal(w.ctx.inside("token"), null);
+    assert.equal(w.ctx.inside("me"), null);
+    assert.equal(w.ctx.sessionStorage.getItem("maya_token"), null);
+    assert.equal(w.ctx.inside("pendingUnsent"), null);
+    // The next person gets a fresh page: nothing of the first one's chat is in it, and the old shell's keys are gone.
+    w.get("login-form").L.submit[0]({ preventDefault() {} }); await sleep(80);
+    assert.ok(!all(w.get("chat-log")).some((e) => /private question|reply for ravi/.test(e.textContent)), "the first person's chat is gone");
+    assert.equal(w.get("chat-input").value, "");
+    await mic(w);
+    assert.equal(w.log.openMics, 1, "one listener, not two");
+  },
   async "Esc closes the microphone"() {
     const w = await open();
     await mic(w);
@@ -157,6 +184,186 @@ const tests = {
     w.key({ key: "Escape" });
     assert.ok(w.log.chats[1].signal.aborted, "Esc did not stop the second answer");
     assert.ok(w.log.chats[0].signal.aborted, "the first answer keeps running with nothing to stop it");
+  },
+  async "the plus button is there even when the model reads only text, and a picture alone is sent with a question"() {
+    const w = await open({ pictures: false });
+    assert.equal(w.get("chat-pic").hidden, false);
+    w.ctx.Image = class { constructor() { this.naturalWidth = this.naturalHeight = 10; } set src(_) { setTimeout(() => this.onload(), 1); } };
+    w.ctx.URL = { createObjectURL: () => "blob:", revokeObjectURL() {} };
+    const make = w.ctx.document.createElement;
+    w.ctx.document.createElement = (t) => Object.assign(make(t), { toDataURL: () => "data:image/jpeg;base64,AA" });
+    let stopped = false;
+    w.get("chat-input").L.paste[0]({ clipboardData: { files: [{ type: "image/png", name: "shot.png", size: 340000 }] }, preventDefault() { stopped = true; } });
+    await sleep(30);
+    assert.ok(stopped, "paste was taken");
+    assert.equal(w.get("chat-pics").hidden, false);
+    assert.match(all(w.get("chat-pics")).map((e) => e.title || "").join(" "), /shot\.png · 332 KB/);
+    w.setChatReply(() => sse([{ delta: "a cat" }, { done: true, text: "a cat" }]));
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40);
+    assert.equal(w.log.chats[0].message, "What is in this picture?");
+    assert.equal(w.log.chats[0].images.length, 1);
+  },
+  async "a file Maya can't use says which one and why, and a third picture is left out"() {
+    const w = await open({ pictures: false });
+    w.ctx.Image = class { constructor() { this.naturalWidth = this.naturalHeight = 10; } set src(_) { setTimeout(() => this.onload(), 1); } };
+    w.ctx.URL = { createObjectURL: () => "blob:", revokeObjectURL() {} };
+    const make = w.ctx.document.createElement;
+    w.ctx.document.createElement = (t) => Object.assign(make(t), { toDataURL: () => "data:image/jpeg;base64,AA" });
+    const png = (n) => ({ type: "image/png", name: n, size: 10 });
+    w.get("chat-pic-file").L.change[0]({ target: { files: [png("a.png"), png("b.png"), png("c.png"), { type: "application/zip", name: "x.zip", size: 5 }, { type: "video/mp4", name: "huge.mp4", size: 30 * 1048576 }] } });
+    await sleep(60);
+    const note = w.get("chat-pic-note");
+    assert.equal(note.hidden, false);
+    assert.match(note.textContent, /c\.png was left out/);
+    assert.match(note.textContent, /x\.zip is not a PNG/);
+    assert.match(note.textContent, /huge\.mp4 is bigger than 25 MB/);
+    assert.equal(all(w.get("chat-pics")).filter((e) => e.className === "pic-thumb").length, 2);
+  },
+  async "when no model can look, the words and the picture go back into the box"() {
+    const w = await open({ pictures: false });
+    w.ctx.Image = class { constructor() { this.naturalWidth = this.naturalHeight = 10; } set src(_) { setTimeout(() => this.onload(), 1); } };
+    w.ctx.URL = { createObjectURL: () => "blob:", revokeObjectURL() {} };
+    const make = w.ctx.document.createElement;
+    w.ctx.document.createElement = (t) => Object.assign(make(t), { toDataURL: () => "data:image/jpeg;base64,AA" });
+    w.get("chat-pic-file").L.change[0]({ target: { files: [{ type: "image/png", name: "a.png", size: 10 }] } }); await sleep(30);
+    w.setChatReply(() => sse([{ error: "No model on this computer can see pictures." }]));
+    w.get("chat-input").value = "what is this?";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40);
+    assert.equal(w.get("chat-input").value, "what is this?");
+    assert.equal(w.get("chat-pics").hidden, false);
+    assert.equal(w.ctx.inside("chatPics.length"), 1);
+  },
+  async "an online answer can't take pictures, and one press asks the model on this computer instead"() {
+    const w = await open({ run_mode: "hybrid", cloud: "Mine" });
+    w.ctx.Image = class { constructor() { this.naturalWidth = this.naturalHeight = 10; } set src(_) { setTimeout(() => this.onload(), 1); } };
+    w.ctx.URL = { createObjectURL: () => "blob:", revokeObjectURL() {} };
+    const make = w.ctx.document.createElement;
+    w.ctx.document.createElement = (t) => Object.assign(make(t), { toDataURL: () => "data:image/jpeg;base64,AA" });
+    w.get("chat-pic-file").L.change[0]({ target: { files: [{ type: "image/png", name: "a.png", size: 10 }] } }); await sleep(30);
+    w.get("chat-cloud").checked = true;
+    w.setChatReply((c) => (c.cloud ? sse([{ error: "Pictures, videos and sound clips stay on this laptop. Switch to the model on this computer to ask about them." }]) : sse([{ delta: "a cat" }, { done: true, text: "a cat" }])));
+    w.get("chat-input").value = "what is this?";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40);
+    const press = all(w.get("chat-log")).find((e) => e.textContent === "Use the model on this computer");
+    assert.ok(press, "the button is offered");
+    press.L.click[0](); await sleep(40);
+    assert.equal(w.log.chats.length, 2);
+    assert.equal(w.log.chats[1].cloud, false);
+    assert.equal(w.log.chats[1].images.length, 1);
+  },
+  async "media goes online only after the one-use button, which the lock removes"() {
+    const w = await open({ run_mode: "hybrid", cloud: "Mine", pictures: false });
+    w.ctx.Image = class { constructor() { this.naturalWidth = this.naturalHeight = 10; } set src(_) { setTimeout(() => this.onload(), 1); } };
+    w.ctx.URL = { createObjectURL: () => "blob:", revokeObjectURL() {} };
+    const make = w.ctx.document.createElement;
+    w.ctx.document.createElement = (t) => Object.assign(make(t), { toDataURL: () => "data:image/jpeg;base64,AA" });
+    w.get("chat-pic-file").L.change[0]({ target: { files: [{ type: "image/png", name: "a.png", size: 10 }] } }); await sleep(30);
+    const offer = { to: "Mine", key: "mk", what: "1 picture" };
+    w.setChatReply((c) => (c.media_online ? sse([{ delta: "online answer" }, { done: true, text: "online answer" }])
+      : sse([{ error: "No model on this computer can see pictures.", media_online: offer }])));
+    w.get("chat-input").value = "what is this?";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40);
+    const find = (name) => all(w.get("chat-log")).find((e) => e.textContent === name && e.L && e.L.click);
+    assert.equal(w.log.chats[0].media_online, undefined, "nothing is sent online by asking");
+    assert.ok(find("Send this media online once"));
+    assert.match(all(w.get("chat-log")).map((e) => e.textContent).join(" "), /1 picture go to Mine\. Maya can't hide names or passwords/);
+    find("Send this media online once").L.click[0](); await sleep(40);
+    assert.equal(w.log.chats[1].media_online, "mk");
+    assert.equal(w.log.chats[1].images.length, 1, "the same picture, once");
+    assert.equal(w.ctx.inside("mediaButtons.length"), 0, "one press, one button");
+    // A button already on the page goes when the lock goes on.
+    w.setChatReply(() => sse([{ error: "No model on this computer can see pictures.", media_online: offer }]));
+    w.ctx.inside("chatPics = [\"data:image/jpeg;base64,AA\"]");
+    w.get("chat-input").value = "again?";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40);
+    assert.equal(w.ctx.inside("mediaButtons.length"), 1);
+    w.ctx.inside("setOffline(true)");
+    assert.equal(w.ctx.inside("mediaButtons.length"), 0, "the lock removes it");
+  },
+  async "the page colours are the four chosen ones as variables, and every text colour reads at 4.5 to 1"() {
+    const css = require("fs").readFileSync(require("path").join(__dirname, "..", "ui", "app.css"), "utf8");
+    const root = css.slice(css.indexOf(":root"), css.indexOf("}", css.indexOf(":root")));
+    const v = (name) => (root.match(new RegExp("--" + name + ":\\s*(#[0-9A-Fa-f]{6})")) || [])[1];
+    assert.deepEqual([v("bg"), v("surface-1"), v("ink"), v("accent")].map((s) => s.toUpperCase()), ["#000000", "#0D1117", "#E6EDF3", "#58A6FF"]);
+    const lum = (hex) => { const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4)); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+    const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+    for (const [fg, bg] of [["ink", "bg"], ["ink", "surface-1"], ["ink", "surface-2"], ["muted", "bg"], ["muted", "surface-1"], ["accent", "bg"], ["accent", "surface-1"], ["accent-ink", "accent"], ["ok", "bg"], ["warn", "bg"], ["bad", "bg"]]) {
+      assert.ok(ratio(v(fg), v(bg)) >= 4.5, fg + " on " + bg + " is " + ratio(v(fg), v(bg)).toFixed(2));
+    }
+  },
+  async "a fix can be taken part by part: applying part 2 of 3 changes only that part"() {
+    const w = await open({ features: ["chat", "code"] });
+    const old = "a\nb\nc\nd\ne\nf\ng\n", fixed = "a\nB\nc\nD\ne\nF\ng\n";
+    const info = w.ctx.inside(`ide.fix = { tab: null, original: ${JSON.stringify(old)} }; JSON.stringify(renderDiff(${JSON.stringify(old)}, ${JSON.stringify(fixed)}))`);
+    assert.equal(JSON.parse(info).parts, 3);
+    const text = (chosen) => w.ctx.inside(`composeParts(ide.fix.rows, ${JSON.stringify(chosen)})`);
+    assert.equal(text([true, true, true]), fixed, "all parts is the whole fix");
+    assert.equal(text([false, false, false]), old, "no part is the person's own code");
+    assert.equal(text([false, true, false]), "a\nb\nc\nD\ne\nf\ng\n", "only the second part changed");
+    const bars = all(w.get("code-diff")).filter((e) => e.className === "hunk-bar");
+    assert.equal(bars.length, 3);
+  },
+  async "a message with a password waits for Send Redacted or Cancel"() {
+    const w = await open();
+    const redact = { redact: { preview: "my password=SECRET_1", key: "k1", to: "Mine", kinds: ["password"] } };
+    w.setChatReply((c) => (c.send_redacted ? sse([{ delta: "ok" }, { done: true, text: "ok" }]) : sse([redact])));
+    const send = async () => { w.get("chat-input").value = "my password=hunter2"; w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40); };
+    const button = (name) => all(w.get("chat-log")).find((e) => e.textContent === name && e.L && e.L.click);
+    await send();
+    const previews = all(w.get("chat-log")).filter((e) => e.className === "redact-preview");
+    assert.equal(previews.length, 1);
+    assert.equal(previews[0].textContent, "my password=SECRET_1");
+    assert.ok(!all(w.get("chat-log")).some((e) => /hunter2/.test(e.textContent || "") && e.className !== "msg user"), "the card never shows the password");
+    assert.equal(w.log.chats.length, 1);
+    // Cancel: the words come back, nothing else was sent.
+    button("Cancel").L.click[0](); await sleep(20);
+    assert.equal(w.get("chat-input").value, "my password=hunter2");
+    assert.equal(w.log.chats.length, 1);
+    // Send Redacted: the same text goes again with the preview's key, once, and no second bubble.
+    await send();
+    button("Send Redacted").L.click[0](); await sleep(40);
+    assert.equal(w.log.chats.length, 3);
+    assert.equal(w.log.chats[2].send_redacted, "k1");
+    assert.equal(w.log.chats[2].message, "my password=hunter2");
+  },
+  async "Escape on the card is Cancel"() {
+    const w = await open();
+    w.setChatReply(() => sse([{ redact: { preview: "token=SECRET_1", key: "k", to: "Mine", kinds: ["token"] } }]));
+    w.get("chat-input").value = "token=abc123";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40);
+    const card = all(w.get("chat-log")).find((e) => e.className === "redact-card");
+    assert.ok(card);
+    card.L.keydown[0]({ key: "Escape", stopPropagation() {} }); await sleep(20);
+    assert.equal(w.get("chat-input").value, "token=abc123");
+  },
+  async "the Offline Lock switch shows the state, follows the live feed, and says why it was refused"() {
+    const w = await open({ offline: { on: false, by_me: false, may_unlock: true } });
+    const sw = w.get("offline-switch");
+    assert.equal(sw.textContent, "Offline Lock: off");
+    sw.L.click[0](); await sleep(20);
+    assert.equal(sw.textContent, "Offline Lock: on");
+    assert.deepEqual(w.log.offline, [true]);
+    // The other window switches it off: this one follows within the feed.
+    w.ctx.live({ offline: false, on: true, state: "idle", window: "x", halts: 0 }); await sleep(20);
+    assert.equal(sw.textContent, "Offline Lock: off");
+    w.ctx.live({ offline: true, on: true, state: "idle", window: "x", halts: 0 }); await sleep(20);
+    assert.equal(sw.textContent, "Offline Lock: on");
+    vm.runInContext("me.offline_refuse = true", w.ctx);
+    sw.L.click[0](); await sleep(20);
+    assert.match(w.get("offline-note").textContent, /administrator, can switch it off/);
+    assert.equal(sw.textContent, "Offline Lock: on", "it stays on");
+  },
+  async "taking a file out while it is being prepared drops it"() {
+    const w = await open();
+    w.ctx.URL = { createObjectURL: () => "blob:", revokeObjectURL() {} };
+    w.ctx.Image = class { constructor() { this.naturalWidth = this.naturalHeight = 10; } set src(_) { setTimeout(() => this.onload(), 300); } };
+    const make = w.ctx.document.createElement;
+    w.ctx.document.createElement = (t) => Object.assign(make(t), { toDataURL: () => "data:image/jpeg;base64,AA" });
+    w.get("chat-pic-file").L.change[0]({ target: { files: [{ type: "image/png", name: "slow.png", size: 10 }] } }); await sleep(5);
+    const chip = all(w.get("chat-pics")).find((e) => /Preparing slow\.png/.test(e.textContent || ""));
+    assert.ok(chip, "a chip says it is being prepared");
+    all(chip).find((e) => e.className === "pic-x").L.click[0](); await sleep(400);
+    assert.equal(w.ctx.inside("chatPics.length"), 0);
   },
   async "Try again sends the pictures again"() {
     const w = await open();
@@ -302,6 +509,25 @@ const tests = {
     assert.equal(w.get("goal-leave").hidden, true);
     assert.equal(w.get("goal-waiting-text").textContent, "Starts by itself at 23:30 with deep, if Maya is open");
   },
+  async "the side panel groups goals by where they are, and Approve opens the card with the text"() {
+    const w = await open({ features: ["chat", "goals"] });
+    const plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/goals") return w.json({ goals: [
+        { id: "a", text: "on the card", state: "running", group: "here" },
+        { id: "b", text: "needs a look", state: "waiting for your OK", group: "review" },
+        { id: "c", text: "no internet yet", state: "waiting", group: "internet" },
+        { id: "d", text: "elsewhere", state: "running", group: "online" },
+        { id: "e", text: "old", state: "done", group: "" }], plans: [] });
+      return plain(url, o);
+    };
+    w.get("nav").children[1].L.click[0](); await sleep(50);
+    const rows = [...w.get("goal-list").children].map((li) => li.textContent);
+    const titles = rows.filter((t) => ["On this computer", "Online", "Waiting for the internet", "Needs review"].includes(t));
+    assert.deepEqual(titles, ["On this computer", "Online", "Waiting for the internet", "Needs review"], "in this order");
+    assert.ok([...w.get("goal-list").children].some((li) => li.children.some((c) => c.textContent === "Approve")));
+    assert.ok([...w.get("goal-list").children].some((li) => li.children.some((c) => c.textContent === "Cancel")));
+  },
   async "where AI runs is chosen in Settings and the key leaves the box at once"() {
     const w = await open({ run_mode: "offline", cloud: null });
     const sent = [];
@@ -419,6 +645,24 @@ const tests = {
     w.get("goal-ask-yes").onclick(); await sleep(30);
     assert.deepEqual(JSON.parse(JSON.stringify(sent[1])), { key: "k1", allow: true });
     assert.deepEqual([w.get("goal-ask").hidden, w.get("goal-done").textContent], [true, "Posted to #general."]);
+  },
+  async "a step that held a password shows the hidden text and sends only after Send Redacted"() {
+    const w = await open();
+    const plain = w.ctx.fetch, sent = [];
+    const goal = { id: "g7", kind: "files", text: "x", state: "needs you", note: "", mine: true, places: [], steps: [], held: [{ step: "write", key: "k1", preview: "password=SECRET_1", to: "Provider", kinds: ["password"] }] };
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/goals" && o.method === "POST") return w.json(goal);
+      if (url === "/api/goals/g7/steps/write/held") { sent.push(JSON.parse(o.body)); return w.json({}); }
+      if (url === "/api/goals/g7") return w.json({ ...goal, held: [], state: "done" });
+      return plain(url, o);
+    };
+    w.get("goal-text").value = "x";
+    w.get("goal-form").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.deepEqual([w.get("goal-held").hidden, w.get("goal-held-preview").textContent], [false, "password=SECRET_1"]);
+    assert.match(w.get("goal-held-note").textContent, /Nothing leaves until you agree/);
+    w.get("goal-held-yes").onclick(); await sleep(30);
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ key: "k1", accepted: true }]);
+    assert.equal(w.get("goal-held").hidden, true);
   },
   async "the page says who planned, and a plan is kept only when the user asks"() {
     const w = await open();
@@ -987,7 +1231,7 @@ const tests = {
     await mic(w);
     w.get("chat-form").children;
     assert.equal(w.log.openMics, 0);
-    assert.equal(w.get("voice-state").textContent, "Mic off");
+    assert.match(w.get("voice-state").textContent, /^Mic off/);
     assert.equal(w.log.fetches.length, fetchesBefore);
 
     // Turn mic back on, converse + speak, turn mic off while speaking: stops speaking and mic stays closed.
@@ -1017,7 +1261,7 @@ const tests = {
     assert.equal(w.get("mic-switch").getAttribute("aria-pressed"), "false");
     await mic(w);
     assert.equal(w.log.openMics, 0);
-    assert.equal(w.get("voice-state").textContent, "Mic off");
+    assert.match(w.get("voice-state").textContent, /^Mic off/);
   },
   async "the mic switch is the server's: the other window, Ctrl+Alt+Esc and a second listener close it here"() {
     const w = await open();
@@ -1029,7 +1273,7 @@ const tests = {
     await live({ on: false, state: "muted" });
     assert.equal(w.log.openMics, 0);
     assert.equal(w.get("mic-switch").textContent, "Mic off");
-    assert.equal(w.get("voice-state").textContent, "Mic off");
+    assert.match(w.get("voice-state").textContent, /^Mic off/);
     assert.equal(w.get("mic-switch").dataset.state, "muted");
     assert.equal(w.ctx.document.body.dataset.voice, "idle");
     await live({});
@@ -1053,7 +1297,7 @@ const tests = {
     assert.ok(w.log.voiceSignal.aborted);
     assert.deepEqual(w.log.mic.at(-1).on, false);
     assert.ok(!w.log.fetches.includes("/api/dispatch") && !w.log.chats.length);
-    assert.equal(w.get("voice-state").textContent, "Mic off");
+    assert.match(w.get("voice-state").textContent, /^Mic off/);
     const calls = w.log.fetches.filter((u) => u === "/api/voice").length;
     await mic(w); w.talk(); await mic(w);
     assert.equal(w.log.fetches.filter((u) => u === "/api/voice").length, calls, "nothing is sent while off");
@@ -1127,6 +1371,45 @@ const tests = {
     w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
     const seen = all(w.get("chat-log")).map((e) => e.textContent);
     assert.ok(seen.includes("Look at your screen.") && seen.includes("Maya is using your computer"), seen.join("|"));
+  },
+  async "talking starts the speech helper at once, and says when it is still starting"() {
+    const w = await open();
+    const fetch0 = w.ctx.fetch, asked = [];
+    let ready;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/voice/ready") { asked.push(url); return new Promise((r) => { ready = () => r(w.json({})); }); }
+      return fetch0(url, o);
+    };
+    await mic(w); await sleep(60);
+    assert.equal(asked.length, 1, "while the user is still talking");
+    assert.match(w.ctx.inside("speechWait()"), /Starting speech/);
+    ready(); await sleep(20);
+    assert.equal(w.ctx.inside("speechWait()"), "");
+    assert.match(ui("index.html"), /<textarea id="chat-input"[^>]*writingsuggestions="false"/);
+  },
+  async "pressing the mic sets talking up with what is already on this computer"() {
+    const w = world({ voice: false, mic: false }, "?quick=1"); await sleep(60);
+    const fetch0 = w.ctx.fetch, saved = [];
+    let voices = [];
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/voice/setup" && o.method === "POST") { saved.push(JSON.parse(o.body)); return w.json({ can_change: true, voice: "C:\\m\\whisper", voices, python: "C:\\p\\python.exe" }); }
+      if (url === "/api/voice/setup") return w.json({ can_change: true, voice: null, voices });
+      if (url === "/api/me" && saved.length) return w.json({ ...(await (await fetch0(url, o)).json()), voice: true });
+      return fetch0(url, o);
+    };
+    w.ctx.inside("toggleMic()"); await sleep(40);
+    assert.match(w.get("voice-state").textContent, /Talking needs/, "nothing here to use");
+    voices = ["C:\\m\\whisper"];
+    w.ctx.inside("toggleMic()"); await sleep(40);
+    w.ctx.inside("toggleMic()"); await sleep(40);
+    const go = all(w.get("chat-log")).filter((e) => e.textContent === "Turn on talking");
+    assert.equal(go.length, 1, "asked once, however often the mic is pressed");
+    assert.deepEqual(saved, [], "nothing is used before the user says so");
+    assert.equal(w.ctx.inside("typeof syncChatEmpty"), "function", "the card must not stay hidden behind the greeting");
+    go[0].L.click[0](); await sleep(80);
+    assert.deepEqual(saved, [{ voice: "C:\\m\\whisper" }]);
+    assert.equal(w.ctx.inside("me.voice"), true);
+    assert.equal(w.get("mic-switch").textContent, "Mic on");
   },
   async "the small window has a tidy message box and shows the microphone once"() {
     const w = world({ mic: false }, "?quick=1"); await sleep(60);

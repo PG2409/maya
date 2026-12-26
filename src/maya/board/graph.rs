@@ -30,6 +30,15 @@ impl Claim {
     }
 }
 
+/// What a step should do when its preferred online place cannot be reached.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub enum OfflinePolicy {
+    #[default]
+    RunLocal,
+    QueueUntilOnline,
+    DegradeWithNotice,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskNode {
@@ -47,6 +56,12 @@ pub struct TaskNode {
     pub actual: Option<Thinking>,
     /// The context nodes its last run was given.
     pub read: Vec<String>,
+    /// Behavior when an online model is unavailable. Defaults to `RunLocal` for old boards.
+    #[serde(default)]
+    pub offline: OfflinePolicy,
+    /// What a model must be able to do to take this step (see, watch, hear...). Nothing, in old boards.
+    #[serde(default)]
+    pub need: crate::maya::models::ModelCapability,
 }
 
 #[derive(Clone, Debug)]
@@ -304,6 +319,12 @@ pub fn decompose_task(
 mod tests {
     use super::*;
     use crate::maya::graph1::FakeAgent;
+
+    #[test]
+    fn test_old_task_node_defaults_to_run_local() {
+        let old: TaskNode = serde_json::from_str(r#"{"id":"w","goal":"hi"}"#).unwrap();
+        assert_eq!(old.offline, OfflinePolicy::RunLocal);
+    }
 
     #[test]
     fn test_cycle_rejection() {

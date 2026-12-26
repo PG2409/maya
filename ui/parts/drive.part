@@ -1,0 +1,770 @@
+// ---------- drive (files on this laptop, WorkDrive-style) ----------
+
+const drive = { area: "my", path: "", file: null, previewUrl: null };
+const MAX_UPLOAD = 1000000; // the local server accepts bodies up to 1 MiB
+
+function revokePreviewMedia() {
+  if (drive.previewUrl) { URL.revokeObjectURL(drive.previewUrl); drive.previewUrl = null; }
+  $("preview-img").hidden = true;
+  $("preview-img").removeAttribute("src");
+  $("preview-pdf").hidden = true;
+  $("preview-pdf").removeAttribute("src");
+}
+
+document.querySelectorAll(".drive-area").forEach((b) => b.addEventListener("click", () => {
+  drive.area = b.dataset.area;
+  drive.path = "";
+  $("drive-search").value = "";
+  document.querySelectorAll(".drive-area").forEach((o) => o.setAttribute("aria-current", String(o === b)));
+  loadDrive();
+}));
+
+const driveBaseArea = () => (drive.area === "trash-team" ? "team" : drive.area === "trash-my" ? "my" : drive.area);
+const isTrashArea = () => drive.area === "trash-my" || drive.area === "trash-team";
+const driveUrl = (route, extra) => "/api/drive" + route + "?area=" + driveBaseArea() + "&path=" + encodeURIComponent(extra === undefined ? drive.path : extra);
+const joinPath = (dir, name) => (dir ? dir + "/" : "") + name;
+
+let driveSearchSeq = 0;
+async function loadDrive() {
+  const seq = ++driveSearchSeq;
+  revokePreviewMedia();
+  $("drive-preview").hidden = true;
+  const q = $("drive-search").value.trim();
+  const inTrash = isTrashArea();
+  $("drive-new-folder").hidden = inTrash;
+  document.querySelector("label[for=drive-upload]").hidden = inTrash;
+  if (inTrash) {
+    const r = await api("GET", driveUrl("/trash"));
+    if (seq !== driveSearchSeq) return;
+    if (!r.ok) { $("drive-status").textContent = r.data.error || "Could not open trash"; return; }
+    $("drive-crumbs").replaceChildren(el("li", drive.area === "trash-team" ? "Team trash" : "Trash"));
+    const rows = r.data.items.map(trashRow);
+    $("drive-list").replaceChildren(...rows);
+    $("drive-empty").hidden = rows.length > 0;
+    return;
+  }
+  if (q) {
+    const r = await api("GET", driveUrl("/search") + "&q=" + encodeURIComponent(q));
+    if (seq !== driveSearchSeq) return;
+    if (!r.ok) { $("drive-status").textContent = r.data.error || "Search failed"; return; }
+    $("drive-crumbs").replaceChildren(el("li", "Search: " + q));
+    const rows = r.data.items.map((it) => driveRow({ name: it.path, dir: false, size: 0, modified: 0, confidential: it.confidential, fullPath: it.path }));
+    $("drive-list").replaceChildren(...rows);
+    $("drive-empty").hidden = rows.length > 0;
+    return;
+  }
+  const r = await api("GET", driveUrl(""));
+  if (seq !== driveSearchSeq) return;
+  if (!r.ok) { $("drive-status").textContent = r.data.error || "Could not open the folder"; return; }
+  renderCrumbs();
+  const rows = r.data.entries.map(driveRow);
+  $("drive-list").replaceChildren(...rows);
+  $("drive-empty").hidden = rows.length > 0;
+}
+
+$("drive-search").addEventListener("input", () => { loadDrive(); });
+
+function renderCrumbs() {
+  const parts = drive.path ? drive.path.split("/") : [];
+  const crumbs = [[drive.area === "team" ? "Team folders" : "My files", ""], ...parts.map((p, i) => [p, parts.slice(0, i + 1).join("/")])];
+  $("drive-crumbs").replaceChildren(...crumbs.map(([label, path]) => {
+    const li = el("li");
+    const b = el("button", label);
+    b.type = "button";
+    b.addEventListener("click", () => { drive.path = path; loadDrive(); });
+    li.append(b);
+    return li;
+  }));
+}
+
+function fmtSize(n) {
+  return n < 1000 ? n + " B" : n < 1e6 ? (n / 1e3).toFixed(1) + " KB" : (n / 1e6).toFixed(1) + " MB";
+}
+
+function trashRow(t) {
+  const tr = el("tr", null, t.dir ? "dir" : "");
+  const nameCell = el("td");
+  nameCell.append(el("span", t.orig_rel || t.name));
+  const access = driveBaseArea() === "team" ? (t.confidential ? "Confidential" : "Team") : "Personal";
+  const acts = el("td", null, "acts");
+  if (!(driveBaseArea() === "team" && t.confidential && !me.admin)) {
+    const res = el("button", "Restore", "ghost");
+    res.type = "button";
+    res.addEventListener("click", async () => {
+      const r = await api("POST", driveUrl("/restore"), { id: t.id });
+      $("drive-status").textContent = r.ok ? "Restored " + r.data.path + "." : (r.data.error || "Could not restore");
+      loadDrive();
+    });
+    acts.append(res);
+  }
+  tr.append(nameCell, el("td", access), el("td", t.modified ? new Date(t.modified * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""), el("td", t.dir ? "—" : fmtSize(t.bytes)), acts);
+  return tr;
+}
+
+function driveRow(e) {
+  const tr = el("tr", null, e.dir ? "dir" : "");
+  const fullPath = e.fullPath || joinPath(drive.path, e.name);
+  const blocked = drive.area === "team" && e.confidential === true && !me.admin;
+  const name = el("button", null, "name");
+  name.type = "button";
+  name.append(el("span", e.dir ? "▸" : "·", "ico"), document.createTextNode(e.name));
+  name.addEventListener("click", () => {
+    if (e.dir) { drive.path = fullPath; loadDrive(); } else { previewFile(e, tr, fullPath); }
+  });
+  const access = drive.area === "team" ? (e.confidential === true ? "Confidential" : "Team") : "Personal";
+  const acts = el("td", null, "acts");
+  if (!e.dir && !blocked) {
+    const dl = el("button", "Download", "ghost");
+    dl.type = "button";
+    dl.addEventListener("click", () => downloadFile(fullPath, e.name));
+    acts.append(dl);
+  }
+  if (!blocked) {
+    const ren = el("button", "Rename", "ghost");
+    ren.type = "button";
+    ren.addEventListener("click", async () => {
+      const next = await askModal("Rename or move", fullPath, "Enter new name or folder/name path");
+      if (!next || next.trim() === fullPath) return;
+      const r = await api("POST", driveUrl("/move"), { from: fullPath, to: next.trim() });
+      $("drive-status").textContent = r.ok ? "Moved to " + next.trim() + "." : (r.data.error || "Could not move");
+      loadDrive();
+    });
+    acts.append(ren);
+    const del = el("button", "Delete", "ghost");
+    del.type = "button";
+    del.addEventListener("click", async () => {
+      if (!(await confirmModal("Move “" + e.name + "” to the trash?"))) return;
+      const r = await api("POST", driveUrl("/trash", fullPath));
+      $("drive-status").textContent = r.ok ? "Moved to the trash." : (r.data.error || "Could not delete");
+      loadDrive();
+    });
+    acts.append(del);
+  }
+  const nameCell = el("td");
+  nameCell.append(name);
+  tr.append(nameCell, el("td", access), el("td", e.modified ? new Date(e.modified * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : ""), el("td", e.dir ? "—" : fmtSize(e.size || 0)), acts);
+  return tr;
+}
+
+const CODE_EXT = /\.(py|js|mjs|ts|tsx|jsx|rs|html|htm|css|scss|go|java|c|cpp|h|cs|php|rb|sh|sql)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
+
+async function previewFile(e, row, fullPath) {
+  revokePreviewMedia();
+  document.querySelectorAll("#drive-list tr").forEach((tr) => tr.removeAttribute("aria-selected"));
+  row.setAttribute("aria-selected", "true");
+  const path = fullPath || joinPath(drive.path, e.name);
+  const file = drive.file = { path, name: e.name, text: null };
+  $("drive-preview").hidden = false;
+  $("preview-name").textContent = e.name;
+  $("preview-answer").hidden = true;
+  const r = await api("GET", driveUrl("/file", path));
+  if (drive.file !== file) return; // another file was chosen meanwhile
+  const text = r.ok && !r.data.binary ? r.data.text : null;
+  const conf = r.data.confidential;
+  const blocked = drive.area === "team" && conf === true && !me.admin;
+  Object.assign(file, { text, saved: text, extracted: !!r.data.extracted, confidential: conf === true });
+  stopEditing();
+  const isImg = IMAGE_EXT.test(e.name);
+  const isPdf = /\.pdf$/i.test(e.name);
+  $("preview-text").hidden = false;
+  if (isImg || (isPdf && text === null && !blocked)) {
+    const media = await fetch(driveUrl("/preview", path), { headers: auth() }).then((res) => (res.ok ? res.blob() : null)).catch(() => null);
+    if (drive.file !== file) return;
+    if (media) {
+      const url = URL.createObjectURL(media);
+      drive.previewUrl = url;
+      if (isImg) { $("preview-img").src = url; $("preview-img").hidden = false; $("preview-text").hidden = true; }
+      else { $("preview-pdf").src = url; $("preview-pdf").hidden = false; $("preview-text").hidden = true; }
+    }
+  }
+  $("preview-text").textContent = text === null
+    ? (isPdf && blocked ? "This confidential PDF has no extracted text. Ask an administrator to open it." : (r.data.detail || "No preview for this file.") + (blocked ? "" : " Download it to open it."))
+    : text.slice(0, 20000);
+  $("preview-badge").hidden = conf === undefined;
+  $("preview-badge").className = "badge-line" + (conf ? "" : " open");
+  $("preview-badge").textContent = blocked
+    ? ("View only — " + (r.data.viewer || me.name) + ". Cannot be downloaded or edited.")
+    : (conf ? "Confidential (administrator access)." : "Not confidential: you can edit and download it.");
+  $("preview-download").hidden = blocked;
+  $("preview-edit").hidden = text === null || r.data.extracted || blocked;
+  $("preview-flag").hidden = !(me.admin && drive.area === "team");
+  $("preview-flag").textContent = conf ? "Mark not confidential" : "Mark confidential";
+  $("preview-ask").hidden = text === null;
+  $("preview-chart").hidden = text === null || me.kind !== "office" || !/\.csv$/i.test(e.name);
+  $("preview-ide").hidden = !CODE_EXT.test(e.name) || blocked;
+}
+
+$("preview-close").addEventListener("click", () => { revokePreviewMedia(); $("drive-preview").hidden = true; });
+
+function stopEditing() {
+  $("preview-editing").hidden = true;
+  $("preview-text").hidden = false;
+}
+$("preview-edit").addEventListener("click", () => {
+  $("preview-editor").value = drive.file.saved;
+  $("preview-text").hidden = true;
+  $("preview-editing").hidden = false;
+  $("preview-editor").focus();
+});
+$("preview-cancel").addEventListener("click", stopEditing);
+$("preview-save").addEventListener("click", async () => {
+  const f = drive.file;
+  const text = $("preview-editor").value;
+  const r = await api("POST", "/api/project/write", { root: "drive:" + drive.area, path: f.path, text, expect: f.saved });
+  if (!r.ok) { $("drive-status").textContent = r.data.error || "Could not save"; return; }
+  f.saved = f.text = text;
+  $("preview-text").textContent = text.slice(0, 20000);
+  stopEditing();
+  $("drive-status").textContent = "Saved " + f.name + ".";
+});
+$("preview-flag").addEventListener("click", async () => {
+  const f = drive.file;
+  const r = await api("POST", driveUrl("/flag", f.path) + "&confidential=" + String(!f.confidential));
+  $("drive-status").textContent = r.ok ? f.name + (r.data.confidential ? " is now confidential." : " is no longer confidential.") : (r.data.error || "Could not change it");
+  if (r.ok) loadDrive();
+});
+$("preview-download").addEventListener("click", () => drive.file && downloadFile(drive.file.path, drive.file.name));
+
+$("preview-ask").addEventListener("click", async () => {
+  const f = drive.file;
+  if (!f || f.text === null) return;
+  const out = $("preview-answer");
+  out.hidden = false;
+  out.textContent = "Reading on this laptop…";
+  if (me.kind === "office") {
+    await startJob({ kind: "doc", task: "Summarise this document for the team in a few short points", text: f.text.slice(0, 12000) }, {
+      onEvent: (ev) => { if (ev.answer) out.textContent = ev.answer; if (ev.error) out.textContent = "Error: " + ev.error; },
+    });
+  } else {
+    let acc = "";
+    await stream("/api/chat", { message: "Summarise this document in a few short points:\n\n" + f.text.slice(0, 6000) }, (ev) => {
+      if (ev.delta) { acc += ev.delta; out.textContent = acc; }
+      if (ev.done) out.textContent = ev.text;
+      if (ev.error) out.textContent = "Error: " + ev.error;
+    });
+  }
+});
+
+$("preview-chart").addEventListener("click", () => {
+  if (!drive.file || drive.file.text === null) return;
+  show("canvas");
+  $("canvas-text").value = drive.file.text;
+  renderCsvChart(drive.file.text, true);
+});
+
+$("preview-ide").addEventListener("click", async () => {
+  const path = drive.file.path;
+  show(me.kind === "office" ? "ide" : "code");
+  $("ide-root").value = drive.area === "team" ? "drive:team" : "drive:my";
+  $("ide-folder").hidden = true;
+  if (await openProject()) openFile(path);
+});
+
+async function downloadFile(path, name) {
+  const res = await fetch(driveUrl("/raw", path), { headers: auth() }).catch(() => null);
+  if (!res || !res.ok) { $("drive-status").textContent = "Could not download"; return; }
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function uploadFiles(files) {
+  let ok = 0;
+  const said = [];
+  for (const f of files) {
+    if (f.size > MAX_UPLOAD) { said.push(f.name + " is over 1 MB; files up to 1 MB for now."); continue; }
+    const res = await fetch(driveUrl("/upload") + "&name=" + encodeURIComponent(f.name), { method: "POST", headers: auth({ "Content-Type": "application/octet-stream" }), body: f }).catch(() => null);
+    if (res && res.ok) ok++;
+    else said.push(f.name + ": " + (res ? (await res.json().catch(() => ({}))).error || "Upload failed" : UNREACHABLE));
+  }
+  if (ok) said.unshift("Uploaded " + ok + (ok === 1 ? " file." : " files."));
+  $("drive-status").textContent = said.join(" ");
+  loadDrive();
+}
+
+$("drive-upload").addEventListener("change", () => { uploadFiles([...$("drive-upload").files]); $("drive-upload").value = ""; });
+$("drive-new-folder").addEventListener("click", async () => {
+  const raw = await askModal("New folder", "", "Folder name");
+  const name = (raw || "").trim();
+  if (!name) return;
+  const r = await api("POST", driveUrl("/folder") + "&name=" + encodeURIComponent(name));
+  $("drive-status").textContent = r.ok ? "" : (r.data.error || "Could not create the folder");
+  loadDrive();
+});
+const drop = $("drive-drop");
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("drag"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("drag"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("drag"); uploadFiles([...e.dataTransfer.files]); });
+
+// ---------- learn ----------
+
+function planRows(plan) {
+  return plan.items.map((it) => {
+    const li = el("li");
+    const a = el("a", it.title ? "Watch" : "Search YouTube");
+    // Only YouTube's own pages are linked, whatever a plan says.
+    if (String(it.url).startsWith("https://www.youtube.com/")) a.href = it.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    li.append(el("span", it.topic + (it.title ? " · " + it.title + " (" + it.channel + ")" : "")), el("span", it.minutes + " min", "mins"), a);
+    return li;
+  });
+}
+
+const planLine = (p) => p.items.length + " topics, " + p.minutes + " of " + p.budget + " minutes.";
+
+// A plan asked for in chat or by voice.
+async function learnFromChat(id, bubble) {
+  const g = await followGoal(id, null);
+  if (!g) return;
+  const said = g.plan ? "Your learning plan is ready: " + planLine(g.plan) : (g.note || "Could not make a plan");
+  bubble.append(el("p", said));
+  if (g.plan) {
+    const b = el("button", "Open the plan", "more");
+    b.type = "button";
+    b.addEventListener("click", () => { show("goals"); showGoal(g); });
+    bubble.append(b);
+  }
+  speak(said);
+}
+
+// ---------- profile ----------
+
+let profile = null;
+
+async function loadProfile() {
+  const r = await api("GET", "/api/profile");
+  if (!r.ok) return;
+  profile = r.data;
+  const l = profile.learning;
+  $("lp-pace").value = l.pace;
+  $("lp-depth").value = l.depth;
+  $("lp-max").value = l.max_session_minutes;
+  $("lp-avoid").value = l.avoid.join(", ");
+  document.querySelectorAll("input[name=lp-format]").forEach((c) => { c.checked = l.formats.includes(c.value); });
+  $("code-style").textContent = profile.coding ? "Fixes follow your measured style (" + profile.coding.function_case + " names, " + profile.coding.indent + ")." : "";
+}
+
+$("learning-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const learning = {
+    pace: $("lp-pace").value,
+    depth: $("lp-depth").value,
+    max_session_minutes: Number($("lp-max").value) || 180,
+    avoid: $("lp-avoid").value.split(",").map((s) => s.trim()).filter(Boolean),
+    formats: [...document.querySelectorAll("input[name=lp-format]:checked")].map((c) => c.value),
+  };
+  const r = await api("POST", "/api/profile", { learning });
+  $("lp-saved").textContent = r.ok ? "Saved." : (r.data.error || "Could not save");
+  if (r.ok) loadProfile();
+});
+
+$("style-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("style-result").textContent = "Measuring…";
+  const r = await api("POST", "/api/profile/scan", { folder: $("style-folder").value, code: $("style-code").value });
+  $("style-result").textContent = r.ok
+    ? r.data.summary + "\n\nSampled " + r.data.coding.sampled_files + " file(s), " + r.data.coding.sampled_lines + " lines."
+    : (r.data.error || "Could not measure");
+  if (r.ok) loadProfile();
+});
+
+// ---------- canvas (office, non-coders) ----------
+
+let csvRows = null;
+
+$("canvas-file").addEventListener("change", async () => {
+  const f = $("canvas-file").files[0];
+  if (!f) return;
+  if (f.size > 200000) { $("canvas-status").textContent = "That file is too large; keep documents under 200 KB."; return; }
+  $("canvas-text").value = await f.text();
+  renderCsvChart($("canvas-text").value, f.name.toLowerCase().endsWith(".csv"));
+});
+$("canvas-text").addEventListener("change", () => renderCsvChart($("canvas-text").value, false));
+
+function parseCsv(text) {
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const cells = [];
+    let cur = "", q = false;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (q) { if (c === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (c === '"') q = false; else cur += c; }
+      else if (c === '"') q = true;
+      else if (c === ",") { cells.push(cur.trim()); cur = ""; }
+      else cur += c;
+    }
+    cells.push(cur.trim());
+    rows.push(cells);
+  }
+  return rows;
+}
+
+function renderCsvChart(text, isCsv) {
+  const rows = parseCsv(text);
+  const looksCsv = isCsv || (rows.length > 2 && rows.every((r) => r.length === rows[0].length && r.length > 1));
+  $("chart-wrap").hidden = true;
+  csvRows = null;
+  if (!looksCsv || rows.length < 2) return;
+  const header = rows[0];
+  const numeric = header.map((_, c) => rows.slice(1).every((r) => r[c] && !isNaN(Number(r[c].replace(/[%$,]/g, "")))));
+  const cols = header.map((h, c) => [h, c]).filter(([, c]) => numeric[c]);
+  if (!cols.length) return;
+  csvRows = rows;
+  $("chart-col").replaceChildren(...cols.map(([h, c]) => { const o = el("option", h); o.value = c; return o; }));
+  $("chart-wrap").hidden = false;
+  drawChart();
+}
+
+$("chart-col").addEventListener("change", drawChart);
+
+function selectCanvasRow(rowNum) {
+  const ta = $("canvas-text");
+  const lines = ta.value.split(/\r?\n/);
+  const idx = Math.max(0, Math.min(lines.length - 1, (Number(rowNum) || 1) - 1));
+  const start = lines.slice(0, idx).reduce((a, l) => a + l.length + 1, 0);
+  const end = start + (lines[idx] ? lines[idx].length : 0);
+  ta.focus();
+  ta.setSelectionRange(start, end);
+}
+
+function drawChart() {
+  if (!csvRows) return;
+  const c = Number($("chart-col").value);
+  const data = csvRows.slice(1, 31).map((r, idx) => [r[0], Number(r[c].replace(/[%$,]/g, "")), idx + 2]);
+  $("chart").replaceChildren(barChart(data, csvRows[0][c] + " by " + csvRows[0][0]));
+}
+
+// data: [label, value, document row]
+function barChart(data, name) {
+  const max = Math.max(...data.map((d) => Math.abs(d[1])), 1);
+  const ns = "http://www.w3.org/2000/svg";
+  const rowH = 24, labelW = 140, w = 640, h = data.length * rowH + 10;
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+  svg.setAttribute("role", "img");
+  const title = document.createElementNS(ns, "title");
+  title.textContent = name;
+  svg.append(title);
+  data.forEach(([label, v, rowNum], i) => {
+    const y = i * rowH + 5;
+    const g = document.createElementNS(ns, "g");
+    g.setAttribute("class", "row-link");
+    g.addEventListener("click", () => selectCanvasRow(rowNum));
+    const t = document.createElementNS(ns, "text");
+    t.setAttribute("x", "0"); t.setAttribute("y", String(y + 15)); t.textContent = String(label).slice(0, 22);
+    const r = document.createElementNS(ns, "rect");
+    r.setAttribute("x", String(labelW)); r.setAttribute("y", String(y + 3)); r.setAttribute("height", "16"); r.setAttribute("rx", "3");
+    r.setAttribute("width", String(Math.max(1, (Math.abs(v) / max) * (w - labelW - 70))));
+    const vt = document.createElementNS(ns, "text");
+    vt.setAttribute("x", String(labelW + (Math.abs(v) / max) * (w - labelW - 70) + 6)); vt.setAttribute("y", String(y + 15)); vt.textContent = String(v);
+    g.append(t, r, vt);
+    svg.append(g);
+  });
+  return svg;
+}
+
+function renderCanvasVisual(v) {
+  const box = $("canvas-visual");
+  box.replaceChildren();
+  if (!v || typeof v !== "object") { box.hidden = true; return; }
+  const ns = "http://www.w3.org/2000/svg";
+  if (v.kind === "table" && Array.isArray(v.rows)) {
+    const tbl = el("table");
+    if (Array.isArray(v.headers)) {
+      const thead = el("thead");
+      const tr = el("tr");
+      v.headers.forEach((h) => tr.append(el("th", String(h))));
+      tr.append(el("th", "Row"));
+      thead.append(tr);
+      tbl.append(thead);
+    }
+    const tbody = el("tbody");
+    v.rows.slice(0, 50).forEach((r, idx) => {
+      const tr = el("tr", null, "row-link");
+      const cells = Array.isArray(r.cells) ? r.cells : (Array.isArray(r) ? r : []);
+      const rowNum = Number(r.row) || (r.row === null ? 0 : idx + 1);
+      cells.forEach((c) => tr.append(el("td", String(c))));
+      tr.append(el("td", rowNum ? "L" + rowNum : ""));
+      if (rowNum) tr.addEventListener("click", () => selectCanvasRow(rowNum));
+      tbody.append(tr);
+    });
+    tbl.append(tbody);
+    box.append(tbl);
+    box.hidden = false;
+  } else if (v.kind === "timeline" && Array.isArray(v.events) && v.events.length) {
+    const items = v.events.slice(0, 20);
+    const h = items.length * 36 + 20, w = 620;
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("role", "img");
+    const line = document.createElementNS(ns, "line");
+    line.setAttribute("x1", "110"); line.setAttribute("x2", "110"); line.setAttribute("y1", "12"); line.setAttribute("y2", String(h - 12));
+    line.setAttribute("stroke", "currentColor"); line.setAttribute("stroke-opacity", "0.3");
+    svg.append(line);
+    items.forEach((ev, i) => {
+      const y = 24 + i * 36;
+      const g = document.createElementNS(ns, "g");
+      g.setAttribute("class", "row-link");
+      if (ev.row) g.addEventListener("click", () => selectCanvasRow(ev.row));
+      const dt = document.createElementNS(ns, "text");
+      dt.setAttribute("x", "4"); dt.setAttribute("y", String(y + 4)); dt.textContent = String(ev.date || "not stated").slice(0, 14);
+      const dot = document.createElementNS(ns, "circle");
+      dot.setAttribute("cx", "110"); dot.setAttribute("cy", String(y)); dot.setAttribute("r", "5");
+      const lb = document.createElementNS(ns, "text");
+      lb.setAttribute("x", "126"); lb.setAttribute("y", String(y + 4)); lb.textContent = String(ev.label || "") + (ev.row ? " (row " + ev.row + ")" : "");
+      g.append(dt, dot, lb);
+      svg.append(g);
+    });
+    box.append(svg);
+    box.hidden = false;
+  } else if (v.kind === "flow" && Array.isArray(v.steps) && v.steps.length) {
+    const steps = v.steps.slice(0, 16);
+    const h = steps.length * 46 + 16, w = 520;
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("role", "img");
+    steps.forEach((st, i) => {
+      const y = 8 + i * 46;
+      const g = document.createElementNS(ns, "g");
+      g.setAttribute("class", "row-link");
+      if (st.row) g.addEventListener("click", () => selectCanvasRow(st.row));
+      const rect = document.createElementNS(ns, "rect");
+      rect.setAttribute("x", "10"); rect.setAttribute("y", String(y)); rect.setAttribute("width", "360"); rect.setAttribute("height", "30"); rect.setAttribute("rx", "6");
+      rect.setAttribute("fill", "none"); rect.setAttribute("stroke", "currentColor");
+      const txt = document.createElementNS(ns, "text");
+      txt.setAttribute("x", "22"); txt.setAttribute("y", String(y + 20)); txt.textContent = String(st.label || st.id || "") + (st.row ? " (row " + st.row + ")" : "");
+      g.append(rect, txt);
+      svg.append(g);
+      if (i + 1 < steps.length) {
+        const arr = document.createElementNS(ns, "line");
+        arr.setAttribute("x1", "190"); arr.setAttribute("x2", "190"); arr.setAttribute("y1", String(y + 30)); arr.setAttribute("y2", String(y + 46));
+        arr.setAttribute("stroke", "currentColor");
+        svg.append(arr);
+      }
+    });
+    box.append(svg);
+    box.hidden = false;
+  } else if (v.kind === "chart" && Array.isArray(v.data)) {
+    // Labels and numbers read from the document by code, never written by the model.
+    $("chart-wrap").hidden = true;
+    // The chart's colours belong to this class.
+    const chart = el("div", null, "chart");
+    chart.append(barChart(v.data.map((d) => [d.label, d.value, d.row]), String(v.title || "Chart")));
+    box.append(chart);
+    box.hidden = false;
+  } else if (v.kind === "chart") {
+    renderCsvChart($("canvas-text").value, true);
+    if (Array.isArray(v.rows_used) && v.rows_used.length) {
+      const p = el("p", "Rows used: ", "muted small");
+      v.rows_used.slice(0, 20).forEach((rn) => {
+        const b = el("button", "L" + rn, "ghost");
+        b.type = "button";
+        b.addEventListener("click", () => selectCanvasRow(rn));
+        p.append(b, document.createTextNode(" "));
+      });
+      box.append(p);
+      box.hidden = false;
+    }
+  } else {
+    box.hidden = true;
+  }
+  // Found by code, because a model may forget a row.
+  if (!box.hidden && v.left_out && v.left_out.length) box.append(el("p", "Not shown here: " + v.left_out.map((d) => "row " + d.row + " (" + d.label + ")").join(", ") + ".", "muted small"));
+}
+
+$("canvas-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  showPicture({});
+  const g = await runGoal({ kind: "picture", mode: $("canvas-mode").value, text: $("canvas-ask").value || "Explain this for the team", material: $("canvas-text").value }, $("canvas-status"));
+  if (g) showPicture(g);
+});
+
+function showPicture(g) {
+  $("canvas-status").textContent = g.note || "";
+  $("canvas-answer").textContent = g.answer || g.draft || "";
+  $("canvas-trust").textContent = goalTrust(g);
+  renderCanvasVisual(g.picture);
+}
+
+function canvasEvent(ev) {
+  statusText(ev, $("canvas-status"));
+  if (ev.visual) renderCanvasVisual(ev.visual);
+  if (ev.answer) $("canvas-answer").textContent = ev.answer;
+}
+
+// ---------- agent team (office) ----------
+
+const TEAM = ["Leader", "Auditor", "Follower"];
+const teamDone = new Set();
+let teamActive = null;
+
+function resetTeam() {
+  $("agents-trace").replaceChildren();
+  $("agents-answer").textContent = "";
+  $("agents-answer").hidden = true;
+  teamDone.clear();
+  teamActive = null;
+  renderAgentList($("team-agents"), TEAM, null, teamDone);
+}
+
+$("open-agents-btn").addEventListener("click", () => { show("agents"); resetTeam(); });
+
+$("agents-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  resetTeam();
+  await startJob({ kind: "agents", task: $("agents-task").value }, { onEvent: agentsEvent });
+});
+
+async function agentsEvent(ev) {
+  statusText(ev, $("agents-status"));
+  if (ev.agent) {
+    if (teamActive && teamActive !== ev.agent) teamDone.add(teamActive);
+    teamActive = ev.agent;
+    renderAgentList($("team-agents"), TEAM, teamActive, teamDone);
+  }
+  if (ev.trace) $("agents-trace").append(el("li", ev.trace, traceClass(ev.trace)));
+  if (ev.answer) { $("agents-answer").textContent = ev.answer; $("agents-answer").hidden = false; speak(ev.answer); }
+  if (ev.done) {
+    TEAM.forEach((a) => teamDone.add(a));
+    teamActive = null;
+    renderAgentList($("team-agents"), TEAM, null, teamDone);
+  }
+  if (ev.needs_approval) {
+    $("agents-status").textContent = "The Leader stopped a step it judged irreversible.";
+    const task = $("agents-task").value.trim();
+    if (task) {
+      if (me && me.kind === "office" && !me.admin) {
+        if (await confirmModal("The agents marked a step of this task as irreversible.\n\nSend this request to an administrator for approval?")) {
+          const r = await api("POST", "/api/jobs", { kind: "agents", task, submit_for_approval: true });
+          $("agents-status").textContent = (r.data && r.data.error) || "Sent to your administrator";
+          refreshJobs();
+        }
+      } else if (await confirmModal("The agents marked a step of this task as irreversible and stopped it.\n\nApprove it as " + me.name + " and run again?")) {
+        resetTeam();
+        startJob({ kind: "agents", task, approved: true }, { onEvent: agentsEvent });
+      }
+    }
+  }
+}
+
+// ---------- hub (office) ----------
+
+let channel = "general";
+let lastMsg = 0;
+let hubTimer = null;
+// Last message read per channel, remembered across reloads for this user on this browser.
+const seenKey = () => "maya_seen_" + (me ? me.name : "");
+function seenChannels() {
+  try { return JSON.parse(localStorage.getItem(seenKey()) || "{}") || {}; } catch (_) { return {}; }
+}
+function markSeen(c, id) {
+  const seen = seenChannels();
+  if ((seen[c] || 0) >= id) return;
+  seen[c] = id;
+  try { localStorage.setItem(seenKey(), JSON.stringify(seen)); } catch (_) { /* private mode: unread marks reset on reload */ }
+}
+
+function renderMessageText(text) {
+  const div = el("div");
+  const parts = String(text || "").split(/(@[A-Za-z0-9_-]+)/g);
+  for (const p of parts) {
+    if (p.startsWith("@") && p.length > 1) div.append(el("span", p, "mention"));
+    else div.append(document.createTextNode(p));
+  }
+  return div;
+}
+
+async function loadChannels() {
+  const r = await api("GET", "/api/hub/channels").catch(() => ({ ok: false }));
+  if (!r.ok) { hubTimer = setTimeout(() => { if (current === "hub") loadChannels(); }, 3000); return; }
+  const latest = r.data.latest || {};
+  const seenAll = seenChannels();
+  $("channel-list").replaceChildren(...r.data.channels.map((c) => {
+    const li = el("li");
+    const b = el("button", "# " + c);
+    b.type = "button";
+    if (c === channel) b.setAttribute("aria-current", "true");
+    const seen = seenAll[c] || 0;
+    if (c !== channel && (latest[c] || 0) > seen) {
+      b.append(el("span", "unread", "unread-pill"));
+    }
+    b.addEventListener("click", () => { channel = c; loadChannels(); });
+    li.append(b);
+    return li;
+  }));
+  $("channel-title").textContent = "# " + channel;
+  lastMsg = 0;
+  $("message-list").replaceChildren();
+  loadMessages();
+}
+
+async function loadMessages() {
+  clearTimeout(hubTimer);
+  if (current !== "hub" || !token) return;
+  const from = channel, after = lastMsg;
+  const r = await api("GET", "/api/hub/messages?channel=" + encodeURIComponent(from) + "&after=" + after);
+  // Another channel was opened, or a second look got here first; that one looks again.
+  if (from !== channel || after !== lastMsg) return;
+  if (!r.ok && !r.status) $("conn-banner").hidden = false;
+  if (r.ok) {
+    $("conn-banner").hidden = true;
+    const myTag = me ? "@" + me.name.toLowerCase() : "";
+    for (const m of r.data.messages) {
+      const mentionedMe = myTag && String(m.text || "").toLowerCase().includes(myTag);
+      const li = el("li", null, mentionedMe ? "mentioned" : "");
+      li.append(el("span", m.author, "author"), el("span", new Date(m.unix_time * 1000).toLocaleString(), "time"), renderMessageText(m.text));
+      $("message-list").append(li);
+      lastMsg = m.id;
+      markSeen(channel, m.id);
+    }
+    if (r.data.messages.length) $("message-list").scrollTop = $("message-list").scrollHeight;
+  }
+  clearTimeout(hubTimer);
+  hubTimer = setTimeout(loadMessages, 3000);
+}
+
+$("channel-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const r = await api("POST", "/api/hub/channels", { name: $("channel-name").value.trim() });
+  if (r.ok) { channel = $("channel-name").value.trim(); $("channel-name").value = ""; loadChannels(); }
+  else await alertModal(r.data.error || "Could not add the channel");
+});
+
+$("post-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const r = await api("POST", "/api/hub/messages", { channel, text: $("post-text").value });
+  if (r.ok) { $("post-text").value = ""; loadMessages(); }
+});
+
+$("digest-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  showNotes({});
+  const g = await runGoal({ kind: "meeting", text: $("digest-title").value || "Meeting", material: $("digest-text").value }, $("digest-status"));
+  if (g) showNotes(g);
+});
+
+// The notes stay on the page until the user posts them.
+function showNotes(g) {
+  $("digest-answer").hidden = !g.answer && !g.draft;
+  $("digest-answer").textContent = g.answer || g.draft || "";
+  $("digest-trust").textContent = goalTrust(g);
+  $("digest-status").textContent = g.posted_to ? "Posted to #" + g.posted_to + "." : g.note || "";
+  const to = channel;
+  $("digest-post").hidden = !g.answer || !!g.posted_to;
+  $("digest-post").textContent = "Post to #" + to;
+  $("digest-post").onclick = async () => {
+    $("digest-post").disabled = true;
+    const r = await api("POST", "/api/goals/" + g.id + "/post", { channel: to }).catch(() => ({ ok: false, data: {} }));
+    $("digest-post").disabled = false;
+    if (!r.ok) { $("digest-status").textContent = r.data.error || "Could not post"; return; }
+    showNotes(r.data);
+    loadMessages();
+  };
+}
+
