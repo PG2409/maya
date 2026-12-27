@@ -1,5 +1,5 @@
 (function () {
-  var narrow = window.matchMedia && window.matchMedia("(max-width: 860px)").matches;
+  var narrow = window.matchMedia && window.matchMedia("(max-width: 959px)").matches;
   var saved = null;
   try {
     saved = localStorage.getItem("maya_rail");

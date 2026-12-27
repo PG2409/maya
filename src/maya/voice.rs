@@ -171,6 +171,41 @@ impl Voice {
     }
 }
 
+/// DeskDive-style voice input mode shared across both windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMode {
+    #[default]
+    Off,
+    PushToTalk,
+    HandsFree,
+}
+
+/// Cursor location and target window captured during Hold-F8 Point-and-Talk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PointerContext {
+    pub x: i32,
+    pub y: i32,
+    #[serde(default)]
+    pub window: String,
+    #[serde(default)]
+    pub control: String,
+}
+
+/// Attaches the pointed UI context to a Point-and-Talk transcript without clicking.
+pub fn format_point_and_talk(transcript: &str, ptr: Option<&PointerContext>) -> String {
+    let text = transcript.trim();
+    let Some(p) = ptr else { return text.to_string() };
+    let target = if !p.control.trim().is_empty() {
+        format!("{} in {}", p.control.trim(), p.window.trim())
+    } else if !p.window.trim().is_empty() {
+        p.window.trim().to_string()
+    } else {
+        "screen".to_string()
+    };
+    format!("[Pointed at ({}, {}) on {target}] {text}", p.x, p.y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +287,22 @@ mod tests {
         // Larger than the pipe, so the write blocks too.
         assert!(s.ask(&serde_json::json!({ "wav_hex": "0".repeat(1_000_000) })).is_err());
         assert!(t.elapsed() < Duration::from_secs(10), "waited {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn test_voice_mode_serde_defaults_and_roundtrip() {
+        assert_eq!(VoiceMode::default(), VoiceMode::Off);
+        for m in [VoiceMode::Off, VoiceMode::PushToTalk, VoiceMode::HandsFree] {
+            let s = serde_json::to_string(&m).unwrap();
+            assert_eq!(serde_json::from_str::<VoiceMode>(&s).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn test_format_point_and_talk_includes_cursor_context() {
+        let p = PointerContext { x: 420, y: 180, window: "Edge".into(), control: "Search".into() };
+        let msg = format_point_and_talk("click this", Some(&p));
+        assert!(msg.contains("(420, 180)") && msg.contains("Search in Edge") && msg.ends_with("click this"), "{msg}");
+        assert_eq!(format_point_and_talk("hello", None), "hello");
     }
 }

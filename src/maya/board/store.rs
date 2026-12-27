@@ -45,6 +45,36 @@ fn add_line(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Resu
     })
 }
 
+/// An answer of System 2, kept so that exactly the same question isn't paid for twice.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Answer {
+    key: String,
+    goal: String,
+    source: String,
+    text: String,
+}
+
+/// The newest answers kept for one space.
+const MOST_ANSWERS: usize = 200;
+/// Goals run side by side and share the file.
+static ANSWERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Reads the kept answers, lets `change` at them, and saves them when it says so.
+/// The file only saves money: one that can't be read counts as empty.
+fn with_answers<T>(space: &Path, change: impl FnOnce(&mut Vec<Answer>) -> (T, bool)) -> Result<T, String> {
+    let _one = ANSWERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = space.join("answers.jsonl");
+    let mut all: Vec<Answer> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let (out, save) = change(&mut all);
+    if save {
+        let extra = all.len().saturating_sub(MOST_ANSWERS);
+        let text: String = all[extra..].iter().filter_map(|a| serde_json::to_string(a).ok()).map(|l| l + "\n").collect();
+        let new = path.with_extension("tmp");
+        std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &path)).map_err(|e| format!("Couldn't save the answer: {e}"))?;
+    }
+    Ok(out)
+}
+
 // shortcut: JSON lines read whole, move to SQLite past about 50,000 nodes in one space.
 pub struct BoardStore {
     path: PathBuf,
@@ -96,8 +126,42 @@ impl BoardStore {
         Ok(record.seq)
     }
 
+    /// Removes the goal and the answers it got.
     pub fn remove(space: &Path, goal_id: &str) -> Result<(), String> {
-        std::fs::remove_file(path_for(space, goal_id)?).map_err(|e| e.to_string())
+        let path = path_for(space, goal_id)?;
+        with_answers(space, |all| {
+            let before = all.len();
+            all.retain(|a| a.goal != goal_id);
+            ((), all.len() < before)
+        })?;
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    }
+
+    fn space(&self) -> &Path {
+        self.path.parent().and_then(Path::parent).unwrap_or(Path::new(""))
+    }
+
+    /// The kept answer to exactly this question (see `system2::answer_key`).
+    pub fn recall(&self, key: &str) -> Option<String> {
+        with_answers(self.space(), |all| (all.iter().find(|a| a.key == key).map(|a| a.text.clone()), false)).ok().flatten()
+    }
+
+    pub fn remember(&self, key: &str, source: super::system2::Source, text: &str) -> Result<(), String> {
+        let new = Answer { key: key.into(), goal: self.id().into(), source: format!("{source:?}").to_lowercase(), text: text.into() };
+        with_answers(self.space(), |all| {
+            all.retain(|a| a.key != key);
+            all.push(new);
+            ((), true)
+        })
+    }
+
+    /// Drops an answer that turned out wrong, so asking again can give a better one.
+    pub fn forget(&self, key: &str) -> Result<(), String> {
+        with_answers(self.space(), |all| {
+            let before = all.len();
+            all.retain(|a| a.key != key);
+            ((), all.len() < before)
+        })
     }
 
     pub fn board(&self) -> &Board {
@@ -162,6 +226,29 @@ mod tests {
         assert!(full.is_err());
         s.append(edge(EdgeKind::RequiresContext, "t1", "c1")).unwrap();
         assert_eq!(BoardStore::open(&dir, &id).unwrap().board(), s.board());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_answers_are_kept_for_the_space_and_go_with_their_goal() {
+        use crate::maya::board::system2::Source;
+        let dir = temp("answers");
+        let (a, b) = (filled(&dir), filled(&dir));
+        assert_eq!(a.recall("k1"), None);
+        a.remember("k1", Source::Api, "@@ one").unwrap();
+        b.remember("k2", Source::Quant, "@@ two").unwrap();
+        assert_eq!(b.recall("k1").as_deref(), Some("@@ one"), "another goal with the same question finds it");
+        assert!(std::fs::read_to_string(dir.join("answers.jsonl")).unwrap().contains("\"source\":\"quant\""));
+        b.forget("k1").unwrap();
+        assert_eq!(b.recall("k1"), None);
+        BoardStore::remove(&dir, b.id()).unwrap();
+        assert_eq!(a.recall("k2"), None, "a removed goal leaves nothing behind");
+        for i in 0..MOST_ANSWERS + 1 {
+            a.remember(&format!("n{i}"), Source::Api, "x").unwrap();
+        }
+        assert!(a.recall("n0").is_none() && a.recall("n1").is_some());
+        std::fs::write(dir.join("answers.jsonl"), "damaged").unwrap();
+        assert_eq!(a.recall("n1"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

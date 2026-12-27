@@ -90,6 +90,66 @@ pub fn splice(file: &str, old: &str, new: &str) -> Result<String, String> {
     Ok(if crlf { out.replace('\n', "\r\n") } else { out })
 }
 
+/// The unified diff in a model's reply: from its first `@@` line to its end or the closing fence.
+pub fn diff_in(reply: &str) -> Option<String> {
+    let lines = reply.lines().skip_while(|l| !l.starts_with("@@")).take_while(|l| !l.starts_with("```"));
+    let diff = lines.collect::<Vec<_>>().join("\n");
+    (!diff.is_empty()).then_some(diff)
+}
+
+/// `old` with the hunks of a unified diff put in. Every unchanged and removed line must be there exactly:
+/// at the line the hunk names, or in one other place only. Anything else is refused.
+pub fn apply_diff(old: &str, diff: &str) -> Result<String, String> {
+    const ODD: &str = "The diff can't be read";
+    let crlf = old.contains("\r\n");
+    let norm = old.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm.split('\n').collect();
+    let mut hunks: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
+    for l in diff.lines() {
+        if l.starts_with("@@") {
+            let start = l.split_once('-').and_then(|(_, r)| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok());
+            hunks.push((start.ok_or(ODD)?.saturating_sub(1), Vec::new(), Vec::new()));
+            continue;
+        }
+        let (_, from, to) = hunks.last_mut().ok_or(ODD)?;
+        match l.split_at_checked(1) {
+            // Many models leave out the space of an empty line.
+            None => {
+                from.push("");
+                to.push("");
+            }
+            Some((" ", rest)) => {
+                from.push(rest);
+                to.push(rest);
+            }
+            Some(("-", rest)) => from.push(rest),
+            Some(("+", rest)) => to.push(rest),
+            Some(("\\", _)) => {}
+            Some(_) => return Err(ODD.into()),
+        }
+    }
+    let (mut out, mut at) = (Vec::new(), 0);
+    for (named, from, to) in hunks {
+        if from.is_empty() {
+            return Err("A hunk has no unchanged or removed line, so its place can't be checked".into());
+        }
+        let fits = |i: usize| lines.get(i..i + from.len()).is_some_and(|l| l == from.as_slice());
+        let mut found = (at..lines.len()).filter(|&i| fits(i));
+        let place = match (named >= at && fits(named), found.next(), found.next()) {
+            (true, ..) => named,
+            (_, Some(i), None) => i,
+            (_, None, _) => return Err("The diff doesn't match the code".into()),
+            _ => return Err("The diff fits in more than one place and names the wrong line".into()),
+        };
+        out.extend_from_slice(&lines[at..place]);
+        out.extend(to);
+        at = place + from.len();
+    }
+    out.extend_from_slice(&lines[at..]);
+    let joined = out.join("\n");
+    Ok(if crlf { joined.replace('\n', "\r\n") } else { joined })
+}
+
 fn ext(path: &str) -> &str {
     path.rsplit_once('.').map_or("", |(_, e)| e)
 }
@@ -163,9 +223,14 @@ pub enum Limited {
 /// Runs a program and what it starts for at most `time` and `memory` bytes together, and ends all of it when
 /// `stop` says so. Output is read on its own threads, so a full pipe never holds the program up.
 pub fn limited(program: &Path, args: &[&str], dir: &Path, memory: usize, time: std::time::Duration, stop: &dyn Fn() -> bool) -> Limited {
+    limited_with(program, args, &[], dir, memory, time, stop)
+}
+
+/// `limited`, with these variables set for the program and what it starts.
+fn limited_with(program: &Path, args: &[&str], env: &[(&str, &Path)], dir: &Path, memory: usize, time: std::time::Duration, stop: &dyn Fn() -> bool) -> Limited {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = match Command::new(program).args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    let mut child = match Command::new(program).args(args).envs(env.iter().copied()).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => return Limited::NoStart(e.to_string()),
     };
@@ -218,7 +283,8 @@ pub fn limited(program: &Path, args: &[&str], dir: &Path, memory: usize, time: s
 #[derive(Clone, Debug, PartialEq)]
 pub enum RustRun {
     Passed,
-    /// The names of the tests that failed (none when the project did not build), and the first error line.
+    /// The names of the tests that failed (none when the project did not build), and the short trace:
+    /// what the tests said, or the first error with its place.
     Failed { tests: Vec<String>, note: String },
     Stopped,
     TimedOut,
@@ -233,6 +299,28 @@ pub struct RustChecks<'a> {
     pub dir: &'a Path,
 }
 
+/// What the failed tests said, or the first error, short enough for a small model. Without the numbers that
+/// change from run to run, so the same failure always reads the same.
+fn trace(out: &str, tests_ran: bool) -> String {
+    const MOST: usize = 400;
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    let mut said: Vec<&str> = Vec::new();
+    if tests_ran {
+        for (i, l) in lines.iter().enumerate().filter(|(_, l)| l.starts_with("thread '")) {
+            let Some((_, place)) = l.split_once("panicked at ") else { continue };
+            said.push(place);
+            said.extend(lines[i + 1..].iter().take_while(|l| !l.is_empty() && !l.starts_with("note:") && !l.starts_with("stack backtrace")).take(4));
+        }
+    } else if let Some(i) = lines.iter().position(|l| l.starts_with("error")) {
+        said.push(lines[i]);
+        said.extend(lines[i + 1..].iter().take(3).find(|l| l.starts_with("-->")));
+    }
+    if said.is_empty() {
+        said.push("The tests did not pass");
+    }
+    said.join("\n").chars().take(MOST).collect()
+}
+
 const RUST_MEMORY: usize = 4 << 30;
 const RUST_TIME: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -242,11 +330,17 @@ impl RustChecks<'_> {
     }
 
     fn run_within(&self, memory: usize, time: std::time::Duration, stop: &dyn Fn() -> bool) -> RustRun {
-        match limited(self.cargo, &["test", "--offline"], self.dir, memory, time, stop) {
+        // A build folder set for the whole computer would be shared by checks that run at the same time,
+        // and one could then get the other's result.
+        let own = self.dir.join("target");
+        let env = [("CARGO_TARGET_DIR", own.as_path()), ("CARGO_BUILD_BUILD_DIR", own.as_path())];
+        match limited_with(self.cargo, &["test", "--offline"], &env, self.dir, memory, time, stop) {
             Limited::Ended { ok: true, .. } => RustRun::Passed,
             Limited::Ended { out, .. } => {
-                let tests = out.lines().filter_map(|l| l.trim().strip_prefix("test ")?.strip_suffix(" ... FAILED")).map(str::to_string).collect();
-                let note = out.lines().map(str::trim).find(|l| l.starts_with("error")).unwrap_or("The tests did not pass").chars().take(160).collect();
+                // Tests run side by side, so they end in any order.
+                let tests: std::collections::BTreeSet<String> = out.lines().filter_map(|l| l.trim().strip_prefix("test ")?.strip_suffix(" ... FAILED")).map(str::to_string).collect();
+                let tests: Vec<String> = tests.into_iter().collect();
+                let note = trace(&out, !tests.is_empty()).replace(&*self.dir.to_string_lossy(), ".");
                 RustRun::Failed { tests, note }
             }
             Limited::Stopped => RustRun::Stopped,
@@ -345,6 +439,37 @@ mod tests {
         assert!(js.syntax("function f( {").is_some() && js.syntax("while (true) {}").is_none(), "parsing never runs it");
     }
 
+    #[test]
+    fn test_a_diff_goes_in_only_where_it_matches_exactly() {
+        let old = "    fn a() {\n        1\n    }\n\n    fn b() {\n        1\n    }\n";
+        let d = "Here:\n```diff\n--- a/x.rs\n+++ b/x.rs\n@@ -5,3 +5,4 @@ fn b\n     fn b() {\n-        1\n+        // two\n+        2\n     }\n```\nDone.";
+        let new = apply_diff(old, &diff_in(d).unwrap()).unwrap();
+        assert_eq!(new, "    fn a() {\n        1\n    }\n\n    fn b() {\n        // two\n        2\n    }\n");
+        let old_crlf = old.replace('\n', "\r\n");
+        assert_eq!(apply_diff(&old_crlf, &diff_in(d).unwrap()).unwrap(), new.replace('\n', "\r\n"), "CRLF input matches LF diffs and preserves CRLF");
+        // A wrong line number is fine only when the lines are in one place.
+        assert_eq!(apply_diff(old, "@@ -1,2 +1,2 @@\n     fn b() {\n-        1\n+        3").unwrap(), old.replacen("b() {\n        1", "b() {\n        3", 1));
+        assert!(apply_diff(old, "@@ -4,1 +4,1 @@\n-        1\n+        3").unwrap_err().contains("more than one place"));
+        assert_eq!(apply_diff(old, "@@ -6,1 +6,1 @@\n-        1\n+        3").unwrap(), old.replacen("b() {\n        1", "b() {\n        3", 1), "the named line decides");
+        // Two hunks, and an empty line without its space.
+        let two = "@@ -2 +2 @@\n-        1\n+        7\n     }\n\n@@ -6 +6 @@\n-        1\n+        8";
+        assert_eq!(apply_diff(old, two).unwrap(), "    fn a() {\n        7\n    }\n\n    fn b() {\n        8\n    }\n");
+        for bad in ["@@ -1,1 +1,1 @@\n-        9\n+        3", "@@ -1,0 +1,1 @@\n+new", "@@ x @@\n-a", "@@ -1 +1 @@\nplain words", "no diff"] {
+            assert!(apply_diff(old, bad).is_err(), "{bad}");
+        }
+        assert_eq!(diff_in("1. Change the sign\n2. Run the tests"), None, "a plan is no diff");
+        assert_eq!(diff_in("```rust\nfn a() {}\n```"), None, "nor is a whole file");
+    }
+
+    #[test]
+    fn test_a_trace_is_short_and_the_same_each_time() {
+        let run = |id: u32| format!("running 1 test\ntest t::adds ... FAILED\n\nfailures:\n\n---- t::adds stdout ----\n\nthread 't::adds' ({id}) panicked at src\\lib.rs:5:9:\nassertion `left == right` failed\n  left: 2\n right: 3\nnote: run with `RUST_BACKTRACE=1`\n\nerror: test failed, to rerun pass `--lib`");
+        assert_eq!(trace(&run(1), true), "src\\lib.rs:5:9:\nassertion `left == right` failed\nleft: 2\nright: 3");
+        assert_eq!(trace(&run(1), true), trace(&run(77), true));
+        assert_eq!(trace("   Compiling x\nerror[E0308]: mismatched types\n --> src/lib.rs:5:22\n  |\n5 | let x: u8 = \"secret\";", false), "error[E0308]: mismatched types\n--> src/lib.rs:5:22", "no source line is taken along");
+        assert!(trace(&"thread 'a' panicked at x\nlong long\n\n".repeat(99), true).len() <= 400);
+    }
+
     fn crate_with(tag: &str, test_body: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("maya_rustchecks_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -393,6 +518,43 @@ mod tests {
         for d in [real, plain] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// Run by the test below in a process of its own, so the variable can't reach other tests.
+    #[test]
+    #[ignore = "a part of test_checks_at_the_same_time_never_share_a_build_folder"]
+    fn part_checks_with_a_shared_build_folder_in_the_environment() {
+        let Some(cargo) = find_cargo() else { return };
+        let shared = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").expect("set by the test that starts this"));
+        let good = crate_with("shared_env", "assert_eq!(1 + 1, 2);");
+        let right = std::fs::read_to_string(good.join("src/lib.rs")).unwrap();
+        let wrong = right.replace("1 + 1, 2", "1 + 1, 3");
+        let check = |file: &str| rust_check_patched(&cargo, &good, "src/lib.rs", file, &|| false).unwrap();
+        for _ in 0..2 {
+            let (a, b) = std::thread::scope(|s| {
+                let (a, b) = (s.spawn(|| check(&right)), s.spawn(|| check(&wrong)));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(a, RustRun::Passed);
+            assert!(matches!(&b, RustRun::Failed { tests, .. } if tests == &["t::adds"]), "wrong code passed: {b:?}");
+        }
+        assert_eq!((RustChecks { cargo: &cargo, dir: &good }).run(&|| false), RustRun::Passed);
+        assert!(!shared.exists(), "a check used the build folder from the environment");
+        let _ = std::fs::remove_dir_all(good);
+    }
+
+    #[test]
+    fn test_checks_at_the_same_time_never_share_a_build_folder() {
+        let shared = std::env::temp_dir().join(format!("maya_shared_target_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&shared);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "maya::project::tests::part_checks_with_a_shared_build_folder_in_the_environment"])
+            .env("CARGO_TARGET_DIR", &shared)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&shared);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
     }
 
     #[cfg(windows)]

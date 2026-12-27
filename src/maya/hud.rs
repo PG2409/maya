@@ -113,6 +113,28 @@ pub fn press_decide(proposal: &str, allow: bool) {
     }
 }
 
+/// Whether the floating `∞` overlay should only highlight targets (`Guide`) or click/type (`Act`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayMode {
+    #[default]
+    Act,
+    Guide,
+}
+
+static OVERLAY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_mode(mode: OverlayMode) {
+    OVERLAY_MODE.store(match mode { OverlayMode::Act => 0, OverlayMode::Guide => 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn mode() -> OverlayMode {
+    if OVERLAY_MODE.load(std::sync::atomic::Ordering::Relaxed) == 1 { OverlayMode::Guide } else { OverlayMode::Act }
+}
+
+pub fn is_guide() -> bool {
+    mode() == OverlayMode::Guide
+}
+
 /// DeskDive's state words.
 pub fn label(phase: &str) -> &'static str {
     match phase {
@@ -911,5 +933,17 @@ mod tests {
         assert!(report("thinking", "", None).unwrap_or_default().1.is_empty(), "a click is handed out once");
         report("off", "", None).unwrap_or_default();
         assert_eq!(view(), None);
+    }
+
+    #[test]
+    fn test_hud_guide_vs_act_toggle() {
+        let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        set_mode(OverlayMode::Act);
+        assert_eq!(mode(), OverlayMode::Act);
+        assert!(!is_guide());
+        set_mode(OverlayMode::Guide);
+        assert_eq!(mode(), OverlayMode::Guide);
+        assert!(is_guide());
+        set_mode(OverlayMode::Act);
     }
 }

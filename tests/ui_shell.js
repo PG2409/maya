@@ -284,12 +284,13 @@ const tests = {
     const css = require("fs").readFileSync(require("path").join(__dirname, "..", "ui", "app.css"), "utf8");
     const root = css.slice(css.indexOf(":root"), css.indexOf("}", css.indexOf(":root")));
     const v = (name) => (root.match(new RegExp("--" + name + ":\\s*(#[0-9A-Fa-f]{6})")) || [])[1];
-    assert.deepEqual([v("bg"), v("surface-1"), v("ink"), v("accent")].map((s) => s.toUpperCase()), ["#000000", "#0D1117", "#E6EDF3", "#58A6FF"]);
+    assert.deepEqual([v("canvas"), v("panel"), v("ink"), v("accent")].map((s) => s.toUpperCase()), ["#000000", "#0D1117", "#E6EDF3", "#58A6FF"]);
     const lum = (hex) => { const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4)); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
     const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
-    for (const [fg, bg] of [["ink", "bg"], ["ink", "surface-1"], ["ink", "surface-2"], ["muted", "bg"], ["muted", "surface-1"], ["accent", "bg"], ["accent", "surface-1"], ["accent-ink", "accent"], ["ok", "bg"], ["warn", "bg"], ["bad", "bg"]]) {
+    for (const [fg, bg] of [["ink", "canvas"], ["ink", "panel"], ["ink", "hover"], ["muted", "canvas"], ["muted", "panel"], ["accent", "canvas"], ["accent", "panel"], ["on-accent", "accent"], ["ok", "canvas"], ["warn", "canvas"], ["bad", "canvas"]]) {
       assert.ok(ratio(v(fg), v(bg)) >= 4.5, fg + " on " + bg + " is " + ratio(v(fg), v(bg)).toFixed(2));
     }
+    assert.ok(ratio(v("edge"), v("canvas")) >= 3, "the edge of an input reads at 3 to 1: " + ratio(v("edge"), v("canvas")).toFixed(2));
   },
   async "a fix can be taken part by part: applying part 2 of 3 changes only that part"() {
     const w = await open({ features: ["chat", "code"] });
@@ -1415,7 +1416,7 @@ const tests = {
     const w = world({ mic: false }, "?quick=1"); await sleep(60);
     assert.deepEqual([w.get("mic-switch").textContent, w.get("voice-state").textContent || ""], ["Mic off", ""]);
     const css = ui("app.css");
-    assert.match(css, /html\.quick \.prompt-bar \{[^}]*flex-wrap: wrap[^}]*border-radius: 20px/);
+    assert.match(css, /html\.quick \.prompt-bar \{[^}]*flex-wrap: wrap[^}]*border-radius: var\(--r-lg\)/);
     assert.match(css, /html\.quick \.prompt-bar textarea \{[^}]*flex: 1 0 100%/);
     assert.ok(!css.includes("html.quick body[data-mic=off]"), "thinking is not an error, so it is not red");
   },
@@ -1529,6 +1530,36 @@ const tests = {
     assert.equal(w.get("ide-editor").value, "fixed");
     assert.equal(w.run("ide.active"), null, "the editor shows no file now");
     assert.equal(w.run("ide.tabs[0].text"), "file");
+  },
+  async "F8 push-to-talk resets cleanly on early release and attaches pointer context without muting mic"() {
+    const w = await open({ voice: true });
+    w.ctx.micDelay = 40;
+    w.doc("mousemove", { clientX: 310, clientY: 220 });
+    w.doc("keydown", { key: "F8", repeat: false });
+    assert.equal(w.run("voiceMode"), "ptt");
+    assert.deepEqual(w.run("pointerAtHold && [pointerAtHold.x, pointerAtHold.y]"), [310, 220]);
+    w.doc("keyup", { key: "F8" });
+    await sleep(60);
+    assert.equal(w.run("voiceMode"), "off");
+    assert.equal(w.run("pointerAtHold"), null);
+    assert.equal(w.log.openMics, 0, "early F8 release cancels pending mic capture");
+    assert.equal(w.run("micOn"), true, "releasing F8 never mutes the mic switch");
+    w.ctx.micDelay = 0;
+    w.setVoiceReply(() => w.json({ text: "open this", language: "english" }));
+    w.setChatReply(() => sse([{ delta: "ok" }, { done: true, text: "ok" }]));
+    w.doc("mousemove", { clientX: 310, clientY: 220 });
+    w.doc("keydown", { key: "F8", repeat: false });
+    await sleep(40);
+    assert.equal(w.log.openMics, 1);
+    w.talk();
+    w.doc("keyup", { key: "F8" });
+    await sleep(80);
+    assert.equal(w.log.chats.length, 1, "speaking while holding F8 sends the transcript");
+    const sentText = w.log.chats.at(-1).message;
+    assert.match(sentText, /^\[Pointed at \(310, 220\) on [^\]]+\] open this$/);
+    assert.equal(w.run("voiceMode"), "off");
+    assert.equal(w.run("micOn"), true);
+    assert.equal(w.log.openMics, 0);
   },
 };
 

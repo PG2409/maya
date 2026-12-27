@@ -269,6 +269,14 @@ fn launch_args(bytes: u64, vram: u64, force_cpu: bool, has_reader: bool) -> Vec<
     args.into_iter().map(str::to_string).collect()
 }
 
+/// What one model is started with besides `launch_args`. The picture reader of Qwen3.5-9B would push a quarter
+/// of the model off an 8 GB card: with it on the processor, text comes 2.6 times as fast (docs/PARETO.md).
+/// shortcut: by file name, ask the card's size when a bigger card has room for both.
+fn own_args(files: &Gguf) -> &'static [&'static str] {
+    let name = files.model.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if files.reader.is_some() && name.starts_with("qwen3.5-9b") { &["--no-mmproj-offload"] } else { &[] }
+}
+
 /// A log stays behind when Maya is stopped the hard way. After a day without a new line nobody
 /// needs it: it only explains a start that failed.
 fn clear_old_logs(dir: &Path) {
@@ -303,7 +311,7 @@ impl LlamaServer {
         if let Some(r) = &files.reader {
             cmd.arg("-mm").arg(r);
         }
-        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]).args(launch_args(files.bytes, vram, force_cpu, files.reader.is_some()));
+        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]).args(launch_args(files.bytes, vram, force_cpu, files.reader.is_some())).args(own_args(files));
         // The key goes in the environment: command lines can be read by other programs.
         cmd.env("LLAMA_API_KEY", &key).stdin(Stdio::null()).stdout(Stdio::null()).stderr(out);
         #[cfg(windows)]
@@ -799,6 +807,14 @@ pub(crate) mod tests {
         assert_eq!(args(68, false, true), format!("-c 8192 {same} --image-min-tokens 256 --image-max-tokens 1024 {fit}"));
         assert!(!args(4, true, false).contains("fit-target") && args(4, false, false).matches("-ngl").count() == 0, "no fixed layer count; --cpu gives -ngl 0 and no reserve");
         assert_eq!(args(4, true, false), format!("-c 8192 {same} -ngl 0 --no-mmproj-offload"));
+    }
+
+    #[test]
+    fn test_qwen_reads_pictures_on_the_processor_and_other_models_do_not() {
+        let model = |f: &str| Gguf { model: PathBuf::from(f), reader: Some("mmproj-F16.gguf".into()), bytes: 1 };
+        assert_eq!(own_args(&model("Qwen3.5-9B-Q4_K_M.gguf")), ["--no-mmproj-offload"]);
+        assert!(own_args(&model("UI-TARS-1.5-7B-Q4_K_M.gguf")).is_empty());
+        assert!(own_args(&Gguf { reader: None, ..model("Qwen3.5-9B-Q4_K_M.gguf") }).is_empty(), "nothing to move without a reader");
     }
 
     #[test]

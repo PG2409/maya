@@ -484,6 +484,46 @@ pub fn is_maya_window(title: &str) -> bool {
     matches!(title.trim(), "Maya" | "Ask Maya")
 }
 
+/// Why a desktop-control task paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseCause {
+    UserTakeover,
+    StepLimit,
+    Stalled,
+    UserPaused,
+}
+
+/// Physical mouse movement past this deadband (in px) pauses automation as user takeover.
+pub const TAKEOVER_DEADBAND_PX: i32 = 24;
+
+/// True when the user moved the physical mouse more than `TAKEOVER_DEADBAND_PX` from the injected position.
+pub fn mouse_took_over(injected: (i32, i32), actual: (i32, i32)) -> bool {
+    (actual.0 - injected.0).abs() > TAKEOVER_DEADBAND_PX || (actual.1 - injected.1).abs() > TAKEOVER_DEADBAND_PX
+}
+
+/// Returns the 1-based index of an already-open main window for `app_name` when it is a browser,
+/// skipping empty-title windows and Chrome profile-picker traps.
+pub fn find_open_browser(app_name: &str, obs: &Observation) -> Option<usize> {
+    let lower = app_name.trim().to_ascii_lowercase();
+    let needle = if lower.contains("chrome") {
+        "chrome"
+    } else if lower.contains("edge") {
+        "edge"
+    } else if lower.contains("firefox") {
+        "firefox"
+    } else {
+        return None;
+    };
+    obs.windows.iter().position(|title| {
+        let t = title.trim().to_ascii_lowercase();
+        !t.is_empty()
+            && !off_limits(title, "")
+            && !t.contains("who's using chrome")
+            && !t.contains("choose a profile")
+            && t.contains(needle)
+    }).map(|i| i + 1)
+}
+
 /// Is this step allowed in what Maya sees now?
 pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
     let item = |n: usize| obs.elements.get(n.wrapping_sub(1)).map(|_| ()).ok_or_else(|| Problem::Refused(format!("there is no item [{n}]")));
@@ -510,9 +550,21 @@ pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
     }
     match step {
         Step::Click(n) | Step::DoubleClick(n) | Step::RightClick(n) => window().and_then(|()| item(*n)),
-        Step::Type(_) | Step::Key(_) | Step::Scroll(_) => window().and_then(|()| {
+        Step::Type(_) => window().and_then(|()| {
+            let has_editable = obs.elements.iter().any(|e| matches!(e.kind.as_str(), "Edit" | "Document" | "ComboBox"));
+            // Only words read off the picture: this app doesn't say what its fields are.
+            let names_controls = obs.elements.iter().any(|e| e.kind != "Text");
+            if names_controls && !has_editable {
+                return Err(Problem::Refused("no editable field is focused; click an input box or press ctrl+l in a browser first".into()));
+            }
+            let enter = matches!(step, Step::Type(s) if s.contains(['\n', '\r']));
+            if enter && NO_ENTER_PROCESSES.contains(&program(&obs.process).as_str()) {
+                return Err(Problem::Refused("Enter can run a command in this program, so Maya doesn't press it there; click a button or item instead, or ask the user".into()));
+            }
+            Ok(())
+        }),
+        Step::Key(_) | Step::Scroll(_) => window().and_then(|()| {
             let enter = match step {
-                Step::Type(s) => s.contains(['\n', '\r']),
                 Step::Key(k) => k.split('+').any(|k| k == "enter"),
                 _ => false,
             };
@@ -527,6 +579,7 @@ pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
         }),
         Step::Switch(k) => match obs.windows.get(k.wrapping_sub(1)) {
             None => Err(Problem::Refused(format!("there is no window {k}"))),
+            Some(t) if t.trim().is_empty() => Err(Problem::Refused("cannot switch to a window with an empty title".into())),
             Some(t) if off_limits(t, "") => Err(Problem::Refused(format!("\u{201c}{}\u{201d} is off limits", short(t, 60)))),
             Some(_) => Ok(()),
         },
@@ -796,6 +849,15 @@ pub fn reply_tokens(system: &str) -> usize {
     if system.starts_with(&DRAW_RULES[..30]) { 1000 } else { 300 }
 }
 
+/// Whether the list names everything that can be clicked, so that a picture adds only waiting. The window's
+/// own buttons prove nothing: an app that describes nothing still has them.
+fn list_says_all(obs: &Observation) -> bool {
+    let controls: Vec<&Element> = obs.elements.iter().filter(|e| e.kind != "Text").collect();
+    let frame = |e: &&&Element| ["minimize", "maximize", "restore", "close"].contains(&e.name.trim().to_lowercase().as_str());
+    let own = controls.len() - controls.iter().filter(frame).count();
+    own >= 3 && controls.len() < MAX_UIA && controls.iter().all(|e| e.kind != "Canvas" && !(e.name.trim().is_empty() && e.value.trim().is_empty()))
+}
+
 /// (system, user) messages for one step.
 pub fn prompt(task: &str, history: &[String], obs: &Observation) -> (String, String) {
     let mut u = format!("Task: {task}\n");
@@ -997,16 +1059,37 @@ fn open_chat(name: &str, host: &mut dyn Host) -> Result<String, String> {
 /// What Maya is told when a task goes on after the user had the mouse and keyboard.
 const TOOK_OVER: &str = "(the user took over for a while and may have done part of the task, or something else: look at the screen as it is now and do only what is left)";
 
-/// Whether these words only ask to go on with a task that was stopped.
+/// Whether these words only ask to go on with a task that was stopped (including steering phrases).
 pub fn is_continue(text: &str) -> bool {
     let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).filter(|w| !["hey", "ok", "okay", "maya", "please", "now"].contains(w)).collect();
-    matches!(words[..], ["continue"] | ["carry", "on"] | ["go", "on"] | ["keep", "going"] | ["resume"] | ["continue", "the" | "my" | "that", "task"])
+    matches!(
+        words[..],
+        ["continue"]
+            | ["carry", "on"]
+            | ["go", "on"]
+            | ["keep", "going"]
+            | ["resume"]
+            | ["continue", "the" | "my" | "that", "task"]
+            | ["continue", "with", "this" | "that"]
+            | ["use", "this" | "that"]
+            | ["use", "this" | "that", "instead"]
+            | ["try", "this" | "that"]
+            | ["follow", "this" | "that"]
+            | ["go", "with", "this" | "that"]
+    )
 }
 
 #[cfg(test)]
 fn run_task(task: &str, host: &mut dyn Host) -> End {
     carry_on(task, &mut Vec::new(), host)
+}
+
+/// Whether the last 6 steps only went between the same two different screens. `seen` has the screen
+/// before each step, and the one now.
+fn back_and_forth(seen: &[String]) -> bool {
+    let Some(last) = seen.len().checked_sub(7).map(|i| &seen[i..]) else { return false };
+    last[0] != last[1] && last.windows(3).all(|w| w[0] == w[2])
 }
 
 /// Runs one allowed task to its end. `history` holds the steps of an earlier part of it, if the
@@ -1027,6 +1110,9 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
     let mut typed = String::new();
     let (mut sure, mut doubted) = (true, false);
     let mut open_fails = 0usize;
+    let mut no_progress = 0usize;
+    let mut last_scroll: Option<bool> = None;
+    let mut seen_screens: Vec<String> = Vec::new();
     let mut told_new_file = false;
     // The plan of what Maya drew, for a step that adds to it.
     let mut drawn = String::new();
@@ -1038,8 +1124,17 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
             Ok(o) => o,
             Err(e) => return End::Failed(format!("could not read the screen ({e})")),
         };
-        let (system, user) = prompt(task, history, &obs);
-        let reply = match host.think(&system, &user, obs.picture.as_deref()) {
+        // Reading a picture can take many seconds. After a step that can't be seen to have worked, it is worth them.
+        let words_do = sure && list_says_all(&obs);
+        let listed;
+        let shown = if words_do {
+            listed = Observation { picture: None, ..obs.clone() };
+            &listed
+        } else {
+            &obs
+        };
+        let (system, user) = prompt(task, history, shown);
+        let reply = match host.think(&system, &user, shown.picture.as_deref()) {
             Ok(r) => r,
             Err(_) if host.stopped() => return End::Stopped, // Esc cancelled the answer
             Err(e) => return End::Failed(format!("the model could not answer ({e})")),
@@ -1101,6 +1196,22 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
         let did = describe(&step, &obs);
         if !host.report(n, &thought, &did) || host.stopped() {
             return End::Stopped;
+        }
+        let open_name = match &step {
+            Step::Open(Action::App(name, ..)) => Some(*name),
+            Step::Open(Action::Installed(name, _)) => Some(name.as_str()),
+            _ => None,
+        };
+        if let Some(name) = open_name {
+            if let Some(k) = find_open_browser(name, &obs) {
+                let _ = host.act(&Step::Switch(k), &obs);
+                let _ = host.act(&Step::Key("ctrl+t".into()), &obs);
+                let _ = host.act(&Step::Key("ctrl+l".into()), &obs);
+                history.push(format!("Switched to open {name} (window {k}) and opened a new tab"));
+                before = Some(obs);
+                no_progress = 0;
+                continue;
+            }
         }
         if let Step::OpenChat(who) = &step {
             match open_chat(who, host) {
@@ -1193,6 +1304,25 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
             }
         } else {
             open_fails = 0;
+        }
+        // Without the picture: a blinking cursor would make every screen a new one.
+        let screen = |o: &Observation| format!("{:?}", (&o.windows, &o.process, &o.elements));
+        seen_screens.push(screen(&obs));
+        if next.as_ref().is_some_and(|o| back_and_forth(&[seen_screens.as_slice(), &[screen(o)]].concat())) {
+            return End::Question("I keep going back and forth between the same two screens. What should I try instead, or would you like to take over?".into());
+        }
+        // Drift/progress check: pause early after 3 consecutive non-advancing steps.
+        // Scrolling the other way on a screen that didn't move is a new try, so the count starts again.
+        let scroll = if let Step::Scroll(down) = step { Some(down) } else { None };
+        let turned = scroll.is_some() && last_scroll.is_some() && scroll != last_scroll;
+        last_scroll = scroll;
+        if !acted || (scroll.is_some() && before.as_ref() == Some(&obs)) {
+            no_progress = if turned { 1 } else { no_progress + 1 };
+            if no_progress >= 3 {
+                return End::Question("I made no progress on the last 3 steps. What should I try instead, or would you like to take over?".into());
+            }
+        } else {
+            no_progress = 0;
         }
         // Scrolling a long page is no loop while each scroll still shows something new.
         let moving = matches!(step, Step::Scroll(_)) && before.as_ref() != Some(&obs);
@@ -2328,13 +2458,18 @@ mod tests {
         page_ends: usize,
         /// Nothing Maya does shows on the screen.
         dead: bool,
+        /// A page of two halves: down shows the second, up the first.
+        halves: bool,
+        /// For each question to the model: whether it got the picture, and was told of one.
+        looked: Vec<(bool, bool)>,
     }
 
     impl Host for Fake {
         fn observe(&mut self) -> Result<Observation, String> {
             Ok(self.screen.clone())
         }
-        fn think(&mut self, _: &str, _: &str, _: Option<&[u8]>) -> Result<String, String> {
+        fn think(&mut self, _: &str, user: &str, picture: Option<&[u8]>) -> Result<String, String> {
+            self.looked.push((picture.is_some(), user.contains("The picture shows")));
             if self.replies.is_empty() {
                 return Err("no more".into());
             }
@@ -2358,6 +2493,9 @@ mod tests {
                     head.name = picked.name.split(',').next().unwrap_or_default().into();
                 }
             }
+            if let (Step::Scroll(down), true) = (step, self.halves) {
+                self.screen.elements[0].rect[1] = if *down { -400 } else { 10 };
+            }
             if matches!(step, Step::Scroll(_)) && self.page_ends > 0 {
                 self.page_ends -= 1;
                 self.screen.elements[0].rect[1] -= 10;
@@ -2374,7 +2512,7 @@ mod tests {
     }
 
     fn fake(replies: Vec<&'static str>) -> Fake {
-        Fake { replies, acted: Vec::new(), stop_after: usize::MAX, reported: 0, screen: obs(), page_ends: 0, dead: false }
+        Fake { replies, acted: Vec::new(), stop_after: usize::MAX, reported: 0, screen: obs(), page_ends: 0, dead: false, halves: false, looked: Vec::new() }
     }
 
     /// Qwen3-30B copies the "Done so far" lines. In the user's wording ("Click [13] Button ...") its
@@ -2740,5 +2878,113 @@ mod tests {
         // The task's words become a hint in the prompt; the steps stay the model's.
         let (_, user) = prompt("open whatsapp and message gudii hi", &[], &whatsapp);
         assert!(user.contains("WhatsApp message to \u{201c}gudii\u{201d}") && user.contains("\u{201c}hi\u{201d}"));
+    }
+
+    #[test]
+    fn test_open_browser_reuses_existing_window_with_new_tab() {
+        let mut f = fake(vec!["Action: open(\"chrome\")", "Action: done(\"opened tab\")"]);
+        f.screen.windows = vec!["Who's using Chrome?".into(), "Docs - Google Chrome".into()];
+        assert_eq!(find_open_browser("chrome", &f.screen), Some(2));
+        let end = run_task("open chrome", &mut f);
+        assert!(matches!(end, End::Done(_)), "{end:?}");
+        assert!(f.acted.contains(&Step::Switch(2)));
+        assert!(f.acted.contains(&Step::Key("ctrl+t".into())));
+        assert!(f.acted.contains(&Step::Key("ctrl+l".into())));
+        assert!(!f.acted.iter().any(|s| matches!(s, Step::Open(_))));
+    }
+
+    #[test]
+    fn test_switch_rejects_empty_title_window() {
+        let mut o = obs();
+        o.windows = vec!["".into(), "   ".into(), "Untitled - Notepad".into()];
+        assert!(matches!(check(&Step::Switch(1), &o), Err(Problem::Refused(e)) if e.contains("empty title")));
+        assert!(matches!(check(&Step::Switch(2), &o), Err(Problem::Refused(e)) if e.contains("empty title")));
+        assert!(check(&Step::Switch(3), &o).is_ok());
+    }
+
+    #[test]
+    fn test_type_blocked_without_editable_focus() {
+        let mut o = obs();
+        o.elements = vec![Element { kind: "Button".into(), name: "OK".into(), rect: [10, 10, 50, 25], ..Default::default() }];
+        assert!(matches!(check(&Step::Type("hello".into()), &o), Err(Problem::Refused(e)) if e.contains("no editable field")));
+        o.elements.push(Element { kind: "Edit".into(), name: "Search".into(), rect: [10, 40, 200, 25], ..Default::default() });
+        assert!(check(&Step::Type("hello".into()), &o).is_ok());
+    }
+
+    #[test]
+    fn test_three_stalled_steps_pause_early_with_question() {
+        let mut f = fake(vec![
+            "Action: scroll(\"down\")",
+            "Action: scroll(\"down\")",
+            "Action: scroll(\"down\")",
+            "Action: scroll(\"down\")",
+            "Action: done(\"never reached\")",
+        ]);
+        f.screen.elements = vec![
+            Element { kind: "Button".into(), name: "A".into(), rect: [10, 10, 30, 30], ..Default::default() },
+            Element { kind: "Button".into(), name: "B".into(), rect: [50, 10, 30, 30], ..Default::default() },
+        ];
+        let end = run_task("try scrolling for content", &mut f);
+        assert!(matches!(end, End::Question(ref q) if q.contains("no progress on the last 3 steps")), "{end:?}");
+    }
+
+    #[test]
+    fn test_going_back_and_forth_between_two_screens_stops_after_three_rounds() {
+        let mut f = fake(["Action: scroll(\"down\")", "Action: scroll(\"up\")"].into_iter().cycle().take(MAX_STEPS).collect());
+        f.halves = true;
+        f.screen.elements[0].rect[1] = 10;
+        let end = run_task("find the price", &mut f);
+        assert!(matches!(end, End::Question(ref q) if q.contains("back and forth")), "{end:?}");
+        assert_eq!(f.acted.len(), 6);
+
+        // Two rounds and then on to something else is no loop.
+        let mut f = fake(vec!["Action: scroll(\"down\")", "Action: scroll(\"up\")", "Action: scroll(\"down\")", "Action: scroll(\"up\")", "Action: click(1)", "Action: done(\"found\")"]);
+        f.halves = true;
+        f.screen.elements[0].rect[1] = 10;
+        assert_eq!(run_task("find the price", &mut f), End::Done("found".into()));
+    }
+
+    #[test]
+    fn test_typing_is_allowed_when_only_words_are_read_off_the_screen() {
+        let mut o = obs();
+        o.elements = vec![Element { kind: "Text".into(), name: "Type a message".into(), rect: [10, 10, 50, 25], ..Default::default() }];
+        assert!(check(&Step::Type("hello".into()), &o).is_ok());
+    }
+
+    #[test]
+    fn test_three_different_steps_that_change_nothing_pause_too() {
+        let mut f = fake(vec!["Action: click(1)", "Action: key(\"tab\")", "Action: click(2)", "Action: done(\"never reached\")"]);
+        f.dead = true;
+        let end = run_task("x", &mut f);
+        assert!(matches!(end, End::Question(ref q) if q.contains("no progress on the last 3 steps")), "{end:?}");
+    }
+
+    #[test]
+    fn test_the_picture_is_sent_only_when_the_list_does_not_say_it_all() {
+        let el = |kind: &str, name: &str| Element { kind: kind.into(), name: name.into(), rect: [10, 10, 50, 25], ..Default::default() };
+        let full = vec![el("Button", "Minimize"), el("Button", "Close"), el("Button", "New"), el("Button", "Save"), el("Edit", "File name"), el("Text", "some words")];
+        let with = |elements: Vec<Element>| Observation { picture: Some(vec![1]), ..Observation { elements, ..obs() } };
+        assert!(list_says_all(&with(full.clone())));
+        assert!(!list_says_all(&with([full.clone(), vec![el("Button", "")]].concat())), "an icon without a name can only be seen");
+        assert!(!list_says_all(&with([full.clone(), vec![el("Canvas", "Picture")]].concat())));
+        assert!(!list_says_all(&with(vec![el("Button", "Minimize"), el("Button", "Maximize"), el("Button", "Close"), el("Text", "a chat")])), "only the window's own buttons");
+        assert!(!list_says_all(&with((0..MAX_UIA).map(|i| el("Button", &format!("b{i}"))).collect())), "a list this long was cut");
+
+        let ask = |elements: Vec<Element>, dead: bool| {
+            let mut f = fake(vec!["Action: click(3)", "Action: done(\"ok\")"]);
+            (f.screen, f.dead) = (with(elements), dead);
+            run_task("save it", &mut f);
+            f.looked
+        };
+        assert_eq!(ask(full.clone(), false), [(false, false), (false, false)]);
+        assert_eq!(ask([full.clone(), vec![el("Button", "")]].concat(), false), [(true, true), (true, true)]);
+        assert_eq!(ask(full, true)[..2], [(false, false), (true, true)], "a step that changed nothing: now it looks");
+    }
+
+    #[test]
+    fn test_mouse_takeover_deadband_24px() {
+        assert!(!mouse_took_over((100, 100), (124, 124)));
+        assert!(mouse_took_over((100, 100), (125, 100)));
+        assert!(mouse_took_over((100, 100), (100, 75)));
     }
 }

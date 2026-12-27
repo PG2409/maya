@@ -177,12 +177,31 @@ impl RoutingEnvelope {
     }
 }
 
-/// Serialises a view for a model elsewhere, with private identifiers replaced.
+/// Later notes come later: what stays the same from try to try, then each refusal, then the last result.
+fn changes(n: &ContextNode) -> u8 {
+    match n.kind {
+        ContextKind::Review => 1,
+        ContextKind::ToolOutput if n.source == "write" => 2,
+        _ => 0,
+    }
+}
+
+/// Serialises a view for a model elsewhere, with private identifiers replaced. What stays the same comes first,
+/// in the same bytes, so a provider that keeps the start of a request can use it again for the next try.
 pub fn envelope(v: &View, reply_shape: &str, terms: &[String]) -> Result<RoutingEnvelope, String> {
+    #[derive(serde::Serialize)]
+    struct Packet<'a> {
+        reply_shape: &'a str,
+        constraints: &'a [String],
+        objective: &'a str,
+        context: Vec<BTreeMap<&'a str, &'a str>>,
+    }
     const SEP: char = '\u{1e}';
+    let mut nodes: Vec<&ContextNode> = v.nodes.iter().collect();
+    nodes.sort_by_key(|n| changes(n));
     // Scrubbed in one pass, so a value gets the same placeholder everywhere.
     let mut parts = vec![v.objective.replace(SEP, " ")];
-    parts.extend(v.nodes.iter().map(|n| n.text.replace(SEP, " ")));
+    parts.extend(nodes.iter().map(|n| n.text.replace(SEP, " ")));
     // Spaced, so the separator never becomes part of a word the scrubber replaces.
     let joined = parts.join(&format!(" {SEP} "));
     let clean = scrub::scrub(&joined, terms);
@@ -191,8 +210,7 @@ pub fn envelope(v: &View, reply_shape: &str, terms: &[String]) -> Result<Routing
         return Err("Couldn't remove private details safely, so nothing was prepared".into());
     }
     let objective = texts.remove(0);
-    let context: Vec<BTreeMap<&str, &str>> = v
-        .nodes
+    let context: Vec<BTreeMap<&str, &str>> = nodes
         .iter()
         .zip(texts)
         .map(|(n, text)| {
@@ -208,16 +226,10 @@ pub fn envelope(v: &View, reply_shape: &str, terms: &[String]) -> Result<Routing
             BTreeMap::from([("id", n.id.as_str()), ("kind", kind), ("text", text)])
         })
         .collect();
-    let payload = serde_json::json!({
-        "constraints": v.constraints,
-        "context": context,
-        "objective": objective,
-        "reply_shape": reply_shape,
-    })
-    .to_string();
+    let payload = serde_json::to_string(&Packet { reply_shape, constraints: &v.constraints, objective, context }).map_err(|e| e.to_string())?;
     Ok(RoutingEnvelope {
         payload,
-        node_ids: v.nodes.iter().map(|n| n.id.clone()).collect(),
+        node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
         map: clean.map,
         secrets: clean.secrets,
         secret_bytes: clean.secret_bytes,
@@ -332,6 +344,22 @@ mod tests {
         assert!(extract(&b, "t1", &online(), 100).unwrap().nodes.is_empty(), "not verified yet");
         b.tasks.get_mut("t0").unwrap().status = TaskStatus::Verified;
         assert_eq!(ids(&extract(&b, "t1", &online(), 100).unwrap()), ["out"]);
+    }
+
+    #[test]
+    fn test_the_next_try_starts_with_the_same_bytes_and_adds_only_what_is_new() {
+        let n = |id: &str, kind, source: &str, text: &str| ContextNode { id: id.into(), kind, source: source.into(), text: text.into(), ..Default::default() };
+        let first = vec![n("review1", ContextKind::Review, "check", "t::adds failed"), n("b1", ContextKind::Symbol, "src/lib.rs", "fn add() {} // asha@example.com"), n("write.v1", ContextKind::ToolOutput, "write", "fn add() { 1 }")];
+        let mut second = first.clone();
+        second.pop();
+        second.insert(1, n("write.v2", ContextKind::ToolOutput, "write", "fn add() { 2 }"));
+        second.push(n("review2", ContextKind::Review, "check", "t::subs failed for omar@example.com"));
+        let view = |nodes| View { task: "write".into(), objective: "fix add".into(), nodes, constraints: vec![], left_out: 0 };
+        let (a, b) = (envelope(&view(first), "diff", &[]).unwrap(), envelope(&view(second), "diff", &[]).unwrap());
+        assert_eq!(a.node_ids, ["b1", "review1", "write.v1"]);
+        assert_eq!(b.node_ids, ["b1", "review1", "review2", "write.v2"]);
+        let shared = &a.payload[..a.payload.find("{\"id\":\"write.v1\"").unwrap()];
+        assert!(a.payload.starts_with("{\"reply_shape\":\"diff\"") && shared.contains("t::adds failed") && b.payload.starts_with(shared), "{}\n{}", a.payload, b.payload);
     }
 
     #[test]

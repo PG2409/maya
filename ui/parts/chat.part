@@ -164,8 +164,8 @@ function redactCard(bot, body, bubble, r, text, fromVoice) {
   card.setAttribute("aria-label", "Review before sending");
   card.append(el("p", "This message holds a password or key, so Maya will not send it as it is. This is what would go to " + r.to + ":"));
   card.append(el("pre", r.preview, "redact-preview"));
-  const send = el("button", "Send Redacted", "more");
-  const cancel = el("button", "Cancel", "more");
+  const send = el("button", "Send Redacted", "primary");
+  const cancel = el("button", "Cancel", "ghost");
   send.type = cancel.type = "button";
   const listening = new AbortController();
   const close = () => { card.remove(); listening.abort(); };
@@ -187,7 +187,9 @@ function redactCard(bot, body, bubble, r, text, fromVoice) {
   cancel.addEventListener("click", doCancel);
   card.addEventListener("keydown", onKey);
   document.addEventListener("keydown", onKey, { capture: true, signal: listening.signal });
-  card.append(send, cancel);
+  const row = el("div", null, "confirm");
+  row.append(send, cancel);
+  card.append(row);
   body.append(card);
   send.focus();
 }

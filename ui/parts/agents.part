@@ -331,16 +331,29 @@ function stepCard(g, s) {
   // Finished is not the same as approved, so this step must not look green.
   card.dataset.state = unsure ? "unsure" : s.paused ? "paused" : s.status;
   const head = el("div", null, "step-head");
-  head.append(el("strong", stepName(s)), el("span", unsure ? "Finished" : s.paused ? "Paused" : STEP_STATE[s.status] || s.status, "muted small"));
+  const word = unsure ? "Finished" : s.paused ? "Paused" : STEP_STATE[s.status] || s.status;
+  const done = s.status === "verified" && !unsure && !s.paused;
+  head.append(el("strong", stepName(s)), el("span", word, "state-word"));
+  if (done) {
+    // A finished step is one line; the arrow opens the rest.
+    card.classList.add("done");
+    const more = el("button", "\u25BE", "ghost icon step-toggle");
+    more.type = "button";
+    more.setAttribute("aria-expanded", "false");
+    more.setAttribute("aria-label", "Details of " + stepName(s));
+    more.addEventListener("click", () => { const open = card.classList.toggle("open"); more.setAttribute("aria-expanded", String(open)); });
+    head.append(more);
+  }
   card.append(head);
+  const body = el("div", null, "step-body");
   // In a suggested plan the agent's name alone doesn't say what the step is for.
-  if (s.id.startsWith("part") && s.goal) card.append(el("span", s.goal.split("\n")[0], "step-goal small"));
-  card.append(el("span", s.problem || s.place, s.problem ? "chip bad" : s.left_computer ? "chip away" : "chip"));
+  if (s.id.startsWith("part") && s.goal) body.append(el("span", s.goal.split("\n")[0], "step-goal small"));
+  body.append(el("span", s.problem || s.place, s.problem ? "chip bad" : s.left_computer ? "chip away" : "chip"));
   if (s.read) {
     const cut = g.all_tokens > 0 && s.read_tokens < g.all_tokens ? ", " + Math.max(1, Math.round((100 * s.read_tokens) / g.all_tokens)) + "% of the text" : "";
-    card.append(el("span", (s.left_computer ? "Sent " : "Read ") + s.read + (g.all_notes ? " of " + g.all_notes : "") + " notes" + cut, "muted small"));
+    body.append(el("span", (s.left_computer ? "Sent " : "Read ") + s.read + (g.all_notes ? " of " + g.all_notes : "") + " notes" + cut, "muted small"));
   }
-  if (s.file) card.append(el("span", "Keeps " + s.file + " until this goal ends", "chip"));
+  if (s.file) body.append(el("span", "Keeps " + s.file + " until this goal ends", "chip"));
   if (s.live) {
     const now = el("span", liveText(s), "step-now small"), tail = el("p", s.live.tail, "step-tail");
     now.dataset.live = s.id;
@@ -348,11 +361,11 @@ function stepCard(g, s) {
     // Read aloud it would never stop.
     tail.setAttribute("aria-hidden", "true");
     goalNow.set(s.id, { now, tail });
-    card.append(now, tail);
+    body.append(now, tail);
   }
-  if (shown) card.append(el("span", shown, unsure ? "chip warn" : "chip ok"));
+  if (shown) body.append(el("span", shown, unsure ? "chip warn" : "chip ok"));
   if (!s.no_model && s.status === "pending" && g.state !== "running" && (g.places || []).length > 1) {
-    card.append(placeSelect(g.places, goalPicks[s.id], "Model for " + s.agent, (v) => { goalPicks[s.id] = v; }));
+    body.append(placeSelect(g.places, goalPicks[s.id], "Model for " + s.agent, (v) => { goalPicks[s.id] = v; }));
   }
   if (s.left_computer) {
     const b = el("button", "What was sent", "ghost small-btn");
@@ -362,8 +375,9 @@ function stepCard(g, s) {
       $("goal-sent").hidden = false;
       $("goal-sent").textContent = r.ok ? r.data.text : (r.data.error || "Could not show it");
     });
-    card.append(b);
+    body.append(b);
   }
+  card.append(body);
   const buttons = stepButtons(g, s);
   if (buttons.children.length) card.append(buttons);
   return card;

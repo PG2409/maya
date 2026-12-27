@@ -13,7 +13,7 @@ use std::path::Path;
 
 /// One step's context on this computer (the small model reads 4k tokens in all).
 const LOCAL_BUDGET: usize = 2_000;
-const AWAY_BUDGET: usize = 6_000;
+pub(crate) const AWAY_BUDGET: usize = 6_000;
 const SECTION_TOKENS: usize = 300;
 const PART_TOKENS: usize = 1_600;
 /// Most read-in-parts steps: with the summary and the check this stays within 12 steps.
@@ -36,6 +36,8 @@ pub(crate) const PROJECT: &str = "project";
 const BY_YOU: &str = "you";
 pub(crate) const FIND_SHAPE: &str = r#"Reply with one line of JSON naming the one code note to change: {"note":"its id","why":"what is wrong in it"}"#;
 pub(crate) const WRITE_SHAPE: &str = "Reply with the changed code note in full and nothing else. Keep everything the request doesn't ask to change.";
+/// What System 2 is asked for: the change alone, tied to lines that can be checked.
+pub(crate) const DIFF_SHAPE: &str = "Change only the first code note in context. Reply with one unified diff of that note and nothing else: no plan, no explanation, not the whole code. Start each hunk with @@ -line,count +line,count @@, where line 1 is the first line of that note. Copy unchanged and removed lines exactly, with up to 3 unchanged lines around each change.";
 pub const SUGGEST_SHAPE: &str = "Reply with 2 to 4 lines and nothing else. Each line calls the code with plain values and gives the right result, like: add(2, 2) == 4";
 /// The note that holds the user's tests.
 pub(crate) const TESTS: &str = "tests";
@@ -371,7 +373,11 @@ pub(crate) fn block_to_change(b: &Board) -> Option<&ContextNode> {
 /// The change this goal proposes to the project, as last written.
 pub fn change(b: &Board) -> Option<Change> {
     let block = block_to_change(b)?;
-    let new = project::fit(&block.text, &code_of(&output(b, "write")?.text));
+    let text = &output(b, "write")?.text;
+    let new = match project::diff_in(text) {
+        Some(diff) => project::apply_diff(&block.text, &diff).ok()?,
+        None => project::fit(&block.text, &code_of(text)),
+    };
     Some(Change { path: block.source.clone(), old: block.text.clone(), new })
 }
 
@@ -432,30 +438,60 @@ pub fn tests_in(reply: &str, view: &View) -> String {
     lines.filter(|l| known(l) && parse_tests(l).is_ok_and(|t| t.len() == 1)).take(4).collect::<Vec<_>>().join("\n")
 }
 
+/// What `cargo test` had to do with a verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cargo {
+    NotAsked,
+    Refused,
+    TooSlow,
+}
+
+/// Why `cargo test` refused, or `None` when it passed or could not be run to its end.
+pub(crate) fn cargo_refusal(run: &project::RustRun) -> Option<String> {
+    match run {
+        project::RustRun::Failed { tests, note } if tests.is_empty() => Some(format!("the project did not build: {note}")),
+        project::RustRun::Failed { tests, note } => Some(format!("cargo test failed: {}\n{note}", tests.join(", ")).trim_end().to_string()),
+        _ => None,
+    }
+}
+
+/// The lines around the place in `path` that a trace names, from the file that was tested.
+fn near(path: &str, file: &str, why: &str) -> Option<String> {
+    const AROUND: usize = 4;
+    let spot = why.replace('\\', "/");
+    let line: usize = spot.split_once(&format!("{path}:"))?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    let first = line.saturating_sub(AROUND + 1);
+    let lines: Vec<&str> = file.lines().skip(first).take(2 * AROUND + 1).collect();
+    (!lines.is_empty()).then(|| format!("Tested code from line {}:\n{}", first + 1, lines.join("\n")).chars().take(500).collect())
+}
+
 /// The checks that need no model, cheapest first. `None` when only a model can judge the result;
 /// `Err` when a check couldn't run, which is never a pass.
-pub(crate) fn judge(b: &Board, thinker: &mut dyn Thinker) -> Result<Option<(bool, String)>, String> {
+pub(crate) fn judge(b: &Board, thinker: &mut dyn Thinker) -> Result<Option<(bool, String, Cargo)>, String> {
+    let no_cargo = |(pass, why)| (pass, why, Cargo::NotAsked);
     if let Some(r) = recipes::of(b) {
-        return Ok(recipes::judge(b, &r));
+        return Ok(recipes::judge(b, &r).map(no_cargo));
     }
     let tests = tests_of(b);
     let (path, code) = if project_root(b).is_some() {
         let c = change(b).ok_or("There is no result to check")?;
         if c.old == c.new {
-            return Ok(Some((false, "nothing was changed".into())));
+            return Ok(Some((false, "nothing was changed".into(), Cargo::NotAsked)));
         }
         let file = thinker.patched(&c)?;
         if let Some(error) = thinker.syntax(&c.path, &file) {
-            return Ok(Some((false, format!("the changed code can't be read: {error}"))));
+            return Ok(Some((false, format!("the changed code can't be read: {error}"), Cargo::NotAsked)));
         }
         if let Some(run) = thinker.rust_tests(&c.path, &file) {
             use project::RustRun::*;
+            if let Some(why) = cargo_refusal(&run) {
+                let code = near(&c.path, &file, &why).map(|n| format!("\n{n}")).unwrap_or_default();
+                return Ok(Some((false, why + &code, Cargo::Refused)));
+            }
             match run {
-                Passed if tests.is_empty() => return Ok(Some((true, "cargo test passed".into()))),
-                Passed => {}
-                Failed { tests, note } if tests.is_empty() => return Ok(Some((false, format!("the project did not build: {note}")))),
-                Failed { tests, .. } => return Ok(Some((false, format!("cargo test failed: {}", tests.join(", "))))),
-                TimedOut => return Ok(Some((false, "cargo test took more than 5 minutes".into()))),
+                Passed if tests.is_empty() => return Ok(Some((true, "cargo test passed".into(), Cargo::NotAsked))),
+                Passed | Failed { .. } => {}
+                TimedOut => return Ok(Some((false, "cargo test took more than 5 minutes".into(), Cargo::TooSlow))),
                 Stopped => return Err("you stopped the tests".into()),
                 Unavailable(why) => return Err(format!("cargo test couldn't start: {why}")),
             }
@@ -467,7 +503,7 @@ pub(crate) fn judge(b: &Board, thinker: &mut dyn Thinker) -> Result<Option<(bool
     if tests.is_empty() {
         return Ok(None);
     }
-    run_tests(thinker, &path, &code, &tests).map(Some)
+    run_tests(thinker, &path, &code, &tests).map(|v| Some(no_cargo(v)))
 }
 
 // ---------- running ----------
@@ -497,6 +533,17 @@ pub trait Thinker {
 
     /// The person said Send Redacted for this step: its next send may carry the preview with this key.
     fn accept(&mut self, _step: &str, _key: &str) {}
+
+    /// Whether Offline Lock is on. The gateway checks it again for every send.
+    fn locked(&self) -> bool {
+        false
+    }
+
+    /// The scrubbed text that would go to a model elsewhere. `None` when it can't be used to look up an
+    /// earlier answer: it can't be made, or it holds a password or key and waits for the person.
+    fn packet(&self, _view: &View, _shape: &str) -> Option<String> {
+        None
+    }
 
     /// Runs one of the user's tests against the code. `None` when nothing here can run it.
     /// `path` is the file the code is from, or empty for pasted code.
@@ -712,6 +759,15 @@ pub fn shape_for(b: &Board, step: &str) -> &'static str {
     }
 }
 
+/// As `shape_for`, for the place that answers: one elsewhere gives a diff of Rust code, which `cargo test` then judges.
+pub fn shape_at(b: &Board, step: &str, to: &Thinking) -> &'static str {
+    let rust = || block_to_change(b).is_some_and(|n| n.source.ends_with(".rs"));
+    match shape_for(b, step) {
+        WRITE_SHAPE if matches!(to, Thinking::MyServer { .. } | Thinking::Online { .. }) && rust() => DIFF_SHAPE,
+        shape => shape,
+    }
+}
+
 /// The view for one try. A code step that matches nothing still reads the start of the code.
 pub(crate) fn view_for(store: &mut BoardStore, id: &str, to: &Thinking) -> Result<View, String> {
     let budget = if matches!(to, Thinking::ThisComputer { .. }) { LOCAL_BUDGET } else { AWAY_BUDGET };
@@ -767,9 +823,18 @@ mod tests {
         meanwhile: Option<Meanwhile>,
         accepted: Vec<(String, String)>,
         rust: VecDeque<project::RustRun>,
+        lock: bool,
     }
 
     impl Thinker for Script {
+        fn locked(&self) -> bool {
+            self.lock
+        }
+
+        fn packet(&self, view: &View, shape: &str) -> Option<String> {
+            packet(view, shape)
+        }
+
         fn rust_tests(&mut self, _path: &str, file: &str) -> Option<project::RustRun> {
             let next = self.rust.pop_front();
             assert!(next.is_none() || file.contains("fn "), "the whole changed file is given");
@@ -816,6 +881,10 @@ mod tests {
             }
             self.replies.pop_front().unwrap_or_else(|| Ok(PASS.into()))
         }
+    }
+
+    fn packet(view: &View, shape: &str) -> Option<String> {
+        crate::maya::board::extract::envelope(view, shape, &[]).ok().map(|e| e.payload)
     }
 
     fn script(replies: &[&str]) -> Script {
@@ -921,6 +990,187 @@ mod tests {
         assert!(!matches!(out, Outcome::Done), "a stopped test run is never a pass: {out:?}");
         let (out, _) = run("rusttime", vec![RustRun::TimedOut, RustRun::TimedOut, RustRun::TimedOut]);
         assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("5 minutes")), "{out:?}");
+    }
+
+    // ---------- two models: this computer first, the big one only after cargo test said no ----------
+
+    const LIB: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n";
+    const FIND: &str = r#"{"note":"b1","why":"minus"}"#;
+    const WRONG: &str = "```rust\npub fn add(a: i32, b: i32) -> i32 {\n    a * b\n}\n```";
+    const RIGHT_DIFF: &str = "@@ -1,3 +1,3 @@\n pub fn add(a: i32, b: i32) -> i32 {\n-    a - b\n+    a + b\n }";
+
+    fn rust_goal(tag: &str, confidential: bool) -> (PathBuf, BoardStore) {
+        let dir = temp(tag);
+        let store = rust_goal_in(&dir, confidential);
+        (dir, store)
+    }
+
+    fn rust_goal_in(dir: &Path, confidential: bool) -> BoardStore {
+        let blocks: Vec<Block> = project::blocks(LIB).into_iter().map(|text| Block { path: "src/lib.rs".into(), text, confidential }).collect();
+        create_in_project(dir, "add must add", "", "r", &blocks, "personal", "u").unwrap()
+    }
+
+    fn red(test: &str) -> project::RustRun {
+        project::RustRun::Failed { tests: vec![test.into()], note: String::new() }
+    }
+
+    fn coder(rust: Vec<project::RustRun>, replies: &[&str]) -> Script {
+        Script { file: LIB.into(), rust: rust.into(), ..script(replies) }
+    }
+
+    #[test]
+    fn test_code_never_goes_online_because_no_model_is_loaded_here() {
+        let p = places(RunMode::Hybrid, false, true);
+        for (dir, mut store) in [rust_goal("noleak", false), goal("noleakpaste", "fix f", "def f(t):\n    return False")] {
+            let mut s = coder(vec![], &[FIND]);
+            let out = go(&mut store, &p, &mut s);
+            assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("on this computer first")), "{out:?}");
+            assert!(s.went.is_empty(), "{:?}", s.went);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(p.choose("write", Role::Coder, 9, &[]).is_err(), "nor after many failures: only the route may send it");
+        // The model here can't be reached: the same.
+        let (dir, mut store) = rust_goal("noleakdown", false);
+        let mut s = Script { replies: [Err(ThinkError::Unreachable("Not there.".into()))].into(), ..coder(vec![], &[]) };
+        assert!(matches!(go(&mut store, &places(RunMode::Hybrid, true, true), &mut s), Outcome::NeedsYou(_)));
+        assert_eq!(s.went, ["here"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_the_same_error_after_one_local_fix_sends_the_code_step_away_and_its_diff_is_used() {
+        let (dir, mut store) = rust_goal("escalates", false);
+        // The fix, then the project as it was: the same test fails, so a second local try is not worth it.
+        let mut s = coder(vec![red("t::adds"), red("t::adds"), project::RustRun::Passed], &[FIND, WRONG, RIGHT_DIFF]);
+        assert_eq!(go(&mut store, &places(RunMode::Hybrid, true, true), &mut s), Outcome::Done);
+        assert_eq!(s.went, ["here", "here", "k"]);
+        let c = change(store.board()).unwrap();
+        assert_eq!(c.new, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_a_quick_local_fix_that_got_further_is_tried_here_once_more() {
+        let (dir, mut store) = rust_goal("secondhere", false);
+        // The code failed t::adds before; the first fix fails another test.
+        let mut s = coder(vec![red("t::subs"), red("t::adds"), red("t::subs"), project::RustRun::Passed], &[FIND, WRONG, WRONG, RIGHT_DIFF]);
+        assert_eq!(go(&mut store, &places(RunMode::Hybrid, true, true), &mut s), Outcome::Done);
+        assert_eq!(s.went, ["here", "here", "here", "k"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_locked_or_confidential_code_stays_here_and_says_why() {
+        for (tag, secret, lock, away, says) in [("lock", false, true, true, "Offline Lock"), ("secret", true, false, true, "confidential"), ("nobody", false, false, false, "No online model")] {
+            let (dir, mut store) = rust_goal(&format!("stays{tag}"), secret);
+            let mut s = Script { lock, ..coder(vec![red("t::adds"), red("t::adds")], &[FIND, WRONG, &WRONG.replace('*', "/"), RIGHT_DIFF]) };
+            let out = go(&mut store, &places(RunMode::Hybrid, true, away), &mut s);
+            assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("t::adds") && w.contains(says)), "{tag}: {out:?}");
+            assert_eq!(s.went, ["here", "here", "here"], "{tag}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // The same for a step the person placed online by hand: a confidential file stops it.
+        let mut p = places(RunMode::Hybrid, true, true);
+        p.picks.insert("write".into(), online("k"));
+        let (dir, mut store) = rust_goal("pickedsecret", true);
+        let mut s = coder(vec![], &[FIND, RIGHT_DIFF]);
+        let out = go(&mut store, &p, &mut s);
+        assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("confidential")) && s.went == ["here"], "{out:?} {:?}", s.went);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_a_code_step_placed_online_by_hand_goes_there_at_once() {
+        for here in [true, false] {
+            let mut p = places(RunMode::Hybrid, here, true);
+            p.picks.insert("write".into(), online("k"));
+            p.picks.insert("find".into(), online("k"));
+            let (dir, mut store) = rust_goal(&format!("byhand{here}"), false);
+            let mut s = coder(vec![project::RustRun::Passed], &[FIND, RIGHT_DIFF]);
+            assert_eq!(go(&mut store, &p, &mut s), Outcome::Done);
+            assert_eq!(s.went, ["k", "k"]);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn test_a_slow_cargo_test_is_not_run_twice_and_sends_nothing_away() {
+        let (dir, mut store) = rust_goal("tooslow", false);
+        let mut s = coder(vec![project::RustRun::TimedOut], &[FIND, WRONG, RIGHT_DIFF]);
+        let out = go(&mut store, &places(RunMode::Hybrid, true, true), &mut s);
+        assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("5 minutes")), "{out:?}");
+        assert_eq!(s.went, ["here", "here"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_system_2_gets_two_rounds_and_the_second_adds_only_the_new_failure() {
+        let bad = "@@ -2,1 +2,1 @@\n-    a - b\n+    a / b";
+        let failed = |v: &str| project::RustRun::Failed { tests: vec!["t::adds".into()], note: format!("src\\lib.rs:2:5:\n{v}") };
+        let (dir, mut store) = rust_goal("rounds", false);
+        let mut s = coder(vec![failed("left: 6"), failed("left: -1"), failed("left: 0"), failed("left: 0")], &[FIND, WRONG, bad, bad, RIGHT_DIFF]);
+        let out = go(&mut store, &places(RunMode::Hybrid, true, true), &mut s);
+        assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("t::adds")), "{out:?}");
+        assert_eq!(s.went, ["here", "here", "k", "k"], "never a third");
+        let sent: Vec<String> = s.seen[2..].iter().map(|(_, v)| packet(v, DIFF_SHAPE).unwrap()).collect();
+        assert!(sent[0].contains("left: 6") && sent[0].contains("Tested code from line 1") && sent[0].contains("a * b"), "{}", sent[0]);
+        let shared = sent[0].find("\"id\":\"write.v1\"").unwrap();
+        assert_eq!(sent[0][..shared], sent[1][..shared], "the start is the same, so the provider can reuse it");
+        assert!(sent[1].contains("left: 0"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_a_plan_or_a_diff_that_does_not_match_is_never_applied() {
+        let plan = "1. Change the minus to a plus\n2. Run the tests";
+        let foreign = "@@ -1,2 +1,2 @@\n fn other() {\n-    a - b\n+    a + b";
+        let (dir, mut store) = rust_goal("baddiff", false);
+        let mut s = coder(vec![red("t::adds"), red("t::adds"), project::RustRun::Passed], &[FIND, WRONG, plan, RIGHT_DIFF]);
+        assert_eq!(go(&mut store, &places(RunMode::Hybrid, true, true), &mut s), Outcome::Done);
+        assert!(s.seen[3].1.nodes.iter().any(|n| n.text.contains("no diff")), "it is told why");
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, mut store) = rust_goal("baddiffs", false);
+        let mut s = coder(vec![red("t::adds"), red("t::adds")], &[FIND, WRONG, plan, foreign, RIGHT_DIFF]);
+        let out = go(&mut store, &places(RunMode::Hybrid, true, true), &mut s);
+        assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("doesn't match")), "{out:?}");
+        assert_eq!(s.went.len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_the_same_question_is_answered_from_the_kept_answer_and_a_wrong_one_is_dropped() {
+        let dir = temp("kept_answers");
+        let p = places(RunMode::Hybrid, true, true);
+        let round = |rust: Vec<project::RustRun>, away: &str, p: &Places| {
+            let mut store = rust_goal_in(&dir, false);
+            let mut s = coder(rust, &[FIND, WRONG, away, RIGHT_DIFF]);
+            (go(&mut store, p, &mut s), s.went.join(" "))
+        };
+        let good = || vec![red("t::adds"), red("t::adds"), project::RustRun::Passed];
+        // Refused, then right: only the right one is kept, under its own question.
+        let bad = "@@ -2,1 +2,1 @@\n-    a - b\n+    a / b";
+        assert_eq!(round(vec![red("t::adds"), red("t::adds"), red("t::adds"), project::RustRun::Passed], bad, &p), (Outcome::Done, "here here k k".into()));
+        assert_eq!(round(good(), RIGHT_DIFF, &p), (Outcome::Done, "here here k".into()), "the wrong answer was not kept");
+        assert_eq!(round(good(), "not asked", &p), (Outcome::Done, "here here".into()), "the same question sends nothing");
+        let mut other = p.clone();
+        other.away = vec![Thinking::Online { provider: "k".into(), model: "bigger".into() }];
+        assert_eq!(round(good(), RIGHT_DIFF, &other), (Outcome::Done, "here here k".into()), "another model is asked itself");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_only_cargo_test_sends_code_away_never_a_models_opinion() {
+        let (dir, mut store) = goal("opinion", "fix f", "def f(t):\n    return False");
+        let mut s = script(&["f", "def f(t): return 1", FAIL, "def f(t): return 2", FAIL, "def f(t): return 3"]);
+        assert!(matches!(go(&mut store, &places(RunMode::Hybrid, true, true), &mut s), Outcome::NeedsYou(_)));
+        assert!(s.went.iter().all(|w| w == "here"), "{:?}", s.went);
+        let _ = std::fs::remove_dir_all(dir);
+        // A checker that approves everything doesn't hand the code to one elsewhere.
+        let (dir, mut store) = goal("weakcode", "fix f", "def f(t):\n    return False");
+        let mut s = Script { weak: true, ..script(&["f", "def f(t): return 1"]) };
+        assert_eq!(go(&mut store, &places(RunMode::Hybrid, true, true), &mut s), Outcome::Done);
+        assert!(s.went.iter().all(|w| w == "here") && unchecked(store.board()), "{:?}", s.went);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

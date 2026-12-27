@@ -133,3 +133,39 @@ Noise floor +-3% (a copy of the same build against itself; the third exe in a ru
 | disk MB/token, question 2 | 20.76 | 19.55 | 16.65 |
 
 OLMoE (256 tokens): 113.63 / 113.22 / 112.02 tokens/s; first word 1.29 / 1.27 / 1.29 s. Card peak 6460 MiB (30B) and 4252 MiB (OLMoE) on all three. Same text every time: True. Result: no speed change through `sri serve` (inside the noise); the kept gain is the first word after a fresh start in Maya chat (-81%, Task 11) and 4 to 15% less disk per token on 30B question 2 (not a claim; one run).
+
+## Two-model engine, System 1 (2026-12-27)
+
+Qwen3.5-9B Q4_K_M with `mmproj-F16`, llama.cpp build 12806, 16K context, `--fit-target 1536`, RTX 5060 (8,151 MiB). One warm-up run, then three scored runs.
+
+**Text**
+
+| Picture reader | Run 1 | Run 2 | Run 3 | Median | Card in use |
+|---|---|---|---|---|---|
+| on the card (before) | 15.5 | 15.4 | 15.7 | 15.5 tok/s | 5,504 MiB |
+| on the processor, `--no-mmproj-offload` (now) | 41.2 | 40.8 | 41.3 | **41.2 tok/s** | 5,534 MiB |
+
+**Picture to first word.** The time of the whole request up to the first token, so it includes reading the prompt, not only encoding the picture.
+
+| Reader | Picture | Tokens | Run 1 | Run 2 | Run 3 | Median |
+|---|---|---|---|---|---|---|
+| card | 1,024 px | 1,092 | 2.13 | 2.14 | 2.01 | 2.13 s |
+| processor | full, 1920x1085 | 2,057 | 29.38 | 28.87 | 29.78 | 29.38 s |
+| processor | 1,280 px, floor 256 tokens | 937 | 9.31 | 9.21 | 9.17 | 9.21 s |
+| processor | **1,024 px, floor 1,024 tokens (Maya today)** | 1,092 | 12.11 | 12.20 | 11.73 | **12.11 s** |
+| processor | 1,024 px, floor 256 tokens | 593 | 4.78 | 4.62 | 4.78 | 4.78 s |
+
+**Picking the right number from the list**, 20 self-made windows with unnamed icons. Keep rule: at least 18/20.
+
+| What the model gets | Right | Decision |
+|---|---|---|
+| 1,024 px, floor 1,024 tokens | **18/20** | kept |
+| full size | 15/20 | rejected: slower and less accurate |
+| 1,280 px, floor 256 tokens | 17/20 | rejected |
+| 1,024 px, floor 256 tokens | 15/20 | rejected |
+| list only, icons unnamed | 1/20 | rejected: the picture is needed |
+| list only, every control named (30 other questions) | 29/30, 2.3 s | kept: no picture is sent |
+
+- **Kept:** the reader on the processor. Text is 2.6 times as fast, and card use is about the same.
+- **Cost:** a step that needs the picture takes about 12 s to the first word instead of about 2 s.
+- **Limits:** the windows were rendered in Edge, not taken from real apps, and each was asked once. Differences of one or two in 20 are within chance. The full-size and list-only rows ran with the reader on the card; that changes the time, and was not checked for accuracy.

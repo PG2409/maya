@@ -31,6 +31,27 @@ pub(super) struct Paused {
     pub(super) at: Instant,
 }
 
+/// Alias for stateful paused desktop session continuation.
+#[allow(dead_code)]
+pub(super) type PausedDesktopSession = Paused;
+
+/// Resumes a paused desktop session with an optional steering note or attached reference image context.
+pub(super) fn session_resume(app: &AppState, ctx: &Ctx, text: &str, note: Option<&str>) -> Option<(String, Vec<String>)> {
+    let (task, mut history, question) = paused_task(app, ctx)?;
+    if let Some(updated) = reply_to_chat_question(&task, question.as_deref(), text) {
+        return Some((updated, history));
+    }
+    if control::is_continue(text) || note.is_some() {
+        if let Some(n) = note {
+            history.push(format!("(user steering: {n})"));
+        } else if !text.trim().is_empty() && !control::is_continue(text) {
+            history.push(format!("(user steering: {})", text.trim()));
+        }
+        return Some((task, history));
+    }
+    None
+}
+
 /// How long "continue" can pick up a stopped task.
 pub(super) const PAUSED_SECS: u64 = 30 * 60;
 
@@ -116,13 +137,7 @@ pub(super) fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text
     if computer::wants_send(text) {
         return send_offer(app, ctx);
     }
-    let paused = if control::is_continue(text) {
-        paused_task(app, ctx).map(|(task, history, _)| (task, history))
-    } else {
-        paused_task(app, ctx).and_then(|(task, history, question)| {
-            reply_to_chat_question(&task, question.as_deref(), text).map(|updated| (updated, history))
-        })
-    };
+    let paused = session_resume(app, ctx, text, None);
     // The company's rules look at the task itself, not at the word "continue" or the contact name.
     let text = paused.as_ref().map_or(text, |(task, _)| task.as_str());
     if let Some((task, history)) = &paused {
@@ -653,6 +668,36 @@ mod tests {
         assert!(res.is_err());
         let after_panic = DeskLease::acquire(&leases, "desk:after").unwrap();
         drop(after_panic);
+    }
+
+    #[test]
+    fn test_continue_with_this_resumes_paused_desktop_session_with_image() {
+        let dir = std::env::temp_dir().join(format!("maya_resume_img_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = AppState::open(dir.clone()).unwrap();
+        let tok = "tok_resume";
+        let ctx = Ctx {
+            token: tok.into(),
+            user_id: "u1".into(),
+            name: "u1".into(),
+            kind: AccountKind::Personal,
+            space: app.root.clone(),
+            flagged: None,
+        };
+        app.paused.lock().unwrap().insert(
+            tok.into(),
+            Paused {
+                task: "fill out the form".into(),
+                history: vec!["Opened Edge".into()],
+                question: None,
+                at: Instant::now(),
+            },
+        );
+        let resumed = session_resume(&app, &ctx, "continue with this", Some("attached reference screenshot"));
+        let (task, hist) = resumed.unwrap();
+        assert_eq!(task, "fill out the form");
+        assert!(hist.iter().any(|h| h.contains("attached reference screenshot")), "{hist:?}");
+        let _ = std::fs::remove_dir_all(&app.root);
     }
 
     #[test]

@@ -26,6 +26,44 @@ function setVoice(state) {
 // browsers, and Ctrl+Alt+Esc has to reach them all. Each window hears of a change at once.
 const WINDOW = Math.random().toString(36).slice(2, 12);
 let micOn = true;
+let voiceMode = "off"; // "off" | "ptt" | "live"
+let f8Held = false;
+let f8Seq = 0;
+let pointerAtHold = null;
+let lastCursor = { x: 0, y: 0 };
+document.addEventListener("mousemove", (ev) => { lastCursor = { x: Math.round(ev.clientX || 0), y: Math.round(ev.clientY || 0) }; }, { passive: true });
+function setVoiceMode(mode) {
+  voiceMode = mode === "ptt" || mode === "live" ? mode : "off";
+  document.body.dataset.voicemode = voiceMode;
+}
+function defaultVoiceMode() {
+  return $("converse").checked && micOn ? "live" : "off";
+}
+function formatPointAndTalk(text, ptr) {
+  const body = String(text || "").trim();
+  if (!ptr) return body;
+  const target = (ptr.window || "").trim() || "screen";
+  return "[Pointed at (" + ptr.x + ", " + ptr.y + ") on " + target + "] " + body;
+}
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "F8" && !ev.repeat && me && micOn && !rec) {
+    f8Held = true;
+    f8Seq++;
+    pointerAtHold = { x: lastCursor.x, y: lastCursor.y, window: document.title || "Maya" };
+    setVoiceMode("ptt");
+    startListening();
+  }
+});
+document.addEventListener("keyup", (ev) => {
+  if (ev.key !== "F8" || (!f8Held && !pointerAtHold)) return;
+  f8Held = false;
+  const ptr = pointerAtHold;
+  pointerAtHold = null;
+  setVoiceMode(defaultVoiceMode());
+  if (!rec) return;
+  if (ptr && typeof caption === "function") caption("Pointed at (" + ptr.x + ", " + ptr.y + ") on " + ptr.window);
+  finishUtterance(true, ptr);
+});
 let micSending = 0;   // switched here, not confirmed yet: older news from the server must not undo it
 let haltsSeen = null;
 let micRun = 0;
@@ -53,6 +91,9 @@ function micSet(on) {
   micOn = on;
   syncMicSwitch();
   if (!on) {
+    f8Held = false;
+    pointerAtHold = null;
+    setVoiceMode("off");
     voiceRun++;
     if (voiceAbort) voiceAbort.abort();
     stopListening();
@@ -66,6 +107,7 @@ function micSet(on) {
 function micEvent(e) {
   // Both windows hear the Offline Lock switch through this feed.
   if (typeof e.offline === "boolean") setOffline(e.offline);
+  if (typeof e.mode === "string") setVoiceMode(e.mode);
   if (typeof e.on !== "boolean") return;
   if (haltsSeen !== null && e.halts > haltsSeen) stopAll();
   haltsSeen = e.halts;
@@ -186,6 +228,7 @@ const speechWait = () => (speechReady === "starting" ? "Starting speech, only th
 async function startListening() {
   if (!micEnabled() || rec) return;
   const run = voiceRun;
+  const holdId = f8Held ? f8Seq : 0;
   let media;
   try { media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
   catch (e) {
@@ -216,8 +259,12 @@ async function startListening() {
     $("voice-state").textContent = "This browser cannot record audio";
     return;
   }
-  // Stopped, or clicked a second time, while the microphone was opening.
-  if (rec || run !== voiceRun) { media.getTracks().forEach((t) => t.stop()); ctx.close(); return; }
+  // Stopped, clicked a second time, or F8 released while the microphone was opening.
+  if (rec || run !== voiceRun || (holdId !== 0 && (!f8Held || holdId !== f8Seq))) {
+    media.getTracks().forEach((t) => t.stop());
+    ctx.close();
+    return;
+  }
   // The first time takes about ten seconds: it starts now, while the user is still talking.
   if (!speechReady) {
     speechReady = "starting";
@@ -282,7 +329,7 @@ function stopListening(quiet) {
   return { chunks: r.chunks, rate };
 }
 
-async function finishUtterance(send) {
+async function finishUtterance(send, ptr) {
   const got = stopListening(send);
   if (!got || !send) { setVoice("idle"); return; }
   setVoice("transcribing");
@@ -312,7 +359,14 @@ async function finishUtterance(send) {
   caption("You: " + data.text.trim());
   if (current !== "chat") show("chat");
   heardLanguage = data.language || null;
-  sendChat(data.text, true);
+  sendChat(ptr ? formatPointAndTalk(data.text, ptr) : data.text, true);
+}
+
+// A colour of the page's own palette (ui/app.css), so the orb never drifts from it. The fallbacks are the same values.
+const TOKEN_FALLBACK = { "--bad": "#F85149", "--warn": "#D29922", "--ok": "#3FB950", "--hover": "#161B22", "--ink": "#E6EDF3", "--muted": "#8B949E" };
+function cssColor(name) {
+  const v = typeof getComputedStyle === "function" ? getComputedStyle(document.documentElement).getPropertyValue(name).trim() : "";
+  return v || TOKEN_FALLBACK[name];
 }
 
 // A microphone in the middle of a `size` wide picture, over a disc that grows with the sound level.
@@ -334,7 +388,7 @@ function micIcon(g, size, level, disc, ink, muted) {
   line(c, c + 7, c, c + 11);
   line(c - 5, c + 11, c + 5, c + 11);
   if (muted) {
-    g.strokeStyle = "#f85149";
+    g.strokeStyle = cssColor("--bad");
     g.lineWidth = 2.5;
     line(c - 10, c - 10, c + 10, c + 10);
   }
@@ -347,14 +401,14 @@ function drawOrbs() {
   orbLoop = true;
   const canvases = [...document.querySelectorAll(".orb canvas")];
   const wave = new Uint8Array(256);
-  const colors = { idle: "#21262d", listening: "#f85149", transcribing: "#d29922", thinking: "#d29922", speaking: "#3fb950" };
+  const colors = { idle: cssColor("--hover"), listening: cssColor("--bad"), transcribing: cssColor("--warn"), thinking: cssColor("--warn"), speaking: cssColor("--ok") };
   const frame = () => {
     let level = 0;
     if (rec) {
       rec.analyser.getByteTimeDomainData(wave);
       for (const v of wave) level = Math.max(level, Math.abs(v - 128) / 128);
     }
-    for (const c of canvases) micIcon(c.getContext("2d"), c.width, micOn ? level : 0, micOn ? (colors[voiceState] || colors.idle) : "#21262d", micOn ? "#ffffff" : "#8b949e", !micOn);
+    for (const c of canvases) micIcon(c.getContext("2d"), c.width, micOn ? level : 0, micOn ? (colors[voiceState] || colors.idle) : cssColor("--hover"), micOn ? cssColor("--ink") : cssColor("--muted"), !micOn);
     if (micOn && (rec || voiceState !== "idle")) requestAnimationFrame(frame); else orbLoop = false;
   };
   requestAnimationFrame(frame);

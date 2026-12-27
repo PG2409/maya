@@ -2648,6 +2648,8 @@ impl TefqMoeEngine {
 
                 let experts: Vec<(usize, usize)> = users.iter().map(|(&e, u)| (e, u.len())).collect();
                 let mut at = 0usize;
+                let mut hot_runs: Vec<(usize, std::ops::Range<usize>)> = Vec::with_capacity(STAGE_SLOTS);
+                let mut staged_runs: Vec<(usize, usize, std::ops::Range<usize>)> = Vec::with_capacity(STAGE_SLOTS);
                 for (g, group) in experts.chunks(STAGE_SLOTS).enumerate() {
                     // The last group's uploads must be over before their staging memory is written again.
                     self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?.synchronize_transfer()?;
@@ -2665,9 +2667,36 @@ impl TefqMoeEngine {
                     }
                     times.stage_ns += t.elapsed().as_nanos() as u64;
                     let t = Instant::now();
+                    hot_runs.clear();
+                    staged_runs.clear();
                     for (slot, &(eid, uses)) in group.iter().enumerate() {
-                        self.run_expert_for_tokens(l, eid, slot, at..at + uses, &ids, &alphas, &mut bufs)?;
+                        let range = at..at + uses;
                         at += uses;
+                        self.store.record_uses(l, eid, range.len() - 1);
+                        match self.store.prepare_expert_for_gpu(l, eid, self.gpu.as_ref())? {
+                            ExpertLocation::Hot => hot_runs.push((eid, range)),
+                            ExpertLocation::Warm => {
+                                let rt = self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?;
+                                let scratch = self.gpu_scratch.as_mut().ok_or_else(|| "GPU scratch missing".to_string())?;
+                                let bytes = self.store.warm_pack(l, eid).ok_or_else(|| format!("Expert ({l}, {eid}) missing from WARM cache"))?;
+                                rt.upload_u8_into_slot_async(bytes, &mut scratch.d_stage_slots[slot], slot)?;
+                                staged_runs.push((eid, slot, range));
+                            }
+                        }
+                    }
+                    // Execute HOT experts on `compute` first to overlap with queued `transfer` H2D DMAs.
+                    for (eid, range) in hot_runs.drain(..) {
+                        if !self.store.contains_hot(l, eid) {
+                            self.store.ensure_expert_hot(l, eid, self.gpu.as_ref())?;
+                        }
+                        self.run_prepared_expert_for_tokens(l, eid, true, 0, range, &ids, &alphas, &mut bufs)?;
+                    }
+                    if !staged_runs.is_empty() {
+                        // `transfer` H2D writes to `d_stage_slots` must finish before `compute` kernels read them.
+                        self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?.synchronize_transfer()?;
+                        for (eid, slot, range) in staged_runs.drain(..) {
+                            self.run_prepared_expert_for_tokens(l, eid, false, slot, range, &ids, &alphas, &mut bufs)?;
+                        }
                     }
                     times.expert_ns += t.elapsed().as_nanos() as u64;
                 }
@@ -2708,12 +2737,13 @@ impl TefqMoeEngine {
         Ok(())
     }
 
-    /// Adds one expert's output to `bufs.acc` for the tokens at `range` of `ids`/`alphas`.
+    /// Adds one prepared expert's output to `bufs.acc` for the tokens at `range` of `ids`/`alphas`.
     #[allow(clippy::too_many_arguments)]
-    fn run_expert_for_tokens(
+    fn run_prepared_expert_for_tokens(
         &mut self,
         l: usize,
         eid: usize,
+        is_hot: bool,
         slot: usize,
         range: std::ops::Range<usize>,
         ids: &[u32],
@@ -2721,21 +2751,16 @@ impl TefqMoeEngine {
         bufs: &mut PrefillBufs,
     ) -> Result<(), String> {
         let hidden = self.hidden_size;
-        self.store.record_uses(l, eid, range.len() - 1);
-        let loc = self.store.prepare_expert_for_gpu(l, eid, self.gpu.as_ref())?;
         let entry = self.store.catalog_entry(l, eid).ok_or_else(|| format!("Expert ({l}, {eid}) missing from catalog"))?.clone();
         let rt = self.gpu.as_ref().ok_or_else(|| "GPU runtime missing".to_string())?;
         let scratch = self.gpu_scratch.as_mut().ok_or_else(|| "GPU scratch missing".to_string())?;
-        let hot = match loc {
-            ExpertLocation::Hot => match self.store.hot_expert(l, eid) {
+        let hot = if is_hot {
+            match self.store.hot_expert(l, eid) {
                 Some(CachedExpert::Gpu { pack, .. }) => Some(pack),
                 _ => return Err(format!("Expert ({l}, {eid}) missing from HOT cache")),
-            },
-            ExpertLocation::Warm => {
-                let bytes = self.store.warm_pack(l, eid).ok_or_else(|| format!("Expert ({l}, {eid}) missing from WARM cache"))?;
-                rt.upload_u8_into_slot_async(bytes, &mut scratch.d_stage_slots[slot], slot)?;
-                None
             }
+        } else {
+            None
         };
         if entry.has_fused_kernel() {
             let pack = hot.unwrap_or(&scratch.d_stage_slots[slot]);

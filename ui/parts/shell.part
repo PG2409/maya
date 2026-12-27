@@ -378,7 +378,7 @@ function setRailMode(mode) {
 }
 
 function toggleRail() {
-  const narrow = window.matchMedia && window.matchMedia("(max-width: 860px)").matches;
+  const narrow = window.matchMedia && window.matchMedia("(max-width: 959px)").matches;
   const cur = document.documentElement.getAttribute("data-rail") || (narrow ? "closed" : "open");
   let next;
   if (narrow) {
@@ -413,7 +413,7 @@ function closeOverlayRail(returnFocus) {
     closeOverlayRail(true);
   }, { signal: bound.signal });
   if (window.matchMedia) {
-    const mq = window.matchMedia("(max-width: 860px)");
+    const mq = window.matchMedia("(max-width: 959px)");
     const syncRailToWidth = (e) => {
       if (e.matches) {
         setRailMode("closed");
@@ -578,7 +578,9 @@ function renderWorkers() {
   const isLive = (j) => j.status === "queued" || j.status === "running";
   const live = lastJobs.filter(isLive);
   const recentFail = lastJobs.filter((j) => j.status === "failed" && Date.now() / 1000 - j.created < 15 * 60).slice(0, 3);
-  const rows = live.map((j) => {
+  const GROUP_NAME = { here: "On this computer", online: "Online", internet: "Waiting", review: "Needs review" };
+  const buckets = { here: [], online: [], internet: [], review: [] };
+  live.forEach((j) => {
     const queued = j.status === "queued";
     const li = el("li", null, queued ? "queued" : "working");
     const dot = el("span", queued ? "○" : "●", "dot");
@@ -593,7 +595,7 @@ function renderWorkers() {
       li.append(stop);
     }
     li.title = (KIND_LABEL[j.kind] || j.kind) + ": " + j.title;
-    return li;
+    buckets.here.push(li);
   });
   for (const g of lastGoals) {
     const li = el("li", null, "working");
@@ -607,13 +609,14 @@ function renderWorkers() {
     pause.setAttribute("aria-label", "Pause " + g.text);
     pause.addEventListener("click", () => { pause.disabled = true; api("POST", "/api/goals/" + g.id + "/cancel").then(refreshJobs); });
     li.append(dot, el("span", (AGENT[g.agent] || g.agent || "Starting") + (g.place ? " · " + g.place : ""), "who"), open, el("span", clock(g.seconds), "time"), pause);
-    rows.push(li);
+    (buckets[g.group] || buckets.here).push(li);
   }
   for (const j of recentFail) {
     const li = el("li", null, "failed");
     li.append(el("span", "✕", "dot"), el("span", "Stopped", "who"), el("span", j.title, "what"), el("span", plainError(j.error), "why"));
-    rows.push(li);
+    buckets.review.push(li);
   }
+  const rows = Object.keys(buckets).flatMap((k) => (buckets[k].length ? [el("li", GROUP_NAME[k], "group-title"), ...buckets[k]] : []));
   $("live-agents").replaceChildren(...(rows.length ? rows : [el("li", "Nothing running.", "idle")]));
   const appEl = $("pending-approvals");
   appEl.hidden = lastApprovals.length === 0;

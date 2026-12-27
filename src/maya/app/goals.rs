@@ -415,6 +415,15 @@ impl Thinker for AppThinker {
         project::rust_check_patched(&project::find_cargo()?, base, path, file, &|| ctl.stopped())
     }
 
+    fn locked(&self) -> bool {
+        self.lock.is_on()
+    }
+
+    fn packet(&self, view: &View, shape: &str) -> Option<String> {
+        let env = envelope(view, shape, self.terms.as_ref().ok()?).ok()?;
+        (env.secrets == 0 && !env.unclosed_key).then_some(env.payload)
+    }
+
     fn accept(&mut self, step: &str, key: &str) {
         self.accepted.insert(step.into(), key.into());
     }
@@ -1788,7 +1797,7 @@ fn view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board)
 }
 
 fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Board, (running, note): (bool, String)) -> Value {
-    let places = places(app, ctx, engine, b, &BTreeMap::new());
+    let places = places(app, ctx, engine, b, &BTreeMap::new()).for_goal(b);
     let ctl = app.goals.lock().ok().and_then(|r| r.get(id).map(|r| r.ctl.clone())).unwrap_or_default();
     let locked_file = b.actions.iter().rev().find(|(_, a)| a.tool == Tool::LockFile && a.decision == Decision::Allowed && app.leases.holds(id)).map(|(_, a)| a.target.as_str());
     let input = |n: &&ContextNode| n.source == swarm::ATTACHED || n.kind == ContextKind::Symbol;
@@ -1980,12 +1989,12 @@ pub(super) fn sent(app: &AppState, ctx: &Ctx, id: &str, step: &str) -> Result<Va
     if step == VIDEOS && !asked.is_empty() {
         return Ok(json!({ "text": format!("Searches sent to YouTube:\n{}", asked.join("\n")) }));
     }
-    let (Some(Thinking::MyServer { model, .. }) | Some(Thinking::Online { model, .. })) = &task.actual else {
+    let Some(to @ (Thinking::MyServer { model, .. } | Thinking::Online { model, .. })) = &task.actual else {
         return Err(refuse(Status::NotFound, "This step stayed on this computer"));
     };
     let nodes: Vec<ContextNode> = task.read.iter().filter_map(|n| b.contexts.get(n).cloned()).collect();
     let rebuilt = View { task: step.into(), objective: task.goal.clone(), nodes, constraints: Vec::new(), left_out: 0 };
-    let env = envelope(&rebuilt, swarm::shape_for(&b, step), &private_terms(app, ctx).map_err(internal)?).map_err(internal)?;
+    let env = envelope(&rebuilt, swarm::shape_at(&b, step, to), &private_terms(app, ctx).map_err(internal)?).map_err(internal)?;
     let body = online::request_body(model, ONLINE_MAX_TOKENS, &env.payload);
     let hash = crate::convert::sha256_digest(body.as_bytes());
     if !gateway::read_egress(&ctx.space, 500).iter().any(|e| e.allowed && e.sha256 == hash) {

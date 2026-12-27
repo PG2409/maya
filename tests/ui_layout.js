@@ -38,12 +38,14 @@ async function main() {
   // Palette first: it needs no browser.
   const css = fs.readFileSync(path.join(ROOT, "ui/app.css"), "utf8");
   const v = (n) => (css.match(new RegExp("--" + n + ":\\s*(#[0-9A-Fa-f]{6})")) || [])[1];
-  assert.deepStrictEqual([v("bg"), v("surface-1"), v("ink"), v("accent")].map((x) => x.toUpperCase()), ["#000000", "#0D1117", "#E6EDF3", "#58A6FF"]);
-  for (const [fg, bg] of [["ink", "bg"], ["ink", "surface-1"], ["accent", "bg"], ["accent", "surface-1"], ["muted", "bg"], ["muted", "surface-1"]]) {
+  assert.deepStrictEqual([v("canvas"), v("panel"), v("ink"), v("accent")].map((x) => x.toUpperCase()), ["#000000", "#0D1117", "#E6EDF3", "#58A6FF"]);
+  for (const [fg, bg] of [["ink", "canvas"], ["ink", "panel"], ["accent", "canvas"], ["accent", "panel"], ["muted", "canvas"], ["muted", "panel"], ["ok", "canvas"], ["warn", "canvas"], ["bad", "canvas"]]) {
     const r = contrast(v(fg), v(bg));
     check(r >= 4.5, `contrast ${fg} on ${bg} is ${r.toFixed(1)}:1 (needs 4.5)`);
   }
-  check(contrast(v("accent-ink"), v("accent")) >= 4.5, "text on an accent button is readable");
+  check(contrast(v("on-accent"), v("accent")) >= 4.5, "text on an accent button is readable");
+  check(contrast(v("edge"), v("canvas")) >= 3, `the resting edge of an input reads at ${contrast(v("edge"), v("canvas")).toFixed(2)}:1 (needs 3)`);
+  check(contrast(v("edge-hover"), v("canvas")) >= 3, "the hover edge reads at 3:1 or more");
 
   const app = spawn(EXE, ["serve", "--ui", "--port", String(PORT)], { env: Object.assign({}, process.env, { LOCALAPPDATA: tmp }), stdio: "ignore" });
   const edge = spawn(EDGE, ["--headless=new", "--disable-gpu", "--no-first-run", `--remote-debugging-port=${DEBUG}`, `--user-data-dir=${path.join(tmp, "edge")}`, "about:blank"], { stdio: "ignore" });
@@ -113,7 +115,7 @@ async function main() {
         await sleep(300);
         const trace = await run(`(async () => {
           const real = window.fetch, json = (o) => new Response(JSON.stringify(o), { status: 200, headers: { "content-type": "application/json" } });
-          const steps = Array.from({ length: 12 }, (_, i) => ({ id: i < 3 ? "part" + i : "s" + i, agent: "Agent number " + i + " ${LONG}", status: ["done", "pending", "done"][i % 3], place: "this computer", after: i < 3 ? [] : [i < 6 ? "part0" : "s" + (i - 3)], problem: i === 5 ? "The check found a problem in ${LONG}" : "", goal: "Do part " + i + " ${LONG}" }));
+          const steps = Array.from({ length: 12 }, (_, i) => ({ id: i < 3 ? "part" + i : "s" + i, agent: "Agent number " + i + " ${LONG}", status: ["verified", "pending", "verified"][i % 3], place: "this computer", after: i < 3 ? [] : [i < 6 ? "part0" : "s" + (i - 3)], problem: i === 5 ? "The check found a problem in ${LONG}" : "", goal: "Do part " + i + " ${LONG}" }));
           const goal = { id: "g1", text: "A long goal ${LONG}", state: "done", group: "here", mine: true, places: [], steps, held: [], all_tokens: 0, all_notes: 0 };
           window.fetch = async (url, o) => (String(url).split("?")[0] === "/api/goals" ? json({ goals: [goal], plans: [] }) : String(url).startsWith("/api/goals/g1") ? json(goal) : real(url, o));
           const away = document.querySelector('#nav button[data-feature="chat"]');
@@ -128,11 +130,15 @@ async function main() {
           const r = [...document.querySelectorAll("#goal-steps .step")].map((e) => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; });
           let clash = 0;
           for (let i = 0; i < r.length; i++) for (let j = i + 1; j < r.length; j++) { const a = r[i], c = r[j]; if (a[0] < c[2] - 1 && c[0] < a[2] - 1 && a[1] < c[3] - 1 && c[1] < a[3] - 1) clash++; }
-          return { cards: r.length, clash, buttons: buttons.length };
+          const done = [...document.querySelectorAll("#goal-steps .step.done")], hidden = done.filter((e) => getComputedStyle(e.querySelector(".step-body")).display === "none").length;
+          let opened = false;
+          if (done[0]) { done[0].querySelector(".step-toggle").click(); opened = getComputedStyle(done[0].querySelector(".step-body")).display !== "none"; }
+          return { cards: r.length, clash, buttons: buttons.length, done: done.length, hidden, opened };
         })()`);
         const p = await run(PROBE);
         check(trace.cards === 12 && trace.clash === 0, `${vp.name}: 12 step cards with long names, ${trace.clash} overlapping ${JSON.stringify(trace)}`);
         check(p.vertical <= 1 && p.horizontal <= 1, `${vp.name}: the page stays still with 12 steps ${JSON.stringify(p)}`);
+        check(trace.done > 0 && trace.hidden === trace.done && trace.opened, `${vp.name}: finished steps are one line and open on their arrow ${JSON.stringify(trace)}`);
       }
     }
 
@@ -195,6 +201,139 @@ async function main() {
     for (let i = 0; i < 40; i++) { if (await run(`!!document.querySelector("#nav button")`)) break; await sleep(250); }
     const after = await run(`document.getElementById("rail-toggle").getAttribute("aria-expanded")`);
     check(before === "true" && stored === "closed" && after === "false", `the sidebar stays collapsed after a reload (${before} -> ${stored} -> ${after})`);
+
+
+    // ---- Phase 3: sidebar, drawer, focus, edges, motion, the small window, and pictures of what was checked.
+    const shots = path.join(ROOT, "target", "ui-shots");
+    fs.mkdirSync(shots, { recursive: true });
+    const shot = async (name) => { const r = await send("Page.captureScreenshot", { format: "png" }); fs.writeFileSync(path.join(shots, name + ".png"), Buffer.from(r.result.data, "base64")); };
+    const COLOR = `const rgb = (s) => (s.match(/[\\d.]+/g) || []).slice(0, 3).map(Number), L = (c) => { const k = c.map((x) => x / 255).map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4)); return 0.2126 * k[0] + 0.7152 * k[1] + 0.0722 * k[2]; }, CR = (a, b) => { const [x, y] = [L(a), L(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };`;
+    for (const vp of VIEWPORTS) {
+      await open(vp);
+      await go("chat"); await sleep(300);
+      await shot("chat-" + vp.name.replace(/\W+/g, "-"));
+    }
+    // Desktop: the sidebar pushes the content (no overlap, no animation), and below 960px it is a drawer.
+    await open(VIEWPORTS[0]);
+    const push = await run(`(() => {
+      const r = (s) => document.querySelector(s).getBoundingClientRect(), rail = r("#rail"), stage = r(".stage"), cs = getComputedStyle(document.querySelector(".shell"));
+      return { railRight: rail.right, stageLeft: stage.left, duration: cs.transitionDuration, position: getComputedStyle(document.querySelector("#rail")).position };
+    })()`);
+    check(push.railRight <= push.stageLeft + 1 && push.duration === "0s" && push.position !== "fixed", `1280x720: the sidebar pushes the page and does not cover it, with no transition ${JSON.stringify(push)}`);
+    await run(`document.getElementById("rail-toggle").click()`); await sleep(100);
+    const closed = await run(`document.querySelector(".stage").getBoundingClientRect().left`);
+    check(closed <= 1, `1280x720: closing the sidebar gives the page its room at once (${closed})`);
+    await run(`document.getElementById("rail-open").click()`); await sleep(100);
+    await open(VIEWPORTS[2]);
+    await run(`document.getElementById("rail-open").click()`); await sleep(400);
+    const drawer = await run(`(() => { const e = document.querySelector("#rail"), s = getComputedStyle(e); return { position: s.position, animation: s.animationName, z: s.zIndex }; })()`);
+    check(drawer.position === "fixed" && drawer.animation === "drawer-in" && Number(drawer.z) >= 40, `440x620: the sidebar is a transform drawer ${JSON.stringify(drawer)}`);
+    await shot("drawer-440x620");
+    await run(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+
+    // Edges of inputs (3:1 against their own surface), on the Settings-like pages.
+    await open(VIEWPORTS[0]);
+    let weak = [];
+    for (const f of features) {
+      await go(f); await sleep(200);
+      weak = weak.concat(await run(`(() => { ${COLOR}
+        return [...document.querySelectorAll("input:not([type=checkbox]):not([type=radio]):not([type=file]), textarea, select")].filter((e) => e.getBoundingClientRect().width > 0 && getComputedStyle(e).visibility !== "hidden").map((e) => { const s = getComputedStyle(e); return { id: e.id || e.name || e.tagName, ratio: CR(rgb(s.borderTopColor), rgb(s.backgroundColor)) }; }).filter((x) => x.ratio < 3);
+      })()`));
+    }
+    check(weak.length === 0, "every visible input edge reads at 3:1 against its own surface " + JSON.stringify(weak.slice(0, 4)));
+
+    // Keyboard: every element reached by Tab shows a ring (or the border the composer turns into).
+    await go("chat"); await sleep(300);
+    const key = (k) => send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code: k }).then(() => send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code: k }));
+    await run(`document.body.focus()`);
+    const seen = [];
+    for (let i = 0; i < 14; i++) {
+      await key("Tab"); await sleep(40);
+      seen.push(await run(`(() => { const e = document.activeElement, s = getComputedStyle(e); const box = e.closest(".prompt-bar"); return { tag: e.tagName + "#" + e.id, ring: s.outlineStyle !== "none" && parseFloat(s.outlineWidth) >= 2, border: box ? getComputedStyle(box).borderTopColor : "", visible: e.getBoundingClientRect().width > 0 }; })()`));
+    }
+    const noRing = seen.filter((x) => x.visible && x.tag !== "BODY#" && !x.ring && !x.border.startsWith("rgb(88, 166, 255)"));
+    check(seen.filter((x) => x.visible).length >= 5 && noRing.length === 0, "keyboard focus is visible on every element Tab reaches " + JSON.stringify(noRing.slice(0, 3)));
+
+    // Reduced motion: nothing animates or transitions.
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    const calm = await run(`(() => { const out = []; for (const e of document.querySelectorAll(".orb, .shell, #rail, button, .step")) { const s = getComputedStyle(e); if (s.animationName !== "none" || s.transitionDuration.split(",").some((d) => parseFloat(d) > 0)) out.push(e.tagName + "." + e.className); } return out.slice(0, 5); })()`);
+    check(calm.length === 0, "with reduced motion nothing animates or transitions " + JSON.stringify(calm));
+    await send("Emulation.setEmulatedMedia", { features: [] });
+
+    // Ask Maya (440x620): a real header, no page scroll, Offline Lock and the composer inside the window.
+    await send("Emulation.setDeviceMetricsOverride", { width: 440, height: 620, deviceScaleFactor: 1, mobile: false });
+    await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?quick=1` });
+    await sleep(600);
+    await run(`sessionStorage.setItem("maya_token", ${JSON.stringify(token)})`);
+    await send("Page.navigate", { url: `http://127.0.0.1:${PORT}/?quick=1` });
+    await sleep(1500);
+    const quick = await run(`(() => { const vis = (s) => { const e = document.querySelector(s); if (!e) return false; const r = e.getBoundingClientRect(), c = getComputedStyle(e); return r.width > 0 && r.height > 0 && c.display !== "none" && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1; };
+      return { quick: document.documentElement.classList.contains("quick"), emblem: vis(".emblem"), word: vis(".wordmark"), lock: vis("#offline-switch"), composer: vis(".prompt-bar"), page: document.documentElement.scrollHeight - innerHeight, wide: document.documentElement.scrollWidth - innerWidth }; })()`);
+    check(quick.quick && quick.emblem && quick.word && quick.lock && quick.composer && quick.page <= 1 && quick.wide <= 1, "Ask Maya has its own header with the emblem and Offline Lock, the composer fits, and the page does not scroll " + JSON.stringify(quick));
+    await shot("ask-maya-440x620");
+
+
+    // ---- every rendered text node reads at 4.5:1 against what is really behind it (ancestor fills and opacity blended).
+    const TEXT_AUDIT = `(() => {
+      const parse = (s) => { let m = s.match(/^rgba?\\(([^)]+)\\)$/); if (m) { const p = m[1].split(/[ ,\\/]+/).filter(Boolean).map(Number); return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1]; }
+        m = s.match(/^color\\(srgb ([^)]+)\\)$/); if (m) { const p = m[1].split(/[ \\/]+/).filter(Boolean).map(Number); return [p[0] * 255, p[1] * 255, p[2] * 255, p.length > 3 ? p[3] : 1]; } return [0, 0, 0, 1]; };
+      const over = (top, under) => { const a = top[3]; return [top[0] * a + under[0] * (1 - a), top[1] * a + under[1] * (1 - a), top[2] * a + under[2] * (1 - a), 1]; };
+      const L = (c) => { const k = c.slice(0, 3).map((x) => x / 255).map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4)); return 0.2126 * k[0] + 0.7152 * k[1] + 0.0722 * k[2]; };
+      const CR = (a, b) => { const [x, y] = [L(a), L(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+      const back = (e) => { const chain = []; for (let p = e; p; p = p.parentElement) chain.push(p); let bg = [0, 0, 0, 1]; for (const p of chain.reverse()) { const c = parse(getComputedStyle(p).backgroundColor); if (c[3] > 0) bg = over(c, bg); } return bg; };
+      const bad = [], seen = new Set(); let n = 0;
+      for (const e of document.querySelectorAll("body *")) {
+        if (!([...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim()))) continue;
+        const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+        if (r.width < 2 || r.height < 2 || s.visibility === "hidden" || s.display === "none" || e.matches(".sr-only, .skip, [disabled], [disabled] *, script, style, option")) continue;
+        let o = 1, off = false; for (let p = e; p; p = p.parentElement) { const ps = getComputedStyle(p); o *= Number(ps.opacity); if (ps.visibility === "hidden" || ps.display === "none") off = true; }
+        if (off || o === 0 || r.right < 0 || r.bottom < 0 || r.left > innerWidth || r.top > innerHeight) continue;
+        n++;
+        const bg = back(e), fg = parse(s.color); fg[3] *= o;
+        const ratio = CR(over(fg, bg), bg);
+        const key = e.tagName + "." + e.className + "#" + e.id;
+        if (ratio < 4.5 && !seen.has(key)) { seen.add(key); bad.push({ at: key, text: e.textContent.trim().slice(0, 30), ratio: Math.round(ratio * 100) / 100 }); }
+      }
+      return { bad, n };
+    })()`;
+    {
+      await open(VIEWPORTS[0]);
+      let weakText = [], scanned = 0;
+      let nodes = 0;
+      for (const f of features) { await go(f); await sleep(250); const r = await run(TEXT_AUDIT); nodes += r.n; weakText = weakText.concat(r.bad.map((b) => ({ page: f, ...b }))); scanned++; }
+      check(weakText.length === 0 && nodes > 100, `every one of ${nodes} text elements on ${scanned} pages reads at 4.5:1 against what is behind it ` + JSON.stringify(weakText.slice(0, 6)));
+      // The audit must be able to fail: a grey word on the page is caught.
+      await run(`(() => { const e = document.createElement("p"); e.id = "probe-low"; e.textContent = "low contrast"; e.style.color = "#3a3f45"; document.querySelector("main").prepend(e); })()`);
+      const caught = (await run(TEXT_AUDIT)).bad.some((b) => b.at.endsWith("#probe-low"));
+      await run(`document.getElementById("probe-low").remove()`);
+      check(caught, "the text audit catches a low-contrast word (control)");
+    }
+
+    // ---- rapid sign-out and sign-in in the real page: five rounds, no stacked listeners, no errors.
+    {
+      await open(VIEWPORTS[0]);
+      await send("Runtime.enable");
+      const errors = [];
+      const prev = ws.onmessage;
+      ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.method === "Runtime.exceptionThrown") errors.push(JSON.stringify(d.params.exceptionDetails).slice(0, 200)); prev(m); };
+      const navCount = await run(`document.querySelectorAll("#nav button").length`);
+      for (let round = 0; round < 5; round++) {
+        await run(`document.getElementById("logout").click()`);
+        for (let i = 0; i < 40; i++) { if (await run(`!document.getElementById("login").hidden && document.getElementById("shell").hidden`)) break; await sleep(100); }
+        const out = await run(`({ login: !document.getElementById("login").hidden, shell: document.getElementById("shell").hidden, log: document.getElementById("chat-log").children.length })`);
+        check(out.login && out.shell && out.log === 0, `sign-out ${round + 1}: the sign-in page is back and nothing of the last person is left ${JSON.stringify(out)}`);
+        await run(`(() => { document.getElementById("login-name").value = "layout"; document.getElementById("login-pass").value = "layout test password 123"; document.getElementById("login-form").requestSubmit(); })()`);
+        for (let i = 0; i < 60; i++) { if (await run(`document.getElementById("shell").hidden === false && !!document.querySelector("#nav button")`)) break; await sleep(100); }
+      }
+      const again = await run(`document.querySelectorAll("#nav button").length`);
+      await run(`document.getElementById("rail-toggle").click()`); await sleep(80);
+      const flipped = await run(`document.getElementById("rail-toggle").getAttribute("aria-expanded")`);
+      await run(`document.getElementById("rail-open").click()`); await sleep(80);
+      const back = await run(`document.getElementById("rail-toggle").getAttribute("aria-expanded")`);
+      check(again === navCount && flipped === "false" && back === "true", `after 5 quick sign-outs and sign-ins the page has one set of buttons and one listener each ${JSON.stringify({ navCount, again, flipped, back })}`);
+      check(errors.length === 0, "no script error during rapid sign-out and sign-in " + JSON.stringify(errors.slice(0, 2)));
+      ws.onmessage = prev;
+    }
 
     // No placeholder or demo data, and no internal names, on any page.
     let text = "";

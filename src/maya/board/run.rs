@@ -4,17 +4,18 @@
 use crate::maya::board::extract::View;
 use crate::maya::board::store::BoardStore;
 use crate::maya::board::graph::OfflinePolicy;
+use crate::maya::board::system2::{self, Facts, Route, System2};
 use crate::maya::board::{Action, Board, ContextKind, ContextNode, Event, Role, TaskStatus, Thinking, WorkerNode, YOU};
 use crate::maya::run_mode::RunMode;
 use crate::maya::supervise::Control;
 use crate::maya::swarm::{
-    answer, block_to_change, failures, judge, log, merge, node, output, parse_verdict,
-    pick_block, require, sections, shape_for, take_edits, tests_of, tokens, view_for, Op, Patch,
-    ThinkError, Thinker, FILE_TOKENS, FIND_SHAPE, LOCAL_TRIES, MAX_FOUND, MAX_READ,
+    answer, block_to_change, cargo_refusal, failures, judge, log, merge, node, output, parse_verdict,
+    pick_block, require, sections, shape_at, shape_for, take_edits, tests_of, tokens, view_for, Cargo, Change, Op, Patch,
+    ThinkError, Thinker, DIFF_SHAPE, FILE_TOKENS, FIND_SHAPE, LOCAL_TRIES, MAX_FOUND, MAX_READ,
     NOT_CHECKED, ONLINE_AT_ONCE, PICK_SHAPE, PLAIN_SHAPE, STALE, WHOLE_GOAL,
 };
 use crate::maya::tools::{self, Decision, Tool};
-use crate::maya::recipes;
+use crate::maya::{project, recipes};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -41,7 +42,18 @@ pub(crate) fn leaves(t: &Thinking) -> bool {
 }
 
 impl Places {
-    fn allowed(&self, t: &Thinking) -> bool {
+    /// The places for a goal. In Hybrid mode one that writes code stays on this computer, also its check, except
+    /// for a step the person placed elsewhere; `System2::route` may later send the code step. Online mode is the
+    /// person's own choice that nothing runs here.
+    pub fn for_goal(&self, b: &Board) -> Self {
+        let mut p = self.clone();
+        if p.mode == RunMode::Hybrid && system2::is_code(b) {
+            p.away.clear();
+        }
+        p
+    }
+
+    pub(crate) fn allowed(&self, t: &Thinking) -> bool {
         match self.mode {
             RunMode::Offline => !leaves(t),
             RunMode::Online => leaves(t),
@@ -73,6 +85,10 @@ impl Places {
                 away.clear();
             }
         }
+        // In Hybrid mode a code step never leaves by itself, however few models there are here.
+        if role == Role::Coder && self.mode == RunMode::Hybrid {
+            away.clear();
+        }
         // Quick steps (picking files, one desktop action) go where it costs least. Slow thinking steps take turns across providers.
         let price = |t: &&Thinking| self.price.iter().find(|(p, _)| p == *t).map_or(f32::INFINITY, |(_, c)| *c);
         if matches!(role, Role::Retriever | Role::Desktop) {
@@ -99,6 +115,7 @@ impl Places {
         }
         Err(match self.mode {
             RunMode::Offline => "No model is loaded. Choose one on the Models page.",
+            RunMode::Hybrid if role == Role::Coder => system2::HERE_FIRST,
             RunMode::Online => "Maya is set to work online but has no key yet. Add one in Settings.",
             RunMode::Hybrid => "No model is available",
         }
@@ -211,12 +228,52 @@ fn hold(store: &mut BoardStore, id: &str, review: (String, String, String, Vec<S
     Ok(None)
 }
 
+/// What this run knows of a code goal's tries. Lost with a restart, after which code stays here longer, never shorter.
+#[derive(Default)]
+struct CodeTries {
+    checks_failed: bool,
+    first_took: Duration,
+    /// Where the next try goes when it leaves this computer.
+    next: Option<Thinking>,
+    /// Answers System 2 gave in this run.
+    answers: u32,
+    /// The kept answer the last result came from, to drop when it is refused.
+    key: Option<String>,
+}
+
+/// Where the code step goes after a refusal.
+fn next_try(b: &Board, places: &Places, thinker: &mut dyn Thinker, tries: &CodeTries, down: &[Thinking], refused: u32, why: &str) -> (Route, Option<Thinking>) {
+    let to = System2::place(places, down);
+    let mut facts = Facts {
+        checks_failed: tries.checks_failed,
+        tries: refused,
+        first_took: tries.first_took,
+        new_error: true,
+        locked: thinker.locked(),
+        confidential: to.as_ref().is_some_and(|to| System2::is_confidential(b, to)),
+        provider: to.is_some(),
+    };
+    // Only when a second try here is still open is it worth testing the code as it was before.
+    if facts.checks_failed && System2::route(&facts) == Route::Local {
+        let run = block_to_change(b).map(|n| Change { path: n.source.clone(), old: n.text.clone(), new: n.text.clone() }).and_then(|c| {
+            let file = thinker.patched(&c).ok()?;
+            thinker.rust_tests(&c.path, &file)
+        });
+        let first = |s: &str| s.lines().next().map(str::to_string);
+        facts.new_error = run.as_ref().and_then(cargo_refusal).and_then(|before| first(&before)) != first(why);
+    }
+    (System2::route(&facts), to)
+}
+
 /// Runs every step that isn't finished. Safe to call again after a stop or a crash.
 pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, ctl: &Control, limits: &Limits) -> Result<Outcome, String> {
     let checked = store.board().tasks.values().any(|t| t.role == Some(Role::Auditor) && t.deps.iter().any(|d| d == "write"));
     if !checked {
         return Err("A plan without a check step can't run".into());
     }
+    let code = system2::is_code(store.board());
+    let (all_places, places) = (places, &places.for_goal(store.board()));
+    let mut tries = CodeTries::default();
     let (started, mut calls) = (Instant::now(), 0u32);
     let mut down: Vec<Thinking> = Vec::new();
     // Models that gave a step the same refused result again.
@@ -307,6 +364,7 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
         }
         let avoid = |down: &[Thinking]| [down, stuck.get(&id).map_or(&[], Vec::as_slice)].concat();
         // Cheap checks first. When the user gave tests, they are the check: no model is asked.
+        let checking = Instant::now();
         let judged = match role {
             Role::Auditor => match judge(store.board(), thinker) {
                 Ok(v) => v,
@@ -314,6 +372,10 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
             },
             _ => None,
         };
+        let cargo = judged.as_ref().map_or(Cargo::NotAsked, |j| j.2);
+        if cargo == Cargo::Refused && !tries.checks_failed {
+            (tries.checks_failed, tries.first_took) = (true, checking.elapsed());
+        }
         let mut block = None;
         let done = if role == Role::Auditor { None } else { thinker.tool(store.board(), &id) };
         let (to, read, reply) = if let Some(done) = done {
@@ -325,7 +387,7 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
                 }
                 Err(why) => return give_up(store, &id, why),
             }
-        } else if let Some((pass, why)) = judged {
+        } else if let Some((pass, why, _)) = judged {
             let worker = begin(store, ctl, &id, limits)?;
             if !tests_of(store.board()).is_empty() {
                 log(store, &worker, &id, Tool::RunTests, "your tests", if pass { Decision::Done } else { Decision::Failed }, &why)?;
@@ -333,7 +395,8 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
             let read = output(store.board(), "write").map(|n| n.id.clone()).into_iter().collect();
             (Thinking::None, read, serde_json::json!({ "pass": pass, "why": why }).to_string())
         } else {
-            let mut to = match places.choose_need(&id, role, failed, &avoid(&down), &task.need) {
+            let sent_away = tries.next.clone().filter(|t| id == "write" && !avoid(&down).contains(t));
+            let mut to = match sent_away.map_or_else(|| places.choose_need(&id, role, failed, &avoid(&down), &task.need), Ok) {
                 Ok(to) => to,
                 Err(why) => match task.offline {
                     OfflinePolicy::RunLocal => return Ok(Outcome::NeedsYou(why)),
@@ -374,12 +437,17 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
                 }
                 log(store, &worker, &id, Tool::LockFile, &path, Decision::Allowed, "")?;
             }
-            let shape = shape_for(store.board(), &id);
-            let (view, reply) = loop {
+            let (view, shape, reply) = loop {
+                let shape = shape_at(store.board(), &id, &to);
                 let view = match view_for(store, &id, &to) {
                     Ok(v) => v,
                     Err(why) => return give_up(store, &id, why),
                 };
+                let key = if shape == DIFF_SHAPE { question(store.board(), thinker, &view, &to) } else { None };
+                if let Some(kept) = key.as_ref().and_then(|k| store.recall(k)) {
+                    tries.key = key;
+                    break (view, shape, kept);
+                }
                 if calls >= limits.calls || started.elapsed() >= limits.time {
                     return give_up(store, &id, "This goal reached its limit of work. Start it again to give it more.".into());
                 }
@@ -392,7 +460,15 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
                     continue 'steps;
                 }
                 match reply {
-                    Ok(reply) => break (view, reply),
+                    Ok(reply) => {
+                        if let Some(k) = &key {
+                            if let Err(e) = store.remember(k, system2::Source::of(&to), &reply) {
+                                crate::maya::log::error(&e);
+                            }
+                        }
+                        tries.key = key;
+                        break (view, shape, reply);
+                    }
                     Err(ThinkError::Unreachable(why)) => {
                         down.push(to.clone());
                         let Ok(next) = places.choose_need(&id, role, failed, &avoid(&down), &task.need) else { return give_up(store, &id, why) };
@@ -415,6 +491,31 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
             if shape == FIND_SHAPE {
                 block = pick_block(&reply, &view);
             }
+            let reply = if shape == DIFF_SHAPE {
+                tries.answers += 1;
+                let old = block_to_change(store.board()).map(|n| n.text.clone()).unwrap_or_default();
+                let diff = project::diff_in(&reply).ok_or_else(|| "The answer holds no diff".to_string());
+                match diff.and_then(|d| project::apply_diff(&old, &d).map(|_| d)) {
+                    Ok(d) => d,
+                    Err(why) => {
+                        ctl.end(&id);
+                        forget(store, &mut tries);
+                        store.append(Event::Placed { task: id.clone(), actual: to, read: view.nodes.iter().map(|n| n.id.clone()).collect() })?;
+                        if tries.answers >= system2::ROUNDS {
+                            return give_up(store, &id, format!("The online model's change can't be used: {why}"));
+                        }
+                        let n = store.board().contexts.keys().filter(|k| k.starts_with("unused")).count() + 1;
+                        let note = node(format!("unused{n}"), ContextKind::Review, "check", &format!("Your last diff was not used: {why}."), 1);
+                        store.append(Event::Rejected { task: id.clone(), reason: format!("The online model's change was not used: {why}.") })?;
+                        store.append(Event::Context(note.clone()))?;
+                        require(store, &id, &note.id)?;
+                        set(store, &id, TaskStatus::Pending)?;
+                        continue 'steps;
+                    }
+                }
+            } else {
+                reply
+            };
             let reply = match degraded.get(&id) {
                 Some(missing) if shape == PLAIN_SHAPE => format!("A smaller result: {missing}\n\n{reply}"),
                 _ => reply,
@@ -441,7 +542,9 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
             let prefix = if pass { "passed" } else { "review" };
             // After a change by the user the same check runs again, so its results are counted, not its refusals.
             let count = u32::try_from(store.board().contexts.values().filter(|c| c.kind == ContextKind::Review).count()).unwrap_or(u32::MAX - 1) + 1;
-            let review = node(format!("{prefix}{count}"), ContextKind::Review, "check", &text, count);
+            // A refusal can quote the code, so it is as confidential as the code is.
+            let confidential = block_to_change(store.board()).is_some_and(|b| b.confidential);
+            let review = ContextNode { confidential, ..node(format!("{prefix}{count}"), ContextKind::Review, "check", &text, count) };
             match merge(store, &Patch { task: id.clone(), read, ops: vec![Op::Review { target, node: review.clone() }] }) {
                 Ok(()) => {}
                 // The user changed the result meanwhile: the new one is checked instead.
@@ -458,9 +561,28 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
             require(store, "write", &review.id)?;
             recipes::after_refusal(store)?;
             let rounds = LOCAL_TRIES + u32::from(places.mode == RunMode::Hybrid && !places.away.is_empty());
-            if n >= rounds {
+            let (mut last, mut notice) = (n >= rounds, "");
+            if code {
+                forget(store, &mut tries);
+                tries.next = None;
+                if cargo == Cargo::TooSlow || tries.answers >= system2::ROUNDS {
+                    last = true;
+                } else if !places.picks.contains_key("write") {
+                    match next_try(store.board(), all_places, thinker, &tries, &down, n, &why) {
+                        (Route::Online, to) => (tries.next, last) = (to, false),
+                        (Route::LocalQueue(w) | Route::Unavailable(w), _) => notice = w,
+                        (Route::Local, _) => {}
+                    }
+                }
+            }
+            if last {
                 set(store, "write", TaskStatus::Failed)?;
-                return give_up(store, &id, format!("The result failed its check {n} times. Last reason: {why}"));
+                // The rest of a trace is for the models.
+                let why = why.lines().next().unwrap_or_default();
+                return give_up(store, &id, format!("The result failed its check {n} times. Last reason: {why}{}{notice}", if notice.is_empty() { "" } else { ". " }));
+            }
+            if !notice.is_empty() {
+                store.append(Event::Rejected { task: "write".into(), reason: notice.into() })?;
             }
             set(store, "write", TaskStatus::Pending)?;
             set(store, &id, TaskStatus::Pending)?;
@@ -468,7 +590,9 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
         }
 
         // The same refused result again: more tries with this model only cost time.
-        if failed > 0 && before.as_ref().is_some_and(|(_, hash)| *hash == crate::convert::sha256_digest(reply.trim().as_bytes())) {
+        // After a failed `cargo test`, the check that follows decides whether System 2 takes over.
+        let may_go = tries.checks_failed && System2::place(all_places, &down).is_some();
+        if failed > 0 && !may_go && before.as_ref().is_some_and(|(_, hash)| *hash == crate::convert::sha256_digest(reply.trim().as_bytes())) {
             let used = stuck.entry(id.clone()).or_default();
             used.push(to);
             let skip = [down.as_slice(), used].concat();
@@ -484,6 +608,22 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
         if let Some(out) = finish(store, &id, before.map(|(old, _)| old), read, &reply, block)? {
             return Ok(out);
         }
+    }
+}
+
+/// The name of exactly this question to System 2 (see `system2::answer_key`).
+fn question(b: &Board, thinker: &mut dyn Thinker, view: &View, to: &Thinking) -> Option<String> {
+    let packet = thinker.packet(view, DIFF_SHAPE)?;
+    let block = block_to_change(b)?;
+    let file = thinker.patched(&Change { path: block.source.clone(), old: block.text.clone(), new: block.text.clone() }).ok()?;
+    let trace = b.contexts.values().filter(|n| n.kind == ContextKind::Review).max_by_key(|n| n.version).map_or("", |n| n.text.as_str());
+    Some(system2::answer_key(&packet, &file, trace, to, system2::Source::of(to)))
+}
+
+/// A refused answer is not kept: the same question may get a better one.
+fn forget(store: &BoardStore, tries: &mut CodeTries) {
+    if let Some(Err(e)) = tries.key.take().map(|k| store.forget(&k)) {
+        crate::maya::log::error(&e);
     }
 }
 
