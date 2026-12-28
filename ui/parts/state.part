@@ -168,7 +168,7 @@ function showDialog({ title, message, showInput, initial, okLabel, showCancel })
       cleanup(showInput ? null : false);
     };
     const onKey = (ev) => {
-      if (ev.key === "Escape") { ev.preventDefault(); onCancel(); return; }
+      if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); onCancel(); return; }
       if (ev.key === "Tab") {
         const focusables = [...dlg.querySelectorAll("input:not([hidden]), button:not([hidden])")];
         if (!focusables.length) return;

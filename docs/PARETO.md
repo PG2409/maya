@@ -159,7 +159,8 @@ Qwen3.5-9B Q4_K_M with `mmproj-F16`, llama.cpp build 12806, 16K context, `--fit-
 
 | What the model gets | Right | Decision |
 |---|---|---|
-| 1,024 px, floor 1,024 tokens | **18/20** | kept |
+| 1,024 px, floor 1,024 tokens, reader on the card | **18/20** | correction 2026-12-28: this is not how Maya runs it |
+| 1,024 px, floor 1,024 tokens, reader on the processor (Maya today) | **16/20** | below the 18/20 rule; kept because text is 2.6 times as fast and pictures are now rare |
 | full size | 15/20 | rejected: slower and less accurate |
 | 1,280 px, floor 256 tokens | 17/20 | rejected |
 | 1,024 px, floor 256 tokens | 15/20 | rejected |
@@ -169,3 +170,45 @@ Qwen3.5-9B Q4_K_M with `mmproj-F16`, llama.cpp build 12806, 16K context, `--fit-
 - **Kept:** the reader on the processor. Text is 2.6 times as fast, and card use is about the same.
 - **Cost:** a step that needs the picture takes about 12 s to the first word instead of about 2 s.
 - **Limits:** the windows were rendered in Edge, not taken from real apps, and each was asked once. Differences of one or two in 20 are within chance. The full-size and list-only rows ran with the reader on the card; that changes the time, and was not checked for accuracy.
+
+## Memory of the model program and steps without a picture (2026-12-27)
+
+Qwen3.5-9B Q4_K_M, 16K, picture reader on the processor, RTX 5060 Laptop 8 GB, 16 GB RAM. Three answers each.
+
+| Start flags | Tokens a second | Layers on the card | RAM free | Start |
+|---|---|---|---|---|
+| before | 40.5 / 40.7 / 41.7 | 32 of 33 | 0.6 GB | 11.6 s |
+| chat memory q8 | 49.0 / 50.6 / 51.8 | | 0.9 GB | 10.8 s |
+| `--load-mode none` | 42.3 / 42.2 / 42.4 | | 5.0 GB | 7.3 s |
+| **both (kept)** | 51.8 / 52.7 / 53.3 | **33 of 33** | 4.9 GB | 9.1 s |
+
+- **Cause of the slowness:** the model file stayed mapped in memory although the card held it, so Windows had 0.6 GB left.
+- **Accuracy, q8 against full chat memory:** 16/20 and 16/20 with a picture (the same misses), 29/30 and 29/30 without.
+- **In Maya itself (release build, 2026-12-28, other programs open):** 46.7 / 47.8 / 51.4 tokens a second. RAM free went from 4.5 to 2.3 GB, so the 4.5 GB reserve is not met while a browser and an editor are open.
+
+**Steps without a picture.** The picture costs 12 to 14 s. The list goes first, with a hint; the picture follows when the answer needs one. 20 windows where the target is an icon without a name:
+
+| Hint | Asks for the picture | Right | Picks an unnamed item | Picks a wrong named item | Other |
+|---|---|---|---|---|---|
+| none | 0 | 2 | 9 | 5 | 4 |
+| **kept** | 12 | 2 | 2 | **3** | 1 |
+
+With the kept hint, steps with named targets stay at 29/30 in 0.9 s. An unnamed pick also brings the picture. **Limit:** about 3 of 20 icon-only steps still click a wrong named item first.
+
+## Chat memory of the 30B model, exact size (2026-12-28)
+
+Chat memory grew by doubling, so a chat just over 16,384 tokens held 3 GB and used about half of it. Now it grows to what the
+chat needs, in steps of 256 tokens (`kv_cap_for`). One prompt of 78,000 characters (over 16,384 tokens), 256 tokens of answer,
+`--vram-cap-mb 6500 --ram-cap-mb 4096`, order old, new, probe, new, old.
+
+| Build | Writes | Reads | Experts on the card |
+|---|---|---|---|
+| old | 5.70 / 5.88 tok/s | 40.2 / 40.1 tok/s | 876 |
+| **new (kept)** | **6.45 / 6.94 tok/s** | 38.6 / 39.1 tok/s | 1,295 |
+| new with 800 MB less card memory (probe, one run) | 6.29 tok/s | 38.6 tok/s | 1,021 |
+
+- **Gain:** writing +16%, reading -3%. Chats just under a doubling point gain nothing; short chats are unchanged.
+- **8-bit chat memory: not built.** It would save about 800 MB here. The probe says that is worth about 6%, under the 10% rule.
+  The probe does not count the faster reading of smaller chat memory.
+- **The text depends on card memory, before and after this change.** Experts on the card are added first, so rounding differs.
+  The old build gave three different texts at four card limits.

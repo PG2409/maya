@@ -69,7 +69,8 @@ impl Variant {
     }
 }
 
-fn is_reader(name: &str) -> bool {
+fn is_reader(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     name.to_ascii_lowercase().contains("mmproj")
 }
 
@@ -96,19 +97,22 @@ pub fn variants(tree: &serde_json::Value) -> Vec<Variant> {
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let (readers, models): (Vec<Part>, Vec<Part>) = files.into_iter().partition(|p| is_reader(&p.path));
-    // Name → how many parts it needs, and those found.
-    let mut sets: BTreeMap<String, (usize, Vec<Part>)> = BTreeMap::new();
+    // (name, sharded?) → (parts needed, parts found) so unsharded and sharded stems never collide.
+    let mut sets: BTreeMap<(String, bool), (usize, Vec<Part>)> = BTreeMap::new();
     for part in models {
         let stem = &part.path[..part.path.len() - ".gguf".len()];
-        let (name, count) = part_of(stem).map_or((stem.to_string(), 1), |(name, _, count)| (name.to_string(), count));
-        let set = sets.entry(name).or_default();
+        let (key, count) = match part_of(stem) {
+            Some((name, _, count)) => ((name.to_string(), true), count),
+            None => ((stem.to_string(), false), 1),
+        };
+        let set = sets.entry(key).or_default();
         set.0 = count;
         set.1.push(part);
     }
     let mut out: Vec<Variant> = sets
         .into_iter()
         .filter(|(_, (count, parts))| parts.len() == *count)
-        .map(|(name, (_, mut parts))| {
+        .map(|((name, _), (_, mut parts))| {
             parts.extend(readers.first().cloned());
             Variant { bytes: parts.iter().map(|p| p.info.bytes).sum(), name, parts }
         })

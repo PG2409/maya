@@ -41,7 +41,7 @@ function desktopCard(parent, d, onAnswer) {
   const no = el("button", "Cancel", "ghost");
   yes.type = no.type = "button";
   if (change) change.type = "button";
-  const note = el("span", "Expires in " + secs + " s", "muted small");
+  const note = el("span", "Expires in " + secs + " s", "muted small decide-note");
   const hint = d.remembers ? el("p", "Maya won't ask again for " + (d.name || "this"), "muted small") : null;
   const bar = el("span", null, "action-bar");
   const fill = el("i");
@@ -97,24 +97,120 @@ function continueButton(bot) {
   bot.append(go);
 }
 
+// The person took the mouse or keyboard: they choose what happens to the task.
+function pausedButtons(bot, status, onState) {
+  const row = el("div", null, "confirm control-actions");
+  const err = el("span", "", "control-err");
+  err.setAttribute("role", "alert");
+  err.hidden = true;
+  const resume = el("button", "Resume", "primary");
+  const steer = el("button", "Steer", "secondary");
+  const stop = el("button", "Stop task", "ghost danger-link");
+  resume.type = steer.type = stop.type = "button";
+  resume.addEventListener("click", () => {
+    pausedHud = false;
+    row.remove();
+    err.remove();
+    sendChat("continue");
+  });
+  steer.addEventListener("click", () => {
+    const input = $("chat-input");
+    const prefix = "Continue, but ";
+    input.value = prefix + (input.value && !input.value.startsWith(prefix) ? input.value : "");
+    input.focus();
+    if (typeof input.setSelectionRange === "function") {
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+  });
+  stop.addEventListener("click", async () => {
+    resume.disabled = steer.disabled = stop.disabled = true;
+    err.hidden = true;
+    const r = await api("POST", "/api/control/forget", {}).catch(() => ({ ok: false }));
+    if (!r.ok) {
+      resume.disabled = steer.disabled = stop.disabled = false;
+      err.textContent = "Could not stop task. Try again.";
+      err.hidden = false;
+      return;
+    }
+    pausedHud = false;
+    if (onState) onState("stopped", "Stopped");
+    if (status) status.textContent = "Task stopped. You have the mouse and keyboard back.";
+    row.replaceChildren(el("span", "Task stopped.", "meta"));
+    err.remove();
+  });
+  row.append(resume, steer, stop);
+  bot.append(row, err);
+}
+
+const CONTROL_MAX_STEPS = 15;
+const CONTROL_STATE_LABEL = {
+  running: "Using your computer",
+  paused: "Paused \u00b7 You took control",
+  done: "Finished",
+  stopped: "Stopped",
+  question: "Needs your answer",
+  review: "Ready for your approval",
+  failed: "Could not finish",
+  blocked: "Blocked",
+};
+
 // "Use my computer to ...": after the one OK, Maya works step by step and shows each step here.
-// Esc anywhere, the pill's Stop, or Stop in this window ends it at once.
+// Esc anywhere, the pill's Stop, Stop on this card, or Stop in the composer ends it at once.
 async function runControl(bot, proposal) {
+  pausedHud = false;
+  bot.classList.add("control-card");
+  let head = bot.querySelector(".action-head");
+  if (!head) {
+    head = el("span", "", "action-head");
+    bot.prepend(head);
+  }
+  const staleNote = bot.querySelector(".decide-note");
+  if (staleNote) staleNote.remove();
+  const staleRow = bot.querySelector(".confirm");
+  if (staleRow && !staleRow.children.length) staleRow.remove();
+  const top = el("div", null, "control-head");
+  const headText = el("span", CONTROL_STATE_LABEL.running, "control-title");
+  const counter = el("span", "Step 0 of " + CONTROL_MAX_STEPS, "control-counter mono");
+  const stopNow = el("button", "Stop", "ghost control-stop");
+  stopNow.type = "button";
+  stopNow.title = "Stop task (Esc)";
+  stopNow.setAttribute("aria-label", "Stop computer task");
+  top.append(headText, counter, stopNow);
+  head.replaceChildren(top);
+  const progress = el("span", null, "control-progress");
+  progress.setAttribute("aria-hidden", "true");
+  const fill = el("i");
+  fill.style.transform = "scaleX(0)";
+  progress.append(fill);
   const steps = el("ol", null, "control-steps");
-  const status = el("span", "Starting\u2026 Press Esc to stop.", "meta");
+  const status = el("span", "Starting\u2026 Press Esc to stop.", "meta control-status");
+  status.setAttribute("role", "status");
+  const setState = (state, text) => {
+    bot.dataset.state = state;
+    headText.textContent = text || CONTROL_STATE_LABEL[state] || state;
+    if (state !== "running") stopNow.hidden = true;
+  };
+  setState("running");
   const log = $("chat-log");
   const rows = new Map();
-  let shot = null;
-  bot.append(steps, status);
+  let shotBtn = null;
+  let lastStep = 0;
+  bot.append(progress, steps, status);
   hudBody = status;
   const mine = chatAbort = new AbortController();
+  stopNow.addEventListener("click", () => {
+    stopNow.disabled = true;
+    mine.abort();
+  });
   setVoice("thinking");
   const res = await stream("/api/control", { proposal }, (e) => {
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
     if (e.queue) status.textContent = "Waiting, " + e.queue + " ahead";
     if (e.step) {
+      lastStep = e.step;
+      counter.textContent = "Step " + e.step + " of " + CONTROL_MAX_STEPS;
+      fill.style.transform = "scaleX(" + Math.min(1, e.step / CONTROL_MAX_STEPS).toFixed(3) + ")";
       const li = el("li", e.did);
-      // Show the model's reasoning for each step, so the user sees why Maya does it.
       if (e.thought) li.append(el("span", e.thought, "step-thought"));
       steps.append(li);
       rows.set(e.step, li);
@@ -123,34 +219,67 @@ async function runControl(bot, proposal) {
     if (e.waiting) status.textContent = e.waiting;
     if (e.check && rows.has(e.check)) {
       rows.get(e.check).append(el("span", (e.ok ? "\u2713 Checked: " : "Not confirmed: ") + e.seen, "step-check " + (e.ok ? "ok" : "no")));
-      // Only the newest picture stays, so a long task is still a list one can read.
-      if (shot) shot.remove();
+      // Only the newest picture stays, collapsed to a neat preview until clicked.
+      if (shotBtn) shotBtn.remove();
       if (e.shot) {
-        shot = document.createElement("img");
-        shot.src = e.shot;
-        shot.alt = "The window after this step";
-        shot.className = "step-shot";
-        // It gets its height only now, after the log was scrolled.
-        shot.addEventListener("load", () => { if (atBottom || pendingCards.size) log.scrollTop = log.scrollHeight; });
-        rows.get(e.check).append(shot);
+        const wrap = el("div", null, "step-shot-wrap");
+        const toggle = el("button", null, "step-shot-btn");
+        toggle.type = "button";
+        toggle.setAttribute("aria-expanded", "false");
+        toggle.setAttribute("aria-label", "Expand window capture after step " + e.check);
+        const im = document.createElement("img");
+        im.src = e.shot;
+        im.alt = "The window after step " + e.check;
+        im.className = "step-shot";
+        im.addEventListener("load", () => { if (atBottom || pendingCards.size) log.scrollTop = log.scrollHeight; });
+        const cap = el("span", "Show larger", "step-shot-label");
+        toggle.addEventListener("click", () => {
+          const open = toggle.getAttribute("aria-expanded") !== "true";
+          toggle.setAttribute("aria-expanded", String(open));
+          wrap.classList.toggle("expanded", open);
+          cap.textContent = open ? "Show smaller" : "Show larger";
+          toggle.setAttribute("aria-label", (open ? "Shrink" : "Expand") + " window capture after step " + e.check);
+        });
+        toggle.append(im, cap);
+        wrap.append(toggle);
+        shotBtn = wrap;
+        rows.get(e.check).append(wrap);
       }
     }
     if (e.done) {
       status.textContent = e.text;
-      bot.classList.toggle("error", e.status === "blocked" || e.status === "failed");
+      const st = e.status || "done";
+      setState(st);
+      if (st === "done") fill.style.transform = "scaleX(1)";
+      pausedHud = st === "paused";
+      bot.classList.toggle("error", st === "blocked" || st === "failed");
       speak(e.text);
-      if (e.can_continue) continueButton(bot);
-      if (e.status === "blocked") recheckFlag();
+      if (e.can_continue) {
+        if (st === "paused") pausedButtons(bot, status, setState);
+        else continueButton(bot);
+      }
+      if (st === "blocked") recheckFlag();
       if (e.desktop) offerCard(e.desktop);
+      if (lastStep > 0) counter.textContent = "Step " + lastStep + " of " + CONTROL_MAX_STEPS;
     }
-    if (e.error) { status.textContent = e.error; bot.classList.add("error"); }
-    // A card that waits for an answer is always brought into view.
+    if (e.error) {
+      status.textContent = e.error;
+      setState("failed");
+      bot.classList.add("error");
+    }
     if (atBottom || e.desktop) log.scrollTop = log.scrollHeight;
   }, mine.signal);
   if (res.aborted) {
+    setState("stopped");
     status.textContent = "Stopped. You have the mouse and keyboard back.";
     continueButton(bot);
+  } else if (!res.completed && !bot.classList.contains("error")) {
+    setState("failed");
+    status.textContent = res.error && res.error !== "unauthorized" ? res.error : "Connection lost while Maya was working. Check the screen, then press Continue if needed.";
+    bot.classList.add("error");
+    continueButton(bot);
   }
+  stopNow.hidden = true;
   if (chatAbort !== mine) return; // a newer message has taken over
   chatAbort = null;
   if (voiceState === "thinking") setVoice(rec ? "listening" : "idle");
@@ -187,6 +316,8 @@ function redactCard(bot, body, bubble, r, text, fromVoice) {
   cancel.addEventListener("click", doCancel);
   card.addEventListener("keydown", onKey);
   document.addEventListener("keydown", onKey, { capture: true, signal: listening.signal });
+  // Abort on sign-out so User A's unredacted secret can never leak into User B's composer on Escape.
+  bound.signal.addEventListener("abort", () => listening.abort(), { once: true });
   const row = el("div", null, "confirm");
   row.append(send, cancel);
   card.append(row);
@@ -226,6 +357,7 @@ function addPromptTick(msg, text) {
 }
 
 let chatAbort = null;
+let pausedHud = false; // keeps the floating pill on "paused" after user takeover until resumed or stopped
 let hudBody = null; // the reply being written, for the status pill
 
 // Pictures for the next chat message, as small JPEG data URLs (the model sees no more than this).
@@ -502,6 +634,7 @@ async function sendChat(text, fromVoice, again, kept) {
     text = chatVideo ? "What happens in this video?" : chatPics.length ? "What is in this picture?" : "What is said in this recording?";
   }
   if (!text) return;
+  pausedHud = false;
   if (!fromVoice) heardLanguage = null;
   if (!again) picNote("");
   if (!again && !kept) { $("chat-input").value = ""; $("chat-input").style.height = ""; }
@@ -560,6 +693,8 @@ async function sendChat(text, fromVoice, again, kept) {
     let chatText = text;
     if (!$("chat-cloud").checked && !pics.length && !clip) {
       const d = await api("POST", "/api/dispatch", { text, over: QUICK, see: seeing }).catch(() => ({ ok: false }));
+      if (mine.signal.aborted || chatAbort !== mine || !me) return;
+      if (d.status === 401) return;
       if (d.ok && d.data) {
         if (d.data.desktop) {
           clearSlow();

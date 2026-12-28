@@ -1,4 +1,5 @@
 use super::*;
+use crate::budget::Fits;
 
 /// "Try the graphics card again": reloads the model once the card is back, without restarting Maya.
 pub(super) fn retry_gpu(app: &AppState, engine: Option<&Engine>, ctx: &Ctx) -> Result<Value, Refusal> {
@@ -35,12 +36,36 @@ pub(super) fn may_change_models(app: &AppState, ctx: &Ctx) -> Result<(), Refusal
     Ok(())
 }
 
+/// How a model that is on the disk already fits.
+pub(super) fn badge(by_size: Fits, e: &models::ModelEntry) -> Fits {
+    match by_size {
+        _ if e.fit == Some(models::Fit::WontFit) => Fits::TooLarge,
+        // Models of small experts keep more in memory than the general rule allows.
+        Fits::SsdSlow | Fits::TooLarge if e.runs_from == Some(models::RunsFrom::Memory) => Fits::SpillsRam,
+        // The space for a download doesn't matter any more.
+        Fits::TooLarge => Fits::SsdSlow,
+        f => f,
+    }
+}
+
+/// A busy model is loaded.
+fn is_loaded(engine: Option<&Engine>) -> bool {
+    engine.is_some_and(|e| e.try_lock().map_or(true, |st| st.engine().is_ok()))
+}
+
+/// What this computer can run, with what is free at this moment.
+pub(super) fn capacity_now(app: &AppState, engine: Option<&Engine>) -> crate::budget::Capacity {
+    let disk = app.models_dir().unwrap_or_else(|| app.root.clone());
+    crate::budget::capacity(&crate::budget::this_machine(&disk, is_loaded(engine)))
+}
+
 pub(super) fn model_list(app: &AppState, engine: Option<&Engine>, ctx: &Ctx) -> Value {
     let mut list = models::discover(&app.root, app.models_dir().as_deref());
     models::add_fit(&mut list);
     let current = app.current_model.lock().ok().and_then(|c| c.clone());
-    // A busy model is loaded.
-    let loaded = engine.is_some_and(|e| e.try_lock().map_or(true, |st| st.engine().is_ok()));
+    let loaded = is_loaded(engine);
+    let room = capacity_now(app, engine);
+    let note = app.card_note.lock().ok().and_then(|n| n.clone());
     let rows: Vec<Value> = list
         .iter()
         .map(|(e, dir)| {
@@ -48,6 +73,8 @@ pub(super) fn model_list(app: &AppState, engine: Option<&Engine>, ctx: &Ctx) -> 
             let in_use = current.as_deref().is_some_and(|c| models::same_folder(c, dir));
             row["in_use"] = json!(in_use);
             row["loaded"] = json!(in_use && loaded);
+            row["fits"] = json!(badge(room.fits(crate::local_model::card_bytes(dir, e.bytes)), e));
+            row["note"] = json!(note.as_ref().filter(|_| in_use && loaded));
             row["speed"] = json!(app.speeds.lock().ok().and_then(|s| s.of(dir)));
             row
         })
@@ -166,11 +193,18 @@ pub(super) fn voice_setup_view(app: &AppState, ctx: &Ctx) -> Value {
         .flat_map(|d| setup::find_voices(d))
         .map(|p| show(&p))
         .collect();
+    let can_probe = may_set_up(app, ctx).is_ok();
+    let python_ready = app.local_files
+        && if can_probe {
+            now.python.as_deref().and_then(|p| setup::packages(p).ok()).is_some_and(|k| k.voice) || !pythons_for(app, ctx).is_empty()
+        } else {
+            now.python.is_some()
+        };
     json!({
-        "can_change": app.local_files,
+        "can_change": app.local_files && (can_probe || !voices.is_empty()),
         "voice": now.voice.as_deref().map(show),
         "voices": voices,
-        "python_ready": app.local_files && (now.python.as_deref().and_then(|p| setup::packages(p).ok()).is_some_and(|k| k.voice) || !pythons_for(app, ctx).is_empty()),
+        "python_ready": python_ready,
     })
 }
 
@@ -180,8 +214,8 @@ pub(super) struct VoiceSetupReq {
     pub(super) voice: String,
 }
 
-/// Any signed-in local user (personal or office) can pick the Whisper speech model folder
-/// without needing administrator rights for Models folder / Python / llama.cpp.
+/// Any signed-in local user can pick a discovered Whisper speech model folder; only setup admins
+/// may supply arbitrary paths, probe Python environments, or change `current.python`.
 pub(super) fn save_voice_setup(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     if !app.local_files {
         return Err(refuse(Status::Forbidden, "Speech setup is only available on the computer Maya runs on"));
@@ -189,15 +223,28 @@ pub(super) fn save_voice_setup(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result
     let bad = |e: String| refuse(Status::BadRequest, &e);
     let req: VoiceSetupReq = parse(body).map_err(bad)?;
     let voice = setup::typed(&req.voice).map_err(|e| bad(format!("Speech model: {e}")))?;
+    let can_admin_setup = may_set_up(app, ctx).is_ok();
     let mut current = setup::load(&app.root);
     if let Some(dir) = &voice {
+        if !can_admin_setup {
+            let allowed: Vec<PathBuf> = app.models_dir().into_iter().flat_map(|d| setup::find_voices(&d)).collect();
+            let dir_c = std::fs::canonicalize(dir).ok();
+            let ok = dir_c.as_ref().is_some_and(|dc| allowed.iter().any(|a| std::fs::canonicalize(a).ok().as_ref() == Some(dc)));
+            if !ok {
+                return Err(refuse(Status::Forbidden, "Only an administrator can choose a speech model outside the models folder"));
+            }
+        }
         if !setup::is_voice(dir) {
             return Err(bad("Speech model: no Whisper model was found in that folder".into()));
         }
-        let py = voice_python_ready(app, ctx)
-            .ok_or_else(|| bad("Speech needs a Python with torch, transformers and numpy. Ask the administrator to set Python in Settings.".into()))?;
-        if current.python.is_none() {
-            current.python = Some(py);
+        if can_admin_setup {
+            let py = voice_python_ready(app, ctx)
+                .ok_or_else(|| bad("Speech needs a Python with torch, transformers and numpy. Ask the administrator to set Python in Settings.".into()))?;
+            if current.python.is_none() {
+                current.python = Some(py);
+            }
+        } else if current.python.is_none() {
+            return Err(refuse(Status::Forbidden, "Ask an administrator to configure Python in Settings first."));
         }
     }
     current.voice = voice;
@@ -247,6 +294,7 @@ pub(super) fn switch_held(app: &AppState, st: &mut TefqServerState, dir: &Path, 
 
 /// Another app asked for a model by name. The owner's choice for the next start stays as it is.
 pub(crate) fn switch_for_api(app: &AppState, st: &mut TefqServerState, id: &str) -> Result<(), Refusal> {
+    app.sync_accounts_from_disk();
     // The API has no accounts, and in an office only an administrator changes the model.
     if app.accounts.lock().map_or(true, |a| a.accounts.iter().any(|a| a.kind == AccountKind::Office)) {
         return Err(refuse(Status::Forbidden, "On an office computer only an administrator changes the model, in Maya. Ask for the model \"maya\" to use the one that is loaded"));
@@ -327,6 +375,9 @@ pub(super) fn delete_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, b
     // Held until the files are gone, so nobody can start using the model in between.
     let _held = engine.map(|e| acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true)).transpose().map_err(|e| refuse(Status::Unavailable, &e))?;
     kept(app)?;
+    if lock(&app.downloads).map_err(|e| refuse(Status::Internal, &e))?.running {
+        return Err(busy());
+    }
     let current = app.current_model.lock().ok().and_then(|c| c.clone());
     models::delete(&app.root, app.models_dir().as_deref(), &req.id, &req.name_again, current.as_deref())
         .map(|()| json!({ "ok": true }))

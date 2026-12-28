@@ -163,7 +163,7 @@ async function loadSpend() {
 
 async function loadDoctor() {
   const r = await api("GET", "/api/doctor").catch(() => ({ ok: false }));
-  if (!r.ok) return;
+  if (!r.ok || !me) return; // signed out while it was checking
   for (const id of ["doctor-advice", "pc-advice"]) $(id).replaceChildren(...(r.data.advice || []).map((line) => el("li", line)));
   for (const mode of MODES) $("pc-tip-" + mode).hidden = mode !== r.data.mode;
   // On the first run the suggestion is ticked; later the page shows what is already chosen.
@@ -242,7 +242,8 @@ $("speech-form").addEventListener("submit", async (ev) => {
 $("pc-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("pc-status").textContent = "Checking…";
-  const r = await api("POST", "/api/computer", { models_dir: $("pc-models").value, python: $("pc-python").value, voice: $("pc-voice").value, llama: $("pc-llama").value }).catch(() => ({ ok: false, data: {} }));
+  // Speech model is saved separately via #speech-form so #pc-form never wipes it.
+  const r = await api("POST", "/api/computer", { models_dir: $("pc-models").value, python: $("pc-python").value, llama: $("pc-llama").value }).catch(() => ({ ok: false, data: {} }));
   if (!r.ok) { $("pc-status").textContent = r.data.error || "Could not save"; return; }
   showComputer(r.data);
   const p = r.data.packages, notes = ["Saved."];
@@ -312,7 +313,9 @@ async function saveRunMode() {
     me.run_mode = $("mode-select").value;
     const m = await api("GET", "/api/me").catch(() => ({ ok: false }));
     if (m.ok) me.cloud = m.data.cloud;
-    $("chat-cloud-wrap").hidden = !(me.run_mode === "hybrid" && me.cloud);
+    const showCloud = me.run_mode === "hybrid" && !!me.cloud;
+    $("chat-cloud-wrap").hidden = $("details-send").hidden = !showCloud;
+    if (!showCloud) $("chat-cloud").checked = false;
   }
   return r.ok;
 }

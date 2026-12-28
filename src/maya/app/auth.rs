@@ -120,18 +120,21 @@ pub(super) fn change_password_route(app: &AppState, ctx: &Ctx, body: &[u8]) -> R
     }
     let req: PwReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
     let now = Instant::now();
-    locked(&app.sessions)?
-        .check_rate(&ctx.name, now)
-        .map_err(|_| refuse(Status::TooManyRequests, "Too many attempts. Wait a minute and try again"))?;
+    {
+        let mut s = locked(&app.sessions)?;
+        s.check_rate(&ctx.name, now).map_err(|_| refuse(Status::TooManyRequests, "Too many attempts. Wait a minute and try again"))?;
+        s.fail(&ctx.name, now);
+    }
     let path = AppState::accounts_path(&app.root);
     if let Err(e) = AccountStore::update_locked(&path, &app.accounts, |accounts| {
         accounts.change_password(&ctx.user_id, &req.current, &req.next)
     }) {
-        if e == "Current password is wrong" {
-            locked(&app.sessions)?.fail(&ctx.name, now);
+        if e != "Current password is wrong" {
+            locked(&app.sessions)?.unfail(&ctx.name);
         }
         return Err(refuse(Status::BadRequest, &e));
     }
+    locked(&app.sessions)?.unfail(&ctx.name);
     app.record_accounts_mtime();
     locked(&app.sessions)?.revoke_other_sessions(&ctx.user_id, &ctx.token);
     Ok(json!({ "ok": true }))
@@ -288,7 +291,7 @@ pub(super) fn me(app: &AppState, ctx: &Ctx) -> Value {
         "gpu_error": app.gpu_error.lock().ok().and_then(|g| g.clone()),
         "offline": offline_view(app, ctx),
         "passkey_origin": app.origin,
-        "passkeys": app.accounts.lock().ok().and_then(|a| a.find(&ctx.name).map(|acc| acc.passkeys.len())).unwrap_or(0),
+        "passkeys": app.accounts.lock().ok().and_then(|a| a.by_id(&ctx.user_id).map(|acc| acc.passkeys.len())).unwrap_or(0),
     })
 }
 
@@ -327,6 +330,9 @@ pub(super) struct RegisterReq {
 
 pub(super) fn passkey_register_finish(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     let origin = passkey_origin(app)?;
+    if ctx.kind != AccountKind::Personal {
+        return Err(refuse(Status::Forbidden, "Office accounts sign in through the company; passkeys are for personal accounts"));
+    }
     let req: RegisterReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
     let bad = |e: String| refuse(Status::BadRequest, &format!("Passkey not added: {e}"));
     let client = b64("client_data", &req.client_data)?;
@@ -349,6 +355,7 @@ pub(super) fn passkey_register_finish(app: &AppState, ctx: &Ctx, body: &[u8]) ->
         Ok(acc.passkeys.len())
     })
     .map_err(bad)?;
+    app.record_accounts_mtime();
     Ok(json!({ "passkeys": n }))
 }
 
@@ -388,7 +395,11 @@ pub(super) fn passkey_login_finish(app: &AppState, body: &[u8]) -> Result<Value,
     let req: PasskeyFinishReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
     let name = req.name.trim().to_ascii_lowercase();
     let now = Instant::now();
-    locked(&app.sessions)?.check_rate(&name, now).map_err(|_| refuse(Status::TooManyRequests, "Too many attempts. Wait a minute and try again"))?;
+    {
+        let mut s = locked(&app.sessions)?;
+        s.check_rate(&name, now).map_err(|_| refuse(Status::TooManyRequests, "Too many attempts. Wait a minute and try again"))?;
+        s.fail(&name, now);
+    }
     let (client, auth, sig) = (b64("client_data", &req.client_data)?, b64("authenticator_data", &req.authenticator_data)?, b64("signature", &req.signature)?);
 
     app.sync_accounts_from_disk();
@@ -408,7 +419,6 @@ pub(super) fn passkey_login_finish(app: &AppState, body: &[u8]) -> Result<Value,
             Ok(v) => v,
             Err(e) => {
                 eprintln!("passkey sign-in refused: {e}");
-                locked(&app.sessions)?.fail(&name, now);
                 return Err(refuse(Status::Unauthorized, "Passkey sign-in failed"));
             }
         }
@@ -416,11 +426,15 @@ pub(super) fn passkey_login_finish(app: &AppState, body: &[u8]) -> Result<Value,
     let path = AppState::accounts_path(&app.root);
     let acc = AccountStore::update_locked(&path, &app.accounts, |accounts| {
         let acc = accounts.by_id_mut(&user_id).ok_or_else(|| "Account not found".to_string())?;
-        if let Some(pk) = acc.passkeys.iter_mut().find(|p| p.id == req.id) {
-            pk.sign_count = count;
+        let pk = acc.passkeys.iter_mut().find(|p| p.id == req.id).ok_or_else(|| "unknown passkey".to_string())?;
+        if !((count == 0 && pk.sign_count == 0) || count > pk.sign_count) {
+            return Err("replayed assertion".to_string());
         }
+        pk.sign_count = count;
         Ok(acc.clone())
     })
-    .map_err(|e| refuse(Status::Internal, &e))?;
+    .map_err(|_| refuse(Status::Unauthorized, "Passkey sign-in failed"))?;
+    locked(&app.sessions)?.unfail(&name);
+    app.record_accounts_mtime();
     finish_sign_in(app, &acc)
 }

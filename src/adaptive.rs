@@ -217,6 +217,11 @@ pub fn semantic_route(
     if selected.is_empty() {
         return Err("No generative model is installed".into());
     }
+    for e in &mut selected {
+        if !e.score.is_finite() {
+            e.score = 0.0;
+        }
+    }
     selected.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -226,8 +231,9 @@ pub fn semantic_route(
     let max = selected[0].score;
     let exps: Vec<f32> = selected.iter().map(|e| (e.score - max).exp()).collect();
     let sum: f32 = exps.iter().sum();
+    let uniform = 1.0 / selected.len() as f32;
     for (selected, exp) in selected.iter_mut().zip(exps) {
-        selected.gate_weight = exp / sum;
+        selected.gate_weight = if sum.is_finite() && sum > 0.0 { exp / sum } else { uniform };
     }
     Ok(MoERoutePlan {
         task_id: input.id(),

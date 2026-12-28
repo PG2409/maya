@@ -42,11 +42,7 @@ pub fn load(root: &Path) -> Setup {
 
 pub fn save(root: &Path, s: &Setup) -> Result<(), String> {
     let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
-    let tmp = root.join("setup.json.tmp");
-    std::fs::create_dir_all(root)
-        .and_then(|()| std::fs::write(&tmp, text))
-        .and_then(|()| std::fs::rename(&tmp, root.join("setup.json")))
-        .map_err(|e| format!("Couldn't save the setup: {e}"))
+    crate::maya::save_file(&root.join("setup.json"), text).map_err(|e| format!("Couldn't save the setup: {e}"))
 }
 
 /// A typed path, or `None` for an empty box. Windows' "Copy as path" wraps it in quotes.

@@ -97,10 +97,14 @@ impl Sidecar {
 
 pub const MUTED: &str = "The microphone is off";
 
-/// Checks a WAV header before it is handed to the sidecar.
+/// Checks a WAV header and size ceiling before hex encoding and sending to the sidecar.
 pub fn check_wav(b: &[u8]) -> Result<(), &'static str> {
+    const MAX_WAV_BYTES: usize = 6 * 1024 * 1024;
     if b.len() < 44 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("Send a 16-bit mono WAV recording");
+    }
+    if b.len() > MAX_WAV_BYTES {
+        return Err("Recording is too long (maximum 6 MB)");
     }
     Ok(())
 }
@@ -148,7 +152,8 @@ impl Voice {
         }
         // After `now` is set: a switch-off from here on finds the helper to end.
         if !wanted() {
-            self.sidecar = loaded.then_some(helper);
+            let alive = loaded && helper.child.lock().is_ok_and(|mut c| matches!(c.try_wait(), Ok(None)));
+            self.sidecar = alive.then_some(helper);
             return Err(MUTED.into());
         }
         self.sidecar = Some(if loaded { helper } else { helper.ready()? });

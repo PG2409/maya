@@ -226,23 +226,36 @@ $("preview-flag").addEventListener("click", async () => {
 });
 $("preview-download").addEventListener("click", () => drive.file && downloadFile(drive.file.path, drive.file.name));
 
+let previewAbort = null;
 $("preview-ask").addEventListener("click", async () => {
   const f = drive.file;
   if (!f || f.text === null) return;
+  if (previewAbort) previewAbort.abort();
+  const mine = new AbortController();
+  previewAbort = mine;
   const out = $("preview-answer");
   out.hidden = false;
   out.textContent = "Reading on this laptop…";
   if (me.kind === "office") {
     await startJob({ kind: "doc", task: "Summarise this document for the team in a few short points", text: f.text.slice(0, 12000) }, {
-      onEvent: (ev) => { if (ev.answer) out.textContent = ev.answer; if (ev.error) out.textContent = "Error: " + ev.error; },
+      onEvent: (ev) => {
+        if (drive.file !== f || previewAbort !== mine) return;
+        if (ev.answer) out.textContent = ev.answer;
+        if (ev.error) out.textContent = "Error: " + ev.error;
+      },
     });
   } else {
     let acc = "";
-    await stream("/api/chat", { message: "Summarise this document in a few short points:\n\n" + f.text.slice(0, 6000) }, (ev) => {
+    const res = await stream("/api/chat", { message: "Summarise this document in a few short points:\n\n" + f.text.slice(0, 6000) }, (ev) => {
+      if (drive.file !== f || previewAbort !== mine) return;
       if (ev.delta) { acc += ev.delta; out.textContent = acc; }
       if (ev.done) out.textContent = ev.text;
+      if (ev.redact) out.textContent = "This file contains a password or key and was not sent online.";
       if (ev.error) out.textContent = "Error: " + ev.error;
-    });
+    }, mine.signal);
+    if (drive.file === f && previewAbort === mine && !res.completed && !res.aborted && !acc && out.textContent === "Reading on this laptop…") {
+      out.textContent = res.error || "Connection lost while reading this file.";
+    }
   }
 });
 
@@ -255,9 +268,9 @@ $("preview-chart").addEventListener("click", () => {
 
 $("preview-ide").addEventListener("click", async () => {
   const path = drive.file.path;
-  show(me.kind === "office" ? "ide" : "code");
   $("ide-root").value = drive.area === "team" ? "drive:team" : "drive:my";
   $("ide-folder").hidden = true;
+  show(me.kind === "office" ? "ide" : "code");
   if (await openProject()) openFile(path);
 });
 
@@ -714,6 +727,7 @@ async function loadMessages() {
   if (!r.ok && !r.status) $("conn-banner").hidden = false;
   if (r.ok) {
     $("conn-banner").hidden = true;
+    if (!me || bound.signal.aborted) return;
     const myTag = me ? "@" + me.name.toLowerCase() : "";
     for (const m of r.data.messages) {
       const mentionedMe = myTag && String(m.text || "").toLowerCase().includes(myTag);
@@ -725,6 +739,7 @@ async function loadMessages() {
     }
     if (r.data.messages.length) $("message-list").scrollTop = $("message-list").scrollHeight;
   }
+  if (!me || bound.signal.aborted) return;
   clearTimeout(hubTimer);
   hubTimer = setTimeout(loadMessages, 3000);
 }
@@ -740,6 +755,7 @@ $("post-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const r = await api("POST", "/api/hub/messages", { channel, text: $("post-text").value });
   if (r.ok) { $("post-text").value = ""; loadMessages(); }
+  else await alertModal((r.data && r.data.error) || "Could not post the message");
 });
 
 $("digest-form").addEventListener("submit", async (ev) => {

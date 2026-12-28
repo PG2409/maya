@@ -31,7 +31,7 @@ $("passkey-login").addEventListener("click", async () => {
   });
   if (!r.ok) { $("login-error").textContent = r.data.error || "Passkey sign-in failed"; return; }
   await signedIn(r.data);
-});
+}, { signal: bound.signal });
 
 function setupPasskeyCard() {
   const usable = me.kind === "personal" && me.passkey_origin && location.origin === me.passkey_origin && !!window.PublicKeyCredential;
@@ -98,8 +98,9 @@ $("pw-form").addEventListener("submit", async (ev) => {
     } else if (card) {
       state = { phase: "confirm", caption: "", confirm: { proposal: card.d.proposal, summary: card.d.summary, expires_in: Math.max(0, Math.ceil((card.end - Date.now()) / 1000)) } };
     } else {
-      const phase = voiceState === "speaking" ? "speaking" : voiceState === "listening" ? "listening" : chatAbort || voiceState !== "idle" ? "thinking" : "ready";
+      const phase = voiceState === "speaking" ? "speaking" : voiceState === "listening" ? "listening" : chatAbort || voiceState !== "idle" ? "thinking" : pausedHud ? "paused" : "ready";
       let caption = $("voice-caption").textContent;
+      if (!caption && pausedHud) caption = "Paused \u00b7 Resume in Maya";
       if (!caption && chatAbort && hudBody && hudBody.textContent !== "…") caption = hudBody.textContent.slice(-160);
       state = { phase, caption: caption.slice(0, 300) };
     }
@@ -120,7 +121,8 @@ $("pw-form").addEventListener("submit", async (ev) => {
     }, { signal: bound.signal });
   }
   stopAll = () => {
-    const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking;
+    const busy = !!chatAbort || pendingCards.size > 0 || voiceState !== "idle" || speechSynthesis.speaking || pausedHud;
+    pausedHud = false;
     voiceRun++;
     if (voiceAbort) voiceAbort.abort();
     greetSoon = false;
@@ -132,8 +134,18 @@ $("pw-form").addEventListener("submit", async (ev) => {
     setVoice("idle");
     return busy;
   };
+  onChatSync = async (data) => {
+    if (!data || data.from === WINDOW || !token || data.type !== "sync") return;
+    await loadChatHistory();
+    if (!bound.signal.aborted && !chatAbort && current === "chat") {
+      const r = await api("GET", "/api/chats").catch(() => ({ ok: false }));
+      const latest = r.ok && r.data && r.data.chats && r.data.chats[0];
+      if (!bound.signal.aborted && latest && latest.id) await openSavedChat(latest.id);
+    }
+  };
   shellEnter = enter;
   shellCleanup = () => {
+    pausedHud = false;
     bound.abort();
     voiceRun++;
     if (voiceAbort) voiceAbort.abort();
@@ -143,6 +155,17 @@ $("pw-form").addEventListener("submit", async (ev) => {
     clearTimeout(jobsTimer);
     clearTimeout(hubTimer);
     clearTimeout(agentTimer);
+    if (typeof dlTimer !== "undefined") clearTimeout(dlTimer);
+    if (typeof trustTimer !== "undefined") clearTimeout(trustTimer);
+    if (typeof scrubTimer !== "undefined") clearTimeout(scrubTimer);
+    if (typeof ide !== "undefined" && ide && ide.outlineTimer) clearTimeout(ide.outlineTimer);
+    if (typeof revokePreviewMedia === "function") revokePreviewMedia();
+    if (typeof picInfo !== "undefined" && picInfo && picInfo.clear) picInfo.clear();
+    for (const c of [...pendingCards]) {
+      if (c.timer) clearTimeout(c.timer);
+      if (c.tick) clearInterval(c.tick);
+    }
+    pendingCards.clear();
     stopListening();
     speechSynthesis.cancel();
   };

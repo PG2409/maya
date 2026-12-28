@@ -339,8 +339,8 @@ pub fn add(root: &Path, models_dir: Option<&Path>, typed: &str) -> Result<String
     // Windows' "Copy as path" wraps the path in quotes.
     let typed = typed.trim().trim_matches('"').trim();
     let dir = PathBuf::from(typed);
-    if typed.is_empty() || !dir.is_absolute() {
-        return Err("Enter the full path of the model folder, for example C:\\models\\my_model".into());
+    if typed.is_empty() || typed.starts_with(r"\\") || typed.starts_with("//") || !dir.is_absolute() {
+        return Err("Enter the full path of the model folder on this computer, for example C:\\models\\my_model".into());
     }
     let gguf = dir.is_file() && dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
     let weights = gguf

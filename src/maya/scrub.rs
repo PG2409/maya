@@ -124,31 +124,81 @@ fn hide_secrets(text: &str, out: &mut Scrubbed) -> String {
         }
         format!("SECRET_{}", out.secrets)
     };
-    // 1. Whole private key blocks.
+    // 1. Whole private key blocks (case-insensitive, matching label).
     let mut text = text.to_string();
-    while let Some(start) = text.find("-----BEGIN ") {
+    loop {
+        let low = text.to_ascii_lowercase();
+        let Some(start) = low.find("-----begin ") else { break };
         let after = start + 11;
-        let end_mark = text[after..].find("-----END ").and_then(|e| text[after + e + 9..].find("-----").map(|c| after + e + 9 + c + 5));
-        let Some(end) = end_mark.filter(|_| text[after..].starts_with(|c: char| c.is_ascii_uppercase())) else {
+        let Some(label_end_rel) = low[after..].find("-----") else {
             out.unclosed_key = true;
             if !out.secret_kinds.contains(&"private key") {
                 out.secret_kinds.push("private key");
             }
             break;
         };
+        let label = low[after..after + label_end_rel].to_string();
+        if label.is_empty() || label.contains(['\n', '\r']) {
+            out.unclosed_key = true;
+            if !out.secret_kinds.contains(&"private key") {
+                out.secret_kinds.push("private key");
+            }
+            break;
+        }
+        let end_pat = format!("-----end {label}-----");
+        let body_start = after + label_end_rel + 5;
+        let Some(end_rel) = low[body_start..].find(&end_pat) else {
+            out.unclosed_key = true;
+            if !out.secret_kinds.contains(&"private key") {
+                out.secret_kinds.push("private key");
+            }
+            break;
+        };
+        let end = body_start + end_rel + end_pat.len();
         let id = found("private key", end - start, out);
         text.replace_range(start..end, &id);
     }
     // 2. Tokens that look like keys wherever they stand.
     let mut result = String::with_capacity(text.len());
+    let mut inserted_ranges: Vec<(usize, usize)> = Vec::new();
     let mut rest = text.as_str();
     'scan: while !rest.is_empty() {
-        for (prefix, min, kind) in [("ghp_", 20usize, "GitHub token"), ("sk-", 20, "API key"), ("AKIA", 16, "AWS key")] {
+        // Track placeholders emitted in step 1 so step 3 never double-redacts them.
+        if let Some(after_s) = rest.strip_prefix("SECRET_") {
+            let digits = after_s.bytes().take_while(u8::is_ascii_digit).count();
+            let word_start = result.chars().last().is_none_or(|c| !is_token_char(c));
+            if word_start && digits > 0 {
+                let n: usize = after_s[..digits].parse().unwrap_or(0);
+                let after_ok = after_s[digits..].chars().next().is_none_or(|c| !is_token_char(c));
+                if n >= 1 && n <= out.secrets && after_ok {
+                    let s = result.len();
+                    let tok = &rest[..7 + digits];
+                    result.push_str(tok);
+                    inserted_ranges.push((s, result.len()));
+                    rest = &rest[7 + digits..];
+                    continue 'scan;
+                }
+            }
+        }
+        for (prefix, min, kind) in [
+            ("github_pat_", 20usize, "GitHub token"),
+            ("ghp_", 20, "GitHub token"),
+            ("gho_", 20, "GitHub token"),
+            ("ghu_", 20, "GitHub token"),
+            ("ghs_", 20, "GitHub token"),
+            ("xoxb-", 20, "Slack token"),
+            ("AIza", 20, "API key"),
+            ("sk-", 20, "API key"),
+            ("AKIA", 16, "AWS key"),
+            ("ASIA", 16, "AWS key"),
+        ] {
             let word_start = result.chars().last().is_none_or(|c| !is_token_char(c));
             if word_start && rest.starts_with(prefix) {
                 let n = rest[prefix.len()..].chars().take_while(|c| is_token_char(*c)).count();
                 if n >= min {
+                    let s = result.len();
                     result.push_str(&found(kind, prefix.len() + n, out));
+                    inserted_ranges.push((s, result.len()));
                     rest = &rest[prefix.len() + n..];
                     continue 'scan;
                 }
@@ -158,38 +208,70 @@ fn hide_secrets(text: &str, out: &mut Scrubbed) -> String {
         result.push(c);
         rest = &rest[c.len_utf8()..];
     }
-    // 3. "Authorization: Bearer xxx" and "password = xxx".
+    let in_inserted = |s: usize, e: usize, ranges: &[(usize, usize)]| {
+        ranges.iter().any(|&(rs, re)| s < re && e > rs)
+    };
+    // Exact `SECRET_<digits>` tokens are already-redacted placeholders (idempotency); `SECRET_prod123` is NOT.
+    let is_exact_placeholder = |tok: &str| {
+        tok.strip_prefix("SECRET_")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    // 3. "Authorization: Bearer xxx" and "password = xxx" (handles tabs/newlines and multi-word quoted values).
     let lower = result.to_ascii_lowercase();
     let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
-    let value_end = |from: usize| result[from..].find(|c: char| c.is_whitespace() || "\"',;)".contains(c)).map_or(result.len(), |e| from + e);
+    let skip_ws = |s: &str, v: usize| s[v..].find(|c: char| !c.is_whitespace()).map_or(s.len(), |i| v + i);
+    let value_end = |from: usize, quote: Option<char>| match quote {
+        Some(q) => result[from..]
+            .find([q, '\n', '\r'])
+            .map_or(result.len(), |e| from + e),
+        None => result[from..]
+            .find(|c: char| c.is_whitespace() || "\"',;)".contains(c))
+            .map_or(result.len(), |e| from + e),
+    };
     let mut at = 0;
-    while let Some(i) = lower[at..].find("bearer ") {
-        let v = at + i + 7;
-        let e = value_end(v);
-        if e > v && !result[v..e].starts_with("SECRET_") {
+    while let Some(i) = lower[at..].find("bearer") {
+        let b_end = at + i + 6;
+        let word_before = lower[..at + i].chars().last().is_none_or(|c| !is_token_char(c));
+        let next_ws = result[b_end..].chars().next().is_some_and(char::is_whitespace);
+        at = b_end;
+        if !word_before || !next_ws {
+            continue;
+        }
+        let mut v = skip_ws(&result, b_end);
+        let quote = result[v..].chars().next().filter(|&c| c == '"' || c == '\'');
+        if let Some(q) = quote {
+            v += q.len_utf8();
+        }
+        let e = value_end(v, quote);
+        if e > v && !in_inserted(v, e, &inserted_ranges) && !is_exact_placeholder(&result[v..e]) {
             spans.push((v, e, "bearer token"));
         }
-        at = v.max(e);
+        at = b_end.max(e);
     }
     for (word, kind) in SECRET_WORDS {
         let mut at = 0;
         while let Some(i) = lower[at..].find(word) {
             let w_end = at + i + word.len();
             at = w_end;
-            let mut v = w_end;
-            let skip = |s: &str, v: usize, set: &str| v + s[v..].find(|c: char| !set.contains(c)).unwrap_or(s.len() - v);
-            v = skip(&result, v, "\"' ");
+            let mut v = skip_ws(&result, w_end);
+            if let Some(q) = result[v..].chars().next().filter(|&c| c == '"' || c == '\'') {
+                v = skip_ws(&result, v + q.len_utf8());
+            }
             if !result[v..].starts_with(['=', ':']) {
                 continue;
             }
-            v = skip(&result, v + 1, "\"' ");
-            let e = value_end(v);
-            if e > v && !result[v..e].starts_with("SECRET_") {
+            v = skip_ws(&result, v + 1);
+            let quote = result[v..].chars().next().filter(|&c| c == '"' || c == '\'');
+            if let Some(q) = quote {
+                v += q.len_utf8();
+            }
+            let e = value_end(v, quote);
+            if e > v && !in_inserted(v, e, &inserted_ranges) && !is_exact_placeholder(&result[v..e]) {
                 spans.push((v, e, kind));
             }
         }
     }
-    spans.sort_by_key(|s| s.0);
+    spans.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
     spans.dedup_by(|b, a| b.0 < a.1);
     for (s, e, kind) in spans.into_iter().rev() {
         let id = found(kind, e - s, out);
@@ -247,18 +329,31 @@ pub fn scrub(text: &str, terms: &[String]) -> Scrubbed {
         i += 1;
     }
 
-    // Org terms, longest first, case-insensitive.
+    // Org terms, longest first, case-insensitive, never rewriting inside emitted placeholders.
     let mut terms: Vec<&String> = terms.iter().filter(|t| t.trim().len() >= 2).collect();
     terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    let is_placeholder_token = |s: &str| {
+        const PREFIXES: &[&str] = &["SECRET_", "EMAIL_", "PATH_", "URL_", "IP_", "PHONE_", "TERM_"];
+        PREFIXES.iter().any(|pre| {
+            s.strip_prefix(pre).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
     for term in terms {
         let needle = term.trim().to_ascii_lowercase();
-        // Search only after the last replacement, so a term inside a placeholder never loops.
         let mut from = 0;
         while let Some(rel) = result[from..].to_ascii_lowercase().find(&needle) {
             let at = from + rel;
-            let original = result[at..at + needle.len()].to_string();
+            let end = at + needle.len();
+            // Find the enclosing token bounds to avoid corrupting placeholders like SECRET_1 or EMAIL_2.
+            let tok_start = result[..at].rfind(|c: char| !is_token_char(c)).map_or(0, |i| i + 1);
+            let tok_end = result[end..].find(|c: char| !is_token_char(c)).map_or(result.len(), |i| end + i);
+            if is_placeholder_token(&result[tok_start..tok_end]) {
+                from = tok_end;
+                continue;
+            }
+            let original = result[at..end].to_string();
             let p = placeholder_for("TERM", &original, &mut out.map);
-            result.replace_range(at..at + needle.len(), &p);
+            result.replace_range(at..end, &p);
             from = at + p.len();
         }
     }
@@ -337,5 +432,16 @@ mod tests {
         assert!(s.unclosed_key);
         let s = scrub("The token economy and my password manager are fine; ask-me later; password=SECRET_1", &[]);
         assert_eq!((s.secrets, s.unclosed_key), (0, false), "{}", s.text);
+    }
+
+    #[test]
+    fn test_tab_quoted_secret_prefix_and_placeholder_safety() {
+        let s = scrub("password:\thunter2\napi_key:\n  abc123\npassword=\"correct horse battery\"\npassword=SECRET_prod123\nAuthorization: Bearer\ttok123", &["secret".into()]);
+        assert_eq!(s.secrets, 5, "{}", s.text);
+        for leaked in ["hunter2", "abc123", "correct horse battery", "horse battery", "SECRET_prod123", "tok123", "TERM_"] {
+            assert!(!s.text.contains(leaked), "leaked/corrupted {leaked} in {}", s.text);
+        }
+        let pem = scrub("-----begin private key-----\nABC\n-----end private key-----", &[]);
+        assert_eq!((pem.secrets, pem.unclosed_key), (1, false), "{}", pem.text);
     }
 }

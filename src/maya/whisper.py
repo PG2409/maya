@@ -104,6 +104,8 @@ for line in sys.stdin:
             if w.getsampwidth() != 2 or w.getnchannels() != 1:
                 raise ValueError("need 16-bit mono WAV")
             rate = w.getframerate()
+            if rate <= 0:
+                raise ValueError("invalid sample rate")
             if w.getnframes() > rate * 60:
                 raise ValueError("clip longer than 60 s")
             x = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0

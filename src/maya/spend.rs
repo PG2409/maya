@@ -46,10 +46,26 @@ pub fn cost(price_per_1k: f32, tokens: usize) -> f32 {
     price_per_1k * tokens as f32 / 1000.0
 }
 
+static SPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A record that can't be read is an error: "nothing spent" would lift the cap.
 fn lines(dir: &Path) -> Result<Vec<Line>, String> {
     match std::fs::read_to_string(dir.join("spend.jsonl")) {
-        Ok(text) => Ok(text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()),
+        Ok(text) => {
+            let mut out = Vec::new();
+            for (i, l) in text.lines().enumerate() {
+                if l.trim().is_empty() {
+                    continue;
+                }
+                let parsed: Line = serde_json::from_str(l)
+                    .map_err(|e| format!("Spend record line {} is damaged: {e}", i + 1))?;
+                if !parsed.cents.is_finite() || parsed.cents < 0.0 {
+                    return Err(format!("Spend record line {} has an invalid amount", i + 1));
+                }
+                out.push(parsed);
+            }
+            Ok(out)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(format!("The record of what was spent can't be read: {e}")),
     }
@@ -66,19 +82,22 @@ pub fn goal_total(dir: &Path, goal: &str) -> Result<f32, String> {
 /// Asked before a call leaves, with the most it could cost. `goal` is empty for chat. `held` is what
 /// calls of this goal that are still under way could cost.
 pub fn allow(dir: &Path, now: u64, goal: &str, held: f32, price: Option<f32>, tokens: usize) -> Result<(), String> {
+    let _g = SPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let caps = load_caps(dir)?;
     if caps.per_goal_cents.is_none() && caps.per_month_cents.is_none() {
         return Ok(());
     }
     let price = price.ok_or("A spending limit is set, but this model has no price. Enter it in Settings")?;
     let next = held + cost(price, tokens);
+    if !next.is_finite() || next < 0.0 {
+        return Err("Invalid spending estimate".into());
+    }
     if let Some(cap) = caps.per_goal_cents {
         let spent = if goal.is_empty() { 0.0 } else { goal_total(dir, goal)? };
         if spent + next > cap {
             return Err("This would pass your spending limit for one goal. Raise it in Settings to carry on".into());
         }
     }
-    // shortcut: two goals at once can each pass this before either is recorded; reserve when teams share goals.
     if let Some(cap) = caps.per_month_cents {
         if month_total(dir, now)? + next > cap {
             return Err("This would pass your spending limit for the month. Raise it in Settings to carry on".into());
@@ -88,6 +107,10 @@ pub fn allow(dir: &Path, now: u64, goal: &str, held: f32, price: Option<f32>, to
 }
 
 pub fn record(dir: &Path, now: u64, goal: &str, cents: f32) -> Result<(), String> {
+    if !cents.is_finite() || cents < 0.0 {
+        return Err("Invalid cost amount".into());
+    }
+    let _g = SPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let line = serde_json::to_string(&Line { unix: now, goal: goal.to_string(), cents }).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("spend.jsonl")).map_err(|e| e.to_string())?;

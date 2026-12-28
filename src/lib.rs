@@ -392,9 +392,17 @@ pub fn hybrid_solve(
 
 
 
+const MAX_OLLAMA_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_http(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    stream
+        .take(MAX_OLLAMA_RESPONSE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_OLLAMA_RESPONSE_BYTES {
+        return Err("HTTP response exceeds 16 MiB limit".into());
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -408,10 +416,13 @@ fn read_http(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
             String::from_utf8_lossy(body)
         ));
     }
-    if header
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
+    let is_chunked = header.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
+    if is_chunked {
         let mut decoded = Vec::new();
         let mut pos = 0;
         loop {
@@ -421,17 +432,21 @@ fn read_http(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
                 .ok_or("invalid chunk header")?
                 + pos;
             let size_text = std::str::from_utf8(&body[pos..end]).map_err(|e| e.to_string())?;
-            let size = usize::from_str_radix(size_text.split(';').next().unwrap_or(""), 16)
+            let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
                 .map_err(|e| e.to_string())?;
-            pos = end + 2;
+            pos = end.checked_add(2).ok_or("chunk header overflow")?;
             if size == 0 {
                 break;
             }
-            if pos + size + 2 > body.len() {
+            let next_pos = pos
+                .checked_add(size)
+                .and_then(|e| e.checked_add(2))
+                .ok_or("chunk size overflow")?;
+            if next_pos > body.len() {
                 return Err("incomplete chunked response".into());
             }
             decoded.extend_from_slice(&body[pos..pos + size]);
-            pos += size + 2;
+            pos = next_pos;
         }
         Ok(decoded)
     } else {

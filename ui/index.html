@@ -131,7 +131,7 @@
             <div id="chat-pic-note" class="pic-note" role="status" hidden></div>
             <div class="prompt-bar">
               <button type="button" class="orb" aria-pressed="false" title="Talk (Ctrl+M)"><canvas width="44" height="44" aria-hidden="true"></canvas><span class="sr-only">Talk to Maya</span></button>
-              <button type="button" id="mic-switch" class="ghost mic-switch" role="switch" aria-checked="true" aria-pressed="true" title="Turn microphone on or off">Mic on</button>
+              <button type="button" id="mic-switch" class="ghost mic-switch" role="switch" aria-checked="true" title="Turn microphone on or off">Mic on</button>
               <button type="button" id="chat-pic" class="pic" title="Add a picture, video or sound clip (or paste or drop one)" aria-label="Add a picture, video or sound clip">＋</button>
               <input type="file" id="chat-pic-file" accept="image/png,image/jpeg,image/webp,video/*,audio/*" hidden>
               <label for="chat-input" class="sr-only">Message</label>
@@ -142,6 +142,7 @@
               <label id="chat-cloud-wrap" hidden><input type="checkbox" id="chat-cloud"> Cloud model (private details removed first)</label>
               <span id="ask-hint" class="muted small" hidden>Ctrl+Shift+Space opens Ask Maya over any app</span>
             </div>
+            <p class="quick-hint muted small">Hold F8 to point and talk · Esc stops</p>
           </form>
         </section>
 
@@ -351,10 +352,20 @@
 
         <!-- Models (both): what answers on this computer -->
         <section id="view-models" class="view narrow" data-title="Models" hidden>
+          <section class="capacity" aria-labelledby="capacity-title">
+            <div class="row between">
+              <h2 id="capacity-title">Your laptop's max model capacity</h2>
+              <button type="button" class="ghost" id="capacity-refresh">Refresh</button>
+            </div>
+            <dl id="capacity-now" class="facts"></dl>
+            <ul id="capacity-warnings" class="plain-list" role="status"></ul>
+            <ul id="capacity-tiers" class="plain-list"></ul>
+            <span id="capacity-status" class="muted small" role="status"></span>
+          </section>
           <section class="card" aria-labelledby="models-title">
             <h2 id="models-title">In use</h2>
             <p class="muted small">The model that answers on this computer. Changing it pauses answers while it loads.</p>
-            <ul id="models-current" class="plain"></ul>
+            <ul id="models-current" class="model-list"></ul>
             <span id="models-status" class="muted small" role="status"></span>
             <form id="idle-form" class="row" hidden>
               <label for="idle-minutes">Free its memory after this many minutes without a question (0: never)</label>
@@ -364,7 +375,7 @@
           </section>
           <section class="card" aria-labelledby="installed-title">
             <h2 id="installed-title">Installed</h2>
-            <ul id="models-list" class="plain"></ul>
+            <ul id="models-list" class="model-list"></ul>
             <form id="models-form">
               <label for="models-path">Add models (folder path)</label>
               <input id="models-path" autocomplete="off" spellcheck="false" placeholder="C:\models\my_model" aria-describedby="models-path-help" required>

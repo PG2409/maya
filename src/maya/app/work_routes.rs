@@ -160,13 +160,19 @@ pub(super) fn start_job_as(
     if kind == JobKind::Doc && req.text.trim().is_empty() {
         return Err(refuse(Status::BadRequest, "Paste or upload the document first"));
     }
+    if req.path.len() > 512 {
+        return Err(refuse(Status::BadRequest, "Path must be at most 512 bytes"));
+    }
+    if req.mode.len() > 64 {
+        return Err(refuse(Status::BadRequest, "Mode must be at most 64 bytes"));
+    }
     if ctx.kind == AccountKind::Office && req.approved && approved_by.is_none() && !is_admin(app, ctx) {
         return Err(refuse(Status::Forbidden, "Only an administrator can approve office tasks"));
     }
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (kind.as_str(), &task, &req.code, &req.text, &req.path, req.run_tests, req.approved, req.plan_only).hash(&mut h);
+        (kind.as_str(), &task, &req.code, &req.text, &req.path, &req.mode, req.run_tests, req.approved, req.plan_only).hash(&mut h);
         h.finish()
     };
     if let Some(id) = lock(&app.jobs).map_err(|e| refuse(Status::Internal, &e))?.active_with_key(&ctx.user_id, key) {
@@ -177,7 +183,7 @@ pub(super) fn start_job_as(
 
     // Vak: the company's rules are checked before any agent acts.
     if ctx.kind == AccountKind::Office {
-        let verdict = company_verdict(app, kind.as_str(), &format!("{task}\n{}\n{}", req.text, req.code))?;
+        let verdict = company_verdict(app, kind.as_str(), &format!("{task}\n{}\n{}\n{}\n{}", req.path, req.mode, req.text, req.code))?;
         let acting_as_admin = approved_by.is_some() || is_admin(app, ctx);
         match verdict.action {
             RuleAction::Deny => {
@@ -308,11 +314,19 @@ where
         }
         removed
     };
+    app.sync_accounts_from_disk();
+    let req_name = {
+        let accounts = locked(&app.accounts)?;
+        let Some(acc) = accounts.by_id(&item.requester_id).filter(|a| a.kind == AccountKind::Office) else {
+            return Err(refuse(Status::Conflict, "The requesting employee account no longer exists"));
+        };
+        acc.name.clone()
+    };
     let employee_ctx = Ctx {
         token: String::new(),
         user_id: item.requester_id.clone(),
         kind: AccountKind::Office,
-        name: item.requester_name.clone(),
+        name: req_name,
         flagged: None,
         space: space_dir(&app.root, AccountKind::Office, &item.requester_id),
     };
@@ -322,8 +336,12 @@ where
         Ok(job_id) => Ok(json!({ "job": job_id })),
         Err(e) => {
             if let Ok(mut pa) = locked(&app.pending_approvals) {
-                pa.push(item);
-                let _ = save_pending_approvals(&app.root, &pa);
+                if pa.len() < MAX_APPROVALS_TOTAL {
+                    pa.push(item);
+                    if let Err(se) = save_pending_approvals(&app.root, &pa) {
+                        crate::maya::log::error(&format!("failed to save restored approval: {:?}", se.body));
+                    }
+                }
             }
             Err(e)
         }

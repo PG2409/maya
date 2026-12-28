@@ -67,7 +67,17 @@ pub fn save(root: &Path, kind: AccountKind, space: &Path, s: &RunSettings) -> Re
 /// of its own, so it keeps to the strictest one.
 pub fn cut_off(root: &Path) -> Result<bool, String> {
     let all = AccountStore::load(&root.join("accounts.json"))?.accounts;
-    Ok(all.iter().any(|a| load(root, a.kind, &space_dir(root, a.kind, &a.id)).no_internet))
+    Ok(all.iter().any(|a| {
+        let p = path(root, a.kind, &space_dir(root, a.kind, &a.id));
+        if !p.exists() {
+            return false;
+        }
+        // Fail closed to `true` when an existing run_mode.json cannot be read or parsed.
+        std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<RunSettings>(&s).ok())
+            .is_none_or(|s| s.no_internet)
+    }))
 }
 
 #[cfg(test)]

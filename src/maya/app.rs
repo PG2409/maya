@@ -184,6 +184,8 @@ pub struct AppState {
     pending_approvals: Mutex<Vec<PendingApproval>>,
     /// Why answers come from the processor (`None` = graphics card in use); readable while the model is busy.
     gpu_error: Mutex<Option<String>>,
+    /// Why the model in use is slower than it could be (see `LocalModel::card_note`).
+    card_note: Mutex<Option<String>>,
     /// How many tokens the model in use reads, its answer included.
     context: AtomicUsize,
     /// The folder of the model Maya started with, and of the one answering now.
@@ -245,22 +247,22 @@ fn pending_approvals_path(root: &Path) -> PathBuf {
 
 fn load_pending_approvals(root: &Path) -> Vec<PendingApproval> {
     let path = pending_approvals_path(root);
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    if !path.exists() {
+        return Vec::new();
+    }
+    match std::fs::read_to_string(&path).and_then(|s| serde_json::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::maya::log::error(&format!("pending approvals unreadable: {e}"));
+            Vec::new()
+        }
+    }
 }
 
 fn save_pending_approvals(root: &Path, items: &[PendingApproval]) -> Result<(), Refusal> {
     let path = pending_approvals_path(root);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| refuse(Status::Internal, &e.to_string()))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(items).map_err(|e| refuse(Status::Internal, &e.to_string()))?;
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| refuse(Status::Internal, &e.to_string()))
+    let data = serde_json::to_string_pretty(items).map_err(|e| refuse(Status::Internal, &e.to_string()))?;
+    crate::maya::save_file(&path, data).map_err(|e| refuse(Status::Internal, &e.to_string()))
 }
 
 impl AppState {
@@ -330,6 +332,7 @@ impl AppState {
             engine_queue: Arc::new(EngineQueue::default()),
             pending_approvals: Mutex::new(pending),
             gpu_error: Mutex::new(None),
+            card_note: Mutex::new(None),
             start_model: None,
             current_model: Mutex::new(None),
             speeds: Arc::default(),
@@ -465,6 +468,9 @@ impl AppState {
         if let Ok(engine) = st.engine() {
             self.set_context(engine.context_len());
             self.set_gpu_error(engine.gpu_error().map(str::to_string));
+            if let Ok(mut n) = self.card_note.lock() {
+                *n = engine.card_note().map(str::to_string);
+            }
         }
     }
 
@@ -636,18 +642,26 @@ pub fn check_request_origin_host(
         .and_then(|o| o.split("://").nth(1))
         .map(host_only);
     if app.local_files {
-        if let Some(h) = host {
-            let hn = host_only(h);
-            let ok = hn.eq_ignore_ascii_case("127.0.0.1")
-                || hn.eq_ignore_ascii_case("localhost")
-                || hn == "::1"
-                || configured_host.is_some_and(|ch| hn.eq_ignore_ascii_case(ch));
-            if !ok {
-                return Err(("403 Forbidden", "Unexpected Host header"));
-            }
+        let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(("403 Forbidden", "Missing Host header"));
+        };
+        if h.contains('@') {
+            return Err(("403 Forbidden", "Unexpected Host header"));
+        }
+        let hn = host_only(h);
+        let ok = hn.eq_ignore_ascii_case("127.0.0.1")
+            || hn.eq_ignore_ascii_case("localhost")
+            || hn == "::1"
+            || configured_host.is_some_and(|ch| hn.eq_ignore_ascii_case(ch));
+        if !ok {
+            return Err(("403 Forbidden", "Unexpected Host header"));
         }
     }
-    if method.eq_ignore_ascii_case("POST") {
+    let mutating = method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH")
+        || method.eq_ignore_ascii_case("DELETE");
+    if mutating {
         if let Some(orig) = origin {
             if app.origin.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(orig)) {
                 return Ok(());
@@ -656,17 +670,16 @@ pub fn check_request_origin_host(
                 return Err(("403 Forbidden", "Cross-origin POST refused"));
             };
             let rest = rest.trim_end_matches('/');
+            if rest.contains('@') {
+                return Err(("403 Forbidden", "Cross-origin POST refused"));
+            }
             let orig_host = host_only(rest);
             let orig_port = host_port_part(rest);
             let host_port = host.and_then(host_port_part);
             let is_loopback = orig_host.eq_ignore_ascii_case("127.0.0.1")
                 || orig_host.eq_ignore_ascii_case("localhost")
                 || orig_host == "::1";
-            let port_ok = match (host_port, orig_port) {
-                (Some(hp), Some(op)) => hp == op,
-                (None, _) => true,
-                _ => false,
-            };
+            let port_ok = host_port == orig_port;
             if app.local_files && scheme.eq_ignore_ascii_case("http") && is_loopback && port_ok {
                 return Ok(());
             }
@@ -833,17 +846,33 @@ fn authorize(app: &AppState, auth: Option<&str>) -> Result<Ctx, (&'static str, &
         .and_then(|v| v.trim().strip_prefix("Bearer "))
         .map(str::trim)
         .ok_or(("401 Unauthorized", "Please sign in"))?;
-    let mut sessions = app.sessions.lock().map_err(|_| ("500 Internal Server Error", "lock poisoned"))?;
-    let s = sessions
-        .get_mut(token, Instant::now())
-        .ok_or(("401 Unauthorized", "Your session ended. Sign in again."))?;
+    let (user_id, kind, name, flagged) = {
+        let mut sessions = app.sessions.lock().map_err(|_| ("500 Internal Server Error", "lock poisoned"))?;
+        let s = sessions
+            .get_mut(token, Instant::now())
+            .ok_or(("401 Unauthorized", "Your session ended. Sign in again."))?;
+        (s.user_id.clone(), s.kind, s.name.clone(), s.flagged.clone())
+    };
+    app.sync_accounts_from_disk();
+    let still_valid = app
+        .accounts
+        .lock()
+        .ok()
+        .and_then(|a| a.by_id(&user_id).map(|acc| acc.kind == kind))
+        .unwrap_or(false);
+    if !still_valid {
+        if let Ok(mut sessions) = app.sessions.lock() {
+            sessions.logout(token);
+        }
+        return Err(("401 Unauthorized", "Your session ended. Sign in again."));
+    }
     Ok(Ctx {
         token: token.to_string(),
-        user_id: s.user_id.clone(),
-        kind: s.kind,
-        name: s.name.clone(),
-        flagged: s.flagged.clone(),
-        space: space_dir(&app.root, s.kind, &s.user_id),
+        user_id: user_id.clone(),
+        kind,
+        name,
+        flagged,
+        space: space_dir(&app.root, kind, &user_id),
     })
 }
 
@@ -1161,6 +1190,7 @@ pub fn handle<W: Write>(
             agents::remove(&ctx.space, &p["/api/agents/".len()..]).map_err(|e| refuse(Status::NotFound, &e)).and_then(|()| agents_view(&ctx))
         }
         ("GET", "/api/models") => Ok(model_list(app, engine, &ctx)),
+        ("GET", "/api/models/capacity") => Ok(json!(capacity_now(app, engine))),
         ("POST", "/api/models/unload") => unload_model(app, engine, &ctx),
         ("POST", "/api/models/idle") => set_idle(app, &ctx, body),
         ("POST", "/api/models/delete") => delete_model(app, engine, &ctx, body),
@@ -1199,6 +1229,10 @@ pub fn handle<W: Write>(
         ("POST", "/api/voice/ready") => voice_ready(app, &ctx),
         ("POST", "/api/dispatch") => dispatch(app, engine, &ctx, body),
         ("POST", "/api/desktop") => desktop_action(app, &ctx, body),
+        ("POST", "/api/control/forget") => {
+            lock(&app.paused)?.remove(&ctx.token);
+            Ok(json!({ "ok": true }))
+        }
         ("POST", "/api/desktop/decide") => desktop_decide(app, &ctx, body),
         ("GET", "/api/connect") => connect::view(app, &ctx),
         ("POST", "/api/connect") => connect::switch(app, &ctx, body),
@@ -1293,8 +1327,14 @@ pub fn handle<W: Write>(
         ("GET", "/api/drive/preview") => {
             let rel = arg(uri, "path");
             let res = drive_base(app, &ctx, uri).and_then(|b| {
-                if is_team(uri) && drive::confidential(&b, &rel) && !is_admin(app, &ctx) && rel.to_ascii_lowercase().ends_with(".pdf") {
-                    return Err(refuse(Status::Forbidden, "Confidential PDFs can be viewed only as extracted text. Ask an administrator to open the original file."));
+                let _one = drive::marks_lock();
+                if is_team(uri) && drive::confidential(&b, &rel) && !is_admin(app, &ctx) {
+                    let msg = if rel.to_ascii_lowercase().ends_with(".pdf") {
+                        "Confidential PDFs can be viewed only as extracted text. Ask an administrator to open the original file."
+                    } else {
+                        "Confidential files can be viewed only by an administrator."
+                    };
+                    return Err(refuse(Status::Forbidden, msg));
                 }
                 let ct = preview_content_type(&rel).ok_or_else(|| refuse(Status::UnsupportedMedia, "Preview not available for this file type"))?;
                 let bytes = drive::read_bytes(&b, &rel, 20_000_000).map_err(|e| refuse(Status::NotFound, &e))?;
@@ -1308,6 +1348,7 @@ pub fn handle<W: Write>(
         ("GET", "/api/drive/raw") => {
             let rel = arg(uri, "path");
             let res = drive_base(app, &ctx, uri).and_then(|b| {
+                let _one = drive::marks_lock();
                 if is_team(uri) && drive::confidential(&b, &rel) {
                     if !is_admin(app, &ctx) {
                         return Err(refuse(Status::Forbidden, CONFIDENTIAL_DOWNLOAD));
@@ -1339,7 +1380,16 @@ pub fn handle<W: Write>(
             json!({ "items": items })
         }),
         ("GET", "/api/drive/trash") => drive_base(app, &ctx, uri).and_then(|b| {
-            drive::list_trash(&b).map(|items| json!({ "items": items })).map_err(|e| refuse(Status::Internal, &e))
+            let hide_conf = is_team(uri) && !is_admin(app, &ctx);
+            drive::list_trash(&b)
+                .map(|items| {
+                    let filtered: Vec<_> = items
+                        .into_iter()
+                        .filter(|e| !hide_conf || (!e.confidential && !drive::trash_has_confidential(&b, &e.id)))
+                        .collect();
+                    json!({ "items": filtered })
+                })
+                .map_err(|e| refuse(Status::Internal, &e))
         }),
         ("POST", "/api/drive/move") => drive_base(app, &ctx, uri).and_then(|b| {
             #[derive(Deserialize)]
@@ -1349,6 +1399,7 @@ pub fn handle<W: Write>(
             }
             let req: MoveReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
             if is_team(uri) && !is_admin(app, &ctx) {
+                let _one = drive::marks_lock();
                 if drive::confidential(&b, &req.from) {
                     return Err(refuse(Status::Forbidden, "Only an administrator can rename or move confidential files"));
                 }
@@ -1364,8 +1415,11 @@ pub fn handle<W: Write>(
                 id: String,
             }
             let req: RestoreReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
-            if is_team(uri) && !is_admin(app, &ctx) && drive::trash_has_confidential(&b, &req.id) {
-                return Err(refuse(Status::Forbidden, "Only an administrator can restore confidential files"));
+            if is_team(uri) && !is_admin(app, &ctx) {
+                let _one = drive::marks_lock();
+                if drive::trash_has_confidential(&b, &req.id) {
+                    return Err(refuse(Status::Forbidden, "Only an administrator can restore confidential files"));
+                }
             }
             drive::restore_from_trash(&b, &req.id).map(|path| json!({ "path": path })).map_err(|e| refuse(Status::BadRequest, &e))
         }),
@@ -1378,6 +1432,7 @@ pub fn handle<W: Write>(
         ("POST", "/api/drive/trash") => drive_base(app, &ctx, uri).and_then(|b| {
             let rel = arg(uri, "path");
             if is_team(uri) && !is_admin(app, &ctx) {
+                let _one = drive::marks_lock();
                 if drive::confidential(&b, &rel) {
                     return Err(refuse(Status::Forbidden, "Only an administrator can delete confidential files"));
                 }
@@ -1413,7 +1468,16 @@ pub fn handle<W: Write>(
             if !(2..=100).contains(&q.chars().count()) {
                 Err(refuse(Status::BadRequest, "Search for 2-100 characters"))
             } else {
-                project_base(app, &ctx, &arg(uri, "root")).map(|b| json!({ "hits": drive::search(&b, &q, 200) }))
+                let root = arg(uri, "root");
+                let hide_conf = root == "drive:team" && !is_admin(app, &ctx);
+                project_base(app, &ctx, &root).map(|b| {
+                    let hits: Vec<_> = drive::search(&b, &q, 400)
+                        .into_iter()
+                        .filter(|h| !hide_conf || !drive::confidential(&b, &h.path))
+                        .take(200)
+                        .collect();
+                    json!({ "hits": hits })
+                })
             }
         }
         ("POST", "/api/project/run") => project_run(app, &ctx, body),
@@ -1431,7 +1495,7 @@ fn respond<W: Write>(w: &mut W, res: Result<Value, Refusal>) -> Result<(), Strin
 
 fn is_admin(app: &AppState, ctx: &Ctx) -> bool {
     app.sync_accounts_from_disk();
-    ctx.kind == AccountKind::Office && app.accounts.lock().ok().and_then(|a| a.find(&ctx.name).map(|acc| acc.admin)).unwrap_or(false)
+    ctx.kind == AccountKind::Office && app.accounts.lock().ok().and_then(|a| a.by_id(&ctx.user_id).map(|acc| acc.admin)).unwrap_or(false)
 }
 
 fn is_team(uri: &str) -> bool {

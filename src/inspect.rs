@@ -180,10 +180,13 @@ impl SafetensorsInspector {
                     .unwrap_or_default();
 
                 let size_bytes = if offsets.len() == 2 && offsets[1] >= offsets[0] {
-                    (offsets[1] - offsets[0]) as usize
+                    usize::try_from(offsets[1] - offsets[0]).unwrap_or(usize::MAX)
                 } else {
-                    let num_elements: usize = shape.iter().product();
-                    num_elements * dtype_to_bytes(&dtype)
+                    let num_elements = shape
+                        .iter()
+                        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                        .unwrap_or(0);
+                    num_elements.saturating_mul(dtype_to_bytes(&dtype))
                 };
 
                 let offset = offsets.first().copied().unwrap_or(0);
@@ -236,13 +239,30 @@ impl SafetensorsInspector {
                     shard_files.insert(shard.to_string());
                 }
 
-                // Inspect each shard header
+                // Inspect each shard header (reject traversal or paths escaping `dir`)
+                let canon_dir = dir.canonicalize().ok();
                 for shard_name in shard_files {
-                    let shard_path = dir.join(&shard_name);
-                    if shard_path.exists() {
-                        if let Ok((_, tensors)) = Self::inspect_file(&shard_path) {
-                            all_tensors.extend(tensors);
+                    let rel = Path::new(&shard_name);
+                    if rel.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    }) {
+                        continue;
+                    }
+                    let shard_path = dir.join(rel);
+                    if let (Some(base), Ok(canon_shard)) = (&canon_dir, shard_path.canonicalize()) {
+                        if !canon_shard.starts_with(base) {
+                            continue;
                         }
+                    } else if !shard_path.exists() {
+                        continue;
+                    }
+                    if let Ok((_, tensors)) = Self::inspect_file(&shard_path) {
+                        all_tensors.extend(tensors);
                     }
                 }
             }
@@ -331,13 +351,16 @@ impl GgufInspector {
                     break;
                 }
                 let n_dims = u32::from_le_bytes(ndim_buf) as usize;
+                if n_dims > 8 {
+                    return Err(format!("gguf tensor {name} has invalid rank {n_dims}"));
+                }
                 let mut shape = Vec::with_capacity(n_dims);
                 for _ in 0..n_dims {
                     let mut dim_buf = [0u8; 8];
                     if reader.read_exact(&mut dim_buf).is_err() {
                         break;
                     }
-                    shape.push(u64::from_le_bytes(dim_buf) as usize);
+                    shape.push(usize::try_from(u64::from_le_bytes(dim_buf)).unwrap_or(0));
                 }
 
                 let mut type_buf = [0u8; 4];
@@ -353,7 +376,10 @@ impl GgufInspector {
                 let offset = u64::from_le_bytes(offset_buf);
 
                 let dtype_str = gguf_type_to_string(t_type);
-                let num_elements: usize = shape.iter().product();
+                let num_elements = shape
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .unwrap_or(0);
                 let size_bytes = ggml_tensor_bytes(&dtype_str, num_elements);
 
                 tensors.push(TensorMeta {
@@ -390,7 +416,16 @@ fn read_gguf_string<R: Read>(reader: &mut R) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| e.to_string())
 }
 
+const MAX_GGUF_INSPECT_DEPTH: usize = 16;
+
 fn read_gguf_value<R: Read>(reader: &mut R, val_type: u32) -> Result<Value, String> {
+    read_gguf_value_depth(reader, val_type, 0)
+}
+
+fn read_gguf_value_depth<R: Read>(reader: &mut R, val_type: u32, depth: usize) -> Result<Value, String> {
+    if depth > MAX_GGUF_INSPECT_DEPTH {
+        return Err("gguf nesting exceeds max depth".into());
+    }
     match val_type {
         0 => { // UINT8
             let mut b = [0u8; 1];
@@ -444,15 +479,18 @@ fn read_gguf_value<R: Read>(reader: &mut R, val_type: u32) -> Result<Value, Stri
             reader.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
             let raw_len = u64::from_le_bytes(len_buf);
             if raw_len > 262_144 {
+                if raw_len > 4 * 1024 * 1024 {
+                    return Err(format!("gguf array too large: {raw_len}"));
+                }
                 for _ in 0..raw_len {
-                    skip_gguf_value(reader, elem_type)?;
+                    skip_gguf_value_depth(reader, elem_type, depth + 1)?;
                 }
                 return Ok(Value::Array(Vec::new()));
             }
             let arr_len = raw_len as usize;
             let mut items = Vec::with_capacity(arr_len);
             for _ in 0..arr_len {
-                items.push(read_gguf_value(reader, elem_type)?);
+                items.push(read_gguf_value_depth(reader, elem_type, depth + 1)?);
             }
             Ok(Value::Array(items))
         }
@@ -475,7 +513,10 @@ fn read_gguf_value<R: Read>(reader: &mut R, val_type: u32) -> Result<Value, Stri
     }
 }
 
-fn skip_gguf_value<R: Read>(reader: &mut R, val_type: u32) -> Result<(), String> {
+fn skip_gguf_value_depth<R: Read>(reader: &mut R, val_type: u32, depth: usize) -> Result<(), String> {
+    if depth > MAX_GGUF_INSPECT_DEPTH {
+        return Err("gguf nesting exceeds max depth".into());
+    }
     match val_type {
         0 | 1 | 7 => {
             let mut b = [0u8; 1];
@@ -508,8 +549,11 @@ fn skip_gguf_value<R: Read>(reader: &mut R, val_type: u32) -> Result<(), String>
             let mut len_buf = [0u8; 8];
             reader.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
             let raw_len = u64::from_le_bytes(len_buf);
+            if raw_len > 4 * 1024 * 1024 {
+                return Err(format!("gguf array too large: {raw_len}"));
+            }
             for _ in 0..raw_len {
-                skip_gguf_value(reader, elem_type)?;
+                skip_gguf_value_depth(reader, elem_type, depth + 1)?;
             }
             Ok(())
         }

@@ -821,14 +821,14 @@ fn resolve_cli_hw_and_meta(
         hw.ram_free_bytes = r;
     }
     if let Some(cap_mb) = vram_cap_mb {
-        let cap_bytes = cap_mb * 1024 * 1024;
+        let cap_bytes = cap_mb.saturating_mul(1024 * 1024);
         // Clamp usable VRAM strictly to --vram-cap-mb for NVMe streaming tests.
         hw.wddm_reserve_bytes = 0;
         hw.vram_free_bytes = hw.vram_free_bytes.min(cap_bytes);
         hw.vram_total_bytes = hw.vram_total_bytes.min(cap_bytes);
     }
     if let Some(cap_mb) = ram_cap_mb {
-        let warm_cap_bytes = cap_mb * 1024 * 1024;
+        let warm_cap_bytes = cap_mb.saturating_mul(1024 * 1024);
         hw.os_ram_reserve_bytes = 0;
         hw.ram_free_bytes = hw.ram_free_bytes.min(warm_cap_bytes);
         hw.ram_total_bytes = hw.ram_total_bytes.min(warm_cap_bytes);
@@ -1088,5 +1088,249 @@ mod tests {
         let plan_capped = ConstraintStrategyPlanner::plan(&meta, &hw_capped);
         let sel_capped = plan_capped.selected_strategy.expect("capped strategy");
         assert!(sel_capped.id.starts_with("tefq_"));
+    }
+}
+
+// ---------- the biggest model for this computer, in plain words ----------
+
+/// Kept free on the card for the screen and other programs. llama.cpp is started with the same number.
+const CARD_RESERVE: u64 = 1536 << 20;
+/// Kept free in memory for Windows and the person's own programs.
+const RAM_RESERVE: u64 = (11 << 30) / 2;
+/// Below this much free memory, Windows starts moving programs to the disk.
+const RAM_LOW: u64 = (9 << 30) / 2;
+/// Working space beside the weights and the chat's memory.
+const BUFFERS: u64 = 512 << 20;
+/// Weights and chat memory of a small chat: what a model needs beside its file.
+const BESIDE: u64 = 1 << 30;
+/// A picture reader on the card, with its working space.
+const READER: u64 = 1_200_000_000;
+const DISK_RESERVE: u64 = 50_000_000_000;
+
+/// Size classes: name, bytes of a Q4_K_M file, bytes of chat memory per token.
+/// The 9B row was measured here (Qwen3.5-9B); the others are usual sizes, so they are a guide and no promise.
+const CLASSES: [(&str, u64, u64); 6] = [
+    ("4B", 2_740_000_000, 32 << 10),
+    ("9B", 5_680_000_000, 32 << 10),
+    ("14B", 9_000_000_000, 160 << 10),
+    ("24B", 14_300_000_000, 160 << 10),
+    ("32B", 19_850_000_000, 256 << 10),
+    ("70B", 42_500_000_000, 320 << 10),
+];
+
+/// What a computer has, in bytes.
+#[derive(Clone, Debug, Default)]
+pub struct Machine {
+    pub gpu: Option<String>,
+    pub vram_total: u64,
+    pub vram_free: u64,
+    pub ram_total: u64,
+    pub ram_free: u64,
+    pub cores: usize,
+    pub disk_free: u64,
+    /// Maya holds a model now, so a part of what is taken is her own.
+    pub model_loaded: bool,
+}
+
+/// One kind of memory: all of it, what is free now, what models may use, and how much of that is free now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Room {
+    pub total: u64,
+    pub free: u64,
+    pub usable: u64,
+    pub headroom: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Tier {
+    /// The biggest model file, in bytes; 0 when this way does not work here.
+    pub max_bytes: u64,
+    pub recommended: String,
+    pub max_context: u64,
+    pub speed: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Capacity {
+    pub gpu: Option<String>,
+    pub vram: Room,
+    pub ram: Room,
+    pub cores: usize,
+    pub disk_free: u64,
+    pub fast_gpu_only: Tier,
+    pub hybrid_gpu_ram: Tier,
+    pub ssd_stream_offline: Tier,
+    pub warnings: Vec<String>,
+}
+
+/// How a model fits this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fits {
+    FitsGpu,
+    SpillsRam,
+    SsdSlow,
+    TooLarge,
+}
+
+/// Works out the biggest models for a computer. Sizes are upper limits: a real start also depends on what is free then.
+pub fn capacity(m: &Machine) -> Capacity {
+    let room = |total: u64, free: u64, reserve: u64| {
+        let usable = total.saturating_sub(reserve);
+        Room { total, free, usable, headroom: free.saturating_sub(reserve).min(usable) }
+    };
+    let (vram, ram) = (room(m.vram_total, m.vram_free, CARD_RESERVE), room(m.ram_total, m.ram_free, RAM_RESERVE));
+    let both = vram.usable + ram.usable;
+
+    let text = best(vram.usable, 0);
+    let sees = best(vram.usable, READER);
+    let class = |(name, _): (&str, u64)| format!("{name} Q4_K_M");
+    let at = |(_, ctx): (&str, u64)| format!("@ {}K", ctx >> 10);
+    let fast = match (text, sees) {
+        _ if m.vram_total == 0 => "No graphics card that Maya can use was found".to_string(),
+        (None, _) => "No size in this list fits on this card alone".to_string(),
+        (Some(t), Some(s)) if s.0 == t.0 => format!("{} + GPU vision {}", class(s), at(s)),
+        (Some(t), Some(s)) => format!("{} text {}, or {} + GPU vision", class(t), at(t), class(s)),
+        (Some(t), None) => format!("{} text {}", class(t), at(t)),
+    };
+    let mixed = best(both, 0);
+    let on_disk = m.disk_free.saturating_sub(DISK_RESERVE);
+
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64);
+    let mut warnings = Vec::new();
+    if m.ram_total > 0 && m.ram_free < RAM_LOW {
+        warnings.push(format!("Only {} of memory is free. Below 4.5 GB the whole computer slows down: close programs you don't need.", gb(m.ram_free)));
+    }
+    let taken = m.vram_total.saturating_sub(m.vram_free);
+    if !m.model_loaded && taken > 1 << 30 {
+        warnings.push(format!("Other programs use {} of the graphics card, so less of a model fits on it now.", gb(taken)));
+    } else if m.model_loaded && m.vram_free < CARD_RESERVE {
+        warnings.push(format!("The graphics card is almost full: {} is free. Close other programs that use it.", gb(m.vram_free)));
+    }
+    Capacity {
+        gpu: m.gpu.clone(),
+        cores: m.cores,
+        disk_free: m.disk_free,
+        fast_gpu_only: Tier { max_bytes: vram.usable.saturating_sub(BESIDE), recommended: fast, max_context: text.map_or(0, |t| t.1), speed: "Fast: a 9B model writes about 50 tokens a second (measured on an 8 GB laptop card)" },
+        hybrid_gpu_ram: Tier {
+            max_bytes: both.saturating_sub(BESIDE),
+            recommended: mixed.map_or("No size in this list fits in this memory".to_string(), |t| format!("{} text {}", class(t), at(t))),
+            max_context: mixed.map_or(0, |t| t.1),
+            speed: "Slower: about 2 to 10 tokens a second, more for mixture-of-experts models (estimate)",
+        },
+        ssd_stream_offline: Tier {
+            max_bytes: on_disk,
+            recommended: if on_disk > 0 { "Mixture-of-experts files only, for a question you can leave alone" } else { "Not enough free disk space: 50 GB stays free" }.to_string(),
+            max_context: if on_disk > 0 { 8_192 } else { 0 },
+            speed: "Under 1 token a second",
+        },
+        vram,
+        ram,
+        warnings,
+    }
+}
+
+/// The biggest size class that fits in `room` beside `extra`, with the longest chat that still fits.
+fn best(room: u64, extra: u64) -> Option<(&'static str, u64)> {
+    let fits = |weights: u64, per_token: u64, ctx: u64| weights + per_token * ctx + BUFFERS + extra <= room;
+    CLASSES.iter().rev().find_map(|&(name, weights, per_token)| [32_768, 16_384, 8_192].into_iter().find(|&ctx| fits(weights, per_token, ctx)).map(|ctx| (name, ctx)))
+}
+
+/// This computer, now. `disk` is a folder on the drive that holds the models.
+pub fn this_machine(disk: &std::path::Path, model_loaded: bool) -> Machine {
+    let d = DoctorEngine::probe();
+    #[cfg(windows)]
+    let (gpu, free_now) = (sri_hal::windows_hal::cuda_card_name(), sri_hal::windows_hal::card_free_for_all());
+    #[cfg(not(windows))]
+    let (gpu, free_now) = (None, None);
+    Machine {
+        gpu,
+        vram_total: d.memory.total_vram_bytes as u64,
+        vram_free: free_now.filter(|_| d.memory.total_vram_bytes > 0).unwrap_or(d.memory.free_vram_bytes as u64),
+        ram_total: d.memory.total_ram_bytes as u64,
+        ram_free: d.memory.free_ram_bytes as u64,
+        cores: d.cpu.logical_cores,
+        disk_free: crate::maya::download::free_bytes(disk),
+        model_loaded,
+    }
+}
+
+impl Capacity {
+    /// `bytes`: what of the model has to be in memory.
+    pub fn fits(&self, bytes: u64) -> Fits {
+        if bytes <= self.fast_gpu_only.max_bytes {
+            Fits::FitsGpu
+        } else if bytes <= self.hybrid_gpu_ram.max_bytes {
+            Fits::SpillsRam
+        } else if bytes <= self.ssd_stream_offline.max_bytes {
+            Fits::SsdSlow
+        } else {
+            Fits::TooLarge
+        }
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    fn machine(vram: u64, ram: u64) -> Machine {
+        Machine { gpu: (vram > 0).then(|| "Card".into()), vram_total: vram * GIB, vram_free: vram * GIB, ram_total: ram * GIB, ram_free: ram * GIB, cores: 16, disk_free: 200_000_000_000, model_loaded: false }
+    }
+
+    #[test]
+    fn test_what_four_computers_can_run() {
+        let c = capacity(&machine(8, 16));
+        assert_eq!((c.vram.usable, c.ram.usable), (8 * GIB - (1536 << 20), 16 * GIB - 11 * GIB / 2));
+        assert_eq!(c.fast_gpu_only.recommended, "9B Q4_K_M text @ 16K, or 4B Q4_K_M + GPU vision");
+        assert_eq!((c.fast_gpu_only.max_context, c.fast_gpu_only.max_bytes), (16_384, 8 * GIB - (1536 << 20) - GIB));
+        assert_eq!(c.hybrid_gpu_ram.recommended, "24B Q4_K_M text @ 16K");
+        assert_eq!(c.hybrid_gpu_ram.max_bytes, c.vram.usable + c.ram.usable - GIB);
+        assert_eq!(c.ssd_stream_offline.max_bytes, 150_000_000_000);
+        assert!(c.ssd_stream_offline.speed.contains("Under 1 token a second"));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+
+        let c = capacity(&machine(12, 32));
+        assert_eq!(c.fast_gpu_only.recommended, "14B Q4_K_M text @ 8K, or 9B Q4_K_M + GPU vision");
+        assert_eq!(c.hybrid_gpu_ram.recommended, "32B Q4_K_M text @ 32K");
+        let c = capacity(&machine(24, 64));
+        assert_eq!(c.fast_gpu_only.recommended, "32B Q4_K_M + GPU vision @ 8K");
+        assert_eq!(c.hybrid_gpu_ram.recommended, "70B Q4_K_M text @ 32K");
+
+        let c = capacity(&machine(0, 16));
+        assert_eq!((c.fast_gpu_only.max_bytes, c.fast_gpu_only.max_context, c.vram.usable), (0, 0, 0));
+        assert!(c.fast_gpu_only.recommended.contains("No graphics card"));
+        assert_eq!(c.hybrid_gpu_ram.recommended, "14B Q4_K_M text @ 8K", "the memory alone");
+    }
+
+    #[test]
+    fn test_a_tiny_or_full_computer_gives_no_nonsense() {
+        let c = capacity(&Machine { disk_free: 20_000_000_000, ..machine(1, 4) });
+        assert_eq!((c.vram.usable, c.ram.usable, c.fast_gpu_only.max_bytes, c.hybrid_gpu_ram.max_bytes, c.ssd_stream_offline.max_bytes), (0, 0, 0, 0, 0));
+        assert!(c.hybrid_gpu_ram.recommended.contains("No size"), "{:?}", c.hybrid_gpu_ram);
+        capacity(&Machine::default());
+    }
+
+    #[test]
+    fn test_warnings_when_memory_is_taken_now() {
+        let m = machine(8, 16);
+        let c = capacity(&Machine { ram_free: 4 * GIB, ..m.clone() });
+        assert!(c.warnings.len() == 1 && c.warnings[0].contains("4.0 GB") && c.warnings[0].contains("memory"), "{:?}", c.warnings);
+        assert_eq!(c.ram.headroom, 0);
+        let c = capacity(&Machine { vram_free: 5 * GIB, ..m.clone() });
+        assert!(c.warnings.len() == 1 && c.warnings[0].contains("Other programs") && c.warnings[0].contains("3.0 GB"), "{:?}", c.warnings);
+        assert_eq!(c.vram.headroom, 5 * GIB - (1536 << 20));
+        assert!(capacity(&Machine { vram_free: 2 * GIB, model_loaded: true, ..m.clone() }).warnings.is_empty(), "Maya's own model is no other program");
+        assert_eq!(capacity(&Machine { vram_free: GIB, model_loaded: true, ..m }).warnings.len(), 1, "less than the reserve is left");
+    }
+
+    #[test]
+    fn test_how_a_model_fits() {
+        let c = capacity(&machine(8, 16));
+        let class = |gb: f64| c.fits((gb * 1e9) as u64);
+        assert_eq!([4.2, 5.68, 6.04, 17.0, 72.0, 160.0].map(class), [Fits::FitsGpu, Fits::FitsGpu, Fits::SpillsRam, Fits::SpillsRam, Fits::SsdSlow, Fits::TooLarge]);
+        assert_eq!(capacity(&machine(0, 16)).fits(4_200_000_000), Fits::SpillsRam, "no card: the memory holds it");
     }
 }

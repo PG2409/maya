@@ -127,7 +127,12 @@ pub(super) fn check_safe_local_folder(app: &AppState, folder: &str) -> Result<Pa
     if !app.local_files {
         return Err(refuse(Status::Forbidden, "Opening folders on this computer works only when Maya runs on this computer"));
     }
-    let p = std::fs::canonicalize(folder).map_err(|_| refuse(Status::NotFound, "Folder not found"))?;
+    // Reject UNC/device/non-disk paths syntactically before `canonicalize` can trigger SMB/NTLM.
+    let typed = Path::new(folder);
+    if folder.starts_with(r"\\") || folder.starts_with("//") || !is_local_disk_path(typed) {
+        return Err(refuse(Status::Forbidden, "Network folders can't be opened here. Choose a folder on this computer."));
+    }
+    let p = std::fs::canonicalize(typed).map_err(|_| refuse(Status::NotFound, "Folder not found"))?;
     if !is_local_disk_path(&p) {
         return Err(refuse(Status::Forbidden, "Network folders can't be opened here. Choose a folder on this computer."));
     }
@@ -135,7 +140,11 @@ pub(super) fn check_safe_local_folder(app: &AppState, folder: &str) -> Result<Pa
         return Err(refuse(Status::BadRequest, "Not a folder"));
     }
     let root_canon = std::fs::canonicalize(&app.root).unwrap_or_else(|_| app.root.clone());
-    if p == root_canon || p.starts_with(&root_canon) || root_canon.starts_with(&p) {
+    let norm_p = p.to_string_lossy();
+    let norm_root = root_canon.to_string_lossy();
+    let p_cmp = Path::new(norm_p.strip_prefix(r"\\?\").unwrap_or(&norm_p));
+    let r_cmp = Path::new(norm_root.strip_prefix(r"\\?\").unwrap_or(&norm_root));
+    if p_cmp == r_cmp || p_cmp.starts_with(r_cmp) || r_cmp.starts_with(p_cmp) {
         return Err(refuse(Status::Forbidden, "Choose a more specific folder. Maya's own data can't be opened here."));
     }
     Ok(p)
@@ -160,7 +169,12 @@ pub(super) struct LocateReq {
 pub(super) fn project_locate(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     let req: LocateReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
     let base = project_base(app, ctx, &req.root)?;
-    let hits = drive::locate(&base, &req.query, 5);
+    let hide_conf = req.root == "drive:team" && !is_admin(app, ctx);
+    let hits: Vec<_> = drive::locate(&base, &req.query, 20)
+        .into_iter()
+        .filter(|(path, _, _)| !hide_conf || !drive::confidential(&base, path))
+        .take(5)
+        .collect();
     Ok(json!({ "matches": hits.into_iter().map(|(path, score, terms)| json!({ "path": path, "score": score, "terms": terms })).collect::<Vec<_>>() }))
 }
 
@@ -199,8 +213,12 @@ pub(super) fn project_write(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Va
     }
     let base = project_base(app, ctx, &req.root)?;
     drive::resolve(&base, &req.path).map_err(|e| refuse(Status::BadRequest, &e))?;
-    if req.root == "drive:team" && drive::confidential(&base, &req.path) && !is_admin(app, ctx) {
-        return Err(refuse(Status::Forbidden, CONFIDENTIAL_EDIT));
+    if req.root == "drive:team" && !is_admin(app, ctx) {
+        let _one = drive::marks_lock();
+        if drive::confidential(&base, &req.path) {
+            return Err(refuse(Status::Forbidden, CONFIDENTIAL_EDIT));
+        }
+        drop(_one);
     }
     drive::write_text(&base, &req.path, &req.text, &req.expect).map_err(|e| refuse(Status::Conflict, &e))?;
     Ok(json!({ "ok": true }))

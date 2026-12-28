@@ -31,7 +31,7 @@ let f8Held = false;
 let f8Seq = 0;
 let pointerAtHold = null;
 let lastCursor = { x: 0, y: 0 };
-document.addEventListener("mousemove", (ev) => { lastCursor = { x: Math.round(ev.clientX || 0), y: Math.round(ev.clientY || 0) }; }, { passive: true });
+document.addEventListener("mousemove", (ev) => { lastCursor = { x: Math.round(ev.clientX || 0), y: Math.round(ev.clientY || 0) }; }, { passive: true, signal: bound.signal });
 function setVoiceMode(mode) {
   voiceMode = mode === "ptt" || mode === "live" ? mode : "off";
   document.body.dataset.voicemode = voiceMode;
@@ -47,15 +47,19 @@ function formatPointAndTalk(text, ptr) {
 }
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "F8" && !ev.repeat && me && micOn && !rec) {
+    if (!me.voice) { offerTalking(); return; }
     f8Held = true;
     f8Seq++;
     pointerAtHold = { x: lastCursor.x, y: lastCursor.y, window: document.title || "Maya" };
     setVoiceMode("ptt");
     startListening();
   }
-});
-document.addEventListener("keyup", (ev) => {
-  if (ev.key !== "F8" || (!f8Held && !pointerAtHold)) return;
+}, { signal: bound.signal });
+document.addEventListener("keyup", (ev) => { if (ev.key === "F8") releaseF8(); }, { signal: bound.signal });
+// Another window has the keyboard now, so the release would never be heard here.
+window.addEventListener("blur", () => { if (f8Held) releaseF8(); }, { signal: bound.signal });
+function releaseF8() {
+  if (!f8Held && !pointerAtHold) return;
   f8Held = false;
   const ptr = pointerAtHold;
   pointerAtHold = null;
@@ -63,7 +67,7 @@ document.addEventListener("keyup", (ev) => {
   if (!rec) return;
   if (ptr && typeof caption === "function") caption("Pointed at (" + ptr.x + ", " + ptr.y + ") on " + ptr.window);
   finishUtterance(true, ptr);
-});
+}
 let micSending = 0;   // switched here, not confirmed yet: older news from the server must not undo it
 let haltsSeen = null;
 let micRun = 0;
@@ -72,7 +76,6 @@ const micEnabled = () => micOn;
 function syncMicSwitch(state) {
   const b = $("mic-switch");
   b.textContent = micOn ? "Mic on" : "Mic off";
-  b.setAttribute("aria-pressed", String(micOn));
   b.setAttribute("aria-checked", String(micOn));
   b.dataset.state = micOn ? state || "idle" : "muted";
   document.body.dataset.mic = micOn ? "on" : "off";
@@ -447,7 +450,14 @@ let heardLanguage = null; // what Whisper heard, for example "german"; null for 
 function voiceFor(language) {
   if (!language || language === "english") return localVoice;
   const names = new Intl.DisplayNames(["en"], { type: "language" });
-  return speechSynthesis.getVoices().find((v) => v.localService && names.of(v.lang.split(/[-_]/)[0]).toLowerCase() === language);
+  return speechSynthesis.getVoices().find((v) => {
+    if (!v.localService || !v.lang) return false;
+    try {
+      return names.of(v.lang.split(/[-_]/)[0]).toLowerCase() === language;
+    } catch (_) {
+      return false;
+    }
+  });
 }
 
 // Only voices that run on this computer: online voices would send the text away.

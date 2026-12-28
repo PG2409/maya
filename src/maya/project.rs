@@ -247,12 +247,22 @@ fn limited_with(program: &Path, args: &[&str], env: &[(&str, &Path)], dir: &Path
     #[cfg(not(windows))]
     let _ = memory;
     fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        const MAX_PIPE_BYTES: usize = 4 * 1024 * 1024;
         std::thread::spawn(move || {
-            let mut all = Vec::new();
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 8192];
             if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut all);
+                while let Ok(n) = p.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = MAX_PIPE_BYTES.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
             }
-            String::from_utf8_lossy(&all).into_owned()
+            String::from_utf8_lossy(&kept).into_owned()
         })
     }
     let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));

@@ -879,10 +879,13 @@ fn test_setting_up_this_computer_needs_the_right_person_and_real_folders() {
         assert!(call(&app, "POST", "/api/computer", Some(&boss), &bad.to_string()).starts_with("HTTP/1.1 400"), "{bad}");
     }
     assert_eq!(setup::load(&app.root).models_dir, Some(packs.clone()), "a refused change keeps the old setup");
-    // Separate speech setup works for personal accounts on localhost, and rejects non-Whisper folders.
-    assert_eq!(body_of(&call(&app, "GET", "/api/voice/setup", Some(&asha), ""))["can_change"], json!(true));
+    // Separate speech setup: non-admins cannot probe arbitrary paths or run Python probes when no voices exist;
+    // administrators get validation errors on non-Whisper folders.
+    assert_eq!(body_of(&call(&app, "GET", "/api/voice/setup", Some(&asha), ""))["can_change"], json!(false));
+    assert_eq!(body_of(&call(&app, "GET", "/api/voice/setup", Some(&boss), ""))["can_change"], json!(true));
     assert!(call(&app, "POST", "/api/voice/setup", Some(&asha), r#"{"voice":""}"#).starts_with("HTTP/1.1 200"));
-    assert!(call(&app, "POST", "/api/voice/setup", Some(&asha), &json!({ "voice": packs.display().to_string() }).to_string()).starts_with("HTTP/1.1 400"));
+    assert!(call(&app, "POST", "/api/voice/setup", Some(&asha), &json!({ "voice": packs.display().to_string() }).to_string()).starts_with("HTTP/1.1 403"));
+    assert!(call(&app, "POST", "/api/voice/setup", Some(&boss), &json!({ "voice": packs.display().to_string() }).to_string()).starts_with("HTTP/1.1 400"));
     app.local_files = false;
     assert!(call(&app, "POST", "/api/computer", Some(&boss), &body).starts_with("HTTP/1.1 403"));
     assert!(call(&app, "POST", "/api/voice/setup", Some(&asha), r#"{"voice":""}"#).starts_with("HTTP/1.1 403"));
@@ -1706,6 +1709,25 @@ fn test_continue_offers_the_stopped_task_again_to_its_own_session_only() {
         pause(&asha, "tidy the desktop", old);
         assert!(say(&asha)["desktop"].is_null(), "too long ago");
     }
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+/// A picture sent along used to send "continue with this" into the chat, or to an error where no model sees.
+#[test]
+fn test_continue_with_a_picture_goes_on_with_the_paused_task_and_stop_forgets_it() {
+    let (mut app, _boss, _ravi) = office_with_prod_rule("goonpic");
+    app.local_files = true;
+    let asha = sign_in(&app, "asha", "correct horse");
+    let pause = || app.paused.lock().unwrap().insert(asha.clone(), Paused { task: "tidy the desktop".into(), history: vec!["Clicked Save".into()], question: None, at: Instant::now() });
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let say = || call(&app, "POST", "/api/chat", Some(&asha), &json!({ "message": "continue with this", "images": [png] }).to_string());
+    assert!(!say().contains("Carry on from your screen"), "nothing is paused");
+    pause();
+    let r = say();
+    assert!(r.contains("Carry on from your screen as it is now with: tidy the desktop"), "{r}");
+    assert!(app.proposals.lock().unwrap().values().any(|p| p.history.iter().any(|h| h.contains("picture"))), "the task hears of it");
+    assert!(call(&app, "POST", "/api/control/forget", Some(&asha), "{}").starts_with("HTTP/1.1 200"));
+    assert!(app.paused.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&app.root);
 }
 
@@ -3628,9 +3650,12 @@ fn test_media_with_a_camera_block_or_too_big_never_goes_online() {
     assert!(exif.problem().is_some_and(|p| p.contains("camera data")));
     let big = online::MediaSet { images: vec![vec![0; 3 * 1024 * 1024], vec![0; 2 * 1024 * 1024]], audio: vec![] };
     assert!(big.problem().is_some_and(|p| p.contains("4 MiB")));
-    let many = online::MediaSet { images: vec![vec![1]; 9], audio: vec![] };
+    let png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let many = online::MediaSet { images: vec![png.clone(); 9], audio: vec![] };
     assert!(many.problem().is_some());
-    assert!(online::MediaSet { images: vec![vec![1]; 8], audio: vec![vec![2]] }.problem().is_none());
+    assert!(online::MediaSet { images: vec![png; 8], audio: vec![vec![2]] }.problem().is_none());
+    let unknown = online::MediaSet { images: vec![vec![1, 2, 3, 4]], audio: vec![] };
+    assert!(unknown.problem().is_some_and(|p| p.contains("JPEG, PNG or WebP")));
     // A key works once and not after ten minutes.
     let mut held = std::collections::HashMap::new();
     held.insert("k".to_string(), Instant::now());
@@ -3774,4 +3799,32 @@ fn test_email_code_and_passkey_sign_in_work_with_the_offline_lock_on_and_off() {
         assert!(body_of(&call(&app, "POST", "/api/login", None, r#"{"name":"ravi","password":"battery staple"}"#))["token"].is_string());
     }
     let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_the_models_page_says_what_this_computer_can_run() {
+    let (app, _boss, _ravi) = office_with_prod_rule("capacity");
+    let asha = sign_in(&app, "asha", "correct horse");
+    let r = call(&app, "GET", "/api/models/capacity", Some(&asha), "");
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let v = body_of(&r);
+    assert!(v["ram"]["total"].as_u64().unwrap() > 0 && v["ram"]["usable"].as_u64() < v["ram"]["total"].as_u64(), "{v}");
+    assert!(v["cores"].as_u64().unwrap() > 0 && v["disk_free"].is_u64() && v["warnings"].is_array(), "{v}");
+    for tier in ["fast_gpu_only", "hybrid_gpu_ram", "ssd_stream_offline"] {
+        assert!(v[tier]["max_bytes"].is_u64() && v[tier]["speed"].is_string(), "{tier}: {v}");
+    }
+    assert!(call(&app, "GET", "/api/models/capacity", None, "").starts_with("HTTP/1.1 401"));
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_a_model_that_answers_from_memory_is_not_said_to_read_the_disk() {
+    use crate::budget::Fits;
+    use crate::maya::models::{Fit, ModelEntry, RunsFrom};
+    let e = |fit, from| ModelEntry { id: "m".into(), bytes: 1, model_type: "x".into(), added: false, downloaded: false, fit: Some(fit), runs_from: Some(from) };
+    assert_eq!(model_routes::badge(Fits::SsdSlow, &e(Fit::Slow, RunsFrom::Memory)), Fits::SpillsRam);
+    assert_eq!(model_routes::badge(Fits::TooLarge, &e(Fit::Slow, RunsFrom::Memory)), Fits::SpillsRam, "a full disk changes nothing for a model that is there");
+    assert_eq!(model_routes::badge(Fits::TooLarge, &e(Fit::Slow, RunsFrom::Disk)), Fits::SsdSlow);
+    assert_eq!(model_routes::badge(Fits::FitsGpu, &e(Fit::Fits, RunsFrom::Card)), Fits::FitsGpu);
+    assert_eq!(model_routes::badge(Fits::SsdSlow, &e(Fit::WontFit, RunsFrom::Disk)), Fits::TooLarge);
 }

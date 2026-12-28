@@ -22,7 +22,12 @@ function world(meExtra = {}, search = "") {
     const base = {
       id, L, hidden: false, value: "", textContent: "", innerHTML: "x", checked: false, disabled: false, title: "", href: "",
       children: [], dataset: {}, style: {}, scrollHeight: 0, scrollTop: 0, clientHeight: 0, width: 40, height: 40,
-      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      classList: {
+        add(...cs) { const s = new Set((base.className || "").split(/\s+/).filter(Boolean)); cs.forEach((c) => s.add(c)); base.className = [...s].join(" "); },
+        remove(...cs) { const s = new Set((base.className || "").split(/\s+/).filter(Boolean)); cs.forEach((c) => s.delete(c)); base.className = [...s].join(" "); },
+        toggle(c, force) { const has = base.classList.contains(c); const on = force === undefined ? !has : !!force; if (on) base.classList.add(c); else base.classList.remove(c); return on; },
+        contains(c) { return (base.className || "").split(/\s+/).includes(c); },
+      },
       addEventListener(t, f) { (L[t] = L[t] || []).push(f); }, removeEventListener() {},
       querySelectorAll: () => [], querySelector: () => null, contains: () => false,
       setAttribute(k, v) { base["@" + k] = v; }, getAttribute(k) { return base["@" + k] || null; }, removeAttribute() {},
@@ -445,6 +450,178 @@ const tests = {
     assert.equal(w.get("models-list").children.length, 2);
     for (const id of ["models-current", "models-list"]) for (const li of w.get(id).children) assert.ok(!all(li).some((e) => e.L && e.L.click));
     for (const id of ["models-form", "convert-form", "idle-form", "dl-card"]) assert.equal(w.get(id).hidden, true, id);
+  },
+  async "the Models page shows what this computer can run, and how each model fits"() {
+    const w = await open({ features: ["chat", "models"] });
+    const plain = w.ctx.fetch, room = (total, free, usable, headroom) => ({ total, free, usable, headroom });
+    const G = 2 ** 30;
+    let asked = 0, cap = {
+      gpu: "RTX 5060", vram: room(8 * G, 7 * G, 6.5 * G, 5.5 * G), ram: room(16 * G, 4 * G, 10.5 * G, 0), cores: 20, disk_free: 118.8e9, warnings: ["Only 4.0 GB of memory is free."],
+      fast_gpu_only: { max_bytes: 5.9e9, recommended: "9B Q4_K_M text @ 16K", max_context: 16384, speed: "About 40 tokens a second" },
+      hybrid_gpu_ram: { max_bytes: 17.1e9, recommended: "24B Q4_K_M text @ 8K", max_context: 8192, speed: "slower" },
+      ssd_stream_offline: { max_bytes: 0, recommended: "Not enough free disk space", max_context: 0, speed: "Under 1 token a second" },
+    };
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/models/capacity") { asked++; return cap ? w.json(cap) : w.json({ error: "x" }, 500); }
+      if (url === "/api/models") return w.json({ models: [
+        { id: "a", bytes: 4e9, in_use: true, loaded: true, fits: "fits_gpu", runs_from: "card", note: "Only 24 of 33 layers are on the card." },
+        { id: "b", bytes: 6e9, fits: "spills_ram", runs_from: "card" }, { id: "c", bytes: 72e9, fits: "ssd_slow", runs_from: "disk" }, { id: "d", bytes: 400e9, fits: "too_large", runs_from: "disk" }] });
+      return plain(url, o);
+    };
+    w.get("nav").children[1].L.click[0](); await sleep(40);
+    const words = (id) => all(w.get(id)).map((e) => e.textContent).join(" | ");
+    assert.equal(asked, 1);
+    assert.match(words("capacity-now"), /RTX 5060/);
+    assert.match(words("capacity-now"), /5\.5 GB of 6\.5 GB/, "free for models now, of what they may use");
+    assert.match(words("capacity-tiers"), /up to 5\.9 GB/i);
+    assert.match(words("capacity-tiers"), /9B Q4_K_M text @ 16K/);
+    assert.match(words("capacity-tiers"), /Under 1 token a second/);
+    assert.doesNotMatch(words("capacity-tiers"), /up to 0\.0 GB/i);
+    assert.match(words("capacity-warnings"), /Only 4\.0 GB/);
+    assert.match(words("models-current"), /Only 24 of 33 layers/);
+    assert.match(words("models-current"), /Fits the graphics card/);
+    for (const badge of ["Needs memory too", "Slow: reads from disk", "Too large"]) assert.ok(words("models-list").includes(badge), badge);
+    assert.doesNotMatch(words("models-list"), /Runs on the graphics card/, "one row never says two different things");
+    w.get("capacity-refresh").L.click[0](); await sleep(30);
+    assert.equal(asked, 2);
+    // It failed: the old numbers are not shown as if they were new.
+    cap = null;
+    w.get("capacity-refresh").L.click[0](); await sleep(30);
+    assert.match(w.get("capacity-status").textContent, /Could not/);
+    assert.equal(w.get("capacity-tiers").children.length, 0);
+    assert.equal(w.get("capacity-refresh").disabled, false);
+  },
+  async "a computer task the user took over offers Resume, Steer and Stop"() {
+    const w = await open();
+    const plain = w.ctx.fetch, asked = [];
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/dispatch") { asked.push(JSON.parse(o.body).text); return w.json({ jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "p" + asked.length, summary: "Use your mouse", expires_in: 60 } }); }
+      if (url === "/api/desktop/decide") return w.json({ status: "allowed", control: true, message: "Working" });
+      if (url === "/api/control") return sse([{ done: true, status: "paused", text: "Maya paused.", can_continue: true }]);
+      if (url === "/api/control/forget") { asked.push("forget"); return w.json({ ok: true }); }
+      return plain(url, o);
+    };
+    const button = (name) => all(w.get("chat-log")).filter((e) => e.textContent === name && e.L && e.L.click).at(-1);
+    const run = async () => {
+      w.get("chat-input").value = "use my computer to tidy up";
+      w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
+      button("Allow once").L.click[0]({ isTrusted: true }); await sleep(80);
+    };
+    await run();
+    button("Steer").L.click[0]();
+    assert.equal(w.get("chat-input").value, "Continue, but ", "the person finishes the sentence");
+    button("Stop task").L.click[0](); await sleep(30);
+    assert.equal(asked.at(-1), "forget");
+    await run();
+    button("Resume").L.click[0](); await sleep(60);
+    assert.equal(asked.at(-1), "continue");
+  },
+  async "holding F8 never leaves the microphone open"() {
+    // The window loses the keyboard while F8 is down, so its release is never heard here.
+    const w = await open();
+    w.doc("keydown", { key: "F8", repeat: false }); await sleep(60);
+    assert.equal(w.log.openMics, 1);
+    w.win("blur", {}); await sleep(60);
+    assert.equal(w.log.openMics, 0, "leaving the window lets go of the key");
+    assert.equal(w.run("f8Held"), false);
+    // Without a speech model there is nothing to talk to.
+    const deaf = await open({ voice: false });
+    deaf.doc("keydown", { key: "F8", repeat: false }); await sleep(60);
+    assert.equal(deaf.log.openMics, 0);
+    deaf.doc("keyup", { key: "F8" });
+    // Muted in the middle of holding: closed at once, and the release sends nothing.
+    const mid = await open();
+    mid.doc("keydown", { key: "F8", repeat: false }); await sleep(60);
+    mid.get("mic-switch").L.click[0](); await sleep(20);
+    assert.equal(mid.log.openMics, 0);
+    mid.doc("keyup", { key: "F8" }); await sleep(40);
+    assert.equal(mid.log.chats.length, 0);
+  },
+  async "a hardware check that ends after signing out changes nothing"() {
+    const w = await open();
+    const plain = w.ctx.fetch;
+    let answer;
+    w.ctx.fetch = (url, o) => url === "/api/doctor" ? new Promise((r) => { answer = () => r(w.json({ mode: "local", advice: [] })); }) : plain(url, o);
+    const check = w.run("loadDoctor()");
+    await sleep(10);
+    w.run("me = null");
+    answer();
+    await check;
+  },
+  async "the SkyDive control card shows live progress, inline Stop, screenshot toggle, and safe Pause recovery"() {
+    const w = await open();
+    const plain = w.ctx.fetch;
+    let forgetFail = true, stopCtrl = null, sentHud = [];
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/dispatch") return w.json({ jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "p1", summary: "Use your mouse", expires_in: 60 } });
+      if (url === "/api/desktop/decide") return w.json({ status: "allowed", control: true, message: "Working" });
+      if (url === "/api/hud") { sentHud.push(JSON.parse(o.body)); return w.json({ stop: 0, decide: [] }); }
+      if (url === "/api/control/forget") return forgetFail ? w.json({ error: "busy" }, 500) : w.json({ ok: true });
+      if (url === "/api/control") {
+        stopCtrl = o.signal;
+        return sse([
+          { step: 1, thought: "Focus browser", did: "Switched to Edge" },
+          { check: 1, ok: true, seen: "Edge is in front", shot: "data:image/jpeg;base64,AA==" },
+          { done: true, status: "paused", text: "You took over.", can_continue: true },
+        ]);
+      }
+      return plain(url, o);
+    };
+    const btn = (name) => all(w.get("chat-log")).filter((e) => e.textContent === name && e.L && e.L.click).at(-1);
+    w.get("chat-input").value = "use my computer to check Edge";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40);
+    btn("Allow once").L.click[0]({ isTrusted: true }); await sleep(80);
+    const bot = w.get("chat-log").children.at(-1);
+    assert.ok(/control-card/.test(bot.className || ""), "desktop task renders a control-card");
+    assert.equal(bot.dataset.state, "paused");
+    const counter = all(bot).find((e) => /control-counter/.test(e.className || ""));
+    assert.ok(counter && /Step 1 of 15/.test(counter.textContent), "shows step counter");
+    const shotBtn = all(bot).find((e) => /step-shot-btn/.test(e.className || ""));
+    assert.ok(shotBtn && shotBtn.getAttribute("aria-expanded") === "false", "screenshot starts collapsed");
+    shotBtn.L.click[0]();
+    assert.equal(shotBtn.getAttribute("aria-expanded"), "true", "screenshot toggles open");
+    assert.ok(/primary/.test(btn("Resume").className || ""), "Resume is the single primary action");
+    assert.ok(w.ctx.inside("pausedHud") === true, "pausedHud holds the floating pill on paused");
+    await w.run("hudSync()");
+    assert.equal(sentHud.at(-1).phase, "paused", "hudSync keeps paused phase until resumed or stopped");
+    // Stop task failure keeps the buttons and shows an inline error.
+    btn("Stop task").L.click[0](); await sleep(40);
+    assert.ok(btn("Resume") && btn("Stop task"), "failed stop keeps actions available");
+    assert.match(all(bot).map((e) => e.textContent).join(" "), /Could not stop/);
+    // Stop task success settles the card and clears pausedHud.
+    forgetFail = false;
+    btn("Stop task").L.click[0](); await sleep(40);
+    assert.equal(bot.dataset.state, "stopped");
+    assert.equal(w.ctx.inside("pausedHud"), false);
+  },
+  async "Models Refresh syncs capacity and model badges and ignores late results after sign-out"() {
+    const w = await open({ features: ["chat", "models"] });
+    const plain = w.ctx.fetch;
+    let modelCalls = 0, capResolve = null;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/models") { modelCalls++; return w.json({ models: [] }); }
+      if (url === "/api/models/capacity") return new Promise((r) => { capResolve = () => r(w.json({ gpu: "RTX", vram: { total: 8e9, free: 6e9, usable: 6.5e9, headroom: 5e9 }, ram: { total: 16e9, free: 8e9, usable: 10.5e9, headroom: 6e9 }, cores: 16, disk_free: 100e9, warnings: ["Low free memory"], fast_gpu_only: { max_bytes: 5e9, recommended: "7B", max_context: 16384, speed: "fast" }, hybrid_gpu_ram: { max_bytes: 12e9, recommended: "14B", max_context: 8192, speed: "mixed" }, ssd_stream_offline: { max_bytes: 50e9, recommended: "MoE", max_context: 4096, speed: "slow" } })); });
+      return plain(url, o);
+    };
+    const p = w.run("loadCapacity()");
+    assert.match(w.get("capacity-status").textContent, /Checking/);
+    capResolve();
+    await p;
+    assert.ok(all(w.get("capacity-now")).some((e) => /capacity-meter/.test(e.className || "")), "shows live headroom bars");
+    assert.ok(all(w.get("capacity-warnings")).some((e) => /^!\s+Low free memory/.test(e.textContent)), "warning has non-color prefix");
+    const mBefore = modelCalls;
+    const p2 = w.run("loadCapacity()");
+    w.run("me = null");
+    capResolve();
+    await p2;
+    assert.equal(modelCalls, mBefore, "no extra work after sign-out");
+    w.run('me = { name: "a", kind: "personal", features: ["chat", "models"] };');
+    const click = w.get("capacity-refresh").L.click[0]();
+    await sleep(10);
+    capResolve();
+    await click;
+    await sleep(20);
+    assert.equal(modelCalls, mBefore + 1, "Refresh also updates model Fit badges");
   },
   async "the size is shown before a download"() {
     const w = await open();
@@ -1225,7 +1402,7 @@ const tests = {
     assert.equal(w.log.openMics, 0);
     assert.equal(voiceCalls, 0);
     assert.equal(w.get("mic-switch").textContent, "Mic off");
-    assert.equal(w.get("mic-switch").getAttribute("aria-pressed"), "false");
+    assert.equal(w.get("mic-switch").getAttribute("aria-checked"), "false");
 
     // Mic off, then orb or Ctrl+M: getUserMedia not called and voice-state says Mic is off.
     const fetchesBefore = w.log.fetches.length;
@@ -1238,7 +1415,7 @@ const tests = {
     // Turn mic back on, converse + speak, turn mic off while speaking: stops speaking and mic stays closed.
     w.get("mic-switch").L.click[0]();
     assert.equal(w.get("mic-switch").textContent, "Mic on");
-    assert.equal(w.get("mic-switch").getAttribute("aria-pressed"), "true");
+    assert.equal(w.get("mic-switch").getAttribute("aria-checked"), "true");
     w.get("speak").checked = true;
     w.get("converse").checked = true;
     w.setChatReply(() => sse([{ done: true, text: "All good." }]));
@@ -1259,7 +1436,7 @@ const tests = {
     w.get("logout").L.click[0](); await sleep(30);
     w.get("login-form").L.submit[0]({ preventDefault() {} }); await sleep(60);
     assert.equal(w.get("mic-switch").textContent, "Mic off");
-    assert.equal(w.get("mic-switch").getAttribute("aria-pressed"), "false");
+    assert.equal(w.get("mic-switch").getAttribute("aria-checked"), "false");
     await mic(w);
     assert.equal(w.log.openMics, 0);
     assert.match(w.get("voice-state").textContent, /^Mic off/);

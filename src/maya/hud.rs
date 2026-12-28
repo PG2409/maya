@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const PHASES: [&str; 7] = ["ready", "listening", "thinking", "speaking", "confirm", "stopped", "off"];
+const PHASES: [&str; 8] = ["ready", "listening", "thinking", "speaking", "confirm", "paused", "stopped", "off"];
 /// The pill hides when the window stops reporting (closed or crashed).
 const STALE: Duration = Duration::from_secs(5);
 const MAX_CAPTION: usize = 300;
@@ -70,6 +70,22 @@ pub fn report(phase: &str, caption: &str, confirm: Option<(&str, &str, u64)>) ->
     h.caption = caption;
     h.seen = Some(Instant::now());
     Ok((h.stop_seq, std::mem::take(&mut h.decisions)))
+}
+
+/// Updates only the pill's phase and caption without draining pending user decisions.
+pub fn update_status(phase: &str, caption: &str) -> Result<u64, String> {
+    if !PHASES.contains(&phase) {
+        return Err("unknown phase".into());
+    }
+    let caption = clean(caption, MAX_CAPTION);
+    let mut h = HUD.lock().map_err(|_| "pill state poisoned".to_string())?;
+    if h.phase != phase || h.caption != caption || h.seen.is_none_or(|t| t.elapsed() >= STALE) {
+        h.version += 1;
+    }
+    h.phase = phase.to_string();
+    h.caption = caption;
+    h.seen = Some(Instant::now());
+    Ok(h.stop_seq)
 }
 
 /// What to draw, or None when the pill should be hidden.
@@ -142,6 +158,7 @@ pub fn label(phase: &str) -> &'static str {
         "thinking" => "Thinking...",
         "speaking" => "Speaking",
         "confirm" => "Confirm action",
+        "paused" => "Paused",
         "stopped" => "Stopped",
         _ => "Ready",
     }
@@ -284,8 +301,8 @@ pub mod overlay {
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, GetDC, GetDeviceCaps, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
-        BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HDC, LOGPIXELSX,
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDeviceCaps, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+        BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, LOGPIXELSX,
     };
     use windows_sys::Win32::Graphics::GdiPlus::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
@@ -318,9 +335,24 @@ pub mod overlay {
 
     struct Surface {
         dc: HDC,
+        bmp: HBITMAP,
         bits: *mut u8,
         w: i32,
         h: i32,
+    }
+
+    impl Drop for Surface {
+        fn drop(&mut self) {
+            // SAFETY: owns both the memory DC and the DIB bitmap created in `surface()`.
+            unsafe {
+                if !self.dc.is_null() {
+                    DeleteDC(self.dc);
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp);
+                }
+            }
+        }
     }
 
     thread_local! {
@@ -353,8 +385,11 @@ pub mod overlay {
                 return Err("Could not start Windows drawing (GDI+)".into());
             }
             let screen = GetDC(std::ptr::null_mut());
-            SCALE.set(GetDeviceCaps(screen, LOGPIXELSX as i32) as f32 / 96.0);
-            ReleaseDC(std::ptr::null_mut(), screen);
+            let dpi = if screen.is_null() { 0 } else { GetDeviceCaps(screen, LOGPIXELSX as i32) };
+            if !screen.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen);
+            }
+            SCALE.set(if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 });
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.style = CS_DBLCLKS;
             wc.lpfnWndProc = Some(wndproc);
@@ -469,9 +504,10 @@ pub mod overlay {
         if LAST.get() == now {
             return;
         }
-        LAST.set(now);
-        if let Err(e) = paint(hwnd, shape, v) {
-            eprintln!("status pill: {e}");
+        if paint(hwnd, shape, v).is_ok() {
+            LAST.set(now);
+        } else {
+            eprintln!("status pill: paint failed");
         }
     }
 
@@ -497,7 +533,7 @@ pub mod overlay {
                     return Err("Could not allocate the pill picture".into());
                 }
                 SelectObject(dc, bmp);
-                *slot = Some(Surface { dc, bits: bits as *mut u8, w, h });
+                *slot = Some(Surface { dc, bmp, bits: bits as *mut u8, w, h });
                 Result::Ok((dc, bits as *mut u8, w, h))
             }
         })
@@ -780,6 +816,10 @@ pub mod overlay {
                 ink.circle(cx, cy, 6.0, ACCENT, None);
                 ink.line(cx - 2.5, cy, cx + 2.5, cy, INK, 1.6);
             }
+            "paused" => {
+                ink.line(cx - 3.5, cy - 5.5, cx - 3.5, cy + 5.5, AMBER, 2.8);
+                ink.line(cx + 3.5, cy - 5.5, cx + 3.5, cy + 5.5, AMBER, 2.8);
+            }
             "stopped" => ink.circle(cx, cy, 5.0, MUTED, None),
             _ => ink.circle(cx, cy, 5.0, INK, Some(1.8)),
         }
@@ -945,5 +985,14 @@ mod tests {
         assert_eq!(mode(), OverlayMode::Guide);
         assert!(is_guide());
         set_mode(OverlayMode::Act);
+    }
+
+    #[test]
+    fn test_paused_phase_is_accepted_and_labelled() {
+        let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(label("paused"), "Paused");
+        report("paused", "You took over", None).expect("paused phase must be accepted");
+        assert_eq!(view().map(|(_, v)| v.phase), Some("paused".to_string()));
+        report("off", "", None).unwrap_or_default();
     }
 }

@@ -370,7 +370,10 @@ fn bench_avx2_expert_gemv_impl(
     let weights = Arc::new(experts);
     let x = Arc::new(vec![0.015f32; (blocks_per_row * 256).max(rows)]);
 
-    let threads = core_ids.len().max(1);
+    if core_ids.is_empty() {
+        return (0.0, 0.0);
+    }
+    let threads = core_ids.len();
     let total_rows = rows * 3;
     let chunk_rows = total_rows.div_ceil(threads);
     let rounds = 24usize;

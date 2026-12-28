@@ -58,6 +58,16 @@ fn workspace_path(raw: &str) -> Result<PathBuf, String> {
         path.canonicalize().map_err(|e| e.to_string())?
     } else {
         let parent = path.parent().ok_or("path has no parent")?;
+        // Walk up to the nearest existing ancestor and verify it stays inside `root`
+        // before creating any directories.
+        let mut ancestor = parent;
+        while !ancestor.exists() {
+            ancestor = ancestor.parent().ok_or("path has no existing ancestor")?;
+        }
+        let canon_ancestor = ancestor.canonicalize().map_err(|e| e.to_string())?;
+        if !canon_ancestor.starts_with(&root) {
+            return Err(format!("path is outside project root: {}", path.display()));
+        }
         let parent = if parent.exists() {
             parent.canonicalize().map_err(|e| e.to_string())?
         } else {

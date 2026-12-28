@@ -121,6 +121,8 @@ pub enum End {
     /// Everything is ready; what is left needs the user's own OK.
     Review(Gate),
     Stopped,
+    /// The person moved the mouse or pressed a key.
+    TookOver,
     Blocked(String),
     Failed(String),
     OutOfSteps,
@@ -134,6 +136,7 @@ pub fn end_message(end: &End) -> (&'static str, String) {
         End::Question(q) => ("question", q.clone()),
         End::Review(g) => ("review", format!("Ready for you to check. {} only after you approve: nothing has gone out yet.", g.what)),
         End::Stopped => ("stopped", "Stopped. You have the mouse and keyboard back. Say \u{201c}continue\u{201d} when Maya should carry on.".into()),
+        End::TookOver => ("paused", "You used the mouse or keyboard, so Maya paused. Resume when you are ready, say what to do differently, or stop the task.".into()),
         End::Blocked(e) => ("blocked", format!("Maya stopped: {e}. This session is flagged.")),
         End::Failed(e) => ("failed", format!("Maya stopped: {e}.")),
         End::OutOfSteps => ("stopped", format!("Maya did {MAX_STEPS} steps and is not finished. Say \u{201c}continue\u{201d} to let it go on from here.")),
@@ -142,7 +145,7 @@ pub fn end_message(end: &End) -> (&'static str, String) {
 
 /// Whether "continue" can pick this task up again.
 pub fn can_continue(end: &End) -> bool {
-    matches!(end, End::Stopped | End::Question(_) | End::OutOfSteps)
+    matches!(end, End::Stopped | End::TookOver | End::Question(_) | End::OutOfSteps)
 }
 
 // ---------- the model's reply ----------
@@ -240,6 +243,9 @@ fn drawing_height(rect: [i32; 4]) -> i32 {
 /// The model's plan, "roof: line 30 20 50 5 70 20; box 1 2 3 4" on each line -> one list of points in
 /// pixels for each stroke of the pencil. A line that can't be read is left out; the rest is still a picture.
 fn strokes(plan: &str, width: i32, height: i32) -> Vec<Vec<(i32, i32)>> {
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
     let unit = f64::from(width) / 100.0;
     let at = |x: f64, y: f64| ((x * unit).round().clamp(0.0, f64::from(width - 1)) as i32, (y * unit).round().clamp(0.0, f64::from(height - 1)) as i32);
     let mut out: Vec<Vec<(i32, i32)>> = Vec::new();
@@ -493,6 +499,65 @@ pub enum PauseCause {
     UserPaused,
 }
 
+/// Tells the person's hand from Maya's own moves.
+pub struct Hand {
+    rest: (i32, i32),
+    /// Keys that were down before the task began, until they come up.
+    old: Vec<u16>,
+    down: bool,
+}
+
+impl Hand {
+    pub fn new(rest: (i32, i32), down: Vec<u16>) -> Self {
+        Self { rest, old: down, down: false }
+    }
+
+    /// One look, some 20 ms after the one before. `cursor` is `None` while Maya moves the mouse herself.
+    pub fn took_over(&mut self, cursor: Option<(i32, i32)>, keys: &[u16]) -> bool {
+        self.old.retain(|k| keys.contains(k));
+        let down = keys.iter().any(|k| !self.old.contains(k));
+        // Maya's own taps go down and up in one call, so two looks in a row never both see one.
+        let held = down && self.down;
+        self.down = down;
+        held || cursor.is_some_and(|c| mouse_took_over(self.rest, c))
+    }
+
+    /// Where Maya left the mouse.
+    pub fn moved_by_maya(&mut self, to: (i32, i32)) {
+        self.rest = to;
+    }
+}
+
+/// One top-level window, as Windows describes it.
+#[derive(Clone, Copy)]
+struct Facts<'a> {
+    title: &'a str,
+    visible: bool,
+    minimized: bool,
+    /// Drawn nowhere: a suspended Store app, or a window on another virtual desktop.
+    cloaked: bool,
+    tool: bool,
+    size: (i32, i32),
+}
+
+/// Whether the person sees this as an open app window.
+fn is_app_window(w: &Facts) -> bool {
+    let title = w.title.trim_matches(|c: char| c.is_whitespace() || c == '\u{200b}');
+    w.visible && !w.minimized && !w.cloaked && !w.tool && w.size.0 >= 100 && w.size.1 >= 60 && !title.is_empty() && !is_maya_window(title) && title != "Program Manager"
+}
+
+/// What the person wants changed, in "continue, but use the blue one".
+pub fn steering(text: &str) -> Option<String> {
+    let text = text.trim();
+    let rest = ["continue", "resume", "carry on"].iter().find_map(|w| strip_ci(text, w))?;
+    let after = rest.trim_start_matches([',', ':']).trim_start();
+    let change = ["but ", "and "].iter().find_map(|w| strip_ci(after, w)).unwrap_or(after).trim();
+    // "continue the story" is an ordinary message: a comma, a colon or "but" makes it an instruction.
+    let marked = rest.starts_with([',', ':']) || strip_ci(rest.trim_start(), "but ").is_some();
+    let lower_change = change.to_ascii_lowercase();
+    (marked && !change.is_empty() && !["but", "and"].contains(&lower_change.as_str())).then(|| change.to_string())
+}
+
 /// Physical mouse movement past this deadband (in px) pauses automation as user takeover.
 pub const TAKEOVER_DEADBAND_PX: i32 = 24;
 
@@ -505,22 +570,17 @@ pub fn mouse_took_over(injected: (i32, i32), actual: (i32, i32)) -> bool {
 /// skipping empty-title windows and Chrome profile-picker traps.
 pub fn find_open_browser(app_name: &str, obs: &Observation) -> Option<usize> {
     let lower = app_name.trim().to_ascii_lowercase();
-    let needle = if lower.contains("chrome") {
-        "chrome"
-    } else if lower.contains("edge") {
-        "edge"
-    } else if lower.contains("firefox") {
-        "firefox"
-    } else {
-        return None;
+    let needle = match lower.as_str() {
+        "chrome" | "google chrome" => "google chrome",
+        "edge" | "microsoft edge" => "microsoft edge",
+        "firefox" | "mozilla firefox" => "mozilla firefox",
+        _ => return None,
     };
     obs.windows.iter().position(|title| {
-        let t = title.trim().to_ascii_lowercase();
-        !t.is_empty()
-            && !off_limits(title, "")
-            && !t.contains("who's using chrome")
-            && !t.contains("choose a profile")
-            && t.contains(needle)
+        // Edge writes a zero-width space into its own name.
+        let t = title.replace('\u{200b}', "").trim().to_ascii_lowercase();
+        // A browser puts its name last; a file or a page may only talk about one.
+        !off_limits(title, "") && !t.contains("who's using chrome") && !t.contains("choose a profile") && t.ends_with(needle)
     }).map(|i| i + 1)
 }
 
@@ -849,6 +909,26 @@ pub fn reply_tokens(system: &str) -> usize {
     if system.starts_with(&DRAW_RULES[..30]) { 1000 } else { 300 }
 }
 
+/// Whether the window names enough of its own controls to choose the next step from the list alone. With icons
+/// among them the model may ask for the picture (`ICONS`), and gets it when its answer needs one.
+fn names_enough(obs: &Observation) -> bool {
+    let named = |e: &&Element| e.kind != "Text" && !(e.name.trim().is_empty() && e.value.trim().is_empty());
+    let frame = |e: &&Element| ["minimize", "maximize", "restore", "close"].contains(&e.name.trim().to_lowercase().as_str());
+    obs.elements.iter().all(|e| e.kind != "Canvas") && obs.elements.iter().filter(named).filter(|e| !frame(e)).count() >= 3
+}
+
+/// Measured (docs/PARETO.md): named items are found as before, and most icons lead to `look()` instead of a guess.
+const ICONS: &str = "\n(No picture is attached. An item named \u{201c}\u{201d} is an icon that you can't identify from this list. When the task needs a button that no name in the list clearly matches, the only right reply is Action: look(), which shows you the picture. Never guess.)\n";
+
+/// Whether an answer given without the picture can't be trusted: no action (`look()` is none), a question, or an item without a name.
+fn needs_picture(reply: &str, obs: &Observation) -> bool {
+    match parse_reply(reply) {
+        Ok((_, Step::Click(n) | Step::DoubleClick(n) | Step::RightClick(n))) => obs.elements.get(n - 1).is_none_or(|e| e.name.trim().is_empty() && e.value.trim().is_empty()),
+        Ok((_, step)) => matches!(step, Step::AskUser(_)),
+        Err(p) => !matches!(p, Problem::Blocked(_)),
+    }
+}
+
 /// Whether the list names everything that can be clicked, so that a picture adds only waiting. The window's
 /// own buttons prove nothing: an app that describes nothing still has them.
 fn list_says_all(obs: &Observation) -> bool {
@@ -915,6 +995,10 @@ pub trait Host {
     fn act(&mut self, step: &Step, obs: &Observation) -> Result<(), String>;
     /// Esc, the pill's Stop, or the person watching went away.
     fn stopped(&mut self) -> bool;
+    /// Whether it was the person's own mouse or keyboard that stopped it.
+    fn took_over(&mut self) -> bool {
+        false
+    }
     /// Shows one step before it runs; false when nobody is watching any more.
     fn report(&mut self, n: usize, thought: &str, did: &str) -> bool;
     /// What the screen showed after step `n`.
@@ -1024,18 +1108,36 @@ fn pick_chat(name: &str, obs: &Observation) -> Result<usize, String> {
 /// The open_chat skill: brings WhatsApp to the front, replaces the search text with the name, then
 /// clicks the matching chat it reads on the screen. Err is a question for the user.
 fn open_chat(name: &str, host: &mut dyn Host) -> Result<String, String> {
+    if host.stopped() {
+        return Err("stopped".into());
+    }
     let mut obs = host.observe()?;
+    if host.stopped() {
+        return Err("stopped".into());
+    }
     if !is_whatsapp(&obs) {
         host.act(&Step::Open(Action::Installed("WhatsApp".into(), String::new())), &obs)?;
+        if host.stopped() {
+            return Err("stopped".into());
+        }
         host.act(&Step::Wait, &obs)?;
+        if host.stopped() {
+            return Err("stopped".into());
+        }
         obs = host.observe()?;
     }
     // ctrl+a: whatever an earlier search left in the box is replaced, not added to.
     for step in [Step::Key("ctrl+f".into()), Step::Key("ctrl+a".into()), Step::Type(name.to_string()), Step::Wait] {
+        if host.stopped() {
+            return Err("stopped".into());
+        }
         if !is_whatsapp(&obs) {
             return Err("WhatsApp did not come to the front, so Maya typed nothing.".into());
         }
         host.act(&step, &obs)?;
+        if host.stopped() {
+            return Err("stopped".into());
+        }
         obs = host.observe()?;
     }
     let i = pick_chat(name, &obs)?;
@@ -1045,9 +1147,18 @@ fn open_chat(name: &str, host: &mut dyn Host) -> Result<String, String> {
         let named = |e: &Element| e.center().0 > list_ends && e.kind != "ListItem" && plain(&e.name).starts_with(&plain(name));
         is_whatsapp(o) && o.elements.iter().filter(|e| named(e)).min_by_key(|e| e.rect[1]).is_some_and(|e| o.elements.iter().map(|x| x.rect[1] + x.rect[3]).max().is_some_and(|b| e.center().1 < b / 4))
     };
+    if host.stopped() {
+        return Err("stopped".into());
+    }
     host.act(&Step::Click(i + 1), &obs)?;
     for _ in 0..3 {
+        if host.stopped() {
+            return Err("stopped".into());
+        }
         host.act(&Step::Wait, &obs)?;
+        if host.stopped() {
+            return Err("stopped".into());
+        }
         obs = host.observe()?;
         if is_open(&obs) {
             return Ok(format!("Opened the chat with {name}"));
@@ -1095,6 +1206,13 @@ fn back_and_forth(seen: &[String]) -> bool {
 /// Runs one allowed task to its end. `history` holds the steps of an earlier part of it, if the
 /// user took over, and afterwards the steps so far.
 pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> End {
+    match steps(task, history, host) {
+        End::Stopped if host.took_over() => End::TookOver,
+        end => end,
+    }
+}
+
+fn steps(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> End {
     if history.iter().any(|h| !is_note(h)) {
         history.push(TOOK_OVER.into());
     }
@@ -1125,7 +1243,8 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
             Err(e) => return End::Failed(format!("could not read the screen ({e})")),
         };
         // Reading a picture can take many seconds. After a step that can't be seen to have worked, it is worth them.
-        let words_do = sure && list_says_all(&obs);
+        let words_do = sure && names_enough(&obs);
+        let icons = words_do && obs.picture.is_some() && !list_says_all(&obs);
         let listed;
         let shown = if words_do {
             listed = Observation { picture: None, ..obs.clone() };
@@ -1133,8 +1252,15 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
         } else {
             &obs
         };
-        let (system, user) = prompt(task, history, shown);
-        let reply = match host.think(&system, &user, shown.picture.as_deref()) {
+        let (system, mut user) = prompt(task, history, shown);
+        if icons {
+            user = user.replacen("\nDone so far:\n", &format!("{ICONS}\nDone so far:\n"), 1);
+        }
+        let mut answer = host.think(&system, &user, shown.picture.as_deref());
+        if icons && !host.stopped() && answer.as_ref().is_ok_and(|r| needs_picture(r, &obs)) {
+            answer = host.think(&system, &prompt(task, history, &obs).1, obs.picture.as_deref());
+        }
+        let reply = match answer {
             Ok(r) => r,
             Err(_) if host.stopped() => return End::Stopped, // Esc cancelled the answer
             Err(e) => return End::Failed(format!("the model could not answer ({e})")),
@@ -1204,10 +1330,22 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
         };
         if let Some(name) = open_name {
             if let Some(k) = find_open_browser(name, &obs) {
-                let _ = host.act(&Step::Switch(k), &obs);
-                let _ = host.act(&Step::Key("ctrl+t".into()), &obs);
-                let _ = host.act(&Step::Key("ctrl+l".into()), &obs);
-                history.push(format!("Switched to open {name} (window {k}) and opened a new tab"));
+                match new_tab(k, &obs, host) {
+                    Ok(after) => {
+                        host.checked(n, true, "a new tab is open", &after);
+                        history.push(format!("Switched to the open {name} and opened a new tab"));
+                        (next, sure, open_fails) = (Some(after), true, 0);
+                    }
+                    Err(_) if host.stopped() => return End::Stopped,
+                    Err(e) => {
+                        host.checked(n, false, &e, &obs);
+                        history.push(format!("Open {name} (failed: {e})"));
+                        open_fails += 1;
+                        if open_fails >= 3 {
+                            return End::Failed("Maya could not bring your browser to the front after trying 3 times. Click its window once, then try again.".into());
+                        }
+                    }
+                }
                 before = Some(obs);
                 no_progress = 0;
                 continue;
@@ -1219,6 +1357,7 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
                     chat = Some(who.clone());
                     history.push(m);
                 }
+                Err(_) if host.stopped() => return End::Stopped,
                 Err(q) => return End::Question(q),
             }
             continue;
@@ -1268,6 +1407,7 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
             Ok(()) => {
                 let (after, ok, seen) = match look_after(&step, &obs, host) {
                     Ok(v) => v,
+                    Err(_) if host.stopped() => return End::Stopped,
                     Err(e) => return End::Failed(format!("could not read the screen ({e})")),
                 };
                 host.checked(n, ok, &seen, &after);
@@ -1334,6 +1474,19 @@ pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> E
         before = Some(obs);
     }
     End::OutOfSteps
+}
+
+/// Brings window `k`, an open browser, to the front and opens a new tab in it.
+fn new_tab(k: usize, obs: &Observation, host: &mut dyn Host) -> Result<Observation, String> {
+    host.act(&Step::Switch(k), obs)?;
+    // The keys go to the window that is in front in the look they are given, so that has to be a new one.
+    let there = host.observe()?;
+    if obs.handles.get(k - 1).is_some_and(|h| there.handles.first() != Some(h)) {
+        return Err("the browser did not come to the front".into());
+    }
+    host.act(&Step::Key("ctrl+t".into()), &there)?;
+    host.act(&Step::Key("ctrl+l".into()), &there)?;
+    host.observe()
 }
 
 /// Looks after a step, a second time when the first shows nothing yet.
@@ -1517,7 +1670,7 @@ $cond = New-Object Windows.Automation.AndCondition((New-Object Windows.Automatio
 $n = 0; foreach ($e in $A::FromHandle([IntPtr]{HWND}).FindAll([Windows.Automation.TreeScope]::Descendants, $cond)) { \
 $r = $e.Current.BoundingRectangle; if ($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4) { continue }; \
 $kind = $e.Current.ControlType.ProgrammaticName -replace 'ControlType\\.', ''; $name = Clean $e.Current.Name; \
-if ($kind -eq 'Group') { $kind = 'Canvas'; $r.Intersect([Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($e).Current.BoundingRectangle); if ($r.IsEmpty) { continue } }; \
+if ($kind -eq 'Group') { $kind = 'Canvas'; $r.Intersect([Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($e).Current.BoundingRectangle); if ($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4) { continue } }; \
 if (-not $name -and $kind -ne 'Edit' -and $kind -ne 'Document') { continue }; \
 $val = ''; if (($kind -eq 'Edit' -or $kind -eq 'Document') -and -not $e.Current.IsPassword) { $p = $null; \
 if ($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $val = $p.Current.Value } \
@@ -1540,7 +1693,7 @@ if ($eng) { foreach ($ln in (Wait-Op ($eng.RecognizeAsync($sb)) ([Windows.Media.
 $x1 = 1e9; $y1 = 1e9; $x2 = -1e9; $y2 = -1e9; foreach ($w in $ln.Words) { $b = $w.BoundingRect; $x1 = [Math]::Min($x1, $b.X); $y1 = [Math]::Min($y1, $b.Y); $x2 = [Math]::Max($x2, $b.X + $b.Width); $y2 = [Math]::Max($y2, $b.Y + $b.Height) }; \
 \"O`t$(Clean $ln.Text)`t$([int]($x1 + {L}))`t$([int]($y1 + {T}))`t$([int]($x2 - $x1))`t$([int]($y2 - $y1))\" } } \
 } catch { \"X`t\" + (Clean $_.Exception.Message) }; \
-if ({PIC}) { $s = [Math]::Min(1.0, 1024.0 / [Math]::Max($bmp.Width, $bmp.Height)); $small = New-Object System.Drawing.Bitmap $bmp, ([int]($bmp.Width * $s)), ([int]($bmp.Height * $s)); \
+if ({PIC}) { $s = [Math]::Min(1.0, 1024.0 / [Math]::Max($bmp.Width, $bmp.Height)); $small = New-Object System.Drawing.Bitmap $bmp, ([Math]::Max(1, [int]($bmp.Width * $s))), ([Math]::Max(1, [int]($bmp.Height * $s))); \
 $ps = New-Object System.IO.MemoryStream; $small.Save($ps, [System.Drawing.Imaging.ImageFormat]::Png); \"I`t\" + [Convert]::ToBase64String($ps.ToArray()) }";
 
 /// The picture is taken by the script itself, or handed to it (one without Maya's windows in it).
@@ -1619,7 +1772,7 @@ fn short(s: &str, n: usize) -> String {
 // ---------- the real mouse and keyboard ----------
 
 #[cfg(windows)]
-pub use win::{bring, look_at, see_screen, Desk};
+pub use win::{bring, browser_tab, look_at, see_screen, Desk};
 
 /// The words for a model that was asked about the screen.
 #[cfg(any(windows, test))]
@@ -1648,11 +1801,11 @@ fn screen_words(windows: &[String], process: &str, items: &[Element]) -> String 
 
 #[cfg(windows)]
 mod win {
-    use super::{is_maya_window, off_limits, vk, Action, Element, Observation, Step};
+    use super::{is_app_window, is_maya_window, off_limits, vk, Action, Element, Facts, Hand, Observation, Step};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -1661,8 +1814,8 @@ mod win {
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_ESCAPE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        SetCursorPos, SetForegroundWindow, SetProcessDPIAware, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW,
+        BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        SetCursorPos, SetForegroundWindow, SetProcessDPIAware, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     /// Windows a task may see: at most this many in the list.
@@ -1684,23 +1837,81 @@ mod win {
 
     /// Ordinary app windows, front to back.
     fn app_windows() -> Vec<(HWND, String)> {
+        windows(false, MAX_WINDOWS)
+    }
+
+    fn enum_top_windows() -> Vec<HWND> {
+        unsafe extern "system" fn cb(h: HWND, param: LPARAM) -> i32 {
+            let out = unsafe { &mut *(param as *mut Vec<HWND>) };
+            out.push(h);
+            1
+        }
         let mut out = Vec::new();
-        // SAFETY: plain window enumeration; every handle comes from the system.
-        unsafe {
-            let mut h = GetTopWindow(std::ptr::null_mut());
-            while !h.is_null() && out.len() < MAX_WINDOWS {
+        // SAFETY: `EnumWindows` invokes `cb` synchronously with `out` still alive on this stack.
+        unsafe { EnumWindows(Some(cb), &mut out as *mut Vec<HWND> as LPARAM) };
+        out
+    }
+
+    /// `minimized`: also those on the taskbar only.
+    fn windows(minimized: bool, most: usize) -> Vec<(HWND, String)> {
+        let mut out = Vec::new();
+        // Snapshot HWNDs via EnumWindows so concurrent Z-order changes can never loop or skip.
+        for h in enum_top_windows() {
+            if out.len() >= most {
+                break;
+            }
+            // SAFETY: handles came from EnumWindows on this thread; plain value queries.
+            unsafe {
                 let mut cloaked = 0u32;
                 DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut core::ffi::c_void, 4);
-                let r = rect(h);
-                let t = title(h);
+                let (r, t, small) = (rect(h), title(h), IsIconic(h) != 0);
                 let tool = (GetWindowLongW(h, GWL_EXSTYLE) as u32) & WS_EX_TOOLWINDOW != 0;
-                if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && cloaked == 0 && !tool && !t.trim().is_empty() && r[2] >= 100 && r[3] >= 60 && !is_maya_window(&t) && t != "Program Manager" {
+                // A minimized window has no size worth asking for.
+                let size = if small && minimized { (i32::MAX, i32::MAX) } else { (r[2], r[3]) };
+                if is_app_window(&Facts { title: &t, visible: IsWindowVisible(h) != 0, minimized: small && !minimized, cloaked: cloaked != 0, tool, size }) {
                     out.push((h, t));
                 }
-                h = GetWindow(h, GW_HWNDNEXT);
             }
         }
         out
+    }
+
+    /// Opens a new tab in this browser if it runs already, also when it is minimized. Starting it a second time
+    /// opens another window, or its page for choosing a profile.
+    pub fn browser_tab(name: &str) -> bool {
+        // SAFETY: process-wide DPI awareness, as for a task.
+        unsafe { SetProcessDPIAware() };
+        let wins = windows(true, 200);
+        let seen = Observation { windows: wins.iter().map(|w| w.1.clone()).collect(), ..Observation::default() };
+        let Some(k) = super::find_open_browser(name, &seen) else { return false };
+        bring(wins[k - 1].0 as isize).is_ok() && press("ctrl+t").is_ok()
+    }
+
+    fn cursor() -> (i32, i32) {
+        let mut p = POINT { x: 0, y: 0 };
+        // SAFETY: p is a valid POINT.
+        unsafe { GetCursorPos(&mut p) };
+        (p.x, p.y)
+    }
+
+    /// Keys that are down now. Left out: mouse buttons, Esc (it has its own meaning), the code Maya's typing
+    /// uses, and the volume and media keys, which don't take anything over.
+    fn keys_down() -> Vec<u16> {
+        // SAFETY: reads the key state; no pointers.
+        let down = |k: &u16| unsafe { GetAsyncKeyState(i32::from(*k)) } as u16 & 0x8000 != 0;
+        (0x08..=0xFEu16).filter(|k| *k != VK_ESCAPE && *k != 0xE7 && !(0xA6..=0xB7).contains(k)).filter(down).collect()
+    }
+
+    fn press(combo: &str) -> Result<(), String> {
+        let codes: Vec<(u16, bool)> = combo.split('+').filter_map(vk).collect();
+        let ext = |e: bool| if e { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        let up: Vec<INPUT> = codes.iter().rev().map(|&(c, e)| key(c, 0, ext(e) | KEYEVENTF_KEYUP)).collect();
+        let mut seq: Vec<INPUT> = codes.iter().map(|&(c, e)| key(c, 0, ext(e))).collect();
+        seq.extend(&up);
+        send(&seq).inspect_err(|_| {
+            // Windows may have taken only the first of them: no key of Maya's stays down.
+            let _ = send(&up);
+        })
     }
 
     fn send(inputs: &[INPUT]) -> Result<(), String> {
@@ -1723,6 +1934,11 @@ mod win {
 
     /// Brings `h` to the front; false if Windows refused, so no input goes to the wrong window.
     fn focus(h: HWND) -> bool {
+        // A busy computer needs more than one try and more than a moment: about a second in all.
+        (0..5).any(|_| try_focus(h))
+    }
+
+    fn try_focus(h: HWND) -> bool {
         // SAFETY: h came from window enumeration; the threads come from the system. Joining the
         // front window's input thread lets this background process move the focus. The old Alt
         // tap put many apps into menu mode, so the next typed letters went to the menu.
@@ -1806,12 +2022,17 @@ mod win {
             let _unseen = Unseen::start();
             Shot::take(area)?
         };
-        let mut pid = 0u32;
-        // SAFETY: as in `read`.
-        unsafe { GetWindowThreadProcessId(front, &mut pid) };
-        // Read at full size: small letters are lost in the smaller picture.
-        let raw = crate::maya::computer::powershell_fed(&super::script(super::GRAB_FED, front as isize, pid, area, false), shot.encode(i32::MAX, Kind::Png)?, 30)?;
-        let (process, items, _) = super::parse_observation(&raw);
+        let (process, items) = if front.is_null() {
+            (String::new(), Vec::new())
+        } else {
+            let mut pid = 0u32;
+            // SAFETY: as in `read`.
+            unsafe { GetWindowThreadProcessId(front, &mut pid) };
+            // Read at full size: small letters are lost in the smaller picture.
+            let raw = crate::maya::computer::powershell_fed(&super::script(super::GRAB_FED, front as isize, pid, area, false), shot.encode(i32::MAX, Kind::Png)?, 30)?;
+            let (process, items, _) = super::parse_observation(&raw);
+            (process, items)
+        };
         let titles: Vec<String> = wins.into_iter().map(|w| w.1).collect();
         let picture = picture.then(|| shot.encode(LONGEST, Kind::Png)).transpose()?;
         Ok((super::screen_words(&titles, &process, &items), picture))
@@ -1825,10 +2046,16 @@ mod win {
         }
     }
 
+    /// Whether Maya moves the mouse at this moment, and where she left it since the last look.
+    type MayasMouse = (bool, Option<(i32, i32)>);
+
     /// The real computer for one task: watches Esc, puts Maya's windows aside and brings them back.
     pub struct Desk {
         esc: Arc<AtomicBool>,
         done: Arc<AtomicBool>,
+        /// The person took the mouse or keyboard back.
+        taken: Arc<AtomicBool>,
+        mouse: Arc<Mutex<MayasMouse>>,
         hidden: Vec<isize>,
     }
 
@@ -1852,19 +2079,53 @@ mod win {
                 }
             });
             let mut hidden = Vec::new();
-            // SAFETY: window enumeration and minimising Maya's own visible windows.
-            unsafe {
-                let mut h = GetTopWindow(std::ptr::null_mut());
-                while !h.is_null() {
+            for h in enum_top_windows() {
+                // SAFETY: handles came from EnumWindows; minimizing in a separate pass avoids mutating Z-order mid-walk.
+                unsafe {
                     if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && is_maya_window(&title(h)) {
                         ShowWindow(h, SW_MINIMIZE);
                         hidden.push(h as isize);
                     }
-                    h = GetWindow(h, GW_HWNDNEXT);
                 }
             }
             std::thread::sleep(Duration::from_millis(300));
-            Desk { esc, done, hidden }
+            Desk { esc, done, taken: Arc::default(), mouse: Arc::default(), hidden }
+        }
+
+        /// From now on the person's own mouse or keyboard stops the task, as Esc does.
+        /// shortcut: while Maya draws, only a key or Esc is seen, compare with the stroke when that is not enough.
+        pub fn watch_hand(&self) {
+            let (esc, done, taken, mouse) = (self.esc.clone(), self.done.clone(), self.taken.clone(), self.mouse.clone());
+            std::thread::spawn(move || {
+                // The hand is still on its way from the button that allowed the task.
+                for _ in 0..75 {
+                    if done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let mut hand = Hand::new(cursor(), keys_down());
+                while !done.load(Ordering::SeqCst) {
+                    let at = {
+                        // Held while reading, so a move of Maya's can't begin in between.
+                        let mut m = mouse.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(to) = m.1.take() {
+                            hand.moved_by_maya(to);
+                        }
+                        (!m.0).then(cursor)
+                    };
+                    if hand.took_over(at, &keys_down()) {
+                        taken.store(true, Ordering::SeqCst);
+                        esc.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+        }
+
+        pub fn took_over(&self) -> bool {
+            self.taken.load(Ordering::SeqCst)
         }
 
         /// A small picture of the window Maya works in, for the user.
@@ -1892,10 +2153,26 @@ mod win {
                     front_or_err(h as HWND)?;
                 }
             }
+            let mouse = |now: MayasMouse| *self.mouse.lock().unwrap_or_else(PoisonError::into_inner) = now;
+            if matches!(step, Step::Click(_) | Step::DoubleClick(_) | Step::RightClick(_) | Step::Scroll(_) | Step::Draw(_)) {
+                mouse((true, None));
+                let done = self.input(step, obs);
+                mouse((false, Some(cursor())));
+                done?;
+            } else {
+                self.input(step, obs)?;
+            }
+            // Let the app redraw before the next look.
+            std::thread::sleep(Duration::from_millis(if matches!(step, Step::Open(_)) { 2500 } else { 700 }));
+            Ok(())
+        }
+
+        fn input(&self, step: &Step, obs: &Observation) -> Result<(), String> {
+            let target_h = obs.handles.first().map_or(std::ptr::null_mut(), |&h| h as HWND);
             match step {
-                Step::Click(n) => click(&obs.elements[n - 1], MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1)?,
-                Step::DoubleClick(n) => click(&obs.elements[n - 1], MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 2)?,
-                Step::RightClick(n) => click(&obs.elements[n - 1], MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 1)?,
+                Step::Click(n) => click(target_h, &obs.process, &obs.elements[n - 1], MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1)?,
+                Step::DoubleClick(n) => click(target_h, &obs.process, &obs.elements[n - 1], MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 2)?,
+                Step::RightClick(n) => click(target_h, &obs.process, &obs.elements[n - 1], MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 1)?,
                 Step::Type(s) => {
                     let h = obs.handles.first().map_or(std::ptr::null_mut(), |&h| h as HWND);
                     let esc = Arc::clone(&self.esc);
@@ -1922,7 +2199,7 @@ mod win {
                     let tool = c.name.to_lowercase();
                     if !tool.contains("pencil") && !tool.contains("brush") {
                         if let Some(pencil) = obs.elements.iter().find(|e| e.name == "Pencil") {
-                            click(pencil, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1)?;
+                            click(target_h, &obs.process, pencil, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1)?;
                             std::thread::sleep(Duration::from_millis(300));
                         }
                     }
@@ -1934,13 +2211,7 @@ mod win {
                         }
                     }
                 }
-                Step::Key(combo) => {
-                    let codes: Vec<(u16, bool)> = combo.split('+').filter_map(vk).collect();
-                    let ext = |e: bool| if e { KEYEVENTF_EXTENDEDKEY } else { 0 };
-                    let mut seq: Vec<INPUT> = codes.iter().map(|&(c, e)| key(c, 0, ext(e))).collect();
-                    seq.extend(codes.iter().rev().map(|&(c, e)| key(c, 0, ext(e) | KEYEVENTF_KEYUP)));
-                    send(&seq)?;
-                }
+                Step::Key(combo) => press(combo)?,
                 Step::Scroll(down) => {
                     if let Some(&h) = obs.handles.first() {
                         let r = rect(h as HWND);
@@ -1968,8 +2239,6 @@ mod win {
                 Step::Note(_) | Step::Done(_) | Step::AskUser(_) => {}
                 Step::OpenChat(_) => return Err("open_chat runs as several checked steps in the task loop".into()),
             }
-            // Let the app redraw before the next look.
-            std::thread::sleep(Duration::from_millis(if matches!(step, Step::Open(_)) { 2500 } else { 700 }));
             Ok(())
         }
     }
@@ -2019,20 +2288,31 @@ mod win {
         Ok(true)
     }
 
-    /// Clicks the middle of an item, but only if what is there now is not Maya or an off-limits window.
-    fn click(e: &Element, down: u32, up: u32, times: usize) -> Result<(), String> {
+    /// Clicks the middle of an item, only if the allowed target window itself is still in front
+    /// and directly under the cursor (blocking pop-over / off-limits window races).
+    fn click(target: HWND, target_proc: &str, e: &Element, down: u32, up: u32, times: usize) -> Result<(), String> {
         let (x, y) = e.center();
-        // SAFETY: WindowFromPoint/GetAncestor take plain values; SetCursorPos moves the cursor.
-        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        let t = title(root);
-        if !root.is_null() && off_limits(&t, "") {
-            return Err(format!("\u{201c}{t}\u{201d} is in the way there"));
-        }
-        // SAFETY: as above.
+        let verify = || -> Result<(), String> {
+            // SAFETY: WindowFromPoint/GetAncestor/GetForegroundWindow take plain values.
+            let (front, root) = unsafe { (GetForegroundWindow(), GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT)) };
+            let t = title(root);
+            if !root.is_null() && off_limits(&t, target_proc) {
+                return Err(format!("\u{201c}{t}\u{201d} is in the way there"));
+            }
+            if !target.is_null() && (front != target || root != target) {
+                return Err(format!("\u{201c}{t}\u{201d} moved in front before clicking, so Maya did not click"));
+            }
+            Ok(())
+        };
+        verify()?;
+        // SAFETY: moves the cursor to the verified element center.
         unsafe { SetCursorPos(x, y) };
         std::thread::sleep(Duration::from_millis(60));
         for _ in 0..times {
-            send(&[mouse(down, 0), mouse(up, 0)])?;
+            verify()?;
+            send(&[mouse(down, 0), mouse(up, 0)]).inspect_err(|_| {
+                let _ = send(&[mouse(up, 0)]);
+            })?;
             std::thread::sleep(Duration::from_millis(60));
         }
         Ok(())
@@ -2041,9 +2321,11 @@ mod win {
     impl Drop for Desk {
         fn drop(&mut self) {
             self.done.store(true, Ordering::SeqCst);
+            // Someone who is typing keeps the keyboard.
+            let how = if self.took_over() { SW_SHOWNOACTIVATE } else { SW_RESTORE };
             for &h in &self.hidden {
                 // SAFETY: restores the windows this task minimised.
-                unsafe { ShowWindow(h as HWND, SW_RESTORE) };
+                unsafe { ShowWindow(h as HWND, how) };
             }
         }
     }
@@ -2977,7 +3259,8 @@ mod tests {
             f.looked
         };
         assert_eq!(ask(full.clone(), false), [(false, false), (false, false)]);
-        assert_eq!(ask([full.clone(), vec![el("Button", "")]].concat(), false), [(true, true), (true, true)]);
+        // Replaced 2026-12-27 at the owner's request: one icon without a name no longer costs a picture at every step.
+        assert_eq!(ask([full.clone(), vec![el("Button", "")]].concat(), false), [(false, false), (false, false)]);
         assert_eq!(ask(full, true)[..2], [(false, false), (true, true)], "a step that changed nothing: now it looks");
     }
 
@@ -2986,5 +3269,130 @@ mod tests {
         assert!(!mouse_took_over((100, 100), (124, 124)));
         assert!(mouse_took_over((100, 100), (125, 100)));
         assert!(mouse_took_over((100, 100), (100, 75)));
+    }
+
+    #[test]
+    fn test_the_picture_comes_when_the_answer_needs_it() {
+        let el = |kind: &str, name: &str| Element { kind: kind.into(), name: name.into(), rect: [10, 10, 50, 25], ..Default::default() };
+        let list = vec![el("Button", "New"), el("Button", "Save"), el("Edit", "File name"), el("Button", "")];
+        let screen = |elements: Vec<Element>| Observation { picture: Some(vec![1]), elements, ..obs() };
+        let ask = |elements: Vec<Element>, first: &'static str| {
+            let mut f = fake(vec![first, "Action: click(2)", "Action: done(\"ok\")"]);
+            f.screen = screen(elements);
+            (run_task("save it", &mut f), f.looked, f.acted)
+        };
+        // It asks for the picture, points at an icon it can't tell apart, or finds nothing: it gets the picture for the same step.
+        for first in ["Action: look()", "Action: click(4)", "Action: click(9)", "Action: ask_user(\"Which button?\")"] {
+            let (end, looked, acted) = ask(list.clone(), first);
+            assert_eq!(looked[..2], [(false, false), (true, true)], "{first}");
+            assert_eq!((end, acted), (End::Done("ok".into()), vec![Step::Click(2)]), "{first}");
+        }
+        // A long list is still a list.
+        let long: Vec<Element> = (0..MAX_UIA).map(|i| el("Button", &format!("b{i}"))).collect();
+        assert_eq!(ask(long, "Action: click(1)").1[0], (false, false));
+        // An app that names nothing of its own needs the picture at once, and so does a drawing.
+        assert_eq!(ask(vec![el("Button", "Close"), el("Text", "a chat")], "Action: click(2)").1[0], (true, true));
+        assert_eq!(ask([list, vec![el("Canvas", "Picture")]].concat(), "Action: click(1)").1[0], (true, true));
+    }
+
+    #[test]
+    fn test_hidden_and_nameless_windows_are_no_app_windows() {
+        let w = Facts { title: "Inbox - Outlook", visible: true, minimized: false, cloaked: false, tool: false, size: (800, 600) };
+        assert!(is_app_window(&w));
+        assert!(!is_app_window(&Facts { cloaked: true, ..w }), "Windows keeps suspended apps as cloaked windows");
+        for title in ["", "   ", "\u{200b}", "Maya", "Ask Maya", "Program Manager"] {
+            assert!(!is_app_window(&Facts { title, ..w }), "{title:?}");
+        }
+        assert!(!is_app_window(&Facts { visible: false, ..w }) && !is_app_window(&Facts { minimized: true, ..w }));
+        assert!(!is_app_window(&Facts { tool: true, ..w }) && !is_app_window(&Facts { size: (20, 20), ..w }));
+    }
+
+    #[test]
+    fn test_only_a_browser_counts_as_an_open_browser() {
+        let open = |name: &str, titles: &[&str]| find_open_browser(name, &Observation { windows: titles.iter().map(|t| t.to_string()).collect(), ..Default::default() });
+        // Edge writes a zero-width space into its own name.
+        assert_eq!(open("edge", &["Cutting edge - Notepad", "News - Personal - Microsoft\u{200b} Edge"]), Some(2));
+        assert_eq!(open("Google Chrome", &["chrome tips.txt - Notepad"]), None);
+        assert_eq!(open("firefox", &["Mozilla Firefox"]), Some(1));
+        assert_eq!(open("chrome", &["Who's using Chrome?", "Choose a profile - Google Chrome"]), None);
+    }
+
+    /// The new tab belongs in the browser, not in the window that was in front before.
+    #[test]
+    fn test_the_new_tab_is_pressed_in_the_browser() {
+        struct Desk(Observation, Vec<(Step, isize)>, bool);
+        impl Host for Desk {
+            fn observe(&mut self) -> Result<Observation, String> { Ok(self.0.clone()) }
+            fn think(&mut self, _: &str, _: &str, _: Option<&[u8]>) -> Result<String, String> {
+                Ok(if self.1.is_empty() { "Action: open(\"chrome\")" } else { "Action: done(\"ok\")" }.into())
+            }
+            fn act(&mut self, step: &Step, o: &Observation) -> Result<(), String> {
+                self.1.push((step.clone(), o.handles[0]));
+                if matches!(step, Step::Switch(_)) {
+                    if self.2 { return Err("Windows would not bring it to the front".into()); }
+                    self.0.windows.reverse();
+                    self.0.handles.reverse();
+                }
+                Ok(())
+            }
+            fn stopped(&mut self) -> bool { false }
+            fn report(&mut self, _: usize, _: &str, _: &str) -> bool { true }
+        }
+        let screen = Observation { windows: vec!["Notes - Notepad".into(), "Docs - Google Chrome".into()], handles: vec![7, 8], process: "notepad".into(), ..Default::default() };
+        let mut d = Desk(screen.clone(), Vec::new(), false);
+        assert!(matches!(run_task("open chrome", &mut d), End::Done(_)));
+        assert_eq!(d.1, [(Step::Switch(2), 7), (Step::Key("ctrl+t".into()), 8), (Step::Key("ctrl+l".into()), 8)]);
+        // It did not come to the front: no key is pressed anywhere, and the model hears of it.
+        let mut d = Desk(screen, Vec::new(), true);
+        let mut history = Vec::new();
+        carry_on("open chrome", &mut history, &mut d);
+        assert!(d.1.iter().all(|(s, _)| matches!(s, Step::Switch(_))), "{:?}", d.1);
+        assert!(history.iter().any(|h| h.contains("failed")), "{history:?}");
+    }
+
+    #[test]
+    fn test_the_persons_hand_is_told_from_mayas() {
+        let at = Some((100, 100));
+        let mut h = Hand::new((100, 100), vec![0x0D]);
+        assert!(!h.took_over(at, &[0x0D]) && !h.took_over(at, &[0x0D]), "Enter was still down from allowing the task");
+        assert!(!h.took_over(at, &[]));
+        assert!(!h.took_over(at, &[0x0D]), "one look can catch a key Maya taps");
+        assert!(h.took_over(at, &[0x0D]), "a hand holds it longer");
+        let mut h = Hand::new((100, 100), Vec::new());
+        assert!(!h.took_over(Some((124, 100)), &[]), "a bumped desk");
+        assert!(h.took_over(Some((125, 100)), &[]));
+        let mut h = Hand::new((100, 100), Vec::new());
+        assert!(!h.took_over(None, &[]), "Maya is moving it");
+        h.moved_by_maya((900, 500));
+        assert!(!h.took_over(Some((900, 500)), &[]));
+        assert!(h.took_over(Some((900, 400)), &[]));
+    }
+
+    #[test]
+    fn test_a_takeover_pauses_and_can_go_on() {
+        struct Taken(Fake);
+        impl Host for Taken {
+            fn observe(&mut self) -> Result<Observation, String> { self.0.observe() }
+            fn think(&mut self, s: &str, u: &str, p: Option<&[u8]>) -> Result<String, String> { self.0.think(s, u, p) }
+            fn act(&mut self, s: &Step, o: &Observation) -> Result<(), String> { self.0.act(s, o) }
+            fn stopped(&mut self) -> bool { !self.0.acted.is_empty() }
+            fn took_over(&mut self) -> bool { self.stopped() }
+            fn report(&mut self, n: usize, t: &str, d: &str) -> bool { self.0.report(n, t, d) }
+        }
+        let mut history = Vec::new();
+        let end = carry_on("x", &mut history, &mut Taken(fake(vec!["Action: click(1)", "Action: click(1)"])));
+        assert_eq!(end, End::TookOver);
+        assert!(can_continue(&end) && end_message(&end).0 == "paused");
+        assert_eq!(history.len(), 1, "what was done is kept: {history:?}");
+    }
+
+    #[test]
+    fn test_steering_words_after_continue() {
+        for (said, want) in [("Continue, but use the blue one", "use the blue one"), ("continue but skip the photos", "skip the photos"), ("resume: only the first page", "only the first page"), ("carry on, and use Edge", "use Edge")] {
+            assert_eq!(steering(said).as_deref(), Some(want), "{said}");
+        }
+        for no in ["continue", "continue, ", "Continue, but ", "continue the story", "resume tips for students", "but use the blue one"] {
+            assert_eq!(steering(no), None, "{no}");
+        }
     }
 }

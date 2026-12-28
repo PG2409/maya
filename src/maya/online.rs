@@ -94,7 +94,76 @@ impl MediaSet {
     pub fn is_empty(&self) -> bool {
         self.images.is_empty() && self.audio.is_empty()
     }
+}
 
+fn has_exif_metadata(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        // Walk JPEG segments to catch APP1/Exif even past 64 KiB.
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                break;
+            }
+            let marker = bytes[i + 1];
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            if marker == 0xFF {
+                i += 1;
+                continue;
+            }
+            let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if len < 2 || i + 2 + len > bytes.len() {
+                break;
+            }
+            let payload = &bytes[i + 4..i + 2 + len];
+            if marker == 0xE1 && payload.starts_with(b"Exif\0\0") {
+                return true;
+            }
+            i += 2 + len;
+        }
+        return false;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut i = 8usize;
+        while i + 12 <= bytes.len() {
+            let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+            let chunk = &bytes[i + 4..i + 8];
+            if matches!(chunk, b"eXIf" | b"tEXt" | b"iTXt" | b"zTXt") {
+                return true;
+            }
+            if chunk == b"IEND" {
+                break;
+            }
+            let Some(next) = i.checked_add(12).and_then(|v| v.checked_add(len)) else { break };
+            if next > bytes.len() {
+                break;
+            }
+            i = next;
+        }
+        return false;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut i = 12usize;
+        while i + 8 <= bytes.len() {
+            let chunk = &bytes[i..i + 4];
+            let len = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
+            if matches!(chunk, b"EXIF" | b"XMP ") {
+                return true;
+            }
+            let padded = len.saturating_add(len & 1);
+            let Some(next) = i.checked_add(8).and_then(|v| v.checked_add(padded)) else { break };
+            if next > bytes.len() {
+                break;
+            }
+            i = next;
+        }
+        return false;
+    }
+    bytes.windows(6).any(|w| w == b"Exif\0\0")
+}
+
+impl MediaSet {
     /// Why this media may not leave, if it may not: too many, too big, or a camera's data block inside.
     pub fn problem(&self) -> Option<&'static str> {
         let size: usize = self.images.iter().chain(&self.audio).map(Vec::len).sum();
@@ -102,8 +171,10 @@ impl MediaSet {
             Some("At most 2 pictures or 8 video frames and one sound clip can go online")
         } else if size > MAX_MEDIA_BYTES {
             Some("This media is over 4 MiB, too big to send online")
-        } else if self.images.iter().any(|i| i.windows(6).take(65_536).any(|w| w == b"Exif\0\0")) {
+        } else if self.images.iter().any(|i| has_exif_metadata(i)) {
             Some("A picture still holds its camera data (where and how it was taken), so it can't be sent. Send it again from the page, which redraws it")
+        } else if self.images.iter().any(|i| !(i.starts_with(&[0xFF, 0xD8, 0xFF]) || i.starts_with(b"\x89PNG\r\n\x1a\n") || (i.len() >= 12 && &i[0..4] == b"RIFF" && &i[8..12] == b"WEBP"))) {
+            Some("Only JPEG, PNG or WebP pictures can be sent online")
         } else {
             None
         }
@@ -202,7 +273,9 @@ fn send_inner(
             return Err(SendError::NotAllowed("This step runs on this computer".into()))
         }
     };
-    let info = keys::find(keys_dir, key_id).ok_or_else(|| SendError::NotAllowed("That key has been removed".into()))?;
+    let info = keys::find(keys_dir, key_id)
+        .filter(|k| k.kind.is_model_away())
+        .ok_or_else(|| SendError::NotAllowed("That key has been removed".into()))?;
 
     // The one door: nothing below runs unless `authorize` cleared this text.
     let finding = |verdict: &str, e: &mut EgressEntry| {
@@ -509,12 +582,18 @@ fn read_text(response: &http::Response) -> Result<(u16, String), String> {
 #[cfg(windows)]
 impl Transport for WinHttp {
     fn post(&self, url: &str, key: &str, body: &str) -> Result<(u16, String), String> {
+        if key.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err("Invalid key characters".into());
+        }
         let auth = if key.is_empty() { String::new() } else { format!("\r\nAuthorization: Bearer {key}") };
         let headers = format!("Content-Type: application/json{auth}");
         read_text(&http::request(&self.lock, "POST", url, &headers, body.as_bytes(), false)?)
     }
 
     fn lookup(&self, url: &str, key: &str) -> Result<(u16, String), String> {
+        if key.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err("Invalid key characters".into());
+        }
         read_text(&http::request(&self.lock, "GET", url, &format!("X-Goog-Api-Key: {key}"), &[], false)?)
     }
 }

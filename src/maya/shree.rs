@@ -218,10 +218,13 @@ impl EmotionVector {
     /// Steering term for a multiplier in [-1, 1] of this vector's safe range (per sign).
     /// `None` when that sign has no safe strength.
     pub fn term(&self, mult: f32) -> Option<SteeringDelta> {
+        if !mult.is_finite() {
+            return None;
+        }
         let m = mult.clamp(-1.0, 1.0);
         let stats = self.stats_for_mode();
         let strength = if m > 0.0 { m * stats.max_safe } else { m * stats.max_safe_negative };
-        if strength == 0.0 {
+        if !strength.is_finite() || strength == 0.0 {
             return None;
         }
         Some(self.term_at(strength))

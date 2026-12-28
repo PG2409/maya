@@ -60,8 +60,24 @@ const SECRET_MARKERS: &[(&str, &str)] = &[
     ("secret", "secret"),
     ("token", "token"),
     ("authorization: bearer", "bearer token"),
+    ("authorization: basic", "basic auth"),
     ("ghp_", "GitHub token"),
+    ("gho_", "GitHub token"),
+    ("ghu_", "GitHub token"),
+    ("ghs_", "GitHub token"),
+    ("github_pat_", "GitHub token"),
 ];
+
+fn is_secret_placeholder(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("SECRET_") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    rest[digits..].chars().next().is_none_or(|c| c.is_whitespace() || "\"',;)".contains(c))
+}
 
 /// Whether `marker` occurs in `lower` with a value that is not a stand-in.
 fn marker_with_value(payload: &str, lower: &str, marker: &str) -> bool {
@@ -69,13 +85,19 @@ fn marker_with_value(payload: &str, lower: &str, marker: &str) -> bool {
     while let Some(i) = lower[at..].find(marker) {
         let end = at + i + marker.len();
         at = end;
-        if marker == "-----begin" || marker == "ghp_" {
+        if matches!(marker, "-----begin" | "ghp_" | "gho_" | "ghu_" | "ghs_" | "github_pat_") {
             return true;
         }
-        let rest = payload[end..].trim_start_matches(['"', '\'', ' ']);
-        // "Bearer" is its own word: the value follows it.
-        let rest = if marker == "authorization: bearer" { rest } else if let Some(r) = rest.strip_prefix(['=', ':']) { r.trim_start_matches(['"', '\'', ' ']) } else { continue };
-        if !rest.is_empty() && !rest.starts_with("SECRET_") && !rest.starts_with(char::is_whitespace) {
+        let rest = payload[end..].trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+        // "Bearer" / "Basic" are their own words: the value follows them.
+        let rest = if marker == "authorization: bearer" || marker == "authorization: basic" {
+            rest
+        } else if let Some(r) = rest.strip_prefix(['=', ':']) {
+            r.trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        } else {
+            continue;
+        };
+        if !rest.is_empty() && !is_secret_placeholder(rest) {
             return true;
         }
     }
@@ -395,10 +417,12 @@ impl OfflineLock {
         }
         let json = serde_json::to_string(&LockJson { on, by: by.to_string(), at }).map_err(|e| e.to_string())?;
         if let Err(e) = crate::maya::save_file(&lock_path(root), json) {
-            if !on {
-                return Err(format!("Offline Lock could not be switched off: {e}"));
+            if on {
+                // Fail closed in memory without calling `refresh()`, which would revert to disk's `false`.
+                self.on.store(true, Ordering::SeqCst);
+                return Err(format!("Offline Lock is on for now, but could not be saved: {e}"));
             }
-            crate::maya::log::error(&format!("offline lock file not written: {e}"));
+            return Err(format!("Offline Lock could not be switched off: {e}"));
         }
         self.on.store(on, Ordering::SeqCst);
         self.refresh();

@@ -85,11 +85,79 @@ async function loadGrants() {
 const RUNS = { card: "Runs on the graphics card", memory: "Uses the card and memory", disk: "Reads from the disk while it answers: expect minutes, not seconds" };
 const runsText = (m) => m.fit === "Won't fit" ? "This computer can't run it" : RUNS[m.runs_from] || "";
 const speedText = (m) => m.speed ? "Last answer here: " + m.speed.toFixed(1) + " tokens a second" : "";
-const modelText = (m) => [m.id, gb(m.bytes), runsText(m), speedText(m)].filter(Boolean).join(" · ");
+const FITS = { fits_gpu: ["Fits the graphics card", "ok"], spills_ram: ["Needs memory too", "warn"], ssd_slow: ["Slow: reads from disk", "warn"], too_large: ["Too large", "bad"] };
+const modelText = (m) => [m.id, gb(m.bytes), FITS[m.fits] ? "" : runsText(m), speedText(m)].filter(Boolean).join(" · ");
+
+// Memory is counted as Windows counts it; files as the download page does.
+const gib = (b) => (b / 2 ** 30).toFixed(1) + " GB";
+
+const TIER_META = {
+  fast: ["Fast", "ok"],
+  mixed: ["Mixed", "away"],
+  offline: ["Offline", "muted"],
+};
+
+async function loadCapacity() {
+  const button = $("capacity-refresh"), status = $("capacity-status");
+  button.disabled = true;
+  status.textContent = "Checking\u2026";
+  const r = await api("GET", "/api/models/capacity").catch(() => ({ ok: false }));
+  button.disabled = false;
+  if (!me) return; // signed out while checking
+  // Old numbers never stand there as if they were new.
+  for (const id of ["capacity-now", "capacity-tiers", "capacity-warnings"]) $(id).replaceChildren();
+  const known = r.ok && r.data.vram;
+  status.textContent = known ? "" : "Could not check this computer. Try Refresh.";
+  if (!known) return;
+  const c = r.data;
+  const meter = (x) => {
+    if (!x.total || !x.usable) return null;
+    const share = Math.max(0, Math.min(1, x.headroom / x.usable));
+    const tone = share >= 0.4 ? "ok" : share >= 0.15 ? "warn" : "bad";
+    const bar = el("span", null, "capacity-meter " + tone);
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", Math.round(share * 100) + "% free for models");
+    const fill = el("i");
+    fill.style.transform = "scaleX(" + share.toFixed(3) + ")";
+    bar.append(fill);
+    return bar;
+  };
+  const fact = (name, text, bar) => {
+    const d = el("div", null, "capacity-fact");
+    d.append(el("dt", name), el("dd", text, "mono"));
+    if (bar) d.append(bar);
+    return d;
+  };
+  const room = (x) => x.total ? gib(x.headroom) + " of " + gib(x.usable) + " free for models" : "None found";
+  $("capacity-now").append(
+    fact("Graphics card" + (c.gpu ? ": " + c.gpu : ""), room(c.vram), meter(c.vram)),
+    fact("Memory", room(c.ram), meter(c.ram)),
+    fact("Processor", c.cores + " logical cores", null),
+    fact("Models drive", gb(c.disk_free) + " free", null));
+  $("capacity-warnings").append(...(c.warnings || []).map((w) => el("li", "! " + w, "capacity-warning")));
+  const tier = (kind, name, t) => {
+    const li = el("li", null, "capacity-tier");
+    const head = el("div", null, "capacity-tier-head");
+    const [badge, cls] = TIER_META[kind];
+    head.append(el("span", badge, "chip " + cls), el("strong", name + (t.max_bytes ? ": up to " + gb(t.max_bytes) : "")));
+    li.append(head, el("span", t.recommended));
+    if (t.max_bytes) li.append(el("span", (t.max_context ? "Chat length up to " + t.max_context.toLocaleString("en-US") + " tokens. " : "") + t.speed, "muted small mono"));
+    else li.append(el("span", t.speed, "muted small"));
+    return li;
+  };
+  $("capacity-tiers").append(
+    tier("fast", "Fast, on the graphics card only", c.fast_gpu_only),
+    tier("mixed", "Mixed, card and memory", c.hybrid_gpu_ram),
+    tier("offline", "Offline, read from the disk", c.ssd_stream_offline));
+}
+$("capacity-refresh").addEventListener("click", () => {
+  loadCapacity();
+  loadModels();
+});
 
 async function loadModels() {
   const r = await api("GET", "/api/models").catch(() => ({ ok: false }));
-  if (!r.ok) return;
+  if (!r.ok || !me) return;
   const can = r.data.can_change;
   for (const id of ["models-form", "convert-form", "idle-form"]) $(id).hidden = !can;
   $("dl-card").hidden = !(can && r.data.can_download);
@@ -104,15 +172,21 @@ async function loadModels() {
   };
   const models = r.data.models || [];
   const row = (m) => {
-    const li = el("li", "", "row");
-    li.append(el("span", modelText(m)));
-    if (m.in_use && !m.loaded) li.append(el("span", "Its memory is free. The next question loads it again.", "muted small"));
-    if (!can) return li;
-    if (m.in_use && m.loaded) li.append(button("Free the memory", () => changeModel("unload", {}, "Freeing the memory…")));
-    if (m.in_use) return li;
-    li.append(button("Use", () => changeModel("use", { id: m.id }, "Loading the model…")));
-    if (m.added) li.append(button("Remove from list", () => changeModel("remove", { id: m.id }, "Removing…")));
-    if (m.downloaded && r.data.can_download) li.append(button("Delete", () => deleteModel(m)));
+    const li = el("li", "", "model-row");
+    li.append(el("span", modelText(m), "mono model-title"));
+    if (FITS[m.fits]) li.append(el("span", FITS[m.fits][0], "chip " + FITS[m.fits][1]));
+    if (can) {
+      const acts = el("div", "", "model-actions");
+      if (m.in_use && m.loaded) acts.append(button("Free the memory", () => changeModel("unload", {}, "Freeing the memory…")));
+      if (!m.in_use) {
+        acts.append(button("Use", () => changeModel("use", { id: m.id }, "Loading the model…")));
+        if (m.added) acts.append(button("Remove from list", () => changeModel("remove", { id: m.id }, "Removing…")));
+        if (m.downloaded && r.data.can_download) acts.append(button("Delete", () => deleteModel(m)));
+      }
+      if (acts.children.length) li.append(acts);
+    }
+    if (m.note) li.append(el("span", "! " + m.note, "model-note small"));
+    if (m.in_use && !m.loaded) li.append(el("span", "Its memory is free. The next question loads it again.", "model-sub muted small"));
     return li;
   };
   const fill = (id, list, none) => $(id).replaceChildren(...(list.length ? list.map(row) : [el("li", none)]));

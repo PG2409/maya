@@ -12,14 +12,8 @@ async function checkSetup() {
 // Keep chat history and the active conversation in sync between Maya and Ask Maya windows.
 const chatChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("maya-chat") : null;
 if (chatChannel) {
-  chatChannel.onmessage = async (e) => {
-    if (!e.data || e.data.from === WINDOW || !token || e.data.type !== "sync") return;
-    await loadChatHistory();
-    if (!chatAbort && current === "chat") {
-      const r = await api("GET", "/api/chats").catch(() => ({ ok: false }));
-      const latest = r.ok && r.data && r.data.chats && r.data.chats[0];
-      if (latest && latest.id) await openSavedChat(latest.id);
-    }
+  chatChannel.onmessage = (e) => {
+    if (typeof onChatSync === "function") onChatSync(e.data);
   };
 }
 

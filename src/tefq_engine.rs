@@ -496,15 +496,22 @@ struct KvMemory {
 }
 
 /// Per-layer GPU KV cache with `[num_kv_heads, stride_tokens, head_dim]` F16 layout
-/// matching `attn_decode_gqa_f16` and chunked 2x capacity growth.
+/// matching `attn_decode_gqa_f16`. It grows to what the chat needs, because the experts lose what it takes.
 struct GpuKvCache {
     k: CudaSlice<u16>,
     v: CudaSlice<u16>,
     len: usize,
     cap: usize,
+    /// Tokens known to be coming (the whole prompt), so a long one is not copied step by step.
+    want: usize,
     num_kv_heads: usize,
     head_dim: usize,
     max_context_len: usize,
+}
+
+/// Tokens to make room for when `need` must fit and `want` are coming: whole steps, never past the model's limit.
+fn kv_cap_for(need: usize, want: usize, max_context_len: usize) -> usize {
+    need.max(want).next_multiple_of(INITIAL_GPU_KV_TOKENS).min(max_context_len).max(need)
 }
 
 impl GpuKvCache {
@@ -521,6 +528,7 @@ impl GpuKvCache {
             v: rt.alloc_u16(elems)?,
             len: 0,
             cap,
+            want: 0,
             num_kv_heads,
             head_dim,
             max_context_len: max_context_len.max(1),
@@ -560,9 +568,9 @@ impl GpuKvCache {
         Ok(c)
     }
 
-    /// Tokens the cache must hold to take `n` more: at least doubled, so growing stays rare.
+    /// Tokens the cache must hold to take `n` more.
     fn grown_cap(&self, n: usize) -> usize {
-        (self.cap * 2).min(self.max_context_len).max(self.len + n)
+        kv_cap_for(self.len + n, self.want, self.max_context_len)
     }
 
     /// Bytes both buffers of one layer take for `cap` tokens.
@@ -1107,10 +1115,23 @@ impl TefqMoeEngine {
         let top_k = manifest.top_k;
         let num_heads = arch.map_or(16, |a| a.head_count.max(1));
         let num_kv_heads = arch.map_or(num_heads, |a| a.head_count_kv.max(1));
+        if hidden_size == 0 || num_layers == 0 || num_experts == 0 || top_k == 0 {
+            return Err(format!(
+                "Invalid manifest dimensions: hidden={hidden_size}, layers={num_layers}, experts={num_experts}, top_k={top_k}"
+            ));
+        }
+        if !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(format!(
+                "Invalid attention heads: num_heads={num_heads} is not divisible by num_kv_heads={num_kv_heads}"
+            ));
+        }
         let head_dim = arch
             .and_then(|a| a.attention_key_length)
             .filter(|&d| d > 0)
-            .unwrap_or_else(|| hidden_size / num_heads.max(1));
+            .unwrap_or_else(|| hidden_size / num_heads);
+        if head_dim == 0 {
+            return Err(format!("Invalid head_dim=0 for hidden_size={hidden_size}, num_heads={num_heads}"));
+        }
         let context_len = arch.map_or(4096, |a| a.context_length.clamp(1, MAX_CONTEXT));
         let rope_theta = arch.map_or(10000.0, |a| a.rope_freq_base);
         let rms_eps = arch.map_or(1e-5, |a| a.rms_epsilon);
@@ -1137,6 +1158,9 @@ impl TefqMoeEngine {
             .get(1)
             .copied()
             .unwrap_or(tok_meta.tokens.len().max(1));
+        if vocab_size == 0 {
+            return Err("Invalid vocab_size=0 in token_embd.weight".into());
+        }
         let token_embd_bytes = read_bytes_at(&mut base_file, embd_desc.offset, embd_desc.size_bytes)?;
         let min_embd_bytes = expected_matrix_bytes(vocab_size, hidden_size, token_embd_dtype)?;
         if token_embd_bytes.len() < min_embd_bytes {
@@ -1156,6 +1180,9 @@ impl TefqMoeEngine {
             out_norm_dtype,
             hidden_size,
         )?;
+        if output_norm_cpu.len() != hidden_size {
+            return Err(format!("output_norm.weight length {} != hidden_size {hidden_size}", output_norm_cpu.len()));
+        }
 
         let has_explicit_output = base_map.contains_key("output.weight");
         let tie_word_embeddings = arch.is_some_and(|a| a.tie_word_embeddings);
@@ -1352,6 +1379,9 @@ impl TefqMoeEngine {
                 attn_norm_dtype,
                 hidden_size,
             )?;
+            if attn_norm_cpu.len() != hidden_size {
+                return Err(format!("blk.{l}.attn_norm.weight length {} != hidden_size {hidden_size}", attn_norm_cpu.len()));
+            }
             let attn_norm_gpu = match gpu.as_ref() {
                 Some(rt) => Some(rt.upload_f32(&attn_norm_cpu)?),
                 None => None,
@@ -1445,6 +1475,9 @@ impl TefqMoeEngine {
                 ffn_norm_dtype,
                 hidden_size,
             )?;
+            if ffn_norm_cpu.len() != hidden_size {
+                return Err(format!("blk.{l}.ffn_norm.weight length {} != hidden_size {hidden_size}", ffn_norm_cpu.len()));
+            }
             let ffn_norm_gpu = match gpu.as_ref() {
                 Some(rt) => Some(rt.upload_f32(&ffn_norm_cpu)?),
                 None => None,
@@ -1560,7 +1593,16 @@ impl TefqMoeEngine {
         let total_experts = num_layers * num_experts;
         let tefq_path = dir.join("experts.tefq");
         // Direct reads past the end of a cut-off file come back short, without an error.
-        let need = catalog.iter().flatten().map(|e| e.offset + e.size_bytes as u64).max().unwrap_or(0);
+        let need = catalog
+            .iter()
+            .flatten()
+            .try_fold(0u64, |acc, e| {
+                let end = e
+                    .offset
+                    .checked_add(e.size_bytes as u64)
+                    .ok_or_else(|| format!("Expert shard offset overflow at offset {}", e.offset))?;
+                Ok::<u64, String>(acc.max(end))
+            })?;
         let have = std::fs::metadata(&tefq_path).map_err(|e| format!("Failed to open experts.tefq: {e}"))?.len();
         if have < need {
             return Err(format!("experts.tefq is incomplete: {have} of {need} bytes. Copy or convert the model again."));
@@ -3016,12 +3058,18 @@ impl TefqMoeEngine {
             return None;
         }
         let fixed = self.fixed_tokens()?.to_vec();
-        if have >= fixed.len() || !prompt.starts_with(&fixed) {
+        if have >= fixed.len() || fixed.len() >= prompt.len() || !prompt.starts_with(&fixed) {
             return None;
         }
         let (tokens, values) = crate::kv_file::read(&self.dir, self.manifest_hash)?;
-        // A changed `IDENTITY` or tokenizer gives other tokens: that file is of no use any more.
-        if tokens != fixed {
+        let expected = self
+            .num_layers
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.num_kv_heads))
+            .and_then(|v| v.checked_mul(fixed.len()))
+            .and_then(|v| v.checked_mul(self.head_dim));
+        // A changed `IDENTITY`, tokenizer, or truncated/corrupt file is of no use any more.
+        if tokens != fixed || expected != Some(values.len()) {
             let _ = std::fs::remove_file(self.dir.join(crate::kv_file::FILE_NAME));
             return None;
         }
@@ -3108,6 +3156,8 @@ impl TefqMoeEngine {
                         .collect::<Result<Vec<_>, _>>()?,
                 },
             };
+
+            gpu_kv.iter_mut().for_each(|c| c.want = prompt_tokens.len());
 
             let prefill_start = Instant::now();
             let mut hit_counts: HashMap<(usize, usize), usize> = HashMap::new();
@@ -3705,6 +3755,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_chat_memory_grows_to_what_the_chat_needs_not_to_double() {
+        // From 256 tokens: one more token, a whole known prompt, and never past the model's limit.
+        assert_eq!(kv_cap_for(257, 0, 32_768), 512);
+        assert_eq!(kv_cap_for(128, 8_500, 32_768), 8_704);
+        assert_eq!(kv_cap_for(8_705, 8_500, 32_768), 8_960);
+        assert_eq!(kv_cap_for(1_000, 1_000, 1_010), 1_010);
+        assert_eq!(kv_cap_for(300, 5_000, 1_010), 1_010);
+    }
+
+    #[test]
     fn test_cache_size_stays_inside_its_budget() {
         // Capacity is reserved at the largest expert's size.
         assert_eq!(experts_that_fit(1000, 200), 5);
@@ -3810,8 +3870,8 @@ pub(crate) mod tests {
         let cfg = TefqGenerateConfig { max_tokens: 4, greedy: true, temperature: 0.0, seed: 1 };
         let say = |g: &mut TefqMoeEngine, n: u32| g.generate_tokens((0..n).map(|i| i * 7 % 15).collect(), None, &cfg, None).unwrap().tokens;
         let start = g.store.caps().hot_bytes;
-        // As if the card were full: 1,500 tokens (rounded up to 2,048) need 50,000 bytes more than was left aside.
-        let grown = GpuKvCache::bytes(g.num_kv_heads, g.head_dim, 2048) * g.num_layers;
+        // As if the card were full: 1,500 tokens (rounded up to 1,536) need 50,000 bytes more than was left aside.
+        let grown = GpuKvCache::bytes(g.num_kv_heads, g.head_dim, 1536) * g.num_layers;
         (g.kv_room, g.kv_room_at_start) = (grown - 50_000, grown - 50_000);
         let short = say(&mut g, 20);
         assert_eq!(g.store.caps().hot_bytes, start, "a short chat fits in what was left aside");

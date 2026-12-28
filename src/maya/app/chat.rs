@@ -104,6 +104,15 @@ pub(super) fn cut_point(first: usize, len: usize) -> usize {
     first.next_multiple_of(HISTORY_STEP).min(len.saturating_sub(1))
 }
 
+/// A computer action to allow, in place of an answer.
+fn write_offer<W: Write>(w: &mut W, offer: &Value, more: &str) -> Result<(), String> {
+    sse_start(w)?;
+    let text = format!("{}?{more}", offer["summary"].as_str().unwrap_or_default());
+    sse(w, &json!({ "desktop": offer }));
+    sse(w, &json!({ "done": true, "text": text, "truncated": false, "tok_per_sec": 0.0 }));
+    Ok(())
+}
+
 pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body: &[u8], w: &mut W) -> Result<(), String> {
     let req: ChatReq = match parse(body) {
         Ok(r) => r,
@@ -118,6 +127,24 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
         Err(e) => return json_err(w, "400 Bad Request", e),
     };
     let has_media = !images.is_empty() || !audio.is_empty();
+    // "Continue with this" with a picture or audio clip: the paused task goes on, whatever model is in use.
+    if has_media && req.media_online.is_none() && app.local_files {
+        if let Some((task, mut history)) = session_resume(app, ctx, &message, None) {
+            let (note, extra) = if !images.is_empty() {
+                ("(the user sent a picture along that you can't see: if the task depends on it, use ask_user)", " Maya can't use the picture for this: say in words what it shows.")
+            } else {
+                ("(the user sent a sound clip along that you can't hear: if the task depends on it, use ask_user)", " Maya can't use the sound clip for this: say in words what it says.")
+            };
+            history.push(note.into());
+            if let Err(r) = desktop_rules(app, ctx, &task) {
+                return json_err(w, r.status.line(), r.body["error"].as_str().unwrap_or("Not allowed"));
+            }
+            supersede(app, ctx);
+            if let Some(offer) = new_proposal(app, ctx, computer::Action::Control(task), history) {
+                return write_offer(w, &offer, extra);
+            }
+        }
+    }
     // Sound alone never needs a model that sees: with no ears, Whisper writes it down (below).
     let sees_media = !images.is_empty();
     let settings = run_mode::load(&app.root, ctx.kind, &ctx.space);
@@ -188,11 +215,7 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
         Err(r) => return json_err(w, r.status.line(), r.body["error"].as_str().unwrap_or("Not allowed")),
     };
     if let Some(offer) = offer {
-        sse_start(w)?;
-        let text = format!("{}?", offer["summary"].as_str().unwrap_or_default());
-        sse(w, &json!({ "desktop": offer }));
-        sse(w, &json!({ "done": true, "text": text, "truncated": false, "tok_per_sec": 0.0 }));
-        return Ok(());
+        return write_offer(w, &offer, "");
     }
 
     // History lives in the session (memory only).
@@ -310,6 +333,22 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
         }
         held = Some(guard);
     }
+    let halts = app.halts.load(Ordering::SeqCst);
+    let halted = || app.halts.load(Ordering::SeqCst) != halts;
+    // Ensures a temporarily borrowed vision model is always restored, even on early errors or panics.
+    struct RestoreGuard<'a, 'e> {
+        app: &'a AppState,
+        guard: Option<QueueGuard<'e, MutexGuard<'e, TefqServerState>>>,
+        back: Option<(PathBuf, String)>,
+    }
+    impl Drop for RestoreGuard<'_, '_> {
+        fn drop(&mut self) {
+            if let (Some((dir, id)), Some(mut guard)) = (self.back.take(), self.guard.take()) {
+                let _ = switch_held(self.app, &mut guard, &dir, &id);
+            }
+        }
+    }
+    let mut borrowed = RestoreGuard { app, guard: held, back };
     let look = if images.is_empty() && audio.is_empty() {
         None
     } else {
@@ -320,11 +359,11 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
             last.1 = format!("{note}\n{}", last.1);
         }
         let clip = audio.first().cloned();
-        match app.look(turns.clone(), images.clone(), audio, &mut || sse_keepalive(w)) {
+        match app.look(turns.clone(), images.clone(), audio, &mut || sse_keepalive(w) && !halted()) {
             Ok(r) => Some(r),
             // No ears here: Whisper writes the sound down and the words go to the model, or the model is told it is missing.
             Err(e) if e == NO_EARS => {
-                let note = match clip.as_deref().map(|wav| app.hear(wav, &Default::default(), || true)) {
+                let note = match clip.as_deref().map(|wav| app.hear(wav, &app.hearing, || !halted())) {
                     Some(Ok((text, _))) if !text.trim().is_empty() => format!("(What was said in the sound clip, written down by Maya: \"{}\")", text.trim()),
                     Some(Ok(_)) => "(The sound clip had no speech in it.)".to_string(),
                     _ => "(The sound clip could not be listened to, because Voice is not set up. Start your answer by saying that the sound was left out.)".to_string(),
@@ -333,7 +372,7 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
                 if let Some(last) = turns.last_mut() {
                     last.1 = format!("{note}\n{}", last.1);
                 }
-                match app.look(turns, images, Vec::new(), &mut || sse_keepalive(w)) {
+                match app.look(turns, images, Vec::new(), &mut || sse_keepalive(w) && !halted()) {
                     Ok(r) => Some(r),
                     Err(e) => {
                         crate::maya::log::error(&format!("reading {what} failed: {e}"));
@@ -349,16 +388,20 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
             }
         }
     };
-    let halts = app.halts.load(Ordering::SeqCst);
-    let halted = || app.halts.load(Ordering::SeqCst) != halts;
-    let mut guard = match held.map_or_else(|| lock_engine(app, engine, w), Ok) {
-        Ok(g) => g,
-        Err(e) => {
-            sse(w, &json!({ "error": e }));
-            return Ok(());
-        }
+    if borrowed.guard.is_none() {
+        borrowed.guard = Some(match lock_engine(app, engine, w) {
+            Ok(g) => g,
+            Err(e) => {
+                sse(w, &json!({ "error": e }));
+                return Ok(());
+            }
+        });
+    }
+    let Some(guard) = borrowed.guard.as_mut() else {
+        sse(w, &json!({ "error": "Engine unavailable" }));
+        return Ok(());
     };
-    let st = &mut *guard;
+    let st = &mut **guard;
     let cfg = TefqGenerateConfig { max_tokens, greedy: profile.temperature <= 1e-6, temperature: profile.temperature, seed: 42 };
     let engine = match st.engine_mut() {
         Ok(e) => e,
@@ -380,7 +423,6 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
     });
     // Steering is per request: never let one user's state leak into the next request.
     let _ = engine.set_steering(Vec::new());
-    let back = back.map(|yours| (yours, guard));
     match res {
         Ok(mut r) => {
             // Later answers build on this one, so a false "I saved it" must not get into the chat.
@@ -401,11 +443,7 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
             sse(w, &json!({ "error": "Generation failed; see server log" }));
         }
     }
-    // The page has its answer; other questions wait in line until this is done.
-    if let Some(((dir, id), mut guard)) = back {
-        // Its own message is in the log; the seeing model then stays in use.
-        let _ = switch_held(app, &mut guard, &dir, &id);
-    }
+    // `borrowed` drops here and restores the user's previous model if one was borrowed.
     Ok(())
 }
 
@@ -903,6 +941,18 @@ pub(super) fn voice(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Ref
 pub(super) fn voice_ready(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
     let mut guard = app.voice.lock().map_err(|_| refuse(Status::Internal, "voice lock poisoned"))?;
     if let Some(v) = guard.as_mut() {
+        struct ClearHearing<'a>(&'a AppState);
+        impl Drop for ClearHearing<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut m) = self.0.mics.lock() {
+                    m.hearing = None;
+                }
+            }
+        }
+        if let Ok(mut m) = app.mics.lock() {
+            m.hearing = Some(ctx.user_id.clone());
+        }
+        let _clear = ClearHearing(app);
         // A helper that can't start says why when there are words to write down.
         let ok = v.prepare(&app.hearing, || app.mic_on(&ctx.user_id)).is_ok();
         return Ok(json!({ "ready": ok }));

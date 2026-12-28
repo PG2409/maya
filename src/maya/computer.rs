@@ -679,6 +679,10 @@ fn open_address(_: &str) -> Result<(), String> {
 /// Runs the action. Programs get their argument directly, never through a shell.
 /// If a built-in Windows app executable is missing (e.g. Store-only Paint), falls back to the Start menu entry.
 pub fn run(a: &Action) -> Result<(), String> {
+    #[cfg(windows)]
+    if matches!(a, Action::Installed(name, _) if crate::maya::control::browser_tab(name)) {
+        return Ok(());
+    }
     run_with(a, &find_app)
 }
 
@@ -769,6 +773,7 @@ pub fn powershell_fed(script: &str, input: Vec<u8>, secs: u64) -> Result<String,
             Some(st) => break st,
             None if std::time::Instant::now() > deadline => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err("PowerShell took too long".into());
             }
             None => std::thread::sleep(std::time::Duration::from_millis(100)),

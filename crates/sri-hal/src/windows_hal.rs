@@ -202,7 +202,7 @@ unsafe fn load_proc<T>(module: Handle, name: &[u8]) -> Result<T, String> {
     let ptr = GetProcAddress(module, name.as_ptr());
     if ptr.is_null() {
         let cname = std::str::from_utf8(&name[..name.len().saturating_sub(1)]).unwrap_or("?");
-        return Err(format!("kernelbase.dll missing symbol {cname}"));
+        return Err(format!("a Windows or driver library is missing {cname}"));
     }
     Ok(std::mem::transmute_copy(&ptr))
 }
@@ -420,6 +420,53 @@ pub fn try_query_live_cuda_vram_fast() -> Result<(u64, u64), String> {
     Ok((total as u64, free as u64))
 }
 
+/// What the card is called, or `None` without one that CUDA can use.
+pub fn cuda_card_name() -> Option<String> {
+    try_query_live_cuda_vram_fast().ok()?;
+    CUDA_PROBE_CTX.get()?.as_ref()?.name().ok()
+}
+
+/// Bytes of the first card that no program uses, or `None` without NVIDIA's driver library.
+/// CUDA's own number leaves out other programs on Windows: 7.4 GB "free" with a 5.5 GB model on the card.
+/// shortcut: the first card only, match it to CUDA's by its bus number when a computer has two.
+pub fn card_free_for_all() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Memory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+    struct Nvml {
+        card: unsafe extern "C" fn(u32, *mut Handle) -> i32,
+        memory: unsafe extern "C" fn(Handle, *mut Memory) -> i32,
+        lock: Mutex<()>,
+    }
+    static NVML: OnceLock<Option<Nvml>> = OnceLock::new();
+    let nvml = NVML.get_or_init(|| {
+        // SAFETY: loaded once for the lifetime of the process (no refcount leak, no nvmlShutdown race).
+        // Every symbol name is NUL-terminated and matches the documented NVML C ABI signature.
+        unsafe {
+            let lib = LoadLibraryA(c"C:\\Windows\\System32\\nvml.dll".as_ptr().cast());
+            if lib.is_null() {
+                return None;
+            }
+            let init: unsafe extern "C" fn() -> i32 = load_proc(lib, b"nvmlInit_v2\0").ok()?;
+            let card: unsafe extern "C" fn(u32, *mut Handle) -> i32 = load_proc(lib, b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
+            let memory: unsafe extern "C" fn(Handle, *mut Memory) -> i32 = load_proc(lib, b"nvmlDeviceGetMemoryInfo\0").ok()?;
+            if init() != 0 {
+                return None;
+            }
+            Some(Nvml { card, memory, lock: Mutex::new(()) })
+        }
+    }).as_ref()?;
+    let _guard = nvml.lock.lock().ok()?;
+    let (mut h, mut m) = (std::ptr::null_mut(), Memory::default());
+    // SAFETY: `nvmlInit_v2` succeeded once, access is serialized by `nvml.lock`, and `h`/`m` are live locals.
+    let ok = unsafe { (nvml.card)(0, &mut h) == 0 && (nvml.memory)(h, &mut m) == 0 };
+    ok.then_some(m.free)
+}
+
 pub fn try_query_live_cuda_vram() -> Result<(u64, u64, u8, u8), String> {
     let (total, free) = try_query_live_cuda_vram_fast()?;
     let (gen, lanes) = *PCIE_LINK_INFO.get_or_init(|| query_nvidia_smi_pcie().unwrap_or((0, 0)));
@@ -524,6 +571,7 @@ struct IoRingInner {
     in_flight: usize,
     pending_cqes: Vec<(u64, i32)>,
     next_internal_tag: u64,
+    poisoned: bool,
 }
 
 // SAFETY: the ring, handles and buffer addresses belong to no thread; they are only used through the owner's lock.
@@ -595,6 +643,7 @@ impl WindowsIoRingStorage {
                 in_flight: 0,
                 pending_cqes: Vec::new(),
                 next_internal_tag: 0xFFFF_0000_0000_0001,
+                poisoned: false,
             }),
         })
     }
@@ -680,6 +729,12 @@ impl StorageBackend for WindowsIoRingStorage {
 
     fn register_files_batch(&self, paths: &[&Path]) -> Result<Vec<RegisteredFileHandle>, String> {
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+        if guard.poisoned {
+            return Err("IoRing is poisoned after a failed submission".into());
+        }
+        if guard.in_flight > 0 {
+            return Err("Cannot replace registered file handles while reads are in flight".into());
+        }
 
         let mut new_handles = Vec::with_capacity(paths.len());
         for path in paths {
@@ -776,6 +831,12 @@ impl StorageBackend for WindowsIoRingStorage {
         bufs: &[PinnedBufferSlice<'_>],
     ) -> Result<Vec<RegisteredBufferId>, String> {
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+        if guard.poisoned {
+            return Err("IoRing is poisoned after a failed submission".into());
+        }
+        if guard.in_flight > 0 {
+            return Err("Cannot replace registered buffers while reads are in flight".into());
+        }
         let mut infos = Vec::with_capacity(bufs.len());
         for (idx, b) in bufs.iter().enumerate() {
             if b.ptr.is_null()
@@ -838,6 +899,9 @@ impl StorageBackend for WindowsIoRingStorage {
             return Ok(0);
         }
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+        if guard.poisoned {
+            return Err("IoRing is poisoned after a failed submission".into());
+        }
         if guard.in_flight.saturating_add(reqs.len()) > guard.max_qd as usize {
             return Err(format!(
                 "AP-03 IoRing batch {} (in_flight={}) exceeds max_qd {}",
@@ -876,7 +940,7 @@ impl StorageBackend for WindowsIoRingStorage {
             }
         }
 
-        for r in reqs {
+        for (queued, r) in reqs.iter().enumerate() {
             let h_ref = IoRingHandleRef {
                 kind: IORING_REF_REGISTERED,
                 _pad: 0,
@@ -902,6 +966,9 @@ impl StorageBackend for WindowsIoRingStorage {
                 )
             };
             if hr < 0 {
+                if queued > 0 {
+                    guard.poisoned = true;
+                }
                 return Err(format!("BuildIoRingReadFile failed: 0x{:08x}", hr as u32));
             }
         }
@@ -910,6 +977,7 @@ impl StorageBackend for WindowsIoRingStorage {
         // SAFETY: the ring is open (only `drop` closes it) and used under the lock; the counter is a live local.
         let hr = unsafe { (self.api.submit)(guard.ring, 0, 0, &mut submitted) };
         if hr < 0 {
+            guard.poisoned = true;
             return Err(format!("SubmitIoRing batch failed: 0x{:08x}", hr as u32));
         }
         guard.in_flight += submitted as usize;
@@ -1008,6 +1076,17 @@ mod tests {
             .expect("fast CUDA VRAM probe on spawned thread");
         assert_eq!(total1, total2);
         assert!(free2 <= total2);
+    }
+
+    #[test]
+    fn test_card_free_counts_what_other_programs_use() {
+        let Ok(out) = Command::new("nvidia-smi").args(["--query-gpu=memory.free", "--format=csv,noheader,nounits", "-i", "0"]).output() else {
+            return eprintln!("Skipping: nvidia-smi is not here");
+        };
+        let Ok(smi) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() else { return eprintln!("Skipping: no card") };
+        let ours = card_free_for_all().expect("the driver library answers when nvidia-smi does") >> 20;
+        // Other tests use the card between the two questions.
+        assert!(ours.abs_diff(smi) < 1500, "{ours} MiB here, {smi} MiB there");
     }
 
     #[test]

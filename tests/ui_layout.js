@@ -272,6 +272,112 @@ async function main() {
     check(quick.quick && quick.emblem && quick.word && quick.lock && quick.composer && quick.page <= 1 && quick.wide <= 1, "Ask Maya has its own header with the emblem and Offline Lock, the composer fits, and the page does not scroll " + JSON.stringify(quick));
     await shot("ask-maya-440x620");
 
+    // Models page: live capacity headroom meters, warnings, tiers, and model Fit badges.
+    await open(VIEWPORTS[0]);
+    const capMock = await run(`(async () => {
+      const real = window.fetch, G = 2 ** 30;
+      const json = (o) => new Response(JSON.stringify(o), { status: 200, headers: { "content-type": "application/json" } });
+      window.fetch = async (url, o) => {
+        if (String(url) === "/api/models/capacity") return json({
+          gpu: "NVIDIA GeForce RTX 5060 Laptop GPU",
+          vram: { total: 8 * G, free: 6.4 * G, usable: 6.5 * G, headroom: 5.5 * G },
+          ram: { total: 16 * G, free: 4.1 * G, usable: 10.5 * G, headroom: 2.2 * G },
+          cores: 28,
+          disk_free: 118.8e9,
+          warnings: ["Only 4.1 GB of memory is free. Close other big apps for faster answers."],
+          fast_gpu_only: { max_bytes: 5.9e9, recommended: "9B Q4_K_M text @ 16K", max_context: 16384, speed: "About 40 tokens a second" },
+          hybrid_gpu_ram: { max_bytes: 17.1e9, recommended: "24B Q4_K_M text @ 8K", max_context: 8192, speed: "10 to 25 tokens a second" },
+          ssd_stream_offline: { max_bytes: 68.8e9, recommended: "Large offline MoE pack", max_context: 4096, speed: "Under 1 token a second" },
+        });
+        if (String(url) === "/api/models") return json({
+          can_change: true, can_download: true, idle_minutes: 0, address: "http://127.0.0.1:11435/v1",
+          models: [
+            { id: "qwen3.5-9b-gguf", bytes: 6.6e9, in_use: true, loaded: true, fits: "fits_gpu", runs_from: "card", speed: 41.2, note: "Only 28 of 33 layers are on the card." },
+            { id: "qwen3_30b_tefq", bytes: 18.6e9, fits: "spills_ram", runs_from: "memory", speed: 17.8 },
+            { id: "deepseek-v4.1-flash", bytes: 182.7e9, fits: "ssd_slow", runs_from: "disk" },
+            { id: "huge-model", bytes: 420e9, fits: "too_large", runs_from: "disk" },
+          ],
+        });
+        return real(url, o);
+      };
+      document.querySelector('#nav button[data-feature="models"]').click();
+      await new Promise((r) => setTimeout(r, 400));
+      window.fetch = real;
+      return {
+        meters: document.querySelectorAll(".capacity-meter").length,
+        tiers: document.querySelectorAll(".capacity-tier").length,
+        chips: document.querySelectorAll("#view-models .chip").length,
+        warns: document.querySelectorAll("#capacity-warnings li").length,
+      };
+    })()`);
+    check(capMock.meters === 2 && capMock.tiers === 3 && capMock.chips >= 7 && capMock.warns === 1, "Models capacity renders meters, tiers, warnings, and badges " + JSON.stringify(capMock));
+    await shot("models-capacity-1280x720");
+
+    // SkyDive desktop control card (paused after takeover) at desktop and narrow sizes.
+    for (const vp of [VIEWPORTS[0], VIEWPORTS[2]]) {
+      await open(vp);
+      await go("chat");
+      const ctrl = await run(`(async () => {
+        const real = window.fetch;
+        window.__realFetch = real;
+        const json = (o) => new Response(JSON.stringify(o), { status: 200, headers: { "content-type": "application/json" } });
+        const png = "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#161b22"/><rect x="16" y="16" width="288" height="28" rx="6" fill="#0d1117" stroke="#586069"/><text x="28" y="35" fill="#e6edf3" font-size="12" font-family="sans-serif">Edge - New Tab</text></svg>');
+        window.fetch = async (url, o) => {
+          if (String(url) === "/api/dispatch") return json({ jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "sky1", summary: "Use your computer to open YouTube in Edge", expires_in: 60 } });
+          if (String(url) === "/api/desktop/decide") return json({ status: "allowed", control: true, message: "Working" });
+          if (String(url) === "/api/control") {
+            const enc = new TextEncoder();
+            const lines = [
+              { step: 1, thought: "Bring the open browser forward first.", did: "Switched to Edge" },
+              { check: 1, ok: true, seen: "Edge is in front." },
+              { step: 2, thought: "Open a new tab instead of spawning another browser.", did: "Pressed ctrl+t" },
+              { check: 2, ok: true, seen: "New tab opened.", shot: png },
+              { done: true, status: "paused", text: "You used the mouse or keyboard, so Maya paused. Resume when you are ready, say what to do differently, or stop the task.", can_continue: true },
+            ];
+            return new Response(new ReadableStream({ start(c) { for (const l of lines) c.enqueue(enc.encode("data: " + JSON.stringify(l) + "\\n\\n")); c.close(); } }), { status: 200, headers: { "content-type": "text/event-stream" } });
+          }
+          return real(url, o);
+        };
+        document.getElementById("chat-input").value = "use my computer to open YouTube in Edge";
+        document.getElementById("chat-form").requestSubmit();
+        for (let i = 0; i < 30; i++) {
+          const allow = [...document.querySelectorAll("#chat-log button")].find((b) => b.textContent === "Allow once");
+          if (allow) {
+            const b = allow.getBoundingClientRect();
+            return { clickAt: [b.left + b.width / 2, b.top + b.height / 2] };
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return { clickAt: null };
+      })()`);
+      if (ctrl && ctrl.clickAt) {
+        const [x, y] = ctrl.clickAt;
+        await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+        await sleep(450);
+      }
+      const state = await run(`(() => {
+        const card = document.querySelector(".control-card");
+        const r = card ? card.getBoundingClientRect() : null;
+        const shotBtn = document.querySelector(".step-shot-btn");
+        return {
+          hasCard: !!card,
+          state: card ? card.dataset.state : "",
+          fits: !!r && r.right <= innerWidth + 1 && r.left >= -1,
+          counter: (document.querySelector(".control-counter") || {}).textContent || "",
+          shotBtn: !!shotBtn,
+          resume: !![...document.querySelectorAll(".control-card button.primary")].find((b) => b.textContent === "Resume"),
+          steer: !![...document.querySelectorAll(".control-card button")].find((b) => b.textContent === "Steer"),
+          stopTask: !![...document.querySelectorAll(".control-card button")].find((b) => b.textContent === "Stop task"),
+        };
+      })()`);
+      await run(`window.__realFetch && (window.fetch = window.__realFetch)`);
+      check(state.hasCard && state.state === "paused" && state.fits && state.counter === "Step 2 of 15" && state.shotBtn && state.resume && state.steer && state.stopTask, `${vp.name}: SkyDive control card renders paused takeover cleanly ${JSON.stringify(state)}`);
+      const p = await run(PROBE);
+      check(p.vertical <= 1 && p.horizontal <= 1, `${vp.name}: chat view stays within viewport with SkyDive card ${JSON.stringify(p)}`);
+      await shot("skydive-" + vp.name.replace(/\W+/g, "-"));
+    }
+
 
     // ---- every rendered text node reads at 4.5:1 against what is really behind it (ancestor fills and opacity blended).
     const TEXT_AUDIT = `(() => {

@@ -488,7 +488,14 @@ fn read_gguf_str<R: Read>(r: &mut R) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("Invalid UTF-8 in GGUF string: {e}"))
 }
 
-fn skip_gguf_scalar<R: Read>(r: &mut R, val_type: u32) -> Result<(), String> {
+const MAX_GGUF_DEPTH: usize = 16;
+const MAX_GGUF_TENSORS: usize = 65_536;
+const MAX_GGUF_DIMS: usize = 8;
+
+fn skip_gguf_scalar<R: Read>(r: &mut R, val_type: u32, depth: usize) -> Result<(), String> {
+    if depth > MAX_GGUF_DEPTH {
+        return Err("GGUF array nesting exceeds max depth".into());
+    }
     let mut scratch = [0u8; 8];
     match val_type {
         0 | 1 | 7 => r.read_exact(&mut scratch[..1]).map_err(|e| e.to_string()),
@@ -502,8 +509,11 @@ fn skip_gguf_scalar<R: Read>(r: &mut R, val_type: u32) -> Result<(), String> {
         9 => {
             let elem_type = read_u32_le(r)?;
             let count = read_u64_le(r)? as usize;
+            if count > 4 * 1024 * 1024 {
+                return Err(format!("GGUF array count too large: {count}"));
+            }
             for _ in 0..count {
-                skip_gguf_scalar(r, elem_type)?;
+                skip_gguf_scalar(r, elem_type, depth + 1)?;
             }
             Ok(())
         }
@@ -579,7 +589,7 @@ fn read_gguf_kv_value<R: Read>(r: &mut R, val_type: u32) -> Result<GgufKvValue, 
                 }
                 _ => {
                     for _ in 0..count {
-                        skip_gguf_scalar(r, elem_type)?;
+                        skip_gguf_scalar(r, elem_type, 1)?;
                     }
                     Ok(GgufKvValue::OtherArray)
                 }
@@ -634,7 +644,9 @@ fn ggml_tensor_bytes(t_type: u32, num_elements: usize) -> Result<usize, String> 
             "Element count {num_elements} not divisible by GGML block size {block_elems} for type {t_type}"
         ));
     }
-    Ok((num_elements / block_elems) * block_bytes)
+    (num_elements / block_elems)
+        .checked_mul(block_bytes)
+        .ok_or_else(|| format!("Tensor byte size overflow for {num_elements} elements"))
 }
 
 fn find_arch_kv<'a>(
@@ -680,7 +692,11 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
     if !(2..=3).contains(&version) {
         return Err(format!("Unsupported GGUF version: {version}"));
     }
-    let tensor_count = read_u64_le(&mut stream)? as usize;
+    let tensor_count_u64 = read_u64_le(&mut stream)?;
+    if tensor_count_u64 > MAX_GGUF_TENSORS as u64 {
+        return Err(format!("GGUF tensor_count exceeds cap: {tensor_count_u64}"));
+    }
+    let tensor_count = tensor_count_u64 as usize;
     let kv_count = read_u64_le(&mut stream)? as usize;
 
     let mut kvs = HashMap::with_capacity(kv_count.min(4096));
@@ -695,14 +711,22 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
     for _ in 0..tensor_count {
         let name = read_gguf_str(&mut stream)?;
         let n_dims = read_u32_le(&mut stream)? as usize;
+        if n_dims > MAX_GGUF_DIMS {
+            return Err(format!("GGUF tensor {name} has invalid rank {n_dims}"));
+        }
         let mut shape = Vec::with_capacity(n_dims);
         for _ in 0..n_dims {
-            shape.push(read_u64_le(&mut stream)? as usize);
+            let dim_u64 = read_u64_le(&mut stream)?;
+            let dim = usize::try_from(dim_u64).map_err(|_| format!("GGUF dimension overflow in {name}"))?;
+            shape.push(dim);
         }
         let ggml_type = read_u32_le(&mut stream)?;
         let rel_offset = read_u64_le(&mut stream)?;
         let (dtype_name, _, _) = ggml_type_layout(ggml_type)?;
-        let num_elements: usize = shape.iter().product();
+        let num_elements = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| format!("GGUF shape element count overflow in {name}"))?;
         let size_bytes = ggml_tensor_bytes(ggml_type, num_elements)?;
         tensors.push(GgufTensorInfo {
             name,
@@ -720,7 +744,10 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
         .unwrap_or(32)
         .max(1) as u64;
     let header_end: u64 = stream.position();
-    let data_offset: u64 = header_end.div_ceil(alignment) * alignment;
+    let data_offset: u64 = header_end
+        .div_ceil(alignment)
+        .checked_mul(alignment)
+        .ok_or("GGUF data_offset overflow")?;
 
     let arch_name = kvs
         .get("general.architecture")
@@ -864,7 +891,9 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
 
     for t in &base_tensors {
         let mut remaining = t.size_bytes;
-        let mut file_off = data_offset + t.rel_offset;
+        let mut file_off = data_offset
+            .checked_add(t.rel_offset)
+            .ok_or_else(|| format!("Tensor offset overflow for {}", t.name))?;
         while remaining > 0 {
             let chunk = remaining.min(copy_scratch.len());
             stream.read_exact_at(file_off, &mut copy_scratch[..chunk])?;
@@ -912,38 +941,55 @@ fn convert_gguf_to_tefq_shards(gguf_path: &Path, out_dir: &Path) -> Result<Strea
             .ok_or_else(|| format!("Missing blk.{layer}.ffn_down_exps.weight in GGUF"))?;
 
         let n_exp = gate_t.shape.get(2).copied().unwrap_or(arch.expert_count).max(1);
-        let w1_expert_bytes = ggml_tensor_bytes(
-            gate_t.ggml_type,
-            gate_t.shape.first().copied().unwrap_or(0) * gate_t.shape.get(1).copied().unwrap_or(0),
-        )?;
-        let w3_expert_bytes = ggml_tensor_bytes(
-            up_t.ggml_type,
-            up_t.shape.first().copied().unwrap_or(0) * up_t.shape.get(1).copied().unwrap_or(0),
-        )?;
-        let w2_expert_bytes = ggml_tensor_bytes(
-            down_t.ggml_type,
-            down_t.shape.first().copied().unwrap_or(0) * down_t.shape.get(1).copied().unwrap_or(0),
-        )?;
+        let up_exp = up_t.shape.get(2).copied().unwrap_or(n_exp);
+        let down_exp = down_t.shape.get(2).copied().unwrap_or(n_exp);
+        if up_exp != n_exp || down_exp != n_exp {
+            return Err(format!("Mismatched expert counts in layer {layer}: gate={n_exp}, up={up_exp}, down={down_exp}"));
+        }
+        let exp_elems = |t: &GgufTensorInfo| -> Result<usize, String> {
+            let d0 = t.shape.first().copied().unwrap_or(0);
+            let d1 = t.shape.get(1).copied().unwrap_or(0);
+            d0.checked_mul(d1).ok_or_else(|| format!("Expert shape overflow for {}", t.name))
+        };
+        let w1_expert_bytes = ggml_tensor_bytes(gate_t.ggml_type, exp_elems(gate_t)?)?;
+        let w3_expert_bytes = ggml_tensor_bytes(up_t.ggml_type, exp_elems(up_t)?)?;
+        let w2_expert_bytes = ggml_tensor_bytes(down_t.ggml_type, exp_elems(down_t)?)?;
+        for (t, exp_b) in [(gate_t, w1_expert_bytes), (up_t, w3_expert_bytes), (down_t, w2_expert_bytes)] {
+            let need = n_exp.checked_mul(exp_b).ok_or_else(|| format!("Expert tensor overflow for {}", t.name))?;
+            if need > t.size_bytes {
+                return Err(format!("Expert tensor {} too small: {} < {}", t.name, t.size_bytes, need));
+            }
+        }
 
         for e in 0..n_exp {
             pack_buf.clear();
-            let total_raw = w1_expert_bytes + w3_expert_bytes + w2_expert_bytes;
+            let total_raw = w1_expert_bytes
+                .checked_add(w3_expert_bytes)
+                .and_then(|v| v.checked_add(w2_expert_bytes))
+                .ok_or_else(|| format!("Expert pack size overflow in layer {layer}"))?;
             pack_buf.resize(total_raw, 0u8);
 
             let w1_off = 0usize;
             let w3_off = w1_expert_bytes;
             let w2_off = w1_expert_bytes + w3_expert_bytes;
+            let e_u64 = e as u64;
+            let read_off = |base: u64, stride: usize| -> Result<u64, String> {
+                data_offset
+                    .checked_add(base)
+                    .and_then(|v| v.checked_add(e_u64.checked_mul(stride as u64)?))
+                    .ok_or_else(|| format!("Expert file offset overflow in layer {layer}"))
+            };
 
             stream.read_exact_at(
-                data_offset + gate_t.rel_offset + (e as u64) * (w1_expert_bytes as u64),
+                read_off(gate_t.rel_offset, w1_expert_bytes)?,
                 &mut pack_buf[w1_off..w1_off + w1_expert_bytes],
             )?;
             stream.read_exact_at(
-                data_offset + up_t.rel_offset + (e as u64) * (w3_expert_bytes as u64),
+                read_off(up_t.rel_offset, w3_expert_bytes)?,
                 &mut pack_buf[w3_off..w3_off + w3_expert_bytes],
             )?;
             stream.read_exact_at(
-                data_offset + down_t.rel_offset + (e as u64) * (w2_expert_bytes as u64),
+                read_off(down_t.rel_offset, w2_expert_bytes)?,
                 &mut pack_buf[w2_off..w2_off + w2_expert_bytes],
             )?;
 

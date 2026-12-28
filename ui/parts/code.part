@@ -24,9 +24,11 @@ $("ide-root").addEventListener("change", () => {
 $("ide-open").addEventListener("click", openProject);
 $("ide-folder").addEventListener("keydown", (e) => { if (e.key === "Enter") openProject(); });
 
+let openProjectSeq = 0;
 async function openProject() {
   const root = $("ide-root").value === "folder" ? $("ide-folder").value.trim() : $("ide-root").value;
   if (!root) return false;
+  const seq = ++openProjectSeq;
   if (ide.tabs.some((t) => t.text !== t.saved) && !(await confirmModal("Open this project? Changes you have not saved are lost."))) {
     const inDrive = ide.root.startsWith("drive:");
     $("ide-root").value = inDrive ? ide.root : "folder";
@@ -35,6 +37,7 @@ async function openProject() {
     return false;
   }
   const r = await api("GET", "/api/project/tree?root=" + encodeURIComponent(root));
+  if (seq !== openProjectSeq) return false;
   if (!r.ok) { $("ide-project").textContent = r.data.error || "Could not open"; return false; }
   // A fix belongs to the project it was made in.
   Object.assign(ide, { root, files: r.data.files, tabs: [], active: null, search: null, fix: null, pending: null });

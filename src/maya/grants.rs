@@ -62,7 +62,10 @@ pub fn has(space: &Path, grant_key: &str) -> bool {
     load(space).iter().any(|g| g.key == grant_key)
 }
 
+static GRANTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn add(space: &Path, g: Grant) -> Result<(), String> {
+    let _g = GRANTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = load(space);
     list.retain(|x| x.key != g.key);
     list.push(g);
@@ -71,6 +74,7 @@ pub fn add(space: &Path, g: Grant) -> Result<(), String> {
 }
 
 pub fn forget(space: &Path, grant_key: &str) -> Result<(), String> {
+    let _g = GRANTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = load(space);
     list.retain(|x| x.key != grant_key);
     let bytes = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;

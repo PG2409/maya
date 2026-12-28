@@ -478,6 +478,8 @@ def hook(event, args):
     if event.startswith(BLOCKED_PREFIXES):
         raise PermissionError("sandbox: " + event + " is blocked")
 payload = json.loads(sys.stdin.read())
+_json_dumps = json.dumps
+_real_write = sys.stdout.write
 sys.addaudithook(hook)
 out = {}
 try:
@@ -503,7 +505,7 @@ else:
             out = {"status": "crashed", "detail": type(e).__name__ + ": " + str(e)[:160]}
         else:
             out = {"status": "passed" if result == expected else "failed", "detail": repr(result)[:160]}
-sys.stdout.write(json.dumps(out))
+_real_write(_json_dumps(out))
 "#;
 
 /// The most memory a checked program may use, with everything it starts.
@@ -587,6 +589,8 @@ def hook(event, args):
         raise PermissionError("sandbox: " + event + " is blocked")
 code = sys.stdin.read()
 real = sys.stdout
+_real_write = real.write
+_json_dumps = json.dumps
 buf = io.StringIO()
 sys.addaudithook(hook)
 status, error, line = "ok", "", None
@@ -601,13 +605,18 @@ except BaseException as e:
     lines = [n for f, n in traceback.walk_tb(e.__traceback__) if f.f_code.co_filename == "<program>"]
     line = lines[-1] if lines else getattr(e, "lineno", None)
 sys.stdout = real
-real.write(json.dumps({"status": status, "stdout": buf.getvalue()[:20000], "error": error, "line": line}))
+_real_write(_json_dumps({"status": status, "stdout": buf.getvalue()[:20000], "error": error, "line": line}))
 "#;
 
 impl PythonChecks {
     /// `{status: ok|error|timeout, stdout, error, line}` for a sandboxed run of `code`.
     pub fn run_program(&self, code: &str) -> Result<serde_json::Value, String> {
-        self.run_program_at(code, &std::env::temp_dir().join(format!("sri_coderun_{}", std::process::id())))
+        static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sri_coderun_{}_{seq}", std::process::id()));
+        let res = self.run_program_at(code, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        res
     }
 
     /// Same, with the sandbox's working folder at `dir` (evolution keeps it inside the workspace).
@@ -635,7 +644,9 @@ impl CodeChecks for PythonChecks {
         if !self.run_tests {
             return None;
         }
-        let dir = std::env::temp_dir().join(format!("sri_codetest_{}", std::process::id()));
+        static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sri_codetest_{}_{seq}", std::process::id()));
         if std::fs::create_dir_all(&dir).is_err() {
             return Some(TestOutcome::Inconclusive { reason: "could not create temp dir".into() });
         }

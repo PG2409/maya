@@ -30,6 +30,10 @@ pub trait LocalModel: Send {
     fn model_type(&self) -> &str;
     /// Why answers come from the processor; `None` when the graphics card is used.
     fn gpu_error(&self) -> Option<&str>;
+    /// Why this model answers slower than it could, when a part of it did not fit on the card.
+    fn card_note(&self) -> Option<&str> {
+        None
+    }
     fn context_len(&self) -> usize;
     fn set_steering(&mut self, steering: Vec<SteeringDelta>) -> Result<(), String>;
     /// Refuses a model whose answers would be noise.
@@ -79,6 +83,9 @@ impl LocalModel for Timed {
     }
     fn gpu_error(&self) -> Option<&str> {
         self.inner.gpu_error()
+    }
+    fn card_note(&self) -> Option<&str> {
+        self.inner.card_note()
     }
     fn context_len(&self) -> usize {
         self.inner.context_len()
@@ -234,6 +241,7 @@ pub struct LlamaServer {
     key: String,
     context: usize,
     gpu_error: Option<String>,
+    card_note: Option<String>,
     log: PathBuf,
     source: Option<(Gguf, bool)>,
     /// Bigger than the card and the memory together: one token can take minutes, so only /health is asked.
@@ -269,12 +277,43 @@ fn launch_args(bytes: u64, vram: u64, force_cpu: bool, has_reader: bool) -> Vec<
     args.into_iter().map(str::to_string).collect()
 }
 
+fn is_qwen_9b(files: &Gguf) -> bool {
+    files.model.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("qwen3.5-9b"))
+}
+
 /// What one model is started with besides `launch_args`. The picture reader of Qwen3.5-9B would push a quarter
 /// of the model off an 8 GB card: with it on the processor, text comes 2.6 times as fast (docs/PARETO.md).
 /// shortcut: by file name, ask the card's size when a bigger card has room for both.
 fn own_args(files: &Gguf) -> &'static [&'static str] {
-    let name = files.model.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if files.reader.is_some() && name.starts_with("qwen3.5-9b") { &["--no-mmproj-offload"] } else { &[] }
+    if files.reader.is_some() && is_qwen_9b(files) { &["--no-mmproj-offload"] } else { &[] }
+}
+
+/// Flags that need a recent llama.cpp, for a model that belongs on the card.
+/// Mapped, Windows keeps the whole file in memory although the card has it: 0.6 GB stayed free of 16, now 5.
+/// The smaller chat memory puts the last layer of Qwen3.5-9B on the card too, with the same accuracy (docs/PARETO.md).
+fn tuned_args(files: &Gguf, on_card: bool) -> Vec<&'static str> {
+    if !on_card {
+        return Vec::new();
+    }
+    // Log level 4 is where llama.cpp says how many layers are on the card. It holds no words of the chat.
+    let mut args = vec!["--load-mode", "none", "-lv", "4"];
+    if is_qwen_9b(files) {
+        args.extend(["-ctk", "q8_0", "-ctv", "q8_0"]);
+    }
+    args
+}
+
+/// Says when part of a model that belongs on the card had to stay in memory. `log` is what llama.cpp wrote.
+fn spill_note(log: &str) -> Option<String> {
+    let (on, all) = log.lines().rev().find_map(|l| l.split_once("offloaded ")?.1.split_once(" layers to GPU")?.0.split_once('/'))?;
+    let (on, all): (u32, u32) = (on.parse().ok()?, all.parse().ok()?);
+    (on < all).then(|| format!("Only {on} of {all} layers of this model fit on the graphics card, so it answers slower. Close programs that use the card, then free the model's memory: the next question loads it again."))
+}
+
+/// How many bytes of the model in `dir` have to be on the card for it to be fast.
+pub fn card_bytes(dir: &Path, bytes: u64) -> u64 {
+    let reader = Gguf::find(dir).filter(|g| !TefqMoeEngine::is_tefq_pack_dir(dir) && !own_args(g).is_empty()).and_then(|g| g.reader);
+    bytes.saturating_sub(reader.and_then(|r| r.metadata().ok()).map_or(0, |m| m.len()))
 }
 
 /// A log stays behind when Maya is stopped the hard way. After a day without a new line nobody
@@ -292,13 +331,22 @@ fn clear_old_logs(dir: &Path) {
 
 impl LlamaServer {
     fn start(files: &Gguf, force_cpu: bool) -> Result<Self, String> {
+        match Self::start_with(files, force_cpu, true) {
+            // An older llama.cpp doesn't know the newer flags.
+            Err(e) if e.contains("invalid argument") => Self::start_with(files, force_cpu, false),
+            r => r,
+        }
+    }
+
+    fn start_with(files: &Gguf, force_cpu: bool, tuned: bool) -> Result<Self, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
         let program = program().ok_or(NO_PROGRAM)?;
         let memory = crate::doctor::DoctorEngine::probe().memory;
         let vram = memory.total_vram_bytes as u64;
         let too_big_to_probe = files.bytes > vram + memory.total_ram_bytes as u64;
-        let context = context_for(on_card(files.bytes, vram, force_cpu));
+        let on_card = on_card(files.bytes, vram, force_cpu);
+        let context = context_for(on_card);
         // The port is free now and taken again at once; if another program is quicker, the start fails.
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let key = hex(&random_bytes(16)?);
@@ -311,7 +359,7 @@ impl LlamaServer {
         if let Some(r) = &files.reader {
             cmd.arg("-mm").arg(r);
         }
-        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]).args(launch_args(files.bytes, vram, force_cpu, files.reader.is_some())).args(own_args(files));
+        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]).args(launch_args(files.bytes, vram, force_cpu, files.reader.is_some())).args(own_args(files)).args(tuned_args(files, on_card && tuned));
         // The key goes in the environment: command lines can be read by other programs.
         cmd.env("LLAMA_API_KEY", &key).stdin(Stdio::null()).stdout(Stdio::null()).stderr(out);
         #[cfg(windows)]
@@ -319,7 +367,13 @@ impl LlamaServer {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
-        let child = cmd.spawn().map_err(|e| format!("llama.cpp could not be started: {e}"))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_file(&log);
+                return Err(format!("llama.cpp could not be started: {e}"));
+            }
+        };
         #[cfg(windows)]
         let run = {
             let mut run = Running { child, _job: None };
@@ -329,22 +383,34 @@ impl LlamaServer {
         #[cfg(not(windows))]
         let run = Running { child };
         let gpu_error = if force_cpu { Some(crate::tefq_engine::STARTED_WITH_CPU.to_string()) } else { None };
-        let mut s = Self { run, port, key, context, gpu_error, log, source: Some((files.clone(), force_cpu)), too_big_to_probe };
+        let mut s = Self { run, port, key, context, gpu_error, card_note: None, log, source: Some((files.clone(), force_cpu)), too_big_to_probe };
         let began = Instant::now();
         while !s.ready() {
             if s.run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                return Err(format!("llama.cpp could not load the model: {}", s.last_error()));
+                let err = format!("llama.cpp could not load the model: {}", s.last_error());
+                let _ = std::fs::remove_file(&s.log);
+                return Err(err);
             }
             if began.elapsed() > START_LIMIT {
+                let _ = std::fs::remove_file(&s.log);
                 return Err("llama.cpp took too long to load the model".into());
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        // A model bigger than the card is expected to use the memory: the Models page says so already.
+        s.card_note = spill_note(&s.log_text()).filter(|_| on_card);
+        if let Some(note) = &s.card_note {
+            crate::maya::log::note(note);
+        }
         Ok(s)
     }
 
+    fn log_text(&self) -> String {
+        std::fs::read(&self.log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    }
+
     fn last_error(&self) -> String {
-        let text = std::fs::read(&self.log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let text = self.log_text();
         text.lines().rev().find(|l| l.contains("error") || l.contains("failed")).unwrap_or("no reason given").trim().to_string()
     }
 
@@ -529,6 +595,9 @@ impl LocalModel for LlamaServer {
     fn gpu_error(&self) -> Option<&str> {
         self.gpu_error.as_deref()
     }
+    fn card_note(&self) -> Option<&str> {
+        self.card_note.as_deref()
+    }
     fn context_len(&self) -> usize {
         self.context
     }
@@ -667,7 +736,7 @@ pub(crate) mod tests {
         });
         let child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         let run = Running { child, #[cfg(windows)] _job: None };
-        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
+        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, card_note: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
     }
 
     /// A stand-in that answers /health with `health` and anything else only after `chat_wait`.
@@ -703,7 +772,7 @@ pub(crate) mod tests {
         });
         let child = Command::new("cmd").args(["/c", if ended { "exit" } else { "ping -n 20 127.0.0.1 >nul" }]).spawn().unwrap();
         let run = Running { child, #[cfg(windows)] _job: None };
-        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
+        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, card_note: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
     }
 
     #[test]
@@ -859,5 +928,52 @@ pub(crate) mod tests {
         m.source = Some((Gguf { model: PathBuf::from("no-such.gguf"), reader: None, bytes: 0 }, false));
         let err = m.chat(&msgs, None, &cfg, None).unwrap_err();
         assert!(!err.contains("doesn't answer"), "{err}");
+    }
+
+    #[test]
+    fn test_a_model_on_the_card_leaves_the_memory_free() {
+        let model = |f: &str| Gguf { model: PathBuf::from(f), reader: Some("mmproj-F16.gguf".into()), bytes: 1 };
+        let args = |f: &str, on_card| tuned_args(&model(f), on_card).join(" ");
+        // Mapped, Windows keeps a second copy of the whole model in memory.
+        assert!(args("UI-TARS-1.5-7B-Q4_K_M.gguf", true).contains("--load-mode none"));
+        assert!(!args("UI-TARS-1.5-7B-Q4_K_M.gguf", true).contains("-ctk"), "measured for one model only");
+        assert!(args("Qwen3.5-9B-Q4_K_M.gguf", true).contains("-ctk q8_0 -ctv q8_0"));
+        assert_eq!(args("Qwen3.5-9B-Q4_K_M.gguf", false), "", "one read from the disk has to stay mapped");
+    }
+
+    #[test]
+    fn test_layers_left_in_memory_are_said_out_loud() {
+        let note = spill_note("0.02 I load_tensors: offloaded 24/33 layers to GPU\nmore").unwrap();
+        assert!(note.contains("24 of 33") && note.contains("slower"), "{note}");
+        assert_eq!(spill_note("0.02 I load_tensors: offloaded 33/33 layers to GPU"), None);
+        assert_eq!(spill_note("an older llama.cpp says nothing"), None);
+        assert_eq!(spill_note("offloaded x/33 layers to GPU"), None);
+    }
+
+    #[test]
+    fn test_a_picture_reader_on_the_processor_needs_no_room_on_the_card() {
+        for (name, want) in [("Qwen3.5-9B-Q4_K_M.gguf", 10), ("UI-TARS-1.5-7B.gguf", 13)] {
+            let d = temp(&format!("card_{want}"));
+            std::fs::write(d.join(name), [0; 10]).unwrap();
+            std::fs::write(d.join("mmproj-F16.gguf"), [0; 3]).unwrap();
+            assert_eq!(card_bytes(&d, 13), want, "{name}");
+            std::fs::remove_dir_all(d).unwrap();
+        }
+        assert_eq!(card_bytes(Path::new("no-such-folder"), 7), 7);
+    }
+
+    /// When Maya ends in any way, Windows closes her handles, and this one takes the model along.
+    #[cfg(windows)]
+    #[test]
+    fn test_no_model_program_outlives_maya() {
+        let mut child = Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).stdin(Stdio::null()).spawn().unwrap();
+        let job = Job::holding(&child, None).unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "it runs while Maya does");
+        drop(job);
+        let began = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(began.elapsed() < Duration::from_secs(5), "still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

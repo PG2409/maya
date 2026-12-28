@@ -24,22 +24,28 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-pub fn channels(org: &Path) -> Vec<String> {
-    let mut list: Vec<String> = std::fs::read_to_string(org.join("channels.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if list.is_empty() {
-        list = vec!["general".into(), "meetings".into()];
+static HUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn channels_checked(org: &Path) -> Result<Vec<String>, String> {
+    let p = org.join("channels.json");
+    if !p.exists() {
+        return Ok(vec!["general".into(), "meetings".into()]);
     }
-    list
+    let s = std::fs::read_to_string(&p).map_err(|e| format!("Cannot read channels: {e}"))?;
+    let list: Vec<String> = serde_json::from_str(&s).map_err(|e| format!("Channels file is damaged: {e}"))?;
+    Ok(if list.is_empty() { vec!["general".into(), "meetings".into()] } else { list })
+}
+
+pub fn channels(org: &Path) -> Vec<String> {
+    channels_checked(org).unwrap_or_else(|_| vec!["general".into(), "meetings".into()])
 }
 
 pub fn create_channel(org: &Path, name: &str) -> Result<Vec<String>, String> {
     if !valid_channel(name) {
         return Err("Channel names use 1-32 lowercase letters, digits and '-'".into());
     }
-    let mut list = channels(org);
+    let _g = HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = channels_checked(org)?;
     if !list.iter().any(|c| c == name) {
         list.push(name.to_string());
         super::save_file(&org.join("channels.json"), serde_json::to_string(&list).map_err(|e| e.to_string())?)
@@ -78,7 +84,8 @@ pub fn post(org: &Path, channel: &str, author: &str, text: &str) -> Result<Messa
     if text.is_empty() || text.chars().count() > 8_000 {
         return Err("Messages must be 1-8000 characters".into());
     }
-    if !channels(org).iter().any(|c| c == channel) {
+    let _g = HUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !channels_checked(org)?.iter().any(|c| c == channel) {
         return Err("Unknown channel".into());
     }
     let path = channel_file(org, channel)?;

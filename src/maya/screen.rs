@@ -44,7 +44,7 @@ mod win {
     /// Makes Maya's windows fully clear until dropped, so what is under them is in the picture. They
     /// belong to Edge, so Windows does not let this process exclude them from captures; hiding them
     /// would take the keyboard away from the one the user is typing in.
-    pub struct Unseen(Vec<(isize, u8)>);
+    pub struct Unseen(Vec<(isize, i32, bool, u32, u8, u32)>);
 
     unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> windows_sys::core::BOOL {
         let mut buf = [0u16; 64];
@@ -61,22 +61,23 @@ mod win {
     impl Unseen {
         pub fn start() -> Self {
             let mut found: Vec<isize> = Vec::new();
-            // SAFETY: the callback only writes to `found` while EnumWindows runs; the handles come from it.
+            // SAFETY: the callback only writes to `found` while EnumWindows runs; saves exact prior layered state.
             unsafe {
                 EnumWindows(Some(collect), &mut found as *mut Vec<isize> as LPARAM);
                 let was = found
                     .into_iter()
                     .map(|h| {
                         let w = h as HWND;
-                        let style = GetWindowLongW(w, GWL_EXSTYLE);
-                        let (mut alpha, mut flags) = (255u8, 0u32);
-                        if style as u32 & WS_EX_LAYERED == 0 {
-                            SetWindowLongW(w, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
-                        } else if GetLayeredWindowAttributes(w, std::ptr::null_mut(), &mut alpha, &mut flags) == 0 || flags & LWA_ALPHA == 0 {
-                            alpha = 255;
+                        let orig_style = GetWindowLongW(w, GWL_EXSTYLE);
+                        let had_layered = orig_style as u32 & WS_EX_LAYERED != 0;
+                        let (mut color_key, mut alpha, mut flags) = (0u32, 255u8, LWA_ALPHA);
+                        if !had_layered {
+                            SetWindowLongW(w, GWL_EXSTYLE, orig_style | WS_EX_LAYERED as i32);
+                        } else if GetLayeredWindowAttributes(w, &mut color_key, &mut alpha, &mut flags) == 0 {
+                            (color_key, alpha, flags) = (0, 255, LWA_ALPHA);
                         }
                         SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA);
-                        (h, alpha)
+                        (h, orig_style, had_layered, color_key, alpha, flags)
                     })
                     .collect::<Vec<_>>();
                 if !was.is_empty() {
@@ -92,9 +93,15 @@ mod win {
 
     impl Drop for Unseen {
         fn drop(&mut self) {
-            for &(h, alpha) in &self.0 {
-                // SAFETY: a window handle from EnumWindows; one that closed since is refused by Windows.
-                unsafe { SetLayeredWindowAttributes(h as HWND, 0, if alpha == 0 { 255 } else { alpha }, LWA_ALPHA) };
+            for &(h, orig_style, had_layered, color_key, alpha, flags) in &self.0 {
+                // SAFETY: restores exact prior layered attributes and extended style on captured windows.
+                unsafe {
+                    if had_layered {
+                        SetLayeredWindowAttributes(h as HWND, color_key, alpha, flags);
+                    } else {
+                        SetWindowLongW(h as HWND, GWL_EXSTYLE, orig_style);
+                    }
+                }
             }
         }
     }
@@ -179,9 +186,21 @@ mod win {
                     let mut mem = std::ptr::null_mut();
                     let saved = GdipSaveImageToStream(image as *mut GpImage, stream, if kind == Kind::Png { &PNG } else { &JPEG }, std::ptr::null()) == 0;
                     if saved && GetHGlobalFromStream(stream, &mut mem) == 0 {
+                        // Query exact bytes written via IStream::Seek(0, STREAM_SEEK_CUR, &mut pos) (vtable slot 5)
+                        // so trailing GlobalSize heap slack is never included.
+                        let vtbl = *(stream as *const *const usize);
+                        let seek: unsafe extern "system" fn(*mut core::ffi::c_void, i64, u32, *mut u64) -> i32 = std::mem::transmute(*vtbl.add(5));
+                        let mut exact_len = 0u64;
+                        let have_len = seek(stream, 0, 1, &mut exact_len) == 0;
                         let at = GlobalLock(mem) as *const u8;
                         if !at.is_null() {
-                            out = Ok(whole(std::slice::from_raw_parts(at, GlobalSize(mem)), kind));
+                            let cap = GlobalSize(mem);
+                            out = if have_len {
+                                let n = (exact_len as usize).min(cap);
+                                Ok(std::slice::from_raw_parts(at, n).to_vec())
+                            } else {
+                                Ok(whole(std::slice::from_raw_parts(at, cap), kind))
+                            };
                             GlobalUnlock(mem);
                         }
                     }

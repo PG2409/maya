@@ -1090,12 +1090,18 @@ pub(super) fn start(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str
 
 /// Continue after "tried to send a password or key twice": only the person can press it, and the count starts at 0.
 pub(super) fn secret_continue(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str) -> Result<Value, Refusal> {
-    let (space, b) = find(app, ctx, id)?;
-    if !is_mine(&b, &ctx.user_id) {
-        return Err(refuse(Status::Forbidden, "The person who made this goal continues it"));
-    }
-    if b.secret_finds.len() >= 2 {
-        BoardStore::open(&space, id).and_then(|mut s| s.append(crate::maya::board::Event::SecretCleared).map(drop)).map_err(|e| refuse(Status::Internal, &e))?;
+    {
+        let runs = locked(&app.goals)?;
+        if runs.get(id).is_some_and(|r| r.running) {
+            return Err(refuse(Status::Conflict, "This goal is already running"));
+        }
+        let (space, b) = find(app, ctx, id)?;
+        if !is_mine(&b, &ctx.user_id) {
+            return Err(refuse(Status::Forbidden, "The person who made this goal continues it"));
+        }
+        if b.secret_finds.len() >= 2 {
+            BoardStore::open(&space, id).and_then(|mut s| s.append(crate::maya::board::Event::SecretCleared).map(drop)).map_err(|e| refuse(Status::Internal, &e))?;
+        }
     }
     start(app, ctx, engine, id, &[])?;
     show(app, ctx, engine, id)
@@ -1490,6 +1496,9 @@ fn start_big(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, goal: &str, mod
     {
         let mut big = locked(&app.big)?;
         let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), engine, |_| true).map_err(internal)?;
+        if locked(&app.goals)?.values().any(|r| r.running) {
+            return Err(refuse(Status::Conflict, "Another goal started running while waiting for the model"));
+        }
         let same = st.has_model() && models::same_folder(st.model_dir(), &dir);
         let back = match (same, st.has_model()) {
             (true, _) => Back::Same,
@@ -1677,12 +1686,15 @@ pub(super) fn running(app: &AppState, ctx: &Ctx) -> Value {
             let (_, b) = find(app, ctx, id).ok()?;
             let working: Vec<&TaskNode> = b.tasks.values().filter(|t| t.status == TaskStatus::Running).collect();
             let step = working.first();
-            let place = step.and_then(|t| t.actual.as_ref()).map(|p| place_name(app, ctx, p, !swarm::tests_of(&b).is_empty()).0);
+            let actual = step.and_then(|t| t.actual.as_ref());
+            let place = actual.map(|p| place_name(app, ctx, p, !swarm::tests_of(&b).is_empty()).0);
+            let group = if actual.is_some_and(|p| matches!(p, Thinking::Online { .. } | Thinking::MyServer { .. })) { "online" } else { "here" };
             Some(json!({
                 "id": id,
                 "text": b.goal.as_ref()?.text.chars().take(100).collect::<String>(),
                 "agent": step.and_then(|t| t.role).map(|r| if working.len() > 1 { format!("{} {r:?} agents", working.len()) } else { format!("{r:?}") }),
                 "place": place,
+                "group": group,
                 "seconds": seconds,
             }))
         })

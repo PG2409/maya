@@ -78,10 +78,8 @@ impl AccountStore {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        // Write then rename, so a crash never leaves a half-written accounts file.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("Failed to replace {}: {e}", path.display()))
+        // Unique temp file + rename, so concurrent saves never collide.
+        crate::maya::save_file(path, json).map_err(|e| format!("Failed to save {}: {e}", path.display()))
     }
 
     /// Acquires a cross-process lock file, re-reads `accounts.json`, runs `f`, and saves atomically.
@@ -232,6 +230,8 @@ pub struct Session {
     pub name: String,
     pub kind: AccountKind,
     pub expires: Instant,
+    /// Hard ceiling so sliding `touch()` calls cannot extend a stolen session forever.
+    pub max_expires: Instant,
     /// Set by the privacy gateway: a flagged session may not send anything off this machine.
     pub flagged: Option<String>,
     pub history: Vec<OpenAiChatMessage>,
@@ -276,7 +276,20 @@ impl Sessions {
     }
 
     pub fn fail(&mut self, name: &str, now: Instant) {
-        self.failures.entry(name.to_ascii_lowercase()).or_default().push(now);
+        const MAX_FAILURE_KEYS: usize = 4096;
+        let key = name.to_ascii_lowercase();
+        if !self.failures.contains_key(&key) && self.failures.len() >= MAX_FAILURE_KEYS {
+            self.failures.retain(|_, v| {
+                v.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+                !v.is_empty()
+            });
+            if self.failures.len() >= MAX_FAILURE_KEYS {
+                if let Some(evict) = self.failures.keys().next().cloned() {
+                    self.failures.remove(&evict);
+                }
+            }
+        }
+        self.failures.entry(key).or_default().push(now);
     }
 
     /// Takes back one `fail` that was counted before the password proved right.
@@ -286,10 +299,10 @@ impl Sessions {
         }
     }
 
-    /// The person did something: their session lasts another 12 hours from now.
+    /// The person did something: their session lasts another 12 hours, capped at `max_expires`.
     pub fn touch(&mut self, token: &str, now: Instant) {
         if let Some(s) = self.get_mut(token, now) {
-            s.expires = now + SESSION_TTL;
+            s.expires = (now + SESSION_TTL).min(s.max_expires);
         }
     }
 
@@ -297,6 +310,7 @@ impl Sessions {
     pub fn start(&mut self, acc: &Account, now: Instant) -> Result<String, LoginError> {
         self.failures.remove(&acc.name.to_ascii_lowercase());
         let token = hex(&random_bytes(32).map_err(LoginError::Internal)?);
+        let max_expires = now + Duration::from_secs(7 * 24 * 60 * 60);
         self.map.insert(
             token.clone(),
             Session {
@@ -304,6 +318,7 @@ impl Sessions {
                 name: acc.name.clone(),
                 kind: acc.kind,
                 expires: now + SESSION_TTL,
+                max_expires,
                 flagged: None,
                 history: Vec::new(),
                 conv_id: 0,
@@ -401,12 +416,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("accounts.json");
         store().save(&path).unwrap();
-        std::fs::create_dir(dir.join("accounts.json.tmp")).unwrap(); // the save can't write its file
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap(); // readable, but replace is denied
         let mem = std::sync::Mutex::new(store());
         let add = |s: &mut AccountStore| s.add("new", AccountKind::Personal, "correct horse", 1_000).map(|_| ());
         assert!(AccountStore::update_locked(&path, &mem, add).is_err());
         assert_eq!(mem.lock().unwrap().accounts.len(), 2);
-        std::fs::remove_dir(dir.join("accounts.json.tmp")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
         AccountStore::update_locked(&path, &mem, add).unwrap();
         assert_eq!(mem.lock().unwrap().accounts.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);

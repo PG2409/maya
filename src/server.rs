@@ -574,13 +574,51 @@ impl Client for std::net::TcpStream {
     }
 }
 
-/// Constant-time bearer check, so response timing does not leak how much of the key matched.
+/// Constant-time bearer check, so response timing does not leak key bytes or length.
 fn bearer_matches(header_value: Option<&str>, key: &str) -> bool {
     let Some(given) = header_value.and_then(|v| v.trim().strip_prefix("Bearer ")) else {
         return false;
     };
     let (a, b) = (given.trim().as_bytes(), key.as_bytes());
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+fn read_bounded_line<R: std::io::BufRead>(reader: &mut R, limit: usize) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let cap = limit.saturating_add(1);
+    let n = reader.by_ref().take(cap as u64).read_until(b'\n', &mut buf).map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > limit {
+        return Err("too_large".into());
+    }
+    String::from_utf8(buf).map(Some).map_err(|e| e.to_string())
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(h) = host.map(str::trim) else {
+        return false;
+    };
+    if h.is_empty() || h.contains('@') {
+        return false;
+    }
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else { return false };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        ip
+    } else {
+        h.split_once(':').map_or(h, |(n, _)| n)
+    };
+    matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
 // No CORS headers: a wildcard origin would let any web page the user visits drive the local model.
@@ -639,10 +677,14 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
 ) -> Result<(), String> {
     // Hard cap on everything read from one connection: headers can't grow memory without bound.
     let mut buf_reader = BufReader::new(reader.take((MEDIA_MAX_BODY_BYTES + TEFQ_MAX_HEADER_BYTES) as u64));
-    let mut req_line = String::new();
-    if buf_reader.read_line(&mut req_line).map_err(|e| e.to_string())? == 0 {
-        return Ok(());
-    }
+    let req_line = match read_bounded_line(&mut buf_reader, TEFQ_MAX_HEADER_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(e) if e == "too_large" => {
+            return write_http_json(&mut writer, "431 Request Header Fields Too Large", r#"{"error":"Headers exceed 64 KiB"}"#);
+        }
+        Err(e) => return Err(e),
+    };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_http_json(&mut writer, "400 Bad Request", r#"{"error":"Malformed request line"}"#);
@@ -658,18 +700,20 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
     let mut connect = crate::maya::app::connect::Headers::default();
     let mut header_bytes = req_line.len();
     loop {
-        let mut header_line = String::new();
-        if buf_reader.read_line(&mut header_line).map_err(|e| e.to_string())? == 0 {
-            break;
-        }
+        let remain = TEFQ_MAX_HEADER_BYTES.saturating_sub(header_bytes);
+        let header_line = match read_bounded_line(&mut buf_reader, remain) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) if e == "too_large" => {
+                return write_http_json(
+                    &mut writer,
+                    "431 Request Header Fields Too Large",
+                    r#"{"error":"Headers exceed 64 KiB"}"#,
+                );
+            }
+            Err(e) => return Err(e),
+        };
         header_bytes += header_line.len();
-        if header_bytes > TEFQ_MAX_HEADER_BYTES {
-            return write_http_json(
-                &mut writer,
-                "431 Request Header Fields Too Large",
-                r#"{"error":"Headers exceed 64 KiB"}"#,
-            );
-        }
         let line = header_line.trim();
         if line.is_empty() {
             break;
@@ -731,6 +775,9 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
         if let Err((status, msg)) = crate::maya::app::check_request_origin_host(app, method, host_hdr.as_deref(), origin_hdr.as_deref()) {
             return write_http_json(&mut writer, status, &serde_json::json!({ "error": msg }).to_string());
         }
+        if !for_apps && !signed_in && content_length > 64 * 1024 && uri.starts_with("/api/") {
+            return write_http_json(&mut writer, "401 Unauthorized", r#"{"error":"Sign in first"}"#);
+        }
         let mut body = vec![0u8; content_length];
         if content_length > 0 {
             buf_reader.read_exact(&mut body).map_err(|e| e.to_string())?;
@@ -747,7 +794,7 @@ pub fn handle_http_connection_opt<R: Read, W: Client>(
     };
     // Without a key, any web page could POST here (browsers send no-cors POSTs, and DNS rebinding
     // dodges the Host). Real API clients send no Origin; browsers always do on POST.
-    if api.api_key.is_none() && origin_hdr.is_some() {
+    if api.api_key.is_none() && (origin_hdr.is_some() || (host_hdr.is_some() && !is_loopback_host(host_hdr.as_deref()))) {
         return write_http_json(&mut writer, "403 Forbidden", r#"{"error":"Browser requests need an API key"}"#);
     }
     if let Some(key) = &api.api_key {

@@ -37,11 +37,17 @@ pub fn b64url(bytes: &[u8]) -> String {
 }
 
 pub fn unb64url(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim_end_matches('=');
-    if s.len() % 4 == 1 {
+    if s.contains('=') || s.len() % 4 == 1 {
         return None;
     }
     let vals: Vec<u32> = s.bytes().map(|c| B64.iter().position(|&b| b == c).map(|p| p as u32)).collect::<Option<_>>()?;
+    let rem = vals.len() % 4;
+    if rem == 2 && (vals[vals.len() - 1] & 0x0F) != 0 {
+        return None;
+    }
+    if rem == 3 && (vals[vals.len() - 1] & 0x03) != 0 {
+        return None;
+    }
     let mut out = Vec::with_capacity(vals.len() * 3 / 4);
     for chunk in vals.chunks(4) {
         let n = chunk.iter().enumerate().fold(0u32, |acc, (i, v)| acc | (v << (18 - 6 * i)));

@@ -886,6 +886,9 @@ fn run_beside(store: &mut BoardStore, places: &Places, group: Vec<((String, Thin
     std::thread::scope(|s| -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel();
         for (shape, id, to, view, mut fork) in work {
+            if let Some(h) = store.board().held.get(&id).filter(|h| h.answer == Some(true)) {
+                fork.accept(&id, &h.key);
+            }
             let tx = tx.clone();
             s.spawn(move || {
                 // A panic must not take the goal down; the step then counts as unanswered.

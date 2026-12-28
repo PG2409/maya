@@ -95,6 +95,7 @@ $("otp-back").addEventListener("click", otpBack);
 const INITIAL_SHELL_HTML = $("shell").innerHTML;
 let shellEnter = null;
 let shellCleanup = null;
+let onChatSync = null;
 
 function signedOut(reason) {
   token = null;
@@ -288,7 +289,7 @@ function show(feature) {
   }
   if (view === "settings" && me.kind === "office") loadOrg();
   if (view === "settings") { loadActions(); loadGrants(); loadConnect(); }
-  if (view === "models") { loadModels(); watchDownload(); }
+  if (view === "models") { loadModels(); loadCapacity(); watchDownload(); }
   if (view === "settings" || view === "setup") {
     $(view === "setup" ? "pc-key-slot" : "mode-key-slot").append($("key-box"));
     $(view === "setup" ? "pc-slot" : "settings-pc-slot").append($("pc-box"));
@@ -330,9 +331,10 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     toggleInspector();
   } else if (e.key === "Escape") {
+    if (e.defaultPrevented || closeOverlayRail(true)) return;
     // One Esc takes over: the reply, the voice and any computer action waiting for an OK all stop.
     // With nothing to stop, Esc folds the "Ask Maya" window (a dialog's own Esc does not).
-    if (!stopAll() && QUICK && !e.defaultPrevented) hudSync(true);
+    if (!stopAll() && QUICK) hudSync(true);
   }
 }, { signal: bound.signal });
 
@@ -347,6 +349,7 @@ async function newTask() {
   }
   $("reset-error").hidden = true;
   $("chat-log").replaceChildren();
+  delete $("chat-log").dataset.chatId;
   $("prompt-nav").replaceChildren();
   $("prompt-nav").hidden = true;
   syncChatEmpty();
@@ -403,9 +406,6 @@ function closeOverlayRail(returnFocus) {
 }
 
 {
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && closeOverlayRail(true)) e.stopPropagation();
-  }, { signal: bound.signal });
   document.addEventListener("click", (e) => {
     if (document.documentElement.getAttribute("data-rail") !== "overlay") return;
     const t = e.target;
@@ -632,8 +632,16 @@ function renderWorkers() {
       const okBtn = el("button", "Approve", "primary");
       const noBtn = el("button", "Deny", "ghost");
       okBtn.type = noBtn.type = "button";
-      okBtn.addEventListener("click", async () => { await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/approve"); refreshJobs(); });
-      noBtn.addEventListener("click", async () => { await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/deny"); refreshJobs(); });
+      okBtn.addEventListener("click", async () => {
+        const r = await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/approve");
+        if (!r.ok) await alertModal((r.data && r.data.error) || "Could not approve this task");
+        refreshJobs();
+      });
+      noBtn.addEventListener("click", async () => {
+        const r = await api("POST", "/api/approvals/" + encodeURIComponent(a.id) + "/deny");
+        if (!r.ok) await alertModal((r.data && r.data.error) || "Could not deny this task");
+        refreshJobs();
+      });
       row.append(okBtn, noBtn);
       li.append(row);
     } else {
