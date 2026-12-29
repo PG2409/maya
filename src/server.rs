@@ -380,7 +380,7 @@ impl TefqServerState {
         if self.asleep {
             let engine = open_model(&self.model_dir, &self.opts, &self.speeds).map_err(|e| {
                 crate::maya::log::error(&format!("the model could not be loaded again: {e}"));
-                "The model couldn't be loaded again. See the log for details."
+                if e.starts_with(local_model::LOW_MEMORY) { e } else { "The model couldn't be loaded again. See the log for details.".into() }
             })?;
             self.engine = Some(engine);
             self.asleep = false;
@@ -424,6 +424,13 @@ impl TefqServerState {
         // The old model ran on the processor, so it holds no graphics memory the new one needs.
         self.engine = Some(engine);
         Ok(())
+    }
+
+    /// One answer from the model in `dir`. The one in use gives its memory back first and is loaded again for
+    /// the next answer, so there are never two. The caller holds the model, so nobody else meets the other one.
+    pub fn borrow_model<R>(&mut self, dir: &std::path::Path, ask: impl FnOnce(&mut dyn LocalModel) -> R) -> Result<R, String> {
+        self.unload();
+        open_model(dir, &self.opts, &self.speeds).map(|mut other| ask(other.as_mut()))
     }
 
     pub fn engine(&self) -> Result<&dyn LocalModel, String> {
@@ -1464,6 +1471,44 @@ mod tefq_server_tests {
         assert_eq!(st.model_id, "beta");
         assert!(st.engine_mut().is_ok(), "the earlier model is loaded again");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_the_model_in_use_is_gone_before_the_next_one_loads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Old(Arc<AtomicBool>);
+        impl Drop for Old {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl LocalModel for Old {
+            fn model_type(&self) -> &str {
+                "old"
+            }
+            fn gpu_error(&self) -> Option<&str> {
+                None
+            }
+            fn context_len(&self) -> usize {
+                1
+            }
+            fn set_steering(&mut self, _: Vec<crate::tefq_engine::SteeringDelta>) -> Result<(), String> {
+                Ok(())
+            }
+            fn check(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn chat(&mut self, _: &[OpenAiChatMessage], _: Option<&local_model::Seen>, _: &TefqGenerateConfig, _: local_model::OnText) -> Result<crate::tefq_engine::TefqGenerateResult, String> {
+                Err("old".into())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("sri_gone_{}", std::process::id()));
+        crate::tefq_engine::tests::write_synthetic_pack(&dir, 128);
+        let mut st = TefqServerState::empty(TefqLoadOptions { vram_cap_mb: Some(1), ram_cap_mb: Some(1), force_cpu: true });
+        let gone = Arc::new(AtomicBool::new(false));
+        st.engine = Some(Box::new(Old(Arc::clone(&gone))));
+        st.switch_model(&dir, |_| if gone.load(Ordering::SeqCst) { Ok(()) } else { Err("two models at once".into()) }).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

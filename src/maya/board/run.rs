@@ -6,6 +6,7 @@ use crate::maya::board::store::BoardStore;
 use crate::maya::board::graph::OfflinePolicy;
 use crate::maya::board::system2::{self, Facts, Route, System2};
 use crate::maya::board::{Action, Board, ContextKind, ContextNode, Event, Role, TaskStatus, Thinking, WorkerNode, YOU};
+use crate::local_model::LOW_MEMORY;
 use crate::maya::run_mode::RunMode;
 use crate::maya::supervise::Control;
 use crate::maya::swarm::{
@@ -27,6 +28,8 @@ pub struct Places {
     pub here: Vec<Thinking>,
     /// The user's providers and servers.
     pub away: Vec<Thinking>,
+    /// The big model installed on this computer. It is loaded only for a code step that `System2::route` hands over.
+    pub system2: Option<Thinking>,
     /// Steps the user placed by hand.
     pub picks: HashMap<String, Thinking>,
     /// What each place can do, from its files or what the person ticked. A place not listed can do nothing special.
@@ -244,13 +247,15 @@ struct CodeTries {
 /// Where the code step goes after a refusal.
 fn next_try(b: &Board, places: &Places, thinker: &mut dyn Thinker, tries: &CodeTries, down: &[Thinking], refused: u32, why: &str) -> (Route, Option<Thinking>) {
     let to = System2::place(places, down);
+    // The lock and confidential files hold back only what would leave this computer.
+    let stays = to.as_ref().is_some_and(|to| !leaves(to));
     let mut facts = Facts {
         checks_failed: tries.checks_failed,
         tries: refused,
         first_took: tries.first_took,
         new_error: true,
-        locked: thinker.locked(),
-        confidential: to.as_ref().is_some_and(|to| System2::is_confidential(b, to)),
+        locked: !stays && thinker.locked(),
+        confidential: !stays && to.as_ref().is_some_and(|to| System2::is_confidential(b, to)),
         provider: to.is_some(),
     };
     // Only when a second try here is still open is it worth testing the code as it was before.
@@ -475,6 +480,19 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
                         store.append(Event::Rejected { task: id.clone(), reason: format!("{why} Carrying on with another model.") })?;
                         to = next;
                     }
+                    // No room for the big model here: online instead, by the same rule as every other code step.
+                    Err(ThinkError::Refused(why)) if why.starts_with(LOW_MEMORY) && all_places.system2.as_ref() == Some(&to) => {
+                        down.push(to);
+                        match next_try(store.board(), all_places, thinker, &tries, &down, LOCAL_TRIES, &why) {
+                            (Route::System2, Some(next)) => {
+                                store.append(Event::Rejected { task: id.clone(), reason: format!("{why} Carrying on with an online model.") })?;
+                                tries.next = Some(next.clone());
+                                to = next;
+                            }
+                            (Route::LocalQueue(rule) | Route::Unavailable(rule), _) => return give_up(store, &id, format!("{why} {rule}")),
+                            _ => return give_up(store, &id, why),
+                        }
+                    }
                     Err(ThinkError::Refused(why)) => return give_up(store, &id, why),
                     Err(ThinkError::NeedsReview { preview, key, to, kinds }) => {
                         ctl.end(&id);
@@ -514,6 +532,8 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
                     }
                 }
             } else {
+                // The big model here gives the whole code, which counts the same.
+                tries.answers += u32::from(all_places.system2.as_ref() == Some(&to));
                 reply
             };
             let reply = match degraded.get(&id) {
@@ -569,7 +589,7 @@ pub fn run(store: &mut BoardStore, places: &Places, thinker: &mut dyn Thinker, c
                     last = true;
                 } else if !places.picks.contains_key("write") {
                     match next_try(store.board(), all_places, thinker, &tries, &down, n, &why) {
-                        (Route::Online, to) => (tries.next, last) = (to, false),
+                        (Route::System2, to) => (tries.next, last) = (to, false),
                         (Route::LocalQueue(w) | Route::Unavailable(w), _) => notice = w,
                         (Route::Local, _) => {}
                     }
@@ -1004,6 +1024,7 @@ mod tests {
             mode: RunMode::Online,
             here: vec![],
             away: vec![dear.clone(), cheap.clone(), unpriced.clone()],
+            system2: None,
             picks: HashMap::new(),
             caps: vec![],
             price: vec![(dear.clone(), 0.5), (cheap.clone(), 0.01)],
@@ -1035,6 +1056,7 @@ mod tests {
             mode: RunMode::Offline,
             here: vec![text_only.clone(), vision_model.clone()],
             away: vec![],
+            system2: None,
             picks: HashMap::new(),
             caps: vec![],
             price: vec![],

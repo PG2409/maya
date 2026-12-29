@@ -411,7 +411,7 @@ fn test_send_that_means_the_last_draft_and_always_asks() {
             3 => ("Untitled - Notepad", vec![el("Document", "Text editor", "hi")]),
             _ => return Err("that window is not open any more".into()),
         };
-        Ok(control::Observation { windows: vec![title.into()], handles: vec![handle], process: "x".into(), elements: items, picture: None })
+        Ok(control::Observation { windows: vec![title.into()], handles: vec![handle], process: "x".into(), elements: items, picture: None, focus: None })
     }
     let mut app = app("sendthat");
     app.local_files = true;
@@ -588,6 +588,141 @@ fn test_drive_routes_and_isolation() {
     assert!(w.starts_with("HTTP/1.1 409"), "{w}");
     assert!(up(&asha, "/api/drive/trash?area=my&path=site", "").starts_with("HTTP/1.1 200"));
     assert_eq!(body_of(&call(&app, "GET", "/api/drive?area=my", Some(&asha), ""))["entries"], json!([]));
+}
+
+#[test]
+fn test_a_file_a_goal_is_changing_is_not_changed_moved_or_deleted_by_hand() {
+    let app = app("drive_held");
+    let asha = sign_in(&app, "asha", "correct horse");
+    let post = |uri: &str, body: &str| call(&app, "POST", uri, Some(&asha), body);
+    for name in ["cart.js", "other.js"] {
+        assert!(post(&format!("/api/drive/upload?area=my&path=site&name={name}"), "old").starts_with("HTTP/1.1 200"));
+    }
+    let base = space_dir(&app.root, AccountKind::Personal, &asha_id(&app)).join("drive");
+    app.leases.take(&base.join("site/cart.js"), "g1", Duration::from_secs(60)).unwrap();
+    let write = |name: &str| post("/api/project/write", &json!({ "root": "drive:my", "path": name, "text": "new", "expect": "old" }).to_string());
+    let moved = r#"{"from":"site/cart.js","to":"b.js"}"#;
+    // The folder around it too, and another spelling of the name.
+    for r in [write("site/cart.js"), write("site/CART.js"), post("/api/drive/move?area=my", moved), post("/api/drive/trash?area=my&path=site/cart.js", ""), post("/api/drive/trash?area=my&path=site", ""), post("/api/drive/move?area=my", r#"{"from":"site","to":"shop"}"#)] {
+        assert!(r.starts_with("HTTP/1.1 409") && r.contains("A goal is changing"), "{r}");
+    }
+    assert_eq!(std::fs::read_to_string(base.join("site/cart.js")).unwrap(), "old");
+    assert!(write("site/other.js").starts_with("HTTP/1.1 200"), "the file next to it is free");
+    app.leases.free("g1");
+    assert!(write("site/cart.js").starts_with("HTTP/1.1 200"));
+    assert!(post("/api/drive/move?area=my", moved).starts_with("HTTP/1.1 200"));
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_every_change_to_files_leaves_a_line_in_the_history() {
+    let app = app("drive_history");
+    {
+        let mut a = app.accounts.lock().unwrap();
+        a.add("boss", AccountKind::Office, "battery staple", 1_000).unwrap();
+        a.find_mut("boss").unwrap().admin = true;
+    }
+    let boss = sign_in(&app, "boss", "battery staple");
+    let post = |uri: &str, body: &str| call(&app, "POST", uri, Some(&boss), body);
+    let ok = |r: String| assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    ok(post("/api/drive/folder?area=team&name=docs", ""));
+    ok(post("/api/drive/upload?area=team&path=docs&name=a.md", "one"));
+    ok(post("/api/project/write", r#"{"root":"drive:team","path":"docs/a.md","text":"two","expect":"one"}"#));
+    ok(post("/api/drive/flag?area=team&path=docs/a.md&confidential=false", ""));
+    ok(post("/api/drive/move?area=team", r#"{"from":"docs/a.md","to":"docs/b.md"}"#));
+    ok(post("/api/drive/trash?area=team&path=docs/b.md", ""));
+    let id = body_of(&call(&app, "GET", "/api/drive/trash?area=team", Some(&boss), ""))["items"][0]["id"].as_str().unwrap().to_string();
+    ok(post("/api/drive/restore?area=team", &json!({ "id": id }).to_string()));
+    // Refused: nothing changed, so nothing is written.
+    assert!(post("/api/drive/trash?area=team&path=gone.md", "").starts_with("HTTP/1.1 400"));
+    let log = body_of(&call(&app, "GET", "/api/actions", Some(&boss), ""));
+    let mut got: Vec<&str> = log["actions"].as_array().unwrap().iter().map(|a| a["summary"].as_str().unwrap()).collect();
+    got.reverse();
+    assert_eq!(got, [
+        "Team files: made the folder docs",
+        "Team files: added docs/a.md",
+        "Team files: changed docs/a.md",
+        "Team files: marked docs/a.md not confidential",
+        "Team files: moved docs/a.md to docs/b.md",
+        "Team files: moved docs/b.md to the trash",
+        "Team files: restored docs/b.md",
+    ]);
+    // A file is opened to everyone only when that can be written down.
+    ok(post("/api/drive/flag?area=team&path=docs/b.md&confidential=true", ""));
+    let ctx = authorize(&app, Some(&format!("Bearer {boss}"))).unwrap();
+    std::fs::remove_file(ctx.space.join("actions.jsonl")).unwrap();
+    std::fs::create_dir(ctx.space.join("actions.jsonl")).unwrap();
+    assert!(post("/api/drive/flag?area=team&path=docs/b.md&confidential=false", "").starts_with("HTTP/1.1 500"));
+    assert!(drive::confidential(&app.org_dir().join("drive"), "docs/b.md"));
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+/// (who, summary, status) of the history this person sees, oldest first.
+fn history(app: &AppState, token: &str) -> Vec<(String, String, String)> {
+    let log = body_of(&call(app, "GET", "/api/actions", Some(token), ""));
+    let word = |a: &Value, k: &str| a[k].as_str().unwrap_or_default().to_string();
+    log["actions"].as_array().unwrap().iter().rev().map(|a| (word(a, "user"), word(a, "summary"), word(a, "status"))).collect()
+}
+
+#[test]
+fn test_an_administrator_sees_everyones_changes_to_team_files_and_nobody_else_does() {
+    let app = app("team_history");
+    {
+        let mut a = app.accounts.lock().unwrap();
+        for name in ["boss", "mina"] {
+            a.add(name, AccountKind::Office, "battery staple", 1_000).unwrap();
+        }
+        a.find_mut("boss").unwrap().admin = true;
+    }
+    let [boss, mina, ravi] = ["boss", "mina", "ravi"].map(|n| sign_in(&app, n, "battery staple"));
+    let asha = sign_in(&app, "asha", "correct horse");
+    let post = |tok: &str, uri: &str, body: &str| {
+        let r = call(&app, "POST", uri, Some(tok), body);
+        assert!(r.starts_with("HTTP/1.1 200"), "{uri}: {r}");
+        r
+    };
+    // The whole drive is open here, so Ravi may do all of it himself.
+    post(&boss, "/api/drive/flag?area=team&path=&confidential=false", "");
+    post(&ravi, "/api/drive/folder?area=team&name=docs", "");
+    post(&ravi, "/api/drive/upload?area=team&path=docs&name=a.md", "one");
+    post(&boss, "/api/drive/flag?area=team&path=docs&confidential=false", "");
+    post(&ravi, "/api/project/write", r#"{"root":"drive:team","path":"docs/a.md","text":"two","expect":"one"}"#);
+    post(&ravi, "/api/drive/move?area=team", r#"{"from":"docs/a.md","to":"docs/b.md"}"#);
+    post(&ravi, "/api/drive/trash?area=team&path=docs/b.md", "");
+    let id = body_of(&call(&app, "GET", "/api/drive/trash?area=team", Some(&ravi), ""))["items"][0]["id"].as_str().unwrap().to_string();
+    post(&ravi, "/api/drive/restore?area=team", &json!({ "id": id }).to_string());
+    // His own files are nobody else's business, and a connected history stays his.
+    post(&ravi, "/api/drive/upload?area=my&name=diary.md", "x");
+
+    let his: Vec<String> = ["made the folder docs", "added docs/a.md", "changed docs/a.md", "moved docs/a.md to docs/b.md", "moved docs/b.md to the trash", "restored docs/b.md"].iter().map(|s| format!("Team files: {s}")).collect();
+    let seen = history(&app, &boss);
+    let of_ravi: Vec<&String> = seen.iter().filter(|(who, ..)| who == "ravi").map(|(_, s, _)| s).collect();
+    assert_eq!(of_ravi, his.iter().collect::<Vec<_>>());
+    assert!(!format!("{seen:?}").contains("diary"));
+    assert_eq!(seen.iter().filter(|(_, s, _)| s.contains("marked docs not")).count(), 1, "the administrator's own change is not listed twice");
+    // Ravi still sees his own, and only his own; the others see nothing of it.
+    let own = history(&app, &ravi);
+    assert_eq!(own.len(), his.len() + 1);
+    assert!(!format!("{own:?}").contains("marked"));
+    assert!(history(&app, &mina).is_empty() && history(&app, &asha).is_empty());
+    // Marks by another administrator are seen too, and no longer once the right is gone.
+    app.accounts.lock().unwrap().find_mut("mina").unwrap().admin = true;
+    post(&mina, "/api/drive/flag?area=team&path=docs/b.md&confidential=true", "");
+    assert!(history(&app, &boss).contains(&("mina".into(), "Team files: marked docs/b.md confidential".into(), "done".into())));
+    app.accounts.lock().unwrap().find_mut("mina").unwrap().admin = false;
+    assert_eq!(history(&app, &mina).len(), 1, "only her own again");
+    // Lines from before this ledger still load.
+    let ctx = authorize(&app, Some(&format!("Bearer {ravi}"))).unwrap();
+    std::fs::write(ctx.space.join("actions.jsonl"), "{\"unix_time\":5,\"proposal\":\"p\",\"summary\":\"Open Notepad\",\"status\":\"done\"}\n").unwrap();
+    assert_eq!(history(&app, &ravi), [(String::new(), "Open Notepad".into(), "done".into())]);
+    // A mark that the team's ledger can't take is not made.
+    let ledger = app.org_dir().join("team_files.jsonl");
+    std::fs::remove_file(&ledger).unwrap();
+    std::fs::create_dir(&ledger).unwrap();
+    assert!(call(&app, "POST", "/api/drive/flag?area=team&path=docs/b.md&confidential=false", Some(&boss), "").starts_with("HTTP/1.1 500"));
+    assert!(drive::confidential(&app.org_dir().join("drive"), "docs/b.md"));
+    assert_eq!(history(&app, &boss).last().unwrap().2, "failed", "its own history doesn't claim it");
+    let _ = std::fs::remove_dir_all(&app.root);
 }
 
 #[test]
@@ -927,7 +1062,7 @@ fn test_maya_opens_without_a_model_and_takes_one_later() {
 }
 
 /// Maya with the tiny models `first` (in use) and `second`.
-fn two_models(tag: &str) -> (AppState, Engine, PathBuf) {
+pub(super) fn two_models(tag: &str) -> (AppState, Engine, PathBuf) {
     let mut app = app(tag);
     app.local_files = true;
     let packs = app.root.join("packs");
@@ -940,6 +1075,46 @@ fn two_models(tag: &str) -> (AppState, Engine, PathBuf) {
     let state = TefqServerState::load(&packs.join("first"), opts).unwrap();
     app.use_speeds(state.speeds());
     (app, Arc::new(Mutex::new(state)), packs)
+}
+
+#[test]
+fn test_too_little_memory_is_said_in_plain_words_not_only_in_the_log() {
+    let low = format!("{}: 1.3 GB is free and it needs 10.5 GB", crate::local_model::LOW_MEMORY);
+    let said = switch_error(&low, "so the earlier one is still in place");
+    assert!(said.contains("1.3 GB") && said.contains("still in place") && !said.contains("log"), "{said}");
+    let other = switch_error("C:\\secret\\path is broken", "and no other model is loaded");
+    assert!(other.contains("See the log") && !other.contains("secret"), "{other}");
+    let twice = switch_error(&format!("{low}. The earlier model could not be loaded again either: C:\\secret"), "and no other model is loaded");
+    assert!(twice.contains("10.5 GB") && !twice.contains("secret"), "{twice}");
+    let words = |why: &str, locked, confidential| or_online(refuse(Status::Conflict, why), locked, confidential).body["error"].as_str().unwrap().to_string();
+    assert!(words(&said, false, false).contains("Ling-3.3-flash"));
+    // Fields for programs, so nobody has to read the words.
+    let fields = |why: &str, locked, confidential| {
+        let b = or_online(refuse(Status::Conflict, why), locked, confidential).body;
+        (b["reason"].clone(), b["online"].clone())
+    };
+    assert_eq!(fields(&said, false, false), (json!("low_memory"), json!(true)));
+    assert_eq!(fields(&said, true, false), (json!("low_memory"), json!(false)));
+    assert_eq!(fields(&said, false, true), (json!("low_memory"), json!(false)));
+    assert_eq!(fields(&other, false, false), (Value::Null, Value::Null));
+    assert!(!words(&said, true, false).contains("Ling") && !words(&said, false, true).contains("Ling") && !words(&other, false, false).contains("Ling"));
+}
+
+#[test]
+fn test_another_model_answers_once_and_the_one_in_use_comes_back() {
+    let (app, engine, packs) = two_models("borrow");
+    let mut st = engine.lock().unwrap();
+    let (dir, id) = (st.model_dir().to_path_buf(), st.model_id.clone());
+    assert_eq!(st.borrow_model(&packs.join("second"), |m| m.context_len() > 0), Ok(true));
+    // Its memory is free until the next answer needs it: never two at once.
+    assert!(st.engine().is_err() && st.has_model());
+    assert_eq!((st.model_dir(), &st.model_id), (dir.as_path(), &id));
+    st.ensure_loaded().unwrap();
+    // One that can't start leaves the same state.
+    assert!(st.borrow_model(&packs.join("missing"), |_| ()).is_err());
+    assert!(st.has_model() && st.ensure_loaded().is_ok() && st.model_dir() == dir);
+    drop(st);
+    let _ = std::fs::remove_dir_all(&app.root);
 }
 
 #[test]
@@ -1549,6 +1724,72 @@ fn settled(app: &AppState, token: &str, id: &str) -> Value {
 }
 
 #[test]
+fn test_a_goals_change_to_a_team_file_is_in_the_teams_history_too() {
+    let (app, ravi, _asha, site) = office_project("team_apply");
+    let boss = sign_in(&app, "boss", "correct horse");
+    let team = app.org_dir().join("drive");
+    std::fs::create_dir_all(&team).unwrap();
+    std::fs::write(team.join("cart.js"), SHOP).unwrap();
+    drive::set_confidential(&team, "cart.js", false).unwrap();
+    run_mode::save(&app.root, AccountKind::Office, &app.org_dir(), &RunSettings { mode: RunMode::Offline, no_internet: true }).unwrap();
+    if app.node.is_some() {
+        let id = new_goal(&app, &ravi, &fix("drive:team"));
+        let go = |what: &str| call(&app, "POST", &format!("/api/goals/{id}/{what}"), Some(&ravi), "");
+        assert!(go("start").starts_with("HTTP/1.1 200"));
+        assert_eq!(settled(&app, &ravi, &id)["state"], "done");
+        assert!(history(&app, &boss).is_empty(), "nothing is changed yet");
+        for (what, says) in [("apply", "changed"), ("undo", "put back")] {
+            let r = go(what);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            assert_eq!(history(&app, &boss).last(), Some(&("ravi".into(), format!("Team files: {says} cart.js"), "done".into())));
+        }
+    }
+    let _ = std::fs::remove_dir_all(site);
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_a_goal_that_stopped_for_too_little_memory_says_so_in_fields_too() {
+    let (app, ravi, _asha, site) = office_project("goal_low");
+    let id = new_goal(&app, &ravi, &json!({ "text": "the cart total must add 20% tax", "root": site.to_string_lossy() }));
+    let look = |note: &str| {
+        let who = authorize(&app, Some(&format!("Bearer {ravi}"))).unwrap().user_id;
+        let mut run = goals::GoalRun::running_for(&who);
+        (run.running, run.note) = (false, note.into());
+        app.goals.lock().unwrap().insert(id.clone(), run);
+        let g = body_of(&call(&app, "GET", &format!("/api/goals/{id}"), Some(&ravi), ""));
+        (g["reason"].clone(), g["online"].clone())
+    };
+    assert_eq!(look(&format!("{}: 3.5 GB is free and it needs 10.5 GB. Offline Lock is on, so this stays on this computer.", crate::local_model::LOW_MEMORY)), (json!("low_memory"), json!(false)));
+    assert_eq!(look("You stopped it."), (Value::Null, Value::Null));
+    let _ = std::fs::remove_dir_all(site);
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_the_big_model_is_found_only_when_installed_not_in_use_and_allowed() {
+    let (mut app, packs) = (app("find_big"), std::env::temp_dir().join(format!("maya_find_big_{}", std::process::id())));
+    app.local_files = true;
+    let _ = std::fs::remove_dir_all(&packs);
+    for (dir, file) in [("small", "Qwen3.5-9B-Q4_K_M.gguf"), ("inkling-2-mini-gguf", "Inkling-2-Mini-UD-IQ3_XXS.gguf")] {
+        std::fs::create_dir_all(packs.join(dir)).unwrap();
+        std::fs::write(packs.join(dir).join(file), "GGUF").unwrap();
+    }
+    app.use_setup(Setup { models_dir: Some(packs.clone()), ..Setup::default() });
+    app.set_model_dir(&packs.join("small"));
+    let asha = sign_in(&app, "asha", "correct horse");
+    let ctx = |tok: &str| authorize(&app, Some(&format!("Bearer {tok}"))).unwrap();
+    let found = goals::installed_system2(&app, &ctx(&asha)).unwrap();
+    assert_eq!(found, (crate::maya::board::Thinking::ThisComputer { model: "inkling-2-mini-gguf".into() }, packs.join("inkling-2-mini-gguf")));
+    let ravi = sign_in(&app, "ravi", "battery staple");
+    assert!(goals::installed_system2(&app, &ctx(&ravi)).is_none(), "in an office only an administrator changes the model");
+    app.set_model_dir(&packs.join("inkling-2-mini-gguf"));
+    assert!(goals::installed_system2(&app, &authorize(&app, Some(&format!("Bearer {asha}"))).unwrap()).is_none(), "it is the one in use");
+    let _ = std::fs::remove_dir_all(&packs);
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
 fn test_an_office_fix_runs_by_itself_on_this_computer_only_and_waits_for_apply() {
     let (app, ravi, asha, site) = office_project("alone");
     let root = site.to_string_lossy().to_string();
@@ -1689,7 +1930,7 @@ fn test_continue_offers_the_stopped_task_again_to_its_own_session_only() {
     let asha = sign_in(&app, "asha", "correct horse");
     let say = |tok: &str| body_of(&call(&app, "POST", "/api/dispatch", Some(tok), r#"{"text":"continue"}"#));
     let pause = |tok: &str, task: &str, at: Instant| {
-        app.paused.lock().unwrap().insert(tok.into(), Paused { task: task.into(), history: vec!["Clicked Save".into()], question: None, at });
+        app.paused.lock().unwrap().insert(tok.into(), Paused { task: task.into(), history: vec!["Clicked Save".into()], question: None, last_hwnd: None, prior_steps: 0, cause: Some(control::PauseCause::UserTakeover), at });
     };
     assert!(say(&asha)["desktop"].is_null(), "nothing was stopped: an ordinary message");
     pause(&asha, "tidy the desktop", Instant::now());
@@ -1718,7 +1959,7 @@ fn test_continue_with_a_picture_goes_on_with_the_paused_task_and_stop_forgets_it
     let (mut app, _boss, _ravi) = office_with_prod_rule("goonpic");
     app.local_files = true;
     let asha = sign_in(&app, "asha", "correct horse");
-    let pause = || app.paused.lock().unwrap().insert(asha.clone(), Paused { task: "tidy the desktop".into(), history: vec!["Clicked Save".into()], question: None, at: Instant::now() });
+    let pause = || app.paused.lock().unwrap().insert(asha.clone(), Paused { task: "tidy the desktop".into(), history: vec!["Clicked Save".into()], question: None, last_hwnd: None, prior_steps: 0, cause: Some(control::PauseCause::UserTakeover), at: Instant::now() });
     let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
     let say = || call(&app, "POST", "/api/chat", Some(&asha), &json!({ "message": "continue with this", "images": [png] }).to_string());
     assert!(!say().contains("Carry on from your screen"), "nothing is paused");
@@ -1742,6 +1983,9 @@ fn test_replying_with_full_whatsapp_name_resumes_the_paused_task() {
             task: "open whatsapp and send hi to anuj".into(),
             history: vec!["Opened WhatsApp".into()],
             question: Some("Several WhatsApp chats match \u{201c}anuj\u{201d} (anuj dau, anuj kumar). Say the full name.".into()),
+            last_hwnd: None,
+            prior_steps: 0,
+            cause: None,
             at: Instant::now(),
         },
     );
@@ -3535,7 +3779,7 @@ fn test_a_look_is_followed_by_its_answer_and_then_by_the_rest() {
     let ask = "Scan the PDF on my screen, summarize it, find similar papers in Chrome, and draft a WhatsApp message to Mom with the summary and links for similar papers";
     for action in [computer::Action::Screen, computer::Action::Search("rust traits".into())] {
         let q = if action == computer::Action::Screen { ask } else { "search the web for rust traits" };
-        let p = Proposal { token: asha.clone(), action, history: Vec::new(), summary: "Look".into(), created: Instant::now(), outcome: Some(json!({ "status": "done" })), seen: Some(screen::Seen { text: "Words on the screen:\nhello".into(), picture: None }) };
+        let p = Proposal { token: asha.clone(), action, history: Vec::new(), resume: ResumeState::default(), summary: "Look".into(), created: Instant::now(), outcome: Some(json!({ "status": "done" })), seen: Some(screen::Seen { text: "Words on the screen:\nhello".into(), picture: None }) };
         app.proposals.lock().unwrap().insert("p1".into(), p);
         let d = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), &json!({ "text": q, "over": true, "see": true }).to_string()));
         assert!(d.get("desktop").is_none() && d["chat"][0].is_string(), "{d}");
@@ -3557,7 +3801,7 @@ fn test_screen_text_is_used_once_by_its_own_session() {
     let (app, boss, emp) = office_with_prod_rule("screen");
     let emp_ctx = authorize(&app, Some(&format!("Bearer {emp}"))).unwrap();
     let boss_ctx = authorize(&app, Some(&format!("Bearer {boss}"))).unwrap();
-    let p = Proposal { token: emp.clone(), action: computer::Action::Screen, history: Vec::new(), summary: "Look".into(), created: Instant::now(), outcome: None, seen: Some(screen::Seen { text: "Words on the screen:\nhello".into(), picture: None }) };
+    let p = Proposal { token: emp.clone(), action: computer::Action::Screen, history: Vec::new(), resume: ResumeState::default(), summary: "Look".into(), created: Instant::now(), outcome: None, seen: Some(screen::Seen { text: "Words on the screen:\nhello".into(), picture: None }) };
     app.proposals.lock().unwrap().insert("p1".into(), p);
     assert_eq!(take_screen(&app, &boss_ctx), None, "another session read this screen");
     // The follow-up question is answered from the screen text, not offered as a new card.
@@ -3827,4 +4071,405 @@ fn test_a_model_that_answers_from_memory_is_not_said_to_read_the_disk() {
     assert_eq!(model_routes::badge(Fits::TooLarge, &e(Fit::Slow, RunsFrom::Disk)), Fits::SsdSlow);
     assert_eq!(model_routes::badge(Fits::FitsGpu, &e(Fit::Fits, RunsFrom::Card)), Fits::FitsGpu);
     assert_eq!(model_routes::badge(Fits::SsdSlow, &e(Fit::WontFit, RunsFrom::Disk)), Fits::TooLarge);
+}
+
+#[test]
+fn test_nothing_is_allowed_while_maya_has_the_mouse() {
+    let mut app = app("no_self_approval");
+    app.local_files = true;
+    app.desktop_run = |_| Ok(());
+    let asha = sign_in(&app, "asha", "correct horse");
+    let offer = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"open notepad"}"#));
+    let id = offer["desktop"]["proposal"].as_str().unwrap().to_string();
+    let decide = |allow: bool| call(&app, "POST", "/api/desktop/decide", Some(&asha), &json!({ "proposal": id, "allow": allow }).to_string());
+    app.leases.take(Path::new("desk"), "desk:other", Duration::from_secs(60)).unwrap();
+    let r = decide(true);
+    assert!(r.starts_with("HTTP/1.1 409") && r.contains("has the mouse"), "{r}");
+    app.leases.free("desk:other");
+    assert_eq!(body_of(&decide(true))["status"], "done", "the person can still allow it afterwards");
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_guide_mode_is_switched_for_all_windows_and_opens_nothing() {
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut app = app("guide");
+    app.desktop_run = |_| Err("something was opened".into());
+    let asha = sign_in(&app, "asha", "correct horse");
+    let guide = |on: bool| call(&app, "POST", "/api/desktop/mode", Some(&asha), &json!({ "guide": on }).to_string());
+    assert!(guide(true).starts_with("HTTP/1.1 403"), "only where Maya runs on this laptop");
+    app.local_files = true;
+    let guide = |on: bool| call(&app, "POST", "/api/desktop/mode", Some(&asha), &json!({ "guide": on }).to_string());
+    assert_eq!(body_of(&guide(true))["guide"], true);
+    assert_eq!(body_of(&call(&app, "POST", "/api/mic", Some(&asha), "{}"))["guide"], true, "the live feed carries it");
+    let offer = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), r#"{"text":"open notepad"}"#));
+    let r = body_of(&call(&app, "POST", "/api/desktop/decide", Some(&asha), &json!({ "proposal": offer["desktop"]["proposal"], "allow": true }).to_string()));
+    assert_eq!(r["status"], "guide", "{r}");
+    assert_eq!(body_of(&guide(false))["guide"], false);
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_words_said_while_pointing_are_still_a_command() {
+    let mut app = app("pointed");
+    app.local_files = true;
+    let asha = sign_in(&app, "asha", "correct horse");
+    let say = |text: &str| body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), &json!({ "text": text }).to_string()));
+    let r = say("[Pointed at (310, 220) on Report - Word] open notepad");
+    assert!(r["desktop"]["summary"].as_str().unwrap_or("").contains("Notepad"), "{r}");
+    let r = say("[Pointed at (310, 220) on Report - Word] use my computer to click this");
+    let id = r["desktop"]["proposal"].as_str().unwrap().to_string();
+    let kept = app.proposals.lock().unwrap()[&id].history.join(" ");
+    assert!(kept.contains("(310, 220) on Report - Word"), "the task knows what \u{201c}this\u{201d} is: {kept}");
+    assert_eq!(say("[Pointed at (310, 220) on Report - Word] why is that?")["chat"][0], "[Pointed at (310, 220) on Report - Word] why is that?");
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_a_spoken_stop_goes_to_the_brake_only_while_a_task_runs() {
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let app = app("spoken_brake");
+    let seen = || (crate::maya::hud::stops(), crate::maya::hud::pauses());
+    let (stops, pauses) = seen();
+    assert_eq!(spoken_brake(&app, "Stop."), Some(("stop", false)), "the page ends what it is doing");
+    assert_eq!(seen(), (stops, pauses), "nothing uses the computer");
+    app.leases.take(Path::new("desk"), "desk:x", Duration::from_secs(60)).unwrap();
+    assert_eq!((spoken_brake(&app, "Maya, stop!"), seen()), (Some(("stop", true)), (stops + 1, pauses)));
+    assert_eq!((spoken_brake(&app, "pause please"), seen()), (Some(("pause", true)), (stops + 1, pauses + 1)));
+    assert_eq!((spoken_brake(&app, "cancel"), seen()), (Some(("stop", true)), (stops + 2, pauses + 1)));
+    assert_eq!((spoken_brake(&app, "stop using Edge and open Chrome"), seen()), (None, (stops + 2, pauses + 1)));
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_one_window_gets_what_f8_points_at() {
+    let app = app("point");
+    let asha = sign_in(&app, "asha", "correct horse");
+    let mic = |body: &str| body_of(&call(&app, "POST", "/api/mic", Some(&asha), body));
+    let claim = |w: &str| mic(&json!({ "point": true, "window": w }).to_string());
+    assert_eq!(mic("{}")["hold"], 0);
+    assert!(claim("w1")["point"].is_null(), "F8 is not held");
+    app.point(Some(crate::maya::voice::PointerContext { x: -40, y: 220, window: "Report - Word".into(), control: String::new() }));
+    let seen = mic("{}");
+    assert!(seen["hold"].as_u64() > Some(0) && !seen.to_string().contains("Word"), "the feed says only that it is held: {seen}");
+    assert_eq!((claim("w1")["point"]["x"].as_i64(), claim("w2")["point"].is_null()), (Some(-40), true), "one microphone opens, not two");
+    app.point(None);
+    assert_eq!(mic("{}")["hold"], 0);
+    app.point(Some(Default::default()));
+    mic(r#"{"on":false}"#);
+    assert!(claim("w1")["point"].is_null(), "a muted microphone stays muted");
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+// ---------- the wake word ----------
+
+/// An app whose first account has the wake word on and a window open. The files only have to be there.
+fn wake_app(tag: &str) -> (AppState, String) {
+    let mut app = app(tag);
+    app.local_files = true;
+    let speech = app.root.join("speech");
+    std::fs::create_dir_all(&speech).unwrap();
+    std::fs::write(speech.join("config.json"), r#"{"model_type":"whisper"}"#).unwrap();
+    std::fs::write(app.root.join("maya.onnx"), "x").unwrap();
+    {
+        let mut a = app.accounts.lock().unwrap();
+        a.find_mut("ravi").unwrap().admin = true;
+    }
+    app.use_setup(Setup { python: Some("no-such-python".into()), voice: Some(speech), models_dir: Some(app.root.clone()), ..Setup::default() });
+    let asha = sign_in(&app, "asha", "correct horse");
+    let r = call(&app, "POST", "/api/wake", Some(&asha), &json!({ "on": true, "model": app.root.join("maya.onnx").display().to_string() }).to_string());
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    (app, asha)
+}
+
+fn ctx_of(app: &AppState, token: &str) -> Ctx {
+    authorize(app, Some(&format!("Bearer {token}"))).unwrap()
+}
+
+/// One look by the helper's keeper, with nothing pressed.
+fn want(app: &AppState) -> Ears {
+    app.wake_step(false, 0, Instant::now()).0
+}
+
+fn said_wake(app: &AppState) {
+    assert!(app.wake_event(&json!({ "event": "wake", "word": "maya", "score": 0.9 }), Instant::now()).is_none());
+}
+
+fn phase_of(app: &AppState) -> String {
+    app.mic_view(&asha_id(app))["wake"]["state"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn test_the_wake_word_is_off_until_it_is_switched_on_and_needs_this_computer() {
+    let mut app = app("wake_off");
+    let asha = sign_in(&app, "asha", "correct horse");
+    let get = |app: &AppState| call(app, "GET", "/api/wake", Some(&asha), "");
+    assert!(get(&app).starts_with("HTTP/1.1 403"), "another computer must not open this one's microphone");
+    app.local_files = true;
+    assert!(call(&app, "GET", "/api/wake", None, "").starts_with("HTTP/1.1 401"));
+    let v = body_of(&get(&app));
+    assert_eq!((v["on"].as_bool(), v["word"].as_str(), v["state"].as_str()), (Some(false), Some("maya"), Some("off")), "{v}");
+    let seat = app.wake_seat(&ctx_of(&app, &asha), "w1");
+    assert_eq!(want(&app), Ears::Off);
+    drop(seat);
+    app.wake_flag = true;
+    assert_eq!(body_of(&get(&app))["on"], true, "--wake-word switches it on for this run");
+    let set = |body: Value| call(&app, "POST", "/api/wake", Some(&asha), &body.to_string());
+    assert!(set(json!({ "on": false })).starts_with("HTTP/1.1 200"));
+    assert_eq!(body_of(&get(&app))["on"], false, "but the person's own choice wins");
+    for bad in [json!({ "threshold": 2.0 }), json!({ "word": "" }), json!({ "word": "a\nb" }), json!({ "model": "maya.onnx" }), json!({ "model": "\\\\server\\x\\maya.onnx" }), json!({ "on": true })] {
+        assert!(set(bad.clone()).starts_with("HTTP/1.1 400"), "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_wake_settings_belong_to_one_account_and_a_damaged_file_means_off() {
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, asha) = wake_app("wake_saved");
+    let ravi = sign_in(&app, "ravi", "battery staple");
+    let on = |t: &str| body_of(&call(&app, "GET", "/api/wake", Some(t), ""))["on"].as_bool().unwrap();
+    assert_eq!((on(&asha), on(&ravi)), (true, false));
+    // Only the administrator may point Maya at a file outside the models folder.
+    let outside = std::env::temp_dir().join(format!("maya_wake_outside_{}.onnx", std::process::id()));
+    std::fs::write(&outside, "x").unwrap();
+    let body = json!({ "model": outside.display().to_string() }).to_string();
+    assert!(call(&app, "POST", "/api/wake", Some(&asha), &body).starts_with("HTTP/1.1 403"));
+    assert!(call(&app, "POST", "/api/wake", Some(&ravi), &body).starts_with("HTTP/1.1 200"));
+    std::fs::write(ctx_of(&app, &asha).space.join("wake.json"), "{oops").unwrap();
+    assert!(!on(&asha));
+    let _ = std::fs::remove_file(outside);
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_the_wake_microphone_is_shut_when_it_must_not_hear() {
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, asha) = wake_app("wake_gate");
+    let mic = |body: &str| body_of(&call(&app, "POST", "/api/mic", Some(&asha), body));
+    assert_eq!(want(&app), Ears::Off, "no window is open");
+    let seat = app.wake_seat(&ctx_of(&app, &asha), "w1");
+    assert_eq!(want(&app), Ears::Open);
+    let nothing_happens = |why: &str| {
+        assert_eq!(want(&app), Ears::Shut, "{why}");
+        said_wake(&app);
+        assert_ne!(phase_of(&app), "listening", "a word heard too late is dropped: {why}");
+    };
+    // The switch, and Ctrl+Alt+Esc, which presses it.
+    mic(r#"{"on":false}"#);
+    nothing_happens("mic off");
+    mic(r#"{"on":true}"#);
+    assert_eq!(want(&app), Ears::Open);
+    app.stop_all(None);
+    nothing_happens("Ctrl+Alt+Esc");
+    mic(r#"{"on":true}"#);
+    // Her own voice.
+    mic(r#"{"speaking":true,"window":"w1"}"#);
+    nothing_happens("speaking");
+    mic(r#"{"speaking":false,"window":"w1"}"#);
+    assert_eq!(want(&app), Ears::Open);
+    // The page has the microphone (F8, the button, a conversation).
+    mic(r#"{"state":"listening","window":"w1"}"#);
+    nothing_happens("the page listens");
+    mic(r#"{"state":"idle","window":"w1"}"#);
+    // A card waits for an answer.
+    let card = body_of(&call(&app, "POST", "/api/desktop", Some(&asha), r#"{"text":"open paint"}"#));
+    nothing_happens("a card waits");
+    call(&app, "POST", "/api/desktop/decide", Some(&asha), &json!({ "proposal": card["proposal"], "allow": false }).to_string());
+    assert_eq!(want(&app), Ears::Open);
+    // An action that is being carried out holds the cards for seconds; Esc must not wait for it.
+    let busy = app.proposals.lock().unwrap();
+    let t = Instant::now();
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let app = &app;
+        s.spawn(move || tx.send(want(app)));
+        let seen = rx.recv_timeout(Duration::from_secs(2));
+        drop(busy);
+        assert_eq!(seen, Ok(Ears::Shut), "waited {:?}", t.elapsed());
+    });
+    flag_session(&app, &asha, "test");
+    nothing_happens("flagged");
+    drop(seat);
+    assert_eq!(want(&app), Ears::Off);
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_a_window_that_closed_takes_its_microphone_state_with_it() {
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, asha) = wake_app("wake_closed");
+    let _main = app.wake_seat(&ctx_of(&app, &asha), "w1");
+    let quick = app.wake_seat(&ctx_of(&app, &asha), "w2");
+    call(&app, "POST", "/api/mic", Some(&asha), r#"{"state":"listening","speaking":true,"window":"w2"}"#);
+    assert_eq!(want(&app), Ears::Shut);
+    drop(quick);
+    assert_eq!(want(&app), Ears::Open);
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_a_wake_goes_from_listening_to_transcribing_to_one_window() {
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, asha) = wake_app("wake_turn");
+    let _seat = app.wake_seat(&ctx_of(&app, &asha), "w1");
+    let shown = || crate::maya::hud::view().map(|(_, v)| (v.phase, v.caption)).unwrap();
+    want(&app);
+    said_wake(&app);
+    assert_eq!(phase_of(&app), "listening");
+    assert_eq!(shown(), ("listening".into(), "Listening...".into()), "the pill is up before any window did anything");
+    assert_eq!(want(&app), Ears::Open, "the helper still records the command");
+    // The small window's own report says "ready" all the time; it must not wipe that out.
+    call(&app, "POST", "/api/hud", Some(&asha), r#"{"phase":"ready"}"#);
+    assert_eq!(shown().0, "listening");
+    let clip = app.wake_event(&json!({ "event": "command", "wav_hex": "5249" }), Instant::now()).unwrap();
+    assert_eq!((phase_of(&app).as_str(), shown().0.as_str(), clip.wav.as_slice()), ("transcribing", "transcribing", b"RI".as_slice()));
+    assert_eq!(want(&app), Ears::Shut, "nothing is recorded meanwhile");
+    app.wake_heard(&clip, Ok(("Maya, open calculator.".into(), Some("english".into()))));
+    assert_eq!((phase_of(&app).as_str(), shown().0.as_str()), ("thinking", "thinking"));
+    let feed = app.mic_view(&asha_id(&app));
+    let turn = feed["wake"]["heard"].as_u64().unwrap();
+    assert!(turn > 0 && !feed.to_string().contains("calculator"), "the feed doesn't carry the words: {feed}");
+    // Somebody else's session gets nothing, and only the first window gets the words.
+    let ravi = sign_in(&app, "ravi", "battery staple");
+    let claim = |t: &str| body_of(&call(&app, "POST", "/api/mic", Some(t), &json!({ "wake": turn, "window": "w1" }).to_string()))["heard"].clone();
+    assert!(claim(&ravi).is_null());
+    let heard = claim(&asha);
+    assert_eq!((heard["text"].as_str(), heard["language"].as_str()), (Some("open calculator."), Some("english")));
+    assert!(claim(&asha).is_null(), "one window acts, not two");
+    assert_eq!(want(&app), Ears::Open);
+    // From here on it is an ordinary message: it asks, and nothing has run.
+    let d = body_of(&call(&app, "POST", "/api/dispatch", Some(&asha), &json!({ "text": heard["text"] }).to_string()));
+    let id = d["desktop"]["proposal"].as_str().unwrap();
+    assert!(d["desktop"].get("auto").is_none() && app.proposals.lock().unwrap()[id].outcome.is_none(), "{d}");
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_esc_stop_and_the_mic_switch_end_a_wake_turn_at_once() {
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, asha) = wake_app("wake_stop");
+    let _seat = app.wake_seat(&ctx_of(&app, &asha), "w1");
+    let command = json!({ "event": "command", "wav_hex": "5249" });
+    let mut now = Instant::now();
+    let mut stops = 0;
+    for by in ["esc", "stop", "mic"] {
+        for transcribing in [false, true] {
+            assert_eq!(app.wake_step(false, stops, now).0, Ears::Open, "{by}");
+            assert!(app.wake_event(&json!({ "event": "wake" }), now).is_none());
+            assert_eq!(phase_of(&app), "listening", "{by}");
+            let clip = transcribing.then(|| app.wake_event(&command, now).unwrap());
+            stops += u64::from(by == "stop");
+            if by == "mic" {
+                app.stop_all(None);
+            }
+            assert_eq!(app.wake_step(by == "esc", stops, now).0, Ears::Shut, "{by}");
+            assert_ne!(phase_of(&app), "listening");
+            // Words that still come are dropped.
+            match clip {
+                Some(c) => {
+                    app.wake_heard(&c, Ok(("open calculator".into(), None)));
+                    assert_ne!(crate::maya::hud::view().unwrap().1.phase, "thinking");
+                }
+                None => assert!(app.wake_event(&command, now).is_none()),
+            }
+            assert_eq!(app.mic_view(&asha_id(&app))["wake"]["heard"], 0, "{by}");
+            call(&app, "POST", "/api/mic", Some(&asha), r#"{"on":true}"#);
+            // Esc and Stop rest it for a moment; it doesn't stay off.
+            now += Duration::from_secs(4);
+        }
+    }
+    // Esc pressed while nothing listens belongs to the app in front.
+    assert_eq!(app.wake_step(true, stops, now).0, Ears::Open);
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+#[test]
+fn test_a_wake_with_no_command_or_a_broken_helper_says_so_and_goes_on() {
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, asha) = wake_app("wake_trouble");
+    let _seat = app.wake_seat(&ctx_of(&app, &asha), "w1");
+    let command = json!({ "event": "command", "wav_hex": "5249" });
+    let now = Instant::now();
+    want(&app);
+    said_wake(&app);
+    app.wake_event(&json!({ "event": "nothing" }), now);
+    assert_eq!(want(&app), Ears::Open);
+    // Only the word itself, or no speech model: nothing is sent.
+    for (heard, state) in [(Ok(("Hey Maya.".to_string(), None)), "ready"), (Err((Status::Unavailable, "Voice is not set up".to_string())), "error")] {
+        said_wake(&app);
+        let clip = app.wake_event(&command, now).unwrap();
+        app.wake_heard(&clip, heard);
+        assert_eq!((app.mic_view(&asha_id(&app))["wake"]["heard"].as_u64(), phase_of(&app).as_str()), (Some(0), state));
+        assert_eq!(app.wake_step(false, 0, Instant::now() + Duration::from_secs(20)).0, Ears::Open);
+    }
+    // A recorder that never ends, and words nobody fetches.
+    said_wake(&app);
+    assert_eq!(app.wake_step(false, 0, now + Duration::from_secs(60)).0, Ears::Open);
+    assert_ne!(phase_of(&app), "listening");
+    said_wake(&app);
+    let clip = app.wake_event(&command, now).unwrap();
+    app.wake_heard(&clip, Ok(("Maya, open calculator".into(), None)));
+    let turn = app.mic_view(&asha_id(&app))["wake"]["heard"].as_u64().unwrap();
+    assert_eq!(app.wake_step(false, 0, Instant::now() + Duration::from_secs(11)).0, Ears::Open);
+    let pill = crate::maya::hud::view().unwrap().1;
+    assert!(pill.phase == "mic_error" && pill.caption.contains("Say it again"), "the person is told: {pill:?}");
+    assert!(app.wake_take(&ctx_of(&app, &asha), turn).is_none(), "said again, it must not run twice");
+    // A package that is missing: shown on the pill and in Settings, and not tried again and again.
+    app.wake_event(&json!({ "event": "error", "message": "The wake word needs openwakeword" }), now);
+    let v = body_of(&call(&app, "GET", "/api/wake", Some(&asha), ""));
+    assert_eq!((v["state"].as_str(), v["why"].as_str()), (Some("error"), Some("The wake word needs openwakeword")));
+    assert_eq!(crate::maya::hud::view().unwrap().1.phase, "mic_error");
+    assert_eq!(app.wake_step(false, 0, now + Duration::from_secs(3600)).0, Ears::Off);
+    call(&app, "POST", "/api/wake", Some(&asha), r#"{"on":true}"#);
+    assert_eq!(want(&app), Ears::Open, "saving again tries again");
+    // An unplugged microphone may come back by itself.
+    app.wake_event(&json!({ "event": "error", "message": "No microphone", "again": true }), now);
+    assert_eq!((app.wake_step(false, 0, now).0, app.wake_step(false, 0, now + Duration::from_secs(20)).0), (Ears::Off, Ears::Open));
+    let _ = std::fs::remove_dir_all(&app.root);
+}
+
+/// The keeper, the real wake.py on pretend sound and a stand-in for Whisper, in their own threads and
+/// programs. Runs when SRI_PYTHON points at a Python with numpy; skipped otherwise.
+#[test]
+fn test_said_aloud_to_words_in_one_window_and_ctrl_alt_esc_shuts_the_microphone() {
+    let Some(python) = std::env::var_os("SRI_PYTHON").map(PathBuf::from) else {
+        eprintln!("skipped: set SRI_PYTHON to a Python with numpy");
+        return;
+    };
+    let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, asha) = wake_app("wake_whole");
+    app.setup.lock().unwrap().python = Some(python.clone());
+    let writes = "import sys, json\nprint(json.dumps({'ready': True}), flush=True)\nfor l in sys.stdin: print(json.dumps({'text': 'Maya, open calculator.', 'language': 'english'}), flush=True)";
+    let whisper = crate::maya::voice::Sidecar::start_script(&python, writes, &[]).unwrap();
+    *app.voice.lock().unwrap() = Some(Voice { python, model: "none".into(), sidecar: Some(whisper) });
+    // The helper says in a file whether its microphone is open.
+    let mark = app.root.join("open.txt");
+    let script = format!(
+        "SOUND = [(0, 20), (12000, 4), (6000, 10)]\n{}\nMARK = {:?}\nopen(MARK, 'w').close()\n_s, _a = Mic.start, Mic.abort\ndef start(self): open(MARK, 'w').write('open'); _s(self)\ndef abort(self): _a(self); open(MARK, 'w').write('shut')\nMic.start, Mic.abort = start, abort\n{}",
+        crate::maya::voice::tests::PRETEND, mark.display().to_string(), crate::maya::voice::WAKE
+    );
+    let app = Arc::new(app);
+    wake::watch(Arc::clone(&app), script);
+    let seat = app.wake_seat(&ctx_of(&app, &asha), "w1");
+    let wait = |what: &str, f: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(30), "no {what}: {}", app.mic_view(&asha_id(&app)));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        t.elapsed()
+    };
+    let turn = || app.mic_view(&asha_id(&app))["wake"]["heard"].as_u64().unwrap();
+    wait("words", &|| turn() > 0);
+    assert_eq!(app.wake_take(&ctx_of(&app, &asha), turn()).unwrap()["text"], "open calculator.");
+    let mic = |now: &str| std::fs::read_to_string(&mark).is_ok_and(|s| s == now);
+    // The pretend sound plays again on every opening, so there is a new turn soon.
+    wait("open microphone", &|| mic("open"));
+    app.stop_all(None);
+    let took = wait("closed microphone", &|| mic("shut"));
+    eprintln!("Ctrl+Alt+Esc closed the wake microphone after {took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(turn(), 0);
+    drop(seat);
 }

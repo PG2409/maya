@@ -1057,6 +1057,7 @@ fn run() -> Result<(), String> {
         let mut force_cpu = false;
         let mut ui = command == "app";
         let mut desktop = command == "app";
+        let mut wake_word = false;
         let mut whisper: Option<std::path::PathBuf> = None;
         let mut omni_dir: Option<std::path::PathBuf> = None;
         let mut harness_dir: Option<std::path::PathBuf> = Some(std::path::PathBuf::from("harness")).filter(|p| p.join("base").join("base.json").is_file());
@@ -1068,6 +1069,9 @@ fn run() -> Result<(), String> {
             } else if raw_args[i] == "--desktop" {
                 ui = true;
                 desktop = true;
+                i += 1;
+            } else if raw_args[i] == "--wake-word" {
+                wake_word = true;
                 i += 1;
             } else if raw_args[i] == "--whisper" && i + 1 < raw_args.len() {
                 whisper = Some(std::path::PathBuf::from(&raw_args[i + 1]));
@@ -1159,6 +1163,7 @@ fn run() -> Result<(), String> {
                 saved.python = saved.python.or_else(|| std::env::var_os("SRI_PYTHON").map(std::path::PathBuf::from));
                 saved.voice = whisper.or(saved.voice);
                 app.local_files = sri::server::check_bind_policy(&host, None).is_ok();
+                app.wake_flag = wake_word;
                 // WebAuthn accepts http only on localhost, so passkeys need the localhost address.
                 app.origin = app.local_files.then(|| format!("http://localhost:{port}"));
                 match (&saved.python, &saved.voice) {
@@ -1206,6 +1211,12 @@ fn run() -> Result<(), String> {
                 let url = format!("http://localhost:{port}/");
                 // The port is already open, so the window's first request waits instead of failing.
                 let working = app.clone();
+                #[cfg(windows)]
+                {
+                    let pointed = app.clone();
+                    sri::maya::control::watch_talk_key(move |at| pointed.iter().for_each(|a| a.point(at.clone())));
+                    app.iter().for_each(|a| sri::maya::app::watch_wake_word(a.clone()));
+                }
                 let stop_all = Box::new(move || working.iter().for_each(|a| a.stop_all(None)));
                 let server = std::thread::spawn(move || sri::server::serve_tefq(state, app, listener));
                 let root = sri::maya::app::AppState::default_root();
@@ -1223,7 +1234,7 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
 
-        return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--desktop] [--whisper <dir>] [--omni <dir>] [--harness <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY). `sri app --model <dir> ...` = serve --ui --desktop".into());
+        return Err("Usage: sri serve --model <dir> [--host 127.0.0.1] [--port 11435] [--shree <profile.json>] [--ui] [--desktop] [--whisper <dir>] [--wake-word] [--omni <dir>] [--harness <dir>] [--vram-cap-mb N] [--ram-cap-mb N]  (non-loopback --host requires SRI_API_KEY). `sri app --model <dir> ...` = serve --ui --desktop".into());
     }
 
     if command == "generate" {

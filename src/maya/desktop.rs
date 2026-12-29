@@ -43,7 +43,8 @@ fn launch(url: &str, root: &Path, (w, h): (i32, i32)) -> Result<(), String> {
     std::process::Command::new(edge)
         .arg(format!("--app={url}"))
         .arg(format!("--user-data-dir={}", root.join("webview").display()))
-        .args(["--no-first-run", "--no-default-browser-check", &format!("--window-size={w},{h}")])
+        // Folded, "Ask Maya" still has to report to the status pill and answer a wake word in time.
+        .args(["--no-first-run", "--no-default-browser-check", "--disable-background-timer-throttling", &format!("--window-size={w},{h}")])
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not start Edge: {e}"))

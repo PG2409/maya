@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const PHASES: [&str; 8] = ["ready", "listening", "thinking", "speaking", "confirm", "paused", "stopped", "off"];
+const PHASES: [&str; 11] = ["ready", "muted", "mic_error", "listening", "transcribing", "thinking", "speaking", "confirm", "paused", "stopped", "off"];
 /// The pill hides when the window stops reporting (closed or crashed).
 const STALE: Duration = Duration::from_secs(5);
 const MAX_CAPTION: usize = 300;
@@ -28,12 +28,15 @@ struct Hud {
     seen: Option<Instant>,
     version: u64,
     stop_seq: u64,
+    /// When Stop was last pressed, to measure how long the brake takes.
+    stop_at: Option<Instant>,
+    pause_seq: u64,
     fold: bool,
     decisions: Vec<(String, bool)>,
 }
 
 static HUD: Mutex<Hud> =
-    Mutex::new(Hud { phase: String::new(), caption: String::new(), confirm: None, seen: None, version: 0, stop_seq: 0, fold: false, decisions: Vec::new() });
+    Mutex::new(Hud { phase: String::new(), caption: String::new(), confirm: None, seen: None, version: 0, stop_seq: 0, stop_at: None, pause_seq: 0, fold: false, decisions: Vec::new() });
 
 fn clean(s: &str, max: usize) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
@@ -102,7 +105,25 @@ pub fn view() -> Option<(u64, View)> {
 pub fn press_stop() {
     if let Ok(mut h) = HUD.lock() {
         h.stop_seq += 1;
+        h.stop_at = Some(Instant::now());
     }
+}
+
+/// "Pause": ends the computer task like Stop, but nothing else, and the task can go on.
+pub fn press_pause() {
+    if let Ok(mut h) = HUD.lock() {
+        h.pause_seq += 1;
+        h.stop_at = Some(Instant::now());
+    }
+}
+
+pub fn pauses() -> u64 {
+    HUD.lock().map_or(0, |h| h.pause_seq)
+}
+
+/// How long ago Stop or Pause was pressed.
+pub fn since_stop() -> Option<Duration> {
+    HUD.lock().ok()?.stop_at.map(|t| t.elapsed())
 }
 
 /// How many times Stop was pressed so far.
@@ -154,7 +175,10 @@ pub fn is_guide() -> bool {
 /// DeskDive's state words.
 pub fn label(phase: &str) -> &'static str {
     match phase {
+        "muted" => "Mic off",
+        "mic_error" => "Microphone problem",
         "listening" => "Listening",
+        "transcribing" => "Transcribing...",
         "thinking" => "Thinking...",
         "speaking" => "Speaking",
         "confirm" => "Confirm action",
@@ -210,7 +234,7 @@ pub fn shape(v: Option<&View>, chat: Chat, small: bool) -> Option<Shape> {
 }
 
 fn is_busy(phase: &str) -> bool {
-    matches!(phase, "listening" | "thinking" | "speaking")
+    matches!(phase, "listening" | "transcribing" | "thinking" | "speaking")
 }
 
 pub const PILL_H: f32 = 44.0;
@@ -282,6 +306,11 @@ pub fn target(l: &Layout, card: bool, x: f32, y: f32) -> Option<Target> {
     Some(if hit(&l.stop, x, y) { Target::Stop } else { Target::Pill })
 }
 
+/// Confirm is the person's own: a click some program made does not reach it, Maya's included.
+pub fn by_hand(t: Option<Target>, hardware: bool) -> Option<Target> {
+    t.filter(|t| hardware || *t != Target::Confirm)
+}
+
 /// A click counts only when it was pressed and released on the same button, and Confirm only once
 /// the card has been on screen long enough to be read.
 pub fn accept(down: Option<Target>, up: Option<Target>, card_age: Duration) -> Option<Target> {
@@ -295,7 +324,7 @@ pub fn accept(down: Option<Target>, up: Option<Target>, card_age: Duration) -> O
 pub mod overlay {
     //! Per-pixel transparent, always-on-top, never-focused window drawn with GDI+ (part of Windows),
     //! hidden from screen captures so Maya's own screen reading never sees it.
-    use super::{accept, is_busy, label, layout, mark, pill_click, press_decide, press_stop, shape, take_fold, target, top_middle, view, Chat, Layout, Shape, Target, View, PILL_H};
+    use super::{accept, by_hand, is_busy, label, layout, mark, pill_click, press_decide, press_stop, shape, take_fold, target, top_middle, view, Chat, Layout, Shape, Target, View, PILL_H};
     use crate::maya::desktop;
     use std::cell::{Cell, RefCell};
     use std::time::Instant;
@@ -306,6 +335,7 @@ pub mod overlay {
     };
     use windows_sys::Win32::Graphics::GdiPlus::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, KillTimer, RegisterClassW, SetTimer, SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow,
         MA_NOACTIVATE, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER,
@@ -440,7 +470,14 @@ pub mod overlay {
     fn at(lparam: LPARAM) -> Option<Target> {
         let s = SCALE.get();
         let (x, y) = ((lparam & 0xffff) as i16 as f32 / s - 1.0, ((lparam >> 16) & 0xffff) as i16 as f32 / s - 1.0);
-        SHOWN.with_borrow(|shown| shown.as_ref().and_then(|(l, v, _)| target(l, v.confirm.is_some(), x, y)))
+        by_hand(SHOWN.with_borrow(|shown| shown.as_ref().and_then(|(l, v, _)| target(l, v.confirm.is_some(), x, y))), from_hardware())
+    }
+
+    /// Whether the message being handled came from a real mouse, not from `SendInput` or another program.
+    fn from_hardware() -> bool {
+        let mut from = INPUT_MESSAGE_SOURCE { deviceType: 0, originId: 0 };
+        // SAFETY: `from` is a valid out pointer.
+        unsafe { GetCurrentInputMessageSource(&mut from) != 0 && from.originId == IMO_HARDWARE }
     }
 
     /// The timer that waits to see whether a click becomes a double click.
@@ -795,7 +832,11 @@ pub mod overlay {
             // Nearly clear, but not fully: Windows passes clicks through pixels that are.
             ink.fill_round([1.0, 1.0, l.w, l.h], PILL_H / 2.0, FAINT);
             let (tw, _) = ink.measure("\u{221e}", true, 28.0, PILL_H, false);
-            ink.edged("\u{221e}", 28.0, if is_busy(&v.phase) { ACCENT } else { INK }, [1.0 + (PILL_H - tw) / 2.0, 0.0, tw + 2.0, l.h]);
+            ink.edged("\u{221e}", 28.0, match v.phase.as_str() {
+                p if is_busy(p) => ACCENT,
+                "muted" => MUTED,
+                _ => INK,
+            }, [1.0 + (PILL_H - tw) / 2.0, 0.0, tw + 2.0, l.h]);
             return l;
         }
         let words = if v.caption.is_empty() { label(&v.phase).to_string() } else { v.caption.clone() };
@@ -812,7 +853,7 @@ pub mod overlay {
                 ink.line(cx, cy - 6.0, cx, cy + 6.0, mid, 2.4);
                 ink.line(cx + 5.0, cy - 3.0, cx + 5.0, cy + 3.0, INK, 2.4);
             }
-            "thinking" => {
+            "thinking" | "transcribing" => {
                 ink.circle(cx, cy, 6.0, ACCENT, None);
                 ink.line(cx - 2.5, cy, cx + 2.5, cy, INK, 1.6);
             }
@@ -821,6 +862,7 @@ pub mod overlay {
                 ink.line(cx + 3.5, cy - 5.5, cx + 3.5, cy + 5.5, AMBER, 2.8);
             }
             "stopped" => ink.circle(cx, cy, 5.0, MUTED, None),
+            "mic_error" => ink.circle(cx, cy, 5.0, AMBER, None),
             _ => ink.circle(cx, cy, 5.0, INK, Some(1.8)),
         }
         let text_right = l.stop.map_or(l.w - 10.0, |r| r[0] - 8.0);
@@ -973,6 +1015,38 @@ mod tests {
         assert!(report("thinking", "", None).unwrap_or_default().1.is_empty(), "a click is handed out once");
         report("off", "", None).unwrap_or_default();
         assert_eq!(view(), None);
+    }
+
+    #[test]
+    fn test_a_click_made_by_a_program_never_confirms() {
+        assert_eq!(by_hand(Some(Target::Confirm), true), Some(Target::Confirm));
+        assert_eq!(by_hand(Some(Target::Confirm), false), None);
+        assert_eq!(by_hand(Some(Target::Stop), false), Some(Target::Stop), "stopping is always allowed");
+        assert_eq!(by_hand(Some(Target::Cancel), false), Some(Target::Cancel));
+    }
+
+    #[test]
+    fn test_every_microphone_state_has_its_own_words() {
+        let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let states = ["muted", "mic_error", "listening", "transcribing", "thinking", "speaking"];
+        let words: std::collections::BTreeSet<_> = states.iter().map(|p| label(p)).collect();
+        assert_eq!(words.len(), states.len(), "{words:?}");
+        for p in states {
+            assert!(report(p, "", None).is_ok(), "{p}");
+        }
+        let error = seen("mic_error", "No microphone found. Plug one in");
+        assert_eq!(shape(Some(&error), Chat::Closed, false), Some(Shape::Pill), "how to get it back is shown");
+        assert_eq!(shape(Some(&seen("muted", "")), Chat::Folded, false), Some(Shape::Mark), "a muted microphone does not nag");
+        report("off", "", None).unwrap_or_default();
+    }
+
+    #[test]
+    fn test_a_pause_is_no_stop() {
+        let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, p) = (stops(), pauses());
+        press_pause();
+        assert_eq!((stops(), pauses()), (s, p + 1));
+        assert!(since_stop().is_some_and(|d| d < Duration::from_secs(5)));
     }
 
     #[test]

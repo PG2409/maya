@@ -184,7 +184,7 @@ Each phase lists what to build and what "done" means. Write the tests in the sam
 - **Voice in:** the browser records with an AudioWorklet. Speech detection measures the room's noise
   floor and ends a turn on relative silence (about 1.2 s), capped at 28 s. Whisper runs on the CPU in
   a Python sidecar with `return_timestamps=True`, so long clips decode. Conversation mode: answer, then
-  listen again, and talking over Maya interrupts her.
+  listen again. The open mic takes nothing while Maya speaks; F8 or the mic button interrupts her.
 - **Voice out:** use only the computer's installed voices, and speak one or two sentences.
 - **Pictures, video, sound (Qwen3-Omni):** the browser shrinks pictures to about 512×512, turns video
   into 8 frames plus 20 s of sound, and turns sound into 16 kHz mono WAV. The sidecar runs only the

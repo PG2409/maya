@@ -526,6 +526,7 @@ pub(super) fn run_on_board(
         mode: RunMode::Offline,
         here: vec![Thinking::ThisComputer { model: "job".into() }],
         away: Vec::new(),
+        system2: None,
         picks: Default::default(),
         caps: Vec::new(),
         price: Vec::new(),
@@ -662,7 +663,9 @@ pub(super) fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body:
         return Err(refuse(Status::BadRequest, "Say or type 1-4000 characters"));
     }
     supersede(app, ctx);
-    if let Some(command) = agents::parse(&req.text).filter(|_| ctx.kind == AccountKind::Personal) {
+    // "[Pointed at ...] open this": the mark is for the model, the command is what follows it.
+    let (at, said) = crate::maya::voice::pointed(&req.text);
+    if let Some(command) = agents::parse(said).filter(|_| ctx.kind == AccountKind::Personal) {
         let bad = |e: String| refuse(Status::BadRequest, &e);
         let agent = match command {
             agents::Command::Make { name, text, at } => json!({ "made": agents::add(&ctx.space, &name, &text, at, local_now()).map_err(bad)? }),
@@ -671,13 +674,18 @@ pub(super) fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body:
         };
         return Ok(json!({ "jobs": [], "goals": [], "chat": [], "problems": [], "agent": agent }));
     }
-    if let Some(offer) = desktop_offer(app, ctx, true, &req.text)? {
+    if let Some(offer) = desktop_offer(app, ctx, true, said)? {
+        if let (Some(at), Some(id)) = (at, offer["proposal"].as_str()) {
+            if let Some(p) = locked(&app.proposals)?.get_mut(id) {
+                p.history.push(control::kept(&format!("The user pointed at {at}")));
+            }
+        }
         return Ok(json!({ "jobs": [], "goals": [], "chat": [], "problems": [], "desktop": offer }));
     }
     let (mut started, mut goals, mut chat, mut problems) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let intents = crate::maya::dispatch::classify(&req.text);
+    let intents = crate::maya::dispatch::classify(said);
     let asks = intents.iter().all(|i| matches!(i, Intent::Chat(_)));
-    if app.local_files && asks && (req.see || (req.over && computer::points_at_screen(&req.text))) {
+    if app.local_files && asks && (req.see || (req.over && computer::points_at_screen(said))) {
         desktop_rules(app, ctx, &req.text)?;
         if let Some(mut offer) = new_proposal(app, ctx, computer::Action::Screen, Vec::new()) {
             // The switch in the window is the user's OK for as long as it is on.
@@ -703,6 +711,9 @@ pub(super) fn dispatch(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body:
             // Not available in this space: answer in chat instead.
             Intent::Job(_, t) | Intent::Learn(t) | Intent::Chat(t) => chat.push(t),
         }
+    }
+    if let (Some(at), Some(first)) = (at, chat.first_mut()) {
+        *first = format!("[Pointed at {at}] {first}");
     }
     Ok(json!({ "jobs": started, "goals": goals, "chat": chat, "problems": problems }))
 }

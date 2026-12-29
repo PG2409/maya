@@ -372,7 +372,7 @@ async function main() {
         };
       })()`);
       await run(`window.__realFetch && (window.fetch = window.__realFetch)`);
-      check(state.hasCard && state.state === "paused" && state.fits && state.counter === "Step 2 of 15" && state.shotBtn && state.resume && state.steer && state.stopTask, `${vp.name}: SkyDive control card renders paused takeover cleanly ${JSON.stringify(state)}`);
+      check(state.hasCard && state.state === "paused" && state.fits && state.counter === "Step 2 of 40" && state.shotBtn && state.resume && state.steer && state.stopTask, `${vp.name}: SkyDive control card renders paused takeover cleanly ${JSON.stringify(state)}`);
       const p = await run(PROBE);
       check(p.vertical <= 1 && p.horizontal <= 1, `${vp.name}: chat view stays within viewport with SkyDive card ${JSON.stringify(p)}`);
       await shot("skydive-" + vp.name.replace(/\W+/g, "-"));

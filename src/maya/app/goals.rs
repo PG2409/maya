@@ -2,6 +2,7 @@
 //! on its own thread, with the model reached through `AppThinker`.
 
 use super::*;
+use crate::local_model::LocalModel;
 use crate::maya::gateway::{Caller, PrivacyTier};
 use crate::maya::board::extract::{envelope, View};
 use crate::maya::board::store::BoardStore;
@@ -56,7 +57,7 @@ pub(super) struct GoalRun {
     pub(super) running: bool,
     pub(super) ctl: Arc<Control>,
     /// Why it stopped, when the board alone doesn't say.
-    note: String,
+    pub(super) note: String,
     started: Option<Instant>,
     /// The user cancelled it: the goal is removed once it stops.
     discard: bool,
@@ -144,6 +145,8 @@ struct AppThinker {
     leases: Leases,
     /// How long this goal may keep a file.
     lease_time: Duration,
+    /// The big model installed here and its folder.
+    system2: Option<(Thinking, PathBuf)>,
 }
 
 impl AppThinker {
@@ -180,6 +183,7 @@ impl AppThinker {
             ctl: Arc::default(),
             leases: app.leases.clone(),
             lease_time: Limits::default().time,
+            system2: None,
         }
     }
 
@@ -259,10 +263,31 @@ impl AppThinker {
             };
         }
         let engine = self.engine.as_ref().ok_or_else(|| ThinkError::Refused("No model is loaded".into()))?;
-        let mut st = acquire_for_answer(&self.queue, None, engine, Some(&self.goal), |_| {
+        let waits = |_| {
             self.ctl.beat(step, "");
             !self.ctl.halted(step)
-        }).map_err(ThinkError::Refused)?;
+        };
+        let answer = |model: &mut dyn LocalModel| {
+            let mut agent = EngineAgent::new(model, 0.0);
+            let (ctl, step) = (self.ctl.clone(), step.to_string());
+            agent.watch = Some(Arc::new(move |piece: &str| {
+                ctl.beat(&step, piece);
+                !ctl.halted(&step)
+            }));
+            agent.complete(system, user, max).map_err(ThinkError::Refused)
+        };
+        if let Some((_, dir)) = self.system2.as_ref().filter(|(big, _)| big == to) {
+            let open = || self.queue.open_to(Some(&self.goal)).map_err(ThinkError::Refused);
+            open()?;
+            let mut st = acquire_engine(&self.queue, None, engine, waits).map_err(ThinkError::Refused)?;
+            // It may have been kept for another goal while this one waited.
+            open()?;
+            return st.borrow_model(dir, answer).unwrap_or_else(|e| {
+                crate::maya::log::error(&format!("the big model did not start: {e}"));
+                Err(ThinkError::Refused(if e.starts_with(crate::local_model::LOW_MEMORY) { e } else { "The big model on this computer couldn't start. See the log for details.".into() }))
+            });
+        }
+        let mut st = acquire_for_answer(&self.queue, None, engine, Some(&self.goal), waits).map_err(ThinkError::Refused)?;
         // The model may have been changed since this work was planned, and its record is its own.
         if let Thinking::ThisComputer { model } = to {
             let loaded = st.model_dir().file_name().map(|n| n.to_string_lossy().into_owned());
@@ -270,14 +295,7 @@ impl AppThinker {
                 return Err(ThinkError::Refused("The model was changed while this was running. Start it again.".into()));
             }
         }
-        let model = st.engine_mut().map_err(ThinkError::Refused)?;
-        let mut agent = EngineAgent::new(model, 0.0);
-        let (ctl, step) = (self.ctl.clone(), step.to_string());
-        agent.watch = Some(Arc::new(move |piece: &str| {
-            ctl.beat(&step, piece);
-            !ctl.halted(&step)
-        }));
-        agent.complete(system, user, max).map_err(ThinkError::Refused)
+        answer(st.engine_mut().map_err(ThinkError::Refused)?)
     }
 
     /// The system and user messages for a model on this computer.
@@ -586,7 +604,17 @@ fn places(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, b: &Board, chosen:
     } else {
         Vec::new()
     };
-    Places { mode, here, away, picks, caps, price, spread }
+    Places { mode, here, away, system2: None, picks, caps, price, spread }
+}
+
+/// The big model for code steps, when it is installed, isn't the one in use, and this person may change the model.
+pub(super) fn installed_system2(app: &AppState, ctx: &Ctx) -> Option<(Thinking, PathBuf)> {
+    may_change_models(app, ctx).ok()?;
+    let (_, dir) = models::discover(&app.root, app.models_dir().as_deref()).into_iter().find(|(_, dir)| crate::local_model::holds_system2(dir))?;
+    if app.current_model.lock().ok()?.as_deref().is_some_and(|now| models::same_folder(now, &dir)) {
+        return None;
+    }
+    Some((Thinking::ThisComputer { model: dir.file_name()?.to_string_lossy().into_owned() }, dir))
 }
 
 pub(super) fn placement_view(app: &AppState, ctx: &Ctx, engine: Option<&Engine>) -> Value {
@@ -769,12 +797,15 @@ pub(super) fn apply(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str
     if root == "drive:team" && drive::confidential(&base, &c.path) && !is_admin(app, ctx) {
         return Err(refuse(Status::Forbidden, CONFIDENTIAL_EDIT));
     }
-    let itself = swarm::applied_itself(store.board());
+    let (itself, team) = (swarm::applied_itself(store.board()), root == "drive:team");
     let file = drive::resolve(&base, &c.path).map_err(|e| refuse(Status::BadRequest, &e))?;
     app.leases.take(&file, id, Duration::from_secs(60)).map_err(|e| refuse(Status::Conflict, &e))?;
     let written = write_change(&mut store, &base, &c, on, false);
     app.leases.free(id);
     written.map_err(|e| refuse(Status::Conflict, &e))?;
+    if team {
+        log_change(app, ctx, true, &format!("{} {}", if on { "changed" } else { "put back" }, c.path));
+    }
     // Taking back what an agent did by itself says it wasn't right.
     let writer = store.board().tasks.get("write").and_then(|t| trust::key(t.actual.as_ref()?));
     if let (true, false, Some(model)) = (itself, on, writer) {
@@ -1157,6 +1188,9 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
     let root = swarm::project_root(store.board()).map(str::to_string).or_else(|| recipes::folder(store.board()));
     let base = root.as_ref().map(|root| project_base(app, ctx, root)).transpose()?;
     let mut places = places(app, ctx, engine, store.board(), placements);
+    // Only code goals hand a step over, and a goal left with a bigger model keeps that one.
+    let system2 = if engine.is_some() && !big && crate::maya::board::system2::is_code(store.board()) { installed_system2(app, ctx).filter(|_| crate::local_model::program().is_some()) } else { None };
+    places.system2 = system2.as_ref().map(|(to, _)| to.clone());
     if alone {
         places.mode = RunMode::Offline;
         places.away.clear();
@@ -1179,6 +1213,7 @@ fn launch(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, placemen
         thinker.settings.mode = RunMode::Offline;
     }
     thinker.ctl = ctl.clone();
+    thinker.system2 = system2;
     thinker.root = root.unwrap_or_default();
     thinker.title = store.board().goal.as_ref().map(|g| g.text.clone()).unwrap_or_default();
     let limits = if big { Limits::overnight() } else { Limits::default() };
@@ -1506,7 +1541,7 @@ fn start_big(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, goal: &str, mod
             _ => Back::Nothing,
         };
         if !same {
-            switch_held(app, &mut st, &dir, model)?;
+            switch_held(app, &mut st, &dir, model).map_err(|r| or_online(r, app.offline.is_on(), b.contexts.values().any(|n| n.confidential)))?;
         }
         app.engine_queue.keep_for(Some(goal.to_string()));
         *big = Some(BigRun { goal: goal.to_string(), back });
@@ -1819,6 +1854,7 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
     let tests = swarm::tests_of(b).len();
     let recipe = recipes::of(b);
     let asked = asked_youtube(b);
+    let low = note.starts_with(crate::local_model::LOW_MEMORY);
     // Steps in the order they run.
     let order: Vec<String> = b
         .task_graph(usize::MAX)
@@ -1920,6 +1956,9 @@ fn view_as(app: &AppState, ctx: &Ctx, engine: Option<&Engine>, id: &str, b: &Boa
             s => s,
         },
         "log": if is_mine(b, &ctx.user_id) { journal(b) } else { Vec::new() },
+        // As in a refused model switch. It stopped here because the work could not go online either.
+        "reason": low.then_some("low_memory"),
+        "online": low.then_some(false),
         "note": note,
         "notes": b.contexts.values().filter(input).count(),
         "change": swarm::answer(b).and_then(|_| swarm::change(b)).map(|c| json!({ "path": c.path, "old": c.old, "new": c.new, "applied": swarm::is_applied(b), "by_itself": swarm::applied_itself(b) })),
@@ -2013,4 +2052,32 @@ pub(super) fn sent(app: &AppState, ctx: &Ctx, id: &str, step: &str) -> Result<Va
         return Err(refuse(Status::Conflict, "What was sent can't be rebuilt exactly, for example because the company's private terms changed since"));
     }
     Ok(json!({ "text": env.payload }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_goals_step_reaches_the_big_model_and_the_small_one_answers_after_it() {
+        let (app, engine, packs) = super::super::tests::two_models("goal_big");
+        let ctx = Ctx { token: String::new(), user_id: "u".into(), kind: AccountKind::Personal, name: "u".into(), flagged: None, space: app.root.join("u") };
+        let mut thinker = AppThinker::new(&app, &ctx, Some(&engine), "g1", None);
+        let at = |m: &str| Thinking::ThisComputer { model: m.into() };
+        thinker.system2 = Some((at("second"), packs.join("second")));
+        let ask = |t: &AppThinker, m: &str| t.ask_here("write", &at(m), "s", "u", 4);
+        assert!(ask(&thinker, "second").is_ok());
+        assert!(engine.lock().unwrap().engine().is_err(), "its memory is free again");
+        assert!(ask(&thinker, "first").is_ok(), "the one in use answers next");
+        assert!(ask(&thinker, "third").is_err(), "no other model is loaded for a goal");
+        // A big model that can't start: no paths in the words.
+        thinker.system2 = Some((at("second"), packs.join("missing")));
+        assert!(matches!(ask(&thinker, "second"), Err(ThinkError::Refused(w)) if w.contains("couldn't start") && !w.contains("missing")));
+        // Kept for another goal: it waits its turn like everyone else, and the model stays as it is.
+        ask(&thinker, "first").unwrap();
+        app.engine_queue.keep_for(Some("g2".into()));
+        assert!(matches!(ask(&thinker, "second"), Err(ThinkError::Refused(w)) if w == BIG_MODEL_BUSY));
+        assert!(engine.lock().unwrap().engine().is_ok());
+        let _ = std::fs::remove_dir_all(&app.root);
+    }
 }

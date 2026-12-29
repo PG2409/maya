@@ -109,15 +109,13 @@ pub(super) fn hud_report(app: &AppState, body: &[u8]) -> Result<Value, Refusal> 
     let confirm = req.confirm.as_ref().map(|c| (c.proposal.as_str(), c.summary.as_str(), c.expires_in));
     // Idle, the last words said stay in the window; on the screen they would never go away.
     let caption = if req.phase == "ready" { "" } else { &req.caption };
+    // The window doesn't know yet that the wake word was heard; a card of its own still comes first.
+    let wake = app.wake_pill().filter(|(p, _)| confirm.is_none() && (*p != "mic_error" || req.phase == "ready"));
+    let (phase, caption) = wake.as_ref().map_or((req.phase.as_str(), caption), |(p, c)| (*p, c));
     if req.fold {
         crate::maya::hud::press_fold();
     }
-    let (stop, decided) = crate::maya::hud::report(&req.phase, caption, confirm).map_err(|e| refuse(Status::BadRequest, &e))?;
+    let (stop, decided) = crate::maya::hud::report(phase, caption, confirm).map_err(|e| refuse(Status::BadRequest, &e))?;
     let decide: Vec<Value> = decided.into_iter().map(|(proposal, allow)| json!({ "proposal": proposal, "allow": allow })).collect();
     Ok(json!({ "stop": stop, "decide": decide }))
-}
-
-pub(super) fn read_actions(ctx: &Ctx, limit: usize) -> Vec<Value> {
-    let text = std::fs::read_to_string(ctx.space.join("actions.jsonl")).unwrap_or_default();
-    text.lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).take(limit).collect()
 }

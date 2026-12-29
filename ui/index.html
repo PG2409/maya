@@ -97,10 +97,11 @@
           <button type="button" id="offline-switch" class="ghost mic-switch" aria-pressed="false" title="Maya stays offline. Other programs, and websites already open, are not affected.">Offline Lock: off</button>
           <span id="offline-note" class="sr-only" role="status"></span>
           <button type="button" id="see-screen" class="ghost mic-switch see-screen" aria-pressed="false" title="While this is on, Maya looks at your screen with every question. Pictures stay on this laptop" hidden>See screen</button>
+          <button type="button" id="guide-switch" class="ghost mic-switch see-screen" aria-pressed="false" title="While this is on, Maya shows what she would click and presses nothing" hidden>Guide mode: off</button>
           <span id="voice-state" class="voice-state" role="status" aria-live="polite"></span>
           <span id="voice-caption" class="voice-caption"></span>
-          <label class="toggle" title="Read short answers aloud with this computer's own voices"><input type="checkbox" id="speak"> Voice replies</label>
-          <label class="toggle" id="converse-wrap" title="Hands-free: Maya listens again after each answer; talk over her to interrupt"><input type="checkbox" id="converse"> Conversation</label>
+          <label class="toggle" title="Speaker: read short answers aloud with this computer's own voices"><input type="checkbox" id="speak"> Voice replies</label>
+          <label class="toggle" id="converse-wrap" title="Hands-free mic: listen again after each answer; hold F8 or press the microphone to interrupt Maya"><input type="checkbox" id="converse"> Conversation</label>
           <button id="inspector-toggle" type="button" class="ghost" aria-controls="inspector" aria-expanded="false" title="Details (Ctrl+I)">Details</button>
           <button id="logout" type="button" class="ghost">Sign out</button>
         </div>
@@ -415,6 +416,7 @@
           <nav class="jump" aria-label="Settings sections">
             <a href="#mode-title">Where AI runs</a>
             <a href="#settings-pc-slot">Models folder, Python and speech</a>
+            <a href="#wake-title">Wake word</a>
             <a href="#doctor-title">This computer</a>
             <a href="#taste-title">What Maya has learned</a>
             <a href="#account-card-title">Account</a>
@@ -525,6 +527,21 @@
             <ul id="doctor-advice" class="plain"></ul>
           </section>
           <div id="settings-pc-slot"></div>
+          <form id="wake-form" class="card" aria-labelledby="wake-title" hidden>
+            <h2 id="wake-title">Wake word</h2>
+            <p class="muted small">Say the word and then what you want, also when Maya's windows are folded. While this is on, the microphone is open and a small program on this computer listens for the word. Nothing it hears leaves this computer, and only what follows the word is written down. The microphone switch, Ctrl+Alt+Esc and a card that waits for you close it.</p>
+            <label><input id="wake-on" type="checkbox"> Listen for the wake word</label>
+            <label for="wake-word">Word</label>
+            <input id="wake-word" autocomplete="off" maxlength="30" aria-describedby="wake-word-help">
+            <p id="wake-word-help" class="muted small">It must be the word the model below was trained for.</p>
+            <label for="wake-sensitivity">Sensitivity. Higher wakes more easily, also by mistake.</label>
+            <input id="wake-sensitivity" type="range" min="5" max="90" step="5">
+            <label for="wake-model">Wake-word model</label>
+            <input id="wake-model" autocomplete="off" spellcheck="false" placeholder="C:\onep\models\wake-word\maya.onnx" aria-describedby="wake-model-help">
+            <p id="wake-model-help" class="muted small">An openWakeWord file that ends in .onnx. It also needs the Python packages openwakeword, onnxruntime and sounddevice, and the speech model above. Maya downloads none of them.</p>
+            <button type="submit" class="primary">Save wake word</button>
+            <p id="wake-status" class="small" role="status"></p>
+          </form>
           <form id="pw-form" class="card">
             <h2>Change password</h2>
             <label for="pw-current">Current password</label>
@@ -551,8 +568,8 @@
             <span id="people-status" class="muted small" role="status"></span>
           </form>
           <section class="card" aria-labelledby="actions-title">
-            <h2 id="actions-title">Computer actions</h2>
-            <p class="muted small">What Maya was asked to do on this computer and what you decided. Kept on this laptop.</p>
+            <h2 id="actions-title">Computer actions and file changes</h2>
+            <p class="muted small">What Maya was asked to do on this computer, what you decided, and the changes you made to files. Kept on this laptop. In an office, administrators also see here who changed the team files.</p>
             <details id="actions-details">
               <summary class="small muted">Show history</summary>
               <ul id="actions-list" class="plain"></ul>

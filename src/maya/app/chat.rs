@@ -129,18 +129,18 @@ pub(super) fn chat<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx,
     let has_media = !images.is_empty() || !audio.is_empty();
     // "Continue with this" with a picture or audio clip: the paused task goes on, whatever model is in use.
     if has_media && req.media_online.is_none() && app.local_files {
-        if let Some((task, mut history)) = session_resume(app, ctx, &message, None) {
+        if let Some(mut resumed) = session_resume(app, ctx, &message, None) {
             let (note, extra) = if !images.is_empty() {
                 ("(the user sent a picture along that you can't see: if the task depends on it, use ask_user)", " Maya can't use the picture for this: say in words what it shows.")
             } else {
                 ("(the user sent a sound clip along that you can't hear: if the task depends on it, use ask_user)", " Maya can't use the sound clip for this: say in words what it says.")
             };
-            history.push(note.into());
-            if let Err(r) = desktop_rules(app, ctx, &task) {
+            resumed.history.push(note.into());
+            if let Err(r) = desktop_rules(app, ctx, &resumed.task) {
                 return json_err(w, r.status.line(), r.body["error"].as_str().unwrap_or("Not allowed"));
             }
             supersede(app, ctx);
-            if let Some(offer) = new_proposal(app, ctx, computer::Action::Control(task), history) {
+            if let Some(offer) = new_proposal_with_resume(app, ctx, computer::Action::Control(resumed.task), resumed.history, resumed.resume) {
                 return write_offer(w, &offer, extra);
             }
         }
@@ -919,26 +919,50 @@ pub(super) fn voice(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Ref
     }
     let window = app.mics.lock().ok().and_then(|m| m.live.get(&ctx.user_id).map(|(_, w)| w.clone())).unwrap_or_default();
     app.mic_state(&ctx.user_id, "transcribing", &window);
-    let heard = app.hear(body, &app.hearing, || {
-        // Asked once the helper is ready: from here on, switching off ends it.
-        if let Ok(mut m) = app.mics.lock() {
-            m.hearing = Some(ctx.user_id.clone());
-        }
-        on()
-    });
-    if let Ok(mut m) = app.mics.lock() {
-        m.hearing = None;
-    }
+    let heard = write_down(app, &ctx.user_id, body, on);
     app.mic_state(&ctx.user_id, "idle", &window);
     // Switched off meanwhile: whatever was heard is dropped here too.
     if !on() {
         return Err(muted());
     }
-    heard.map(|(text, language)| json!({ "text": text, "language": language })).map_err(|(status, msg)| refuse(status, &msg))
+    heard.map(|(text, language)| {
+        let (brake, desk) = spoken_brake(app, &text).unzip();
+        json!({ "text": text, "language": language, "brake": brake, "desk": desk })
+    }).map_err(|(status, msg)| refuse(status, &msg))
+}
+
+/// Local Whisper for one person's microphone, while `wanted`.
+pub(super) fn write_down(app: &AppState, user_id: &str, wav: &[u8], wanted: impl Fn() -> bool) -> Result<(String, Option<String>), (Status, String)> {
+    let heard = app.hear(wav, &app.hearing, || {
+        // Asked once the helper is ready: from here on, switching off ends it.
+        if let Ok(mut m) = app.mics.lock() {
+            m.hearing = Some(user_id.to_string());
+        }
+        wanted()
+    });
+    if let Ok(mut m) = app.mics.lock() {
+        m.hearing = None;
+    }
+    heard
+}
+
+/// "Stop" or "pause" said on its own. While Maya uses the computer it pulls the brake right here, before
+/// the page has the words. The second value says whether a task had the computer.
+pub(super) fn spoken_brake(app: &AppState, text: &str) -> Option<(&'static str, bool)> {
+    let word = crate::maya::voice::brake(text)?;
+    let desk = app.leases.taken(Path::new(DESK));
+    if desk {
+        if word == "pause" { crate::maya::hud::press_pause() } else { crate::maya::hud::press_stop() }
+    }
+    Some((word, desk))
 }
 
 /// The microphone just opened: the speech helper starts while the user is still talking.
 pub(super) fn voice_ready(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
+    get_voice_ready(app, &ctx.user_id)
+}
+
+pub(super) fn get_voice_ready(app: &AppState, user_id: &str) -> Result<Value, Refusal> {
     let mut guard = app.voice.lock().map_err(|_| refuse(Status::Internal, "voice lock poisoned"))?;
     if let Some(v) = guard.as_mut() {
         struct ClearHearing<'a>(&'a AppState);
@@ -950,11 +974,11 @@ pub(super) fn voice_ready(app: &AppState, ctx: &Ctx) -> Result<Value, Refusal> {
             }
         }
         if let Ok(mut m) = app.mics.lock() {
-            m.hearing = Some(ctx.user_id.clone());
+            m.hearing = Some(user_id.to_string());
         }
         let _clear = ClearHearing(app);
         // A helper that can't start says why when there are words to write down.
-        let ok = v.prepare(&app.hearing, || app.mic_on(&ctx.user_id)).is_ok();
+        let ok = v.prepare(&app.hearing, || app.mic_on(user_id)).is_ok();
         return Ok(json!({ "ready": ok }));
     }
     Ok(json!({ "ready": false }))
@@ -970,6 +994,15 @@ pub(super) struct MicReq {
     pub(super) state: Option<String>,
     #[serde(default)]
     pub(super) window: String,
+    /// This window listens while F8 is held: it asks what is pointed at.
+    #[serde(default)]
+    pub(super) point: bool,
+    /// Maya starts or ends speaking in this window.
+    #[serde(default)]
+    pub(super) speaking: Option<bool>,
+    /// This window takes the words said after the wake word.
+    #[serde(default)]
+    pub(super) wake: Option<u64>,
 }
 
 pub(super) fn mic_report(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
@@ -980,12 +1013,28 @@ pub(super) fn mic_report(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value
     if let Some(on) = req.on {
         app.switch_mics(std::slice::from_ref(&ctx.user_id), on);
     }
+    if let Some(speaking) = req.speaking {
+        app.tell_windows(|m| {
+            if speaking {
+                m.speaking.insert(req.window.clone(), Instant::now());
+            } else {
+                m.speaking.remove(&req.window);
+            }
+        });
+    }
     match req.state.as_deref() {
         None => {}
-        Some(s @ ("idle" | "listening")) => app.mic_state(&ctx.user_id, s, &req.window),
+        Some(s @ ("idle" | "listening" | "error")) => app.mic_state(&ctx.user_id, s, &req.window),
         Some(_) => return Err(refuse(Status::BadRequest, "No such state")),
     }
-    Ok(app.mic_view(&ctx.user_id))
+    let mut view = app.mic_view(&ctx.user_id);
+    if req.point && app.mic_on(&ctx.user_id) {
+        view["point"] = json!(locked(&app.mics)?.hold.take());
+    }
+    if let Some(turn) = req.wake {
+        view["heard"] = json!(app.wake_take(ctx, turn));
+    }
+    Ok(view)
 }
 
 /// Tells a window what the microphone does, the moment it changes.

@@ -269,6 +269,15 @@ pub(super) fn kept(app: &AppState) -> Result<(), Refusal> {
     app.engine_queue.open_to(None).map_err(|e| refuse(Status::Conflict, &e))
 }
 
+/// Too little memory is something the person can change, so it is said. Other reasons can hold paths: they stay in the log.
+pub(super) fn switch_error(why: &str, now: &str) -> String {
+    if why.starts_with(crate::local_model::LOW_MEMORY) {
+        let why = why.split(". The earlier model").next().unwrap_or(why).trim_end_matches('.');
+        return format!("That model couldn't be used, {now}. {why}.");
+    }
+    format!("That model couldn't be used, {now}. See the log for details.")
+}
+
 /// Puts another model in use. The caller holds the model, so running answers have finished.
 pub(super) fn switch_held(app: &AppState, st: &mut TefqServerState, dir: &Path, id: &str) -> Result<(), Refusal> {
     let res = st.switch_model(dir, |engine| engine.check());
@@ -288,8 +297,19 @@ pub(super) fn switch_held(app: &AppState, st: &mut TefqServerState, dir: &Path, 
     res.map_err(|e| {
         crate::maya::log::error(&format!("model switch failed: {e}"));
         let now = if has_model { "so the earlier one is still in place" } else { "and no other model is loaded" };
-        refuse(Status::Conflict, &format!("That model couldn't be used, {now}. See the log for details."))
+        refuse(Status::Conflict, &switch_error(&e, now))
     })
+}
+
+/// Adds the way online to a refusal for too little memory, in words and as fields a program can read.
+pub(super) fn or_online(r: Refusal, locked: bool, confidential: bool) -> Refusal {
+    match r.body["error"].as_str() {
+        Some(e) if e.contains(crate::local_model::LOW_MEMORY) => {
+            let offer = crate::maya::board::system2::System2::offer(locked, confidential);
+            Refusal { status: r.status, body: json!({ "error": format!("{e}{offer}"), "reason": "low_memory", "online": !offer.is_empty() }) }
+        }
+        _ => r,
+    }
 }
 
 /// Another app asked for a model by name. The owner's choice for the next start stays as it is.
@@ -316,7 +336,7 @@ pub(super) fn use_model(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, body
     // Waits its turn: answers already running finish first.
     let mut st = acquire_engine(&app.engine_queue, Some(&app.waiting), e, |_| true).map_err(|e| refuse(Status::Unavailable, &e))?;
     kept(app)?;
-    switch_held(app, &mut st, &dir, &req.id)?;
+    switch_held(app, &mut st, &dir, &req.id).map_err(|r| or_online(r, app.offline.is_on(), false))?;
     drop(st);
     remember_model(app, &dir);
     Ok(json!({ "ok": true }))

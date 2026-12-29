@@ -1,4 +1,4 @@
-//! System 2, the big model elsewhere: when a code fix may go to it, and how its answers are kept.
+//! System 2, the big model, here or elsewhere: when a code fix may go to it, and how its answers are kept.
 //! System 1, the model on this computer, always tries first. Every send still goes through the gateway.
 
 use super::extract::{extract, ExtractError};
@@ -36,7 +36,8 @@ pub struct Facts {
 pub enum Route {
     /// Another try on this computer, if one is left.
     Local,
-    Online,
+    /// To the big model: the one on this computer first, else one elsewhere.
+    System2,
     /// It would have gone to System 2, but it may not leave. It stays here, and the person is told why.
     LocalQueue(&'static str),
     /// There is no System 2 to ask.
@@ -58,13 +59,20 @@ impl System2 {
         } else if f.tries < LOCAL_TRIES && f.first_took < QUICK && f.new_error {
             Route::Local
         } else {
-            Route::Online
+            Route::System2
         }
     }
 
-    /// The place that is System 2: a Ling-3.3 model when there is one, else the first that can be used.
-    /// shortcut: only models over an API or on the user's server, add the local one when Phase 2c is approved.
+    /// Said when the big model on this computer can't start: the way online, if the work may leave.
+    pub fn offer(locked: bool, confidential: bool) -> &'static str {
+        if locked || confidential { "" } else { " If this work is not confidential, an online model such as Ling-3.3-flash can do it instead." }
+    }
+
+    /// The place that is System 2: the big model on this computer, then a Ling-3.3 model, else the first that can be used.
     pub fn place(places: &Places, down: &[Thinking]) -> Option<Thinking> {
+        if let Some(here) = places.system2.as_ref().filter(|t| places.allowed(t) && !down.contains(t)) {
+            return Some(here.clone());
+        }
         let mut away = places.away.iter().filter(|t| places.allowed(t) && !down.contains(t));
         let ling = |t: &&Thinking| matches!(t, Thinking::Online { model, .. } | Thinking::MyServer { model, .. } if model.to_ascii_lowercase().contains("ling-3.3"));
         away.clone().find(ling).or_else(|| away.next()).cloned()
@@ -113,7 +121,7 @@ mod tests {
     #[test]
     fn test_code_leaves_only_when_every_condition_holds() {
         let yes = Facts { checks_failed: true, tries: 1, first_took: Duration::from_secs(5), new_error: false, locked: false, confidential: false, provider: true };
-        assert_eq!(System2::route(&yes), Route::Online);
+        assert_eq!(System2::route(&yes), Route::System2);
         assert_eq!(System2::route(&Facts { checks_failed: false, tries: 9, ..yes }), Route::Local, "without a failed cargo test it never leaves");
         assert!(matches!(System2::route(&Facts { locked: true, ..yes }), Route::LocalQueue(w) if w.contains("Offline Lock")));
         assert!(matches!(System2::route(&Facts { confidential: true, ..yes }), Route::LocalQueue(w) if w.contains("confidential")));
@@ -121,8 +129,14 @@ mod tests {
         // A second local try: only after a quick first one that got somewhere.
         let better = Facts { new_error: true, ..yes };
         assert_eq!(System2::route(&better), Route::Local);
-        assert_eq!(System2::route(&Facts { first_took: QUICK, ..better }), Route::Online, "a slow check is not run twice");
-        assert_eq!(System2::route(&Facts { tries: 2, ..better }), Route::Online);
+        assert_eq!(System2::route(&Facts { first_took: QUICK, ..better }), Route::System2, "a slow check is not run twice");
+        assert_eq!(System2::route(&Facts { tries: 2, ..better }), Route::System2);
+    }
+
+    #[test]
+    fn test_the_online_model_is_offered_only_for_what_may_leave() {
+        assert!(System2::offer(false, false).contains("Ling-3.3-flash"));
+        assert_eq!((System2::offer(true, false), System2::offer(false, true)), ("", ""));
     }
 
     #[test]

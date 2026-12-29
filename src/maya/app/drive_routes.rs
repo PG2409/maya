@@ -206,6 +206,64 @@ pub(super) fn project_run(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Valu
     PythonChecks { python, run_tests: true }.run_program(&req.code).map_err(|e| refuse(Status::Internal, &e))
 }
 
+/// A person's change waits while a goal is changing the same file, or one inside the same folder.
+pub(super) fn not_held(app: &AppState, base: &Path, rel: &str) -> Result<(), Refusal> {
+    let path = drive::resolve(base, rel).map_err(|e| refuse(Status::BadRequest, &e))?;
+    if app.leases.taken_within(&path) {
+        return Err(refuse(Status::Conflict, &format!("A goal is changing {rel} right now. Try again when it is done, or stop the goal.")));
+    }
+    Ok(())
+}
+
+fn team_ledger(app: &AppState) -> PathBuf {
+    app.org_dir().join("team_files.jsonl")
+}
+
+/// The office's own record of who changed the team's files. Only administrators see it.
+fn team_line(app: &AppState, ctx: &Ctx, summary: &str, status: &str) -> std::io::Result<()> {
+    let line = json!({ "unix_time": now_unix(), "proposal": "files", "user_id": ctx.user_id, "user": ctx.name, "summary": summary, "status": status });
+    append_line(&team_ledger(app), &line)
+}
+
+/// One line in the person's own history for a change they made to files, and in the team's for team files.
+pub(super) fn log_change(app: &AppState, ctx: &Ctx, team: bool, what: &str) {
+    let line = format!("{}: {what}", if team { "Team files" } else { "My files" });
+    audit_action(ctx, "files", &line, &json!({ "status": "done" }));
+    if let Some(Err(e)) = team.then(|| team_line(app, ctx, &line, "done")) {
+        crate::maya::log::error(&format!("the team's file history was not written: {e}"));
+    }
+}
+
+/// This person's history, newest first. Administrators also get what others changed in the team's files.
+pub(super) fn read_actions(app: &AppState, ctx: &Ctx, limit: usize) -> Vec<Value> {
+    let newest = |file: &Path, keep: &dyn Fn(&Value) -> bool| -> Vec<Value> {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        text.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).filter(keep).take(limit).collect()
+    };
+    let mut all = newest(&ctx.space.join("actions.jsonl"), &|_| true);
+    if is_admin(app, ctx) {
+        all.extend(newest(&team_ledger(app), &|l| l["user_id"] != ctx.user_id.as_str()));
+        all.sort_by_key(|l| std::cmp::Reverse(l["unix_time"].as_u64()));
+        all.truncate(limit);
+    }
+    all
+}
+
+/// Marks a team file. The mark goes back when the change can't be written down.
+pub(super) fn mark(app: &AppState, ctx: &Ctx, base: &Path, rel: &str, conf: bool) -> Result<Value, Refusal> {
+    let before = drive::confidential(base, rel);
+    drive::set_confidential(base, rel, conf).map_err(|e| refuse(Status::BadRequest, &e))?;
+    let line = format!("Team files: marked {} {}", if rel.is_empty() { "the whole drive" } else { rel }, if conf { "confidential" } else { "not confidential" });
+    let own = |status: &str| app_action(&ctx.space, "files", &line, status, &Value::Null);
+    if team_line(app, ctx, &line, "done").and_then(|()| own("done")).is_err() {
+        // One of the two may have been written already.
+        let _ = (team_line(app, ctx, &line, "failed"), own("failed"));
+        drive::set_confidential(base, rel, before).map_err(|e| refuse(Status::Internal, &e))?;
+        return Err(refuse(Status::Internal, "Not changed: the history of changes can't be written"));
+    }
+    Ok(json!({ "confidential": conf }))
+}
+
 pub(super) fn project_write(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     let req: WriteReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
     if req.text.len() as u64 > drive::MAX_TEXT_BYTES {
@@ -220,6 +278,11 @@ pub(super) fn project_write(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Va
         }
         drop(_one);
     }
+    not_held(app, &base, &req.path)?;
     drive::write_text(&base, &req.path, &req.text, &req.expect).map_err(|e| refuse(Status::Conflict, &e))?;
+    match req.root.as_str() {
+        "" | "drive:my" | "drive:team" => log_change(app, ctx, req.root == "drive:team", &format!("changed {}", req.path)),
+        folder => audit_action(ctx, "files", &format!("Code: changed {} in {folder}", req.path), &json!({ "status": "done" })),
+    }
     Ok(json!({ "ok": true }))
 }

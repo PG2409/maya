@@ -136,6 +136,6 @@ Limits:
 - Diffs are asked for only on Rust files, because `cargo test` is the only judge here. Other files get the full-code shape.
 - Counts of tries are lost with a restart. Code then stays on this computer longer, never shorter.
 - Not measured: the keep-rules in section 4 (share solved locally, clean diffs, cached input tokens). They need real goals and a provider key.
-- Phase 2c: only the `Quant` mark in the cache key exists. No fork was built and nothing was downloaded.
+- Phase 2c: only the `Quant` mark in the cache key exists. No fork was built and nothing was downloaded. Since 2026-12-29 the local System 2 is Inkling 2 Mini, not Ling: `System2::place` takes it first, `borrow_model` loads it for one answer.
 
 Measurements for System 1 are in [PARETO.md](PARETO.md#two-model-engine-system-1-2026-12-27).

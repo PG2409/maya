@@ -142,7 +142,7 @@ function pausedButtons(bot, status, onState) {
   bot.append(row, err);
 }
 
-const CONTROL_MAX_STEPS = 15;
+const CONTROL_MAX_STEPS = 40;
 const CONTROL_STATE_LABEL = {
   running: "Using your computer",
   paused: "Paused \u00b7 You took control",
@@ -152,6 +152,7 @@ const CONTROL_STATE_LABEL = {
   review: "Ready for your approval",
   failed: "Could not finish",
   blocked: "Blocked",
+  guide: "Guide mode \u00b7 Nothing was pressed",
 };
 
 // "Use my computer to ...": after the one OK, Maya works step by step and shows each step here.
@@ -195,6 +196,7 @@ async function runControl(bot, proposal) {
   const rows = new Map();
   let shotBtn = null;
   let lastStep = 0;
+  let maxSteps = CONTROL_MAX_STEPS;
   bot.append(progress, steps, status);
   hudBody = status;
   const mine = chatAbort = new AbortController();
@@ -205,11 +207,17 @@ async function runControl(bot, proposal) {
   setVoice("thinking");
   const res = await stream("/api/control", { proposal }, (e) => {
     const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    if (typeof e.max_steps === "number" && e.max_steps > 0) maxSteps = e.max_steps;
+    if (typeof e.step_offset === "number" && e.step_offset > 0 && lastStep === 0) {
+      lastStep = e.step_offset;
+      counter.textContent = "Step " + lastStep + " of " + maxSteps;
+      fill.style.transform = "scaleX(" + Math.min(1, lastStep / maxSteps).toFixed(3) + ")";
+    }
     if (e.queue) status.textContent = "Waiting, " + e.queue + " ahead";
     if (e.step) {
       lastStep = e.step;
-      counter.textContent = "Step " + e.step + " of " + CONTROL_MAX_STEPS;
-      fill.style.transform = "scaleX(" + Math.min(1, e.step / CONTROL_MAX_STEPS).toFixed(3) + ")";
+      counter.textContent = "Step " + e.step + " of " + maxSteps;
+      fill.style.transform = "scaleX(" + Math.min(1, e.step / maxSteps).toFixed(3) + ")";
       const li = el("li", e.did);
       if (e.thought) li.append(el("span", e.thought, "step-thought"));
       steps.append(li);
@@ -249,7 +257,7 @@ async function runControl(bot, proposal) {
     if (e.done) {
       status.textContent = e.text;
       const st = e.status || "done";
-      setState(st);
+      setState(st, e.cause === "user_paused" ? "Paused" : undefined);
       if (st === "done") fill.style.transform = "scaleX(1)";
       pausedHud = st === "paused";
       bot.classList.toggle("error", st === "blocked" || st === "failed");
@@ -260,7 +268,7 @@ async function runControl(bot, proposal) {
       }
       if (st === "blocked") recheckFlag();
       if (e.desktop) offerCard(e.desktop);
-      if (lastStep > 0) counter.textContent = "Step " + lastStep + " of " + CONTROL_MAX_STEPS;
+      if (lastStep > 0) counter.textContent = "Step " + lastStep + " of " + maxSteps;
     }
     if (e.error) {
       status.textContent = e.error;
@@ -326,7 +334,11 @@ function redactCard(bot, body, bubble, r, text, fromVoice) {
 }
 
 function supersedeCards() {
-  for (const c of [...pendingCards]) c.settle("Replaced by your newer request. Nothing was " + (c.d.review ? "sent." : "opened."));
+  for (const c of [...pendingCards]) {
+    c.settle("Replaced by your newer request. Nothing was " + (c.d.review ? "sent." : "opened."));
+    // The server keeps the wake word quiet while a card waits; this one waits no more.
+    if (me.wake) api("POST", "/api/desktop/decide", { proposal: c.d.proposal, allow: false });
+  }
 }
 
 function handlersFor(kind) {

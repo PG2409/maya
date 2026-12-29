@@ -2,24 +2,39 @@
 //
 // idle -> listening -> transcribing -> thinking -> speaking -> (conversation on: listening | off: idle).
 // Speech start and end are found by loudness, so a reply is sent when the user stops talking. In
-// conversation mode the mic stays open while Maya speaks, and talking over her interrupts her.
+// conversation mode the mic stays open while Maya speaks, but takes nothing then: her own voice from the
+// speakers must never be a command. F8, the microphone button and Esc interrupt her.
 
-const VOICE_LABEL = { idle: "", listening: "Listening", transcribing: "Thinking", thinking: "Thinking", speaking: "Speaking (Esc stops)" };
-const SPEECH_RMS = 0.02;        // above this a chunk counts as speech
-const BARGE_IN_RMS = 0.06;      // louder bar while Maya talks, so her own voice does not trigger it
+const VOICE_LABEL = { idle: "", listening: "Listening", transcribing: "Transcribing", thinking: "Thinking", speaking: "Speaking (Esc stops)" };
+const SPEECH_RMS = 0.01;        // above this a chunk counts as speech
+const ECHO_TAIL_MS = 400;       // her last words are still in the room this long after she ends
 const END_SILENCE_MS = 1200;
 const MAX_UTTERANCE_MS = 28000; // under Whisper's 30 s window (with the pre-roll), and the upload under 1 MB
 const PREROLL_CHUNKS = 6;       // keep ~0.5 s before speech so the first word is not cut
 let voiceState = "idle";
 let rec = null;
+let micError = "";  // why the microphone did not open: shown until it works or is switched off
+let echoUntil = 0;
 let voiceRun = 0; // raised by Esc, Stop and sign-out: voice work begun before then must not carry on
 
 function setVoice(state) {
   voiceState = state;
-  document.body.dataset.voice = state;
+  const broken = state === "idle" && micOn && micError;
+  document.body.dataset.voice = broken ? "error" : state;
   // In the small window the switch in the message box, right below, already says it.
-  $("voice-state").textContent = state === "idle" && !micOn && !QUICK ? "Mic off" : VOICE_LABEL[state];
-  document.querySelectorAll(".orb").forEach((o) => o.setAttribute("aria-pressed", String(!!rec)));
+  $("voice-state").textContent = broken || (state === "idle" && !micOn && !QUICK ? "Mic off" : VOICE_LABEL[state] || wakeLabel());
+  $("voice-state").title = broken || "";
+  const orbLabel = !micOn ? "Mic off. Click Mic off to turn it on"
+    : state === "listening" ? "Listening. Click to send"
+    : state === "speaking" ? "Maya is speaking. Click to interrupt and talk"
+    : state === "transcribing" || state === "thinking" ? VOICE_LABEL[state]
+    : me && me.voice ? "Click to talk (Ctrl+M)"
+    : "Talking is not set up yet. Click to see how.";
+  document.querySelectorAll(".orb").forEach((o) => {
+    o.setAttribute("aria-pressed", String(!!rec));
+    o.setAttribute("aria-label", orbLabel);
+    o.title = orbLabel;
+  });
 }
 
 // The microphone switch lives on the server, one per account: Maya's windows can run in different
@@ -42,19 +57,43 @@ function defaultVoiceMode() {
 function formatPointAndTalk(text, ptr) {
   const body = String(text || "").trim();
   if (!ptr) return body;
-  const target = (ptr.window || "").trim() || "screen";
+  // A "]" in a window's title would end the mark, and the rest of the title would be read as the command.
+  const target = (ptr.window || "").replace(/[\[\]]/g, " ").trim() || "screen";
   return "[Pointed at (" + ptr.x + ", " + ptr.y + ") on " + target + "] " + body;
 }
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "F8" && !ev.repeat && me && micOn && !rec) {
+  if (ev.key === "F8" && !ev.repeat && me && micOn && !f8Held) {
     if (!me.voice) { offerTalking(); return; }
-    f8Held = true;
-    f8Seq++;
-    pointerAtHold = { x: lastCursor.x, y: lastCursor.y, window: document.title || "Maya" };
-    setVoiceMode("ptt");
-    startListening();
+    holdToTalk({ x: lastCursor.x, y: lastCursor.y, window: document.title || "Maya" });
   }
 }, { signal: bound.signal });
+function holdToTalk(pointer) {
+  f8Held = true;
+  f8Seq++;
+  pointerAtHold = pointer;
+  setVoiceMode("ptt");
+  // Pressed in the middle of a sentence: that sentence goes on.
+  if (rec && rec.speech) return;
+  stopListening(true);
+  startListening();
+}
+// F8 held anywhere in Windows, told by the server: a number while it is down, 0 when it is up.
+let holdSeen = null;
+async function onHold(n) {
+  if (n === holdSeen) return;
+  const first = holdSeen === null;
+  holdSeen = n;
+  if (first) return;
+  if (!n) { releaseF8(); return; }
+  if (!micOn || !me || !me.voice) return;
+  // The window that has the key itself asks first: only one gets what is pointed at.
+  if (!f8Held) await new Promise((r) => setTimeout(r, 60));
+  if (holdSeen !== n || !me) return;
+  const r = await api("POST", "/api/mic", { point: true, window: WINDOW }).catch(() => ({ ok: false }));
+  const point = r.ok && r.data.point;
+  if (!point || holdSeen !== n || !micOn) return;
+  if (f8Held) pointerAtHold = point; else holdToTalk(point);
+}
 document.addEventListener("keyup", (ev) => { if (ev.key === "F8") releaseF8(); }, { signal: bound.signal });
 // Another window has the keyboard now, so the release would never be heard here.
 window.addEventListener("blur", () => { if (f8Held) releaseF8(); }, { signal: bound.signal });
@@ -64,10 +103,15 @@ function releaseF8() {
   const ptr = pointerAtHold;
   pointerAtHold = null;
   setVoiceMode(defaultVoiceMode());
-  if (!rec) return;
-  if (ptr && typeof caption === "function") caption("Pointed at (" + ptr.x + ", " + ptr.y + ") on " + ptr.window);
-  finishUtterance(true, ptr);
+  if (rec && saidSomething(rec)) {
+    if (ptr) caption("Pointed at (" + ptr.x + ", " + ptr.y + ") on " + ptr.window);
+    finishUtterance(true, ptr);
+    return;
+  }
+  if (rec) finishUtterance(false);
+  if ($("converse").checked && micOn) startListening(true);
 }
+const saidSomething = (r) => r.speech || (r.totalMs >= 250 && r.peak >= 0.003);
 let micSending = 0;   // switched here, not confirmed yet: older news from the server must not undo it
 let haltsSeen = null;
 let micRun = 0;
@@ -75,7 +119,7 @@ let voiceAbort = null; // the speech being written down now
 const micEnabled = () => micOn;
 function syncMicSwitch(state) {
   const b = $("mic-switch");
-  b.textContent = micOn ? "Mic on" : "Mic off";
+  b.textContent = !micOn ? "Mic off" : state === "error" ? "Mic problem" : "Mic on";
   b.setAttribute("aria-checked", String(micOn));
   b.dataset.state = micOn ? state || "idle" : "muted";
   document.body.dataset.mic = micOn ? "on" : "off";
@@ -92,6 +136,7 @@ async function switchMic(on) {
 $("mic-switch").addEventListener("click", () => switchMic(!micOn));
 function micSet(on) {
   micOn = on;
+  micError = "";
   syncMicSwitch();
   if (!on) {
     f8Held = false;
@@ -101,7 +146,9 @@ function micSet(on) {
     if (voiceAbort) voiceAbort.abort();
     stopListening();
     speechSynthesis.cancel();
+    caption("");
     setVoice("idle");
+    if (QUICK) hudSync(); // the floating sign, without waiting for its next look
   } else if (voiceState === "idle") {
     setVoice("idle");
   }
@@ -110,6 +157,7 @@ function micSet(on) {
 function micEvent(e) {
   // Both windows hear the Offline Lock switch through this feed.
   if (typeof e.offline === "boolean") setOffline(e.offline);
+  if (typeof e.guide === "boolean") setGuide(e.guide);
   if (typeof e.mode === "string") setVoiceMode(e.mode);
   if (typeof e.on !== "boolean") return;
   if (haltsSeen !== null && e.halts > haltsSeen) stopAll();
@@ -117,14 +165,77 @@ function micEvent(e) {
   if (!micSending && e.on !== micOn) micSet(e.on);
   // One microphone: the window that was asked last listens.
   if (e.state === "listening" && e.window !== WINDOW && rec) { voiceRun++; stopListening(true); setVoice("idle"); }
+  if (e.state === "listening" && micError) { micError = ""; setVoice(voiceState); }
   syncMicSwitch(e.state);
+  if (typeof e.hold === "number") onHold(e.hold);
+  if (e.wake) onWake(e.wake);
 }
 async function micLive() {
   const run = ++micRun;
   while (me && run === micRun && !bound.signal.aborted) {
-    await stream("/api/mic/live", undefined, micEvent, bound.signal, "GET");
+    // The server forgets what a window did with the microphone when its feed ends.
+    if (rec) micSays("listening");
+    await stream("/api/mic/live?window=" + WINDOW, undefined, micEvent, bound.signal, "GET");
     await new Promise((r) => setTimeout(r, 2000));
   }
+}
+
+// The wake word: the server's helper hears it and records the command; a window only fetches the words
+// and sends them like any spoken message, so its cards ask as always.
+let wakeNow = { state: "off", word: "", heard: 0 };
+let wakeSeen = null;
+let wakeTold = Promise.resolve();
+const WAKE_LABEL = { listening: "Listening", transcribing: "Transcribing", thinking: "Thinking" };
+const wakeLabel = () => (!micOn ? "" : WAKE_LABEL[wakeNow.state] || (wakeNow.state === "ready" ? "Say \u201c" + wakeNow.word + "\u201d" : ""));
+async function onWake(k) {
+  const news = k.state !== wakeNow.state || k.word !== wakeNow.word;
+  wakeNow = k;
+  if (news && voiceState === "idle") setVoice("idle");
+  if (news) showWakeState(k);
+  const first = wakeSeen === null, turn = k.heard;
+  if (turn === wakeSeen) return;
+  wakeSeen = turn;
+  if (first || !turn) return;
+  // "Ask Maya" shows its cards on the floating sign, so it goes first.
+  if (!QUICK) await new Promise((r) => setTimeout(r, 300));
+  if (wakeSeen !== turn || !me || !micOn) return;
+  const run = voiceRun;
+  const wanted = () => me && micOn && run === voiceRun;
+  const fetchWords = () => api("POST", "/api/mic", { wake: turn, window: WINDOW });
+  let r = await fetchWords();
+  const failed = !r.ok;
+  // The server hands the words out once, so asking again can never run them twice.
+  if (failed) {
+    await new Promise((done) => setTimeout(done, 500));
+    if (wanted()) r = await fetchWords();
+  }
+  const heard = r.ok && r.data.heard;
+  if (!wanted()) {
+    // This window had the words, so the floating sign waits for it.
+    if (heard && !QUICK) hudSync();
+    return;
+  }
+  if (!heard) {
+    if (failed) $("voice-state").textContent = "Maya may have missed that. If nothing happens, say it again";
+    return;
+  }
+  takeWords(heard, null);
+  if (!QUICK) reportHere();
+}
+// Without "Ask Maya" open, this window tells the floating sign what it does until it is done.
+function reportHere() {
+  clearInterval(hudTimer);
+  hudSync();
+  hudTimer = setInterval(() => {
+    hudSync();
+    if (voiceState === "idle" && !chatAbort && !pendingCards.size) clearInterval(hudTimer);
+  }, 600);
+}
+// Her own voice must never wake her. In order, so a late "done" can't overtake the next "speaking".
+let saying = 0;
+function wakeHush(speaking) {
+  if (wakeNow.state === "off" && !(me && me.wake)) return;
+  wakeTold = wakeTold.then(() => me && api("POST", "/api/mic", { speaking, window: WINDOW }));
 }
 const micSays = (state) => { if (me && micOn) api("POST", "/api/mic", { state, window: WINDOW }); };
 
@@ -143,6 +254,19 @@ $("offline-switch").addEventListener("click", async () => {
   if (r.ok) { setOffline(r.data.on); $("offline-note").textContent = ""; }
   else $("offline-note").textContent = (r.data && r.data.error) || "Offline Lock could not be changed.";
   if (!r.ok) $("offline-switch").title = $("offline-note").textContent;
+});
+
+// Guide mode: Maya shows what she would click, and presses nothing. The server keeps it, for every window.
+let guideOn = false;
+function setGuide(on) {
+  guideOn = on;
+  $("guide-switch").setAttribute("aria-pressed", String(on));
+  $("guide-switch").textContent = on ? "Guide mode: on" : "Guide mode: off";
+}
+$("guide-switch").addEventListener("click", async () => {
+  const r = await api("POST", "/api/desktop/mode", { guide: !guideOn });
+  if (r.ok) setGuide(r.data.guide);
+  else $("voice-state").textContent = r.data.error || "Guide mode could not be changed";
 });
 
 let seeing = false; // "See screen": off whenever the window opens
@@ -168,9 +292,22 @@ $("converse").addEventListener("change", () => {
 const MIC_ERROR = {
   NotAllowedError: "Microphone blocked for Maya. Click the icon at the top-left of this window and set Microphone to Allow",
   SecurityError: "Microphone blocked for Maya. Click the icon at the top-left of this window and set Microphone to Allow",
-  NotFoundError: "No microphone found",
-  NotReadableError: "Another app is using the microphone",
+  NotFoundError: "No microphone found. Plug one in, then press the microphone",
+  NotReadableError: "Another app is using the microphone. Close it, then press the microphone",
 };
+function micFailed(why) {
+  micError = why;
+  $("converse").checked = false;
+  stopListening(true);
+  setVoice("idle");
+  micSays("error");
+  if (QUICK) hudSync();
+}
+// The page has her voice playing, or it only just ended.
+function hearsHerself() {
+  if (speechSynthesis.speaking || speechSynthesis.pending) echoUntil = Date.now() + ECHO_TAIL_MS;
+  return Date.now() < echoUntil;
+}
 
 function toggleMic() {
   if (!me) return;
@@ -179,7 +316,9 @@ function toggleMic() {
     $("voice-state").textContent = "Mic off. Press \u201cMic off\u201d to switch it on";
     return;
   }
-  if (rec) finishUtterance(rec.speech); else startListening();
+  if (rec && (rec.speech || !hearsHerself())) { finishUtterance(saidSomething(rec)); return; }
+  stopListening(true);
+  startListening();
 }
 
 // Talking is not set up: offers what is already on this computer. Nothing is used before the user says so.
@@ -228,21 +367,21 @@ function caption(text) {
 let speechReady = "";
 const speechWait = () => (speechReady === "starting" ? "Starting speech, only the first time\u2026" : "");
 
-async function startListening() {
+let micOpening = 0;
+async function startListening(keepSpeaking) {
   if (!micEnabled() || rec) return;
-  const run = voiceRun;
+  if (!keepSpeaking) { speechSynthesis.cancel(); echoUntil = 0; }
+  const run = voiceRun, mine = ++micOpening;
   const holdId = f8Held ? f8Seq : 0;
+  // Stopped, muted, pressed a second time, or F8 released while the microphone was opening.
+  const unwanted = () => rec || run !== voiceRun || mine !== micOpening || (holdId !== 0 && (!f8Held || holdId !== f8Seq));
   let media;
   try { media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
   catch (e) {
-    if (run !== voiceRun) return;
-    const why = MIC_ERROR[e && e.name] || "Microphone unavailable";
-    $("voice-state").textContent = why;
-    $("voice-state").title = why;
-    $("converse").checked = false;
-    setVoice("idle");
+    if (!unwanted()) micFailed(MIC_ERROR[e && e.name] || "The microphone did not open. Check it in Windows sound settings, then try again");
     return;
   }
+  if (unwanted()) { media.getTracks().forEach((t) => t.stop()); return; }
   const ctx = new AudioContext();
   // Opened by the hotkey (no click in the page), audio may start paused; resume() then waits for a click.
   if (ctx.state === "suspended") await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 300))]);
@@ -259,11 +398,10 @@ async function startListening() {
   } catch (_) {
     media.getTracks().forEach((t) => t.stop());
     ctx.close();
-    $("voice-state").textContent = "This browser cannot record audio";
+    if (!unwanted()) micFailed("This browser cannot record audio");
     return;
   }
-  // Stopped, clicked a second time, or F8 released while the microphone was opening.
-  if (rec || run !== voiceRun || (holdId !== 0 && (!f8Held || holdId !== f8Seq))) {
+  if (unwanted()) {
     media.getTracks().forEach((t) => t.stop());
     ctx.close();
     return;
@@ -277,41 +415,58 @@ async function startListening() {
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 512;
   const chunkMs = 4096 / ctx.sampleRate * 1000;
-  rec = { media, ctx, src, proc, analyser, chunks: [], speech: false, loud: 0, silentMs: 0, spokenMs: 0, idleMs: 0, floor: SPEECH_RMS / 4 };
+  rec = { media, ctx, src, proc, analyser, chunks: [], speech: false, loud: 0, silentMs: 0, idleMs: 0, totalMs: 0, peak: 0, floor: SPEECH_RMS / 4 };
   const r = rec;
+  micError = "";
+  // Unplugged. Words already said are still written down.
+  media.getTracks().forEach((t) => {
+    t.onended = () => {
+      if (rec !== r) return;
+      if (r.speech) end(true); else micFailed("The microphone was unplugged. Plug it in, then press the microphone");
+    };
+  });
+  // While F8 is down only its release, or a full clip, ends it: that way it keeps what it points at.
+  const end = (send) => { if (f8Held) releaseF8(); else finishUtterance(send); };
   proc.port.onmessage = (e) => {
     if (rec !== r) return;
+    if (!r.speech && !f8Held && hearsHerself()) { r.chunks.length = 0; r.loud = 0; return; }
     const data = e.data;
     let sum = 0;
     for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
     const rms = Math.sqrt(sum / data.length);
-    // Bars follow the room's own noise, so a fan or a busy room still has an end of speech.
-    const bar = Math.max(voiceState === "speaking" ? BARGE_IN_RMS : SPEECH_RMS, r.floor * 3);
+    r.totalMs += chunkMs;
+    if (rms > r.peak) r.peak = rms;
+    // Bars follow the room's own noise (capped), so a fan never deafens the mic.
+    const bar = Math.max(SPEECH_RMS, Math.min(0.045, r.floor * 2.5));
     r.chunks.push(data);
+    const full = r.chunks.length * chunkMs >= MAX_UTTERANCE_MS;
     if (!r.speech) {
       // Falls fast, rises slowly and is capped, so talking right after the click is not taken as noise.
-      r.floor = rms < r.floor ? (r.floor + rms) / 2 : Math.min(0.03, r.floor * 0.98 + rms * 0.02);
+      r.floor = rms < r.floor ? (r.floor + rms) / 2 : Math.min(0.015, r.floor * 0.98 + rms * 0.02);
       r.loud = rms > bar ? r.loud + 1 : 0;
       if (r.loud >= 2) {
         r.speech = true;
-        if (voiceState === "speaking") speechSynthesis.cancel();
         setVoice("listening");
       } else {
-        if (r.chunks.length > PREROLL_CHUNKS) r.chunks.shift();
+        // Always-on mode keeps only pre-roll; manual click-to-talk keeps the clip so soft speech isn't cut.
+        if ($("converse").checked && !f8Held) {
+          if (r.chunks.length > PREROLL_CHUNKS) r.chunks.shift();
+        } else if (full) {
+          end(r.peak >= 0.003);
+          return;
+        }
         r.idleMs += chunkMs;
         // Push-to-talk with nothing said for 10 s: give up quietly.
-        if (!$("converse").checked && r.idleMs > 10000) { stopListening(); setVoice("idle"); }
+        if (!$("converse").checked && !f8Held && r.idleMs > 10000) { stopListening(); setVoice("idle"); }
       }
       return;
     }
-    r.spokenMs += chunkMs;
-    r.silentMs = rms < Math.max(SPEECH_RMS * 0.6, r.floor * 1.8) ? r.silentMs + chunkMs : 0;
-    if (r.silentMs >= END_SILENCE_MS || r.spokenMs >= MAX_UTTERANCE_MS) finishUtterance(true);
+    r.silentMs = rms < Math.max(SPEECH_RMS * 0.6, Math.min(0.03, r.floor * 1.6)) ? r.silentMs + chunkMs : 0;
+    if (full || (!f8Held && r.silentMs >= END_SILENCE_MS)) end(true);
   };
   src.connect(analyser);
   src.connect(proc);
   proc.connect(ctx.destination);
-  speechSynthesis.cancel();
   setVoice("listening");
   micSays("listening");
   drawOrbs();
@@ -330,6 +485,23 @@ function stopListening(quiet) {
   setVoice(voiceState);
   if (!quiet) micSays("idle");
   return { chunks: r.chunks, rate };
+}
+
+// "Stop" or "pause", said on its own while something runs, ends or pauses it. False: it is an ordinary message.
+// The server has already pulled the brake when a task has the mouse (`desk`), in whichever window it runs.
+function braked({ brake, desk }) {
+  if (!brake || !(desk || chatAbort || pendingCards.size || pausedHud || speechSynthesis.speaking)) return false;
+  if (brake === "pause" && (desk || pausedHud)) {
+    // The task's own card says it is paused, so its stream stays open.
+    setVoice(chatAbort ? "thinking" : "idle");
+    if ($("converse").checked && micEnabled()) startListening(true);
+    return true;
+  }
+  const paused = pausedHud;
+  stopAll();
+  if (paused) api("POST", "/api/control/forget", {});
+  $("voice-state").textContent = "Stopped";
+  return true;
 }
 
 async function finishUtterance(send, ptr) {
@@ -352,8 +524,15 @@ async function finishUtterance(send, ptr) {
   if (!res.ok) speechReady = "";
   if (run !== voiceRun) return;
   if (res.status === 401) { signedOut("Your session ended. Sign in again."); return; }
-  if ($("converse").checked && micEnabled()) startListening();
-  if (!res.ok || !data.text || !data.text.trim()) {
+  if (!res.ok) data.text = "";
+  takeWords(data, ptr);
+}
+
+// What was heard, from this window's microphone or after the wake word, goes on as a chat message.
+function takeWords(data, ptr) {
+  if (braked(data)) return;
+  if ($("converse").checked && micEnabled()) startListening(true);
+  if (!data.text || !data.text.trim()) {
     setVoice(rec ? "listening" : "idle");
     $("voice-state").textContent = data.error || "Did not catch that";
     return;
@@ -362,7 +541,8 @@ async function finishUtterance(send, ptr) {
   caption("You: " + data.text.trim());
   if (current !== "chat") show("chat");
   heardLanguage = data.language || null;
-  sendChat(ptr ? formatPointAndTalk(data.text, ptr) : data.text, true);
+  // The name of another app's window stays on this laptop.
+  sendChat(formatPointAndTalk(data.text, $("chat-cloud").checked ? null : ptr), true);
 }
 
 // A colour of the page's own palette (ui/app.css), so the orb never drifts from it. The fallbacks are the same values.
@@ -404,7 +584,7 @@ function drawOrbs() {
   orbLoop = true;
   const canvases = [...document.querySelectorAll(".orb canvas")];
   const wave = new Uint8Array(256);
-  const colors = { idle: cssColor("--hover"), listening: cssColor("--bad"), transcribing: cssColor("--warn"), thinking: cssColor("--warn"), speaking: cssColor("--ok") };
+  const colors = { idle: cssColor("--hover"), listening: cssColor("--bad"), transcribing: cssColor("--warn"), thinking: cssColor("--warn"), speaking: cssColor("--hover") };
   const frame = () => {
     let level = 0;
     if (rec) {
@@ -466,7 +646,7 @@ function setupVoices() {
     const voices = speechSynthesis.getVoices().filter((v) => v.localService && v.lang.startsWith("en"));
     localVoice = voices[0] || null;
     $("speak").disabled = !localVoice;
-    $("speak").parentElement.title = localVoice ? "Read replies aloud with " + localVoice.name + " (offline)" : "No offline voice is installed";
+    $("speak").parentElement.title = localVoice ? "Speaker: read replies aloud with " + localVoice.name + " (offline)" : "No offline voice is installed";
   };
   pick();
   speechSynthesis.onvoiceschanged = () => { pick(); if (greetSoon && localVoice) greetAloud(); };
@@ -494,12 +674,19 @@ function speak(text) {
   u.voice = voice;
   u.lang = voice.lang;
   caption(said.startsWith("Maya ") ? said : "Maya: " + said);
+  // Never over the person's own words: the answer is on the page.
+  if (f8Held || (rec && rec.speech)) return;
   u.onstart = () => {
     if (!micOn) { speechSynthesis.cancel(); setVoice("idle"); return; }
     setVoice("speaking");
     drawOrbs();
   };
-  u.onend = u.onerror = () => { if (voiceState === "speaking") setVoice(rec ? "listening" : "idle"); };
+  const mine = ++saying;
+  wakeHush(true);
+  u.onend = u.onerror = () => {
+    if (voiceState === "speaking") setVoice(rec ? "listening" : "idle");
+    setTimeout(() => { if (mine === saying) wakeHush(false); }, ECHO_TAIL_MS);
+  };
   speechSynthesis.speak(u);
 }
 

@@ -870,6 +870,7 @@ mod tests {
         fn think(&mut self, to: &Thinking, view: &View, _shape: &str) -> Result<String, ThinkError> {
             self.went.push(match to {
                 Thinking::Online { provider, .. } => provider.clone(),
+                Thinking::ThisComputer { model } if model == "inkling" => "big".into(),
                 _ => "here".into(),
             });
             self.seen.push((matches!(to, Thinking::ThisComputer { .. }), view.clone()));
@@ -902,6 +903,7 @@ mod tests {
             mode,
             here: here.then(|| Thinking::ThisComputer { model: "small".into() }).into_iter().collect(),
             away: away.then(|| online("k")).into_iter().collect(),
+            system2: None,
             picks: HashMap::new(),
             caps: vec![],
             price: vec![],
@@ -1077,6 +1079,66 @@ mod tests {
         let out = go(&mut store, &p, &mut s);
         assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("confidential")) && s.went == ["here"], "{out:?} {:?}", s.went);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `places` with the big model installed on this computer.
+    fn with_big(mode: RunMode, away: bool) -> Places {
+        Places { system2: Some(Thinking::ThisComputer { model: "inkling".into() }), ..places(mode, true, away) }
+    }
+
+    const RIGHT: &str = "```rust\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```";
+
+    fn no_room() -> Result<String, ThinkError> {
+        Err(ThinkError::Refused(format!("{}: 3.5 GB is free and it needs 10.5 GB. Close programs you don't need, such as the browser, and try again.", crate::local_model::LOW_MEMORY)))
+    }
+
+    #[test]
+    fn test_the_big_model_here_takes_over_first_and_needs_no_internet() {
+        // Nothing leaves, so the lock, a confidential file and offline mode don't stand in its way.
+        for (tag, mode, secret, lock, away) in [("online", RunMode::Hybrid, false, false, true), ("lock", RunMode::Hybrid, false, true, true), ("secret", RunMode::Hybrid, true, false, true), ("offline", RunMode::Offline, false, true, false)] {
+            let (dir, mut store) = rust_goal(&format!("bighere{tag}"), secret);
+            let mut s = Script { lock, ..coder(vec![red("t::adds"), red("t::adds"), project::RustRun::Passed], &[FIND, WRONG, RIGHT]) };
+            assert_eq!(go(&mut store, &with_big(mode, away), &mut s), Outcome::Done, "{tag}");
+            assert_eq!(s.went, ["here", "here", "big"], "{tag}");
+            assert!(change(store.board()).unwrap().new.contains("a + b"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Online mode means nothing runs here.
+        assert_eq!(crate::maya::board::system2::System2::place(&with_big(RunMode::Online, true), &[]), Some(online("k")));
+    }
+
+    #[test]
+    fn test_the_big_model_here_gets_two_rounds_too() {
+        let (dir, mut store) = rust_goal("bigrounds", false);
+        let mut s = coder(vec![red("t::adds"); 5], &[FIND, WRONG, &WRONG.replace('*', "/"), &WRONG.replace('*', "%"), RIGHT]);
+        let out = go(&mut store, &with_big(RunMode::Hybrid, true), &mut s);
+        assert!(matches!(&out, Outcome::NeedsYou(w) if w.contains("t::adds")), "{out:?}");
+        assert_eq!(s.went, ["here", "here", "big", "big"], "never a third");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_without_room_for_the_big_model_the_step_goes_online_only_when_it_may_leave() {
+        let replies = || [Ok(FIND.into()), Ok(WRONG.into()), no_room(), Ok(RIGHT_DIFF.into())].into();
+        let (dir, mut store) = rust_goal("noroom", false);
+        let mut s = Script { replies: replies(), ..coder(vec![red("t::adds"), red("t::adds"), project::RustRun::Passed], &[]) };
+        assert_eq!(go(&mut store, &with_big(RunMode::Hybrid, true), &mut s), Outcome::Done);
+        assert_eq!(s.went, ["here", "here", "big", "k"]);
+        let _ = std::fs::remove_dir_all(dir);
+        // Everything else stops with the reason, and nothing is sent.
+        for (tag, mode, secret, lock, away, says) in [
+            ("lock", RunMode::Hybrid, false, true, true, "Offline Lock"),
+            ("secret", RunMode::Hybrid, true, false, true, "confidential"),
+            ("nokey", RunMode::Hybrid, false, false, false, "No online model"),
+            ("offline", RunMode::Offline, false, false, true, "No online model"),
+        ] {
+            let (dir, mut store) = rust_goal(&format!("noroom{tag}"), secret);
+            let mut s = Script { lock, replies: replies(), ..coder(vec![red("t::adds"), red("t::adds"), project::RustRun::Passed], &[]) };
+            let out = go(&mut store, &with_big(mode, away), &mut s);
+            assert!(matches!(&out, Outcome::NeedsYou(w) if w.starts_with(crate::local_model::LOW_MEMORY) && w.contains(says)), "{tag}: {out:?}");
+            assert_eq!(s.went, ["here", "here", "big"], "{tag}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

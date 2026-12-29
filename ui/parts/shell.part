@@ -171,6 +171,7 @@ function initShell() {
   syncMicSwitch();
   micLive();
   $("see-screen").hidden = !(QUICK && me.local_files);
+  $("guide-switch").hidden = !me.local_files;
   setStatusLine();
   $("insp-route").replaceChildren(...me.models.map((m) => el("li", m)));
   setupPasskeyCard();
@@ -193,8 +194,11 @@ function initShell() {
     hudTimer = setInterval(() => hudSync(), 600);
     if (me.voice) {
       if (!$("speak").disabled) $("speak").checked = true;
-      $("converse").checked = true;
-      startListening();
+      // With the wake word on, the microphone here stays closed until the word is said.
+      if (!me.wake) {
+        $("converse").checked = true;
+        startListening();
+      }
     }
   }
   if (pendingUnsent) {
@@ -296,7 +300,7 @@ function show(feature) {
     loadComputer();
     loadRunMode();
   }
-  if (view === "settings") loadHardware();
+  if (view === "settings") { loadHardware(); loadWake(); }
   if (view === "settings") loadTaste();
   if (view === "settings" && me.admin) loadPeople();
   if (document.documentElement.getAttribute("data-rail") === "overlay") {

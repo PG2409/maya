@@ -334,6 +334,11 @@ fn trace(out: &str, tests_ran: bool) -> String {
 const RUST_MEMORY: usize = 4 << 30;
 const RUST_TIME: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Beside System 2 only two compilers run at once, or Windows would page the model out.
+fn test_args(system2: bool) -> &'static [&'static str] {
+    if system2 { &["test", "--offline", "-j", "2"] } else { &["test", "--offline"] }
+}
+
 impl RustChecks<'_> {
     pub fn run(&self, stop: &dyn Fn() -> bool) -> RustRun {
         self.run_within(RUST_MEMORY, RUST_TIME, stop)
@@ -344,7 +349,7 @@ impl RustChecks<'_> {
         // and one could then get the other's result.
         let own = self.dir.join("target");
         let env = [("CARGO_TARGET_DIR", own.as_path()), ("CARGO_BUILD_BUILD_DIR", own.as_path())];
-        match limited_with(self.cargo, &["test", "--offline"], &env, self.dir, memory, time, stop) {
+        match limited_with(self.cargo, test_args(crate::local_model::system2_runs()), &env, self.dir, memory, time, stop) {
             Limited::Ended { ok: true, .. } => RustRun::Passed,
             Limited::Ended { out, .. } => {
                 // Tests run side by side, so they end in any order.
@@ -469,6 +474,12 @@ mod tests {
         }
         assert_eq!(diff_in("1. Change the sign\n2. Run the tests"), None, "a plan is no diff");
         assert_eq!(diff_in("```rust\nfn a() {}\n```"), None, "nor is a whole file");
+    }
+
+    #[test]
+    fn test_cargo_builds_with_two_jobs_beside_the_big_model() {
+        assert_eq!(test_args(true), ["test", "--offline", "-j", "2"]);
+        assert_eq!(test_args(false), ["test", "--offline"], "full speed when the memory is free");
     }
 
     #[test]

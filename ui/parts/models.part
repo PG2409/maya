@@ -8,7 +8,7 @@ async function loadActions() {
   const grouped = [];
   for (const a of items) {
     const prev = grouped[grouped.length - 1];
-    if (prev && prev.status === a.status && prev.summary === a.summary) {
+    if (prev && prev.status === a.status && prev.summary === a.summary && prev.user === a.user) {
       prev.count++;
     } else {
       grouped.push({ ...a, count: 1 });
@@ -17,8 +17,8 @@ async function loadActions() {
   const summary = $("actions-details") && $("actions-details").querySelector("summary");
   if (summary) summary.textContent = grouped.length ? "Show history (" + items.length + ")" : "Show history";
   $("actions-list").replaceChildren(...(grouped.length
-    ? grouped.map((a) => el("li", new Date(a.unix_time * 1000).toLocaleString() + " · " + (ACTION_WORD[a.status] || a.status) + " · " + a.summary + (a.count > 1 ? " (×" + a.count + ")" : ""), "action-" + a.status))
-    : [el("li", "No computer actions yet.")]));
+    ? grouped.map((a) => el("li", new Date(a.unix_time * 1000).toLocaleString() + " · " + (a.proposal === "files" && a.status === "done" ? "Done" : ACTION_WORD[a.status] || a.status) + " · " + (a.user ? a.user + " · " : "") + a.summary + (a.count > 1 ? " (×" + a.count + ")" : ""), "action-" + a.status))
+    : [el("li", "Nothing yet.")]));
 }
 
 // ---------- other apps on this computer ----------

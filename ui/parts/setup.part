@@ -239,6 +239,31 @@ $("speech-form").addEventListener("submit", async (ev) => {
   await loadDoctor();
 });
 
+// The wake word, for this account.
+const WAKE_STATE = { off: "Off.", ready: "On. Maya is waiting for the word.", "mic off": "On, but the microphone is switched off.", speaking: "On. It rests while Maya speaks.", "in use": "On. It rests while the microphone is in use.", confirm: "On. It rests while a card waits for your answer.", flagged: "It is off because this session is flagged.", stopped: "Stopped. It listens again in a moment." };
+function showWakeState(d) {
+  $("wake-status").textContent = d.state === "error" ? d.why || "The wake word does not work" : WAKE_STATE[d.state] || "On.";
+}
+function showWake(d) {
+  $("wake-form").hidden = false;
+  $("wake-on").checked = d.on;
+  $("wake-word").value = d.word;
+  $("wake-sensitivity").value = Math.round((1 - d.threshold) * 100);
+  $("wake-model").value = d.model || "";
+  if (me) me.wake = d.on;
+  showWakeState(d);
+}
+async function loadWake() {
+  const r = await api("GET", "/api/wake");
+  if (r.ok && r.data.word) showWake(r.data);
+}
+$("wake-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("wake-status").textContent = "Checking\u2026";
+  const r = await api("POST", "/api/wake", { on: $("wake-on").checked, word: $("wake-word").value, threshold: Math.round(100 - $("wake-sensitivity").value) / 100, model: $("wake-model").value });
+  if (r.ok) showWake(r.data); else $("wake-status").textContent = r.data.error || "Could not save the wake word";
+});
+
 $("pc-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   $("pc-status").textContent = "Checking…";

@@ -9,8 +9,9 @@ pub struct Seen {
     pub picture: Option<Vec<u8>>,
 }
 
-/// Longest side of a picture for a model: small letters stay readable, and it still fits its prompt.
-pub const LONGEST: i32 = 1600;
+/// Longest side of a picture for a model. The reader runs on the processor: 12 s at this size, 29 s for a full
+/// screen, which was also less accurate (docs/PARETO.md). Small letters come as words, read at full size.
+pub const LONGEST: i32 = 1024;
 
 #[cfg(windows)]
 pub use win::{Kind, Shot, Unseen};

@@ -17,6 +17,7 @@ mod work_routes;
 mod desktop_routes;
 mod drive_routes;
 mod office_routes;
+mod wake;
 use auth::*;
 pub(crate) use model_routes::*;
 pub(crate) use chat::*;
@@ -24,6 +25,9 @@ use work_routes::*;
 use desktop_routes::*;
 use drive_routes::*;
 use office_routes::*;
+use wake::*;
+#[cfg(windows)]
+pub use wake::watch_wake_word;
 #[cfg(all(test, windows))]
 mod tests;
 
@@ -138,6 +142,11 @@ pub struct AppState {
     /// The microphone of each account: the one truth for every window, told apart by `mics_changed`.
     mics: Mutex<Mics>,
     mics_changed: std::sync::Condvar,
+    wake: Mutex<Wake>,
+    /// `--wake-word`: on for accounts that never chose.
+    pub wake_flag: bool,
+    /// Guide mode: Maya shows what she would do and does nothing.
+    guide: AtomicBool,
     /// The speech helper while it works for a page's microphone.
     hearing: crate::maya::voice::InFlight,
     waiting: AtomicUsize,
@@ -207,6 +216,13 @@ struct Mics {
     hearing: Option<String>,
     /// Account -> (state, the window it is in).
     live: std::collections::HashMap<String, (String, String)>,
+    /// What F8 points at while it is held anywhere on this computer; taken by the window that listens.
+    hold: Option<crate::maya::voice::PointerContext>,
+    /// Which hold it is; 0 while F8 is up.
+    holding: u64,
+    holds: u64,
+    /// The windows in which Maya speaks, and since when.
+    speaking: std::collections::HashMap<String, Instant>,
     /// Raised by every change.
     version: u64,
 }
@@ -305,6 +321,9 @@ impl AppState {
             left: Mutex::default(),
             mics: Mutex::new(Mics { off, ..Mics::default() }),
             mics_changed: Default::default(),
+            wake: Mutex::default(),
+            wake_flag: false,
+            guide: AtomicBool::new(false),
             hearing: Default::default(),
             waiting: AtomicUsize::new(0),
             jobs: Arc::new(Mutex::new(Jobs::default())),
@@ -429,10 +448,28 @@ impl AppState {
         self.mics_changed.notify_all();
     }
 
+    /// Changes what the windows are told, and tells them.
+    fn tell_windows(&self, change: impl FnOnce(&mut Mics)) {
+        if let Ok(mut m) = self.mics.lock() {
+            change(&mut m);
+            m.version += 1;
+        }
+        self.mics_changed.notify_all();
+    }
+
+    /// F8 is held anywhere on this computer, over `at`; None when it came up.
+    pub fn point(&self, at: Option<crate::maya::voice::PointerContext>) {
+        self.tell_windows(|m| {
+            m.holds += u64::from(at.is_some());
+            m.holding = if at.is_some() { m.holds } else { 0 };
+            m.hold = at;
+        });
+    }
+
     fn mic_view(&self, user_id: &str) -> Value {
-        let (on, live) = self.mics.lock().map_or((false, None), |m| (!m.off.contains(user_id), m.live.get(user_id).cloned()));
+        let (on, live, hold) = self.mics.lock().map_or((false, None, 0), |m| (!m.off.contains(user_id), m.live.get(user_id).cloned(), m.holding));
         let (state, window) = live.unwrap_or_else(|| ("idle".into(), String::new()));
-        json!({ "offline": self.offline.is_on(), "on": on, "state": if on { state.as_str() } else { "muted" }, "window": window, "halts": self.halts.load(Ordering::SeqCst) })
+        json!({ "offline": self.offline.is_on(), "on": on, "state": if on { state.as_str() } else { "muted" }, "window": window, "halts": self.halts.load(Ordering::SeqCst), "hold": hold, "guide": self.guide.load(Ordering::SeqCst), "wake": self.wake_feed(user_id) })
     }
 
     /// Starts the goals whose time has come. Called every few seconds while Maya is open.
@@ -1178,8 +1215,15 @@ pub fn handle<W: Write>(
             }
             Ok(json!({ "ok": true }))
         }
-        ("GET", "/api/mic/live") => return mic_live(app, &ctx, w),
+        ("GET", "/api/mic/live") => {
+            let window = query(uri, "window").unwrap_or_default();
+            let _seat = app.wake_seat(&ctx, &window.chars().take(40).collect::<String>());
+            return mic_live(app, &ctx, w);
+        }
+        ("GET", "/api/wake") => wake_view(app, &ctx),
+        ("POST", "/api/wake") => wake_save(app, &ctx, body),
         ("POST", "/api/mic") => mic_report(app, &ctx, body),
+        ("POST", "/api/desktop/mode") => desktop_mode(app, body),
         ("GET", "/api/agents") => agents_view(&ctx),
         ("POST", "/api/agents") => agents_add(&ctx, body),
         ("POST", _) if p.starts_with("/api/agents/") && p.ends_with("/run") => {
@@ -1294,7 +1338,7 @@ pub fn handle<W: Write>(
         ("GET", "/api/org/terms") => org_terms(app).map(|t| json!({ "terms": t })).map_err(|e| refuse(Status::Internal, &e)),
         ("POST", "/api/org/terms") => terms_save(app, &ctx, body),
         ("GET", "/api/team-status") => team_status(app),
-        ("GET", "/api/actions") => Ok(json!({ "actions": read_actions(&ctx, 100) })),
+        ("GET", "/api/actions") => Ok(json!({ "actions": read_actions(app, &ctx, 100) })),
         ("POST", "/api/hud") => hud_report(app, body),
         ("POST", "/api/passkey/register/begin") => passkey_register_begin(app, &ctx),
         ("POST", "/api/passkey/register/finish") => passkey_register_finish(app, &ctx, body),
@@ -1407,7 +1451,10 @@ pub fn handle<W: Write>(
                     return Err(refuse(Status::Forbidden, "This folder holds confidential files. Ask an administrator to move it."));
                 }
             }
-            drive::move_item(&b, &req.from, &req.to).map(|()| json!({ "ok": true })).map_err(|e| refuse(Status::BadRequest, &e))
+            not_held(app, &b, &req.from)?;
+            drive::move_item(&b, &req.from, &req.to).map_err(|e| refuse(Status::BadRequest, &e))?;
+            log_change(app, &ctx, is_team(uri), &format!("moved {} to {}", req.from, req.to));
+            Ok(json!({ "ok": true }))
         }),
         ("POST", "/api/drive/restore") => drive_base(app, &ctx, uri).and_then(|b| {
             #[derive(Deserialize)]
@@ -1421,13 +1468,21 @@ pub fn handle<W: Write>(
                     return Err(refuse(Status::Forbidden, "Only an administrator can restore confidential files"));
                 }
             }
-            drive::restore_from_trash(&b, &req.id).map(|path| json!({ "path": path })).map_err(|e| refuse(Status::BadRequest, &e))
+            let path = drive::restore_from_trash(&b, &req.id).map_err(|e| refuse(Status::BadRequest, &e))?;
+            log_change(app, &ctx, is_team(uri), &format!("restored {path}"));
+            Ok(json!({ "path": path }))
         }),
         ("POST", "/api/drive/upload") => drive_base(app, &ctx, uri).and_then(|b| {
-            drive::save(&b, &arg(uri, "path"), &arg(uri, "name"), body).map(|n| json!({ "name": n })).map_err(|e| refuse(Status::BadRequest, &e))
+            let dir = arg(uri, "path");
+            let name = drive::save(&b, &dir, &arg(uri, "name"), body).map_err(|e| refuse(Status::BadRequest, &e))?;
+            log_change(app, &ctx, is_team(uri), &format!("added {}", format!("{dir}/{name}").trim_start_matches('/')));
+            Ok(json!({ "name": name }))
         }),
         ("POST", "/api/drive/folder") => drive_base(app, &ctx, uri).and_then(|b| {
-            drive::mkdir(&b, &arg(uri, "path"), &arg(uri, "name")).map(|()| json!({ "ok": true })).map_err(|e| refuse(Status::BadRequest, &e))
+            let (dir, name) = (arg(uri, "path"), arg(uri, "name"));
+            drive::mkdir(&b, &dir, &name).map_err(|e| refuse(Status::BadRequest, &e))?;
+            log_change(app, &ctx, is_team(uri), &format!("made the folder {}", format!("{dir}/{name}").trim_start_matches('/')));
+            Ok(json!({ "ok": true }))
         }),
         ("POST", "/api/drive/trash") => drive_base(app, &ctx, uri).and_then(|b| {
             let rel = arg(uri, "path");
@@ -1440,14 +1495,16 @@ pub fn handle<W: Write>(
                     return Err(refuse(Status::Forbidden, "This folder holds confidential files. Ask an administrator to delete it."));
                 }
             }
-            drive::trash(&b, &rel).map(|()| json!({ "ok": true })).map_err(|e| refuse(Status::BadRequest, &e))
+            not_held(app, &b, &rel)?;
+            drive::trash(&b, &rel).map_err(|e| refuse(Status::BadRequest, &e))?;
+            log_change(app, &ctx, is_team(uri), &format!("moved {rel} to the trash"));
+            Ok(json!({ "ok": true }))
         }),
         ("POST", "/api/drive/flag") => drive_base(app, &ctx, uri).and_then(|b| {
             if !is_team(uri) || !is_admin(app, &ctx) {
                 return Err(refuse(Status::Forbidden, "Only an office administrator can change what is confidential"));
             }
-            let conf = arg(uri, "confidential") != "false";
-            drive::set_confidential(&b, &arg(uri, "path"), conf).map(|()| json!({ "confidential": conf })).map_err(|e| refuse(Status::BadRequest, &e))
+            mark(app, &ctx, &b, &arg(uri, "path"), arg(uri, "confidential") != "false")
         }),
         ("GET", "/api/project/tree") => project_base(app, &ctx, &arg(uri, "root")).map(|b| json!({ "files": drive::tree(&b, 500) })),
         ("GET", "/api/project/file") => project_base(app, &ctx, &arg(uri, "root")).and_then(|b| {

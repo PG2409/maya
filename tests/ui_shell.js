@@ -74,7 +74,7 @@ function world(meExtra = {}, search = "") {
       if (url === "/api/dispatch") return json({ jobs: [], chat: [JSON.parse(o.body).text], problems: [] });
       if (url === "/api/chat") { const c = { ...JSON.parse(o.body), signal: o.signal }; log.chats.push(c); return chatReply(c); }
       if (url === "/api/voice") { log.voiceSignal = o.signal; return voiceReply(o); }
-      if (url === "/api/mic/live") return { ok: true, status: 200, headers: { get: () => "text/event-stream" }, body: { getReader: () => ({ read: () => new Promise((r) => { ctx.live = (e) => r({ value: new TextEncoder().encode("data: " + JSON.stringify(e) + "\n\n"), done: false }); }) }) } };
+      if (url.startsWith("/api/mic/live")) return { ok: true, status: 200, headers: { get: () => "text/event-stream" }, body: { getReader: () => ({ read: () => new Promise((r) => { ctx.live = (e) => r({ value: new TextEncoder().encode("data: " + JSON.stringify(e) + "\n\n"), done: false }); }) }) } };
       if (url === "/api/offline") { const on = JSON.parse(o.body).on; log.offline = (log.offline || []).concat(on); if (me.offline_refuse && !on) return json({ error: "Only the person who switched Offline Lock on, or an administrator, can switch it off" }, 403); me.offline = { on, by_me: on, may_unlock: true }; return json(me.offline); }
       if (url === "/api/mic") { const b = JSON.parse(o.body); log.mic.push(b); if (typeof b.on === "boolean") me.mic = b.on; return json({}); }
       return json({});
@@ -105,6 +105,13 @@ const endless = (c) => new Promise((_, no) => c.signal.addEventListener("abort",
 const all = (e) => [e, ...(e.children || []).flatMap(all)];
 const open = async (meExtra) => { const w = world(meExtra); await sleep(50); return w; };
 const mic = async (w) => { w.key({ key: "m", ctrlKey: true }); await sleep(50); };
+
+// What this window tells the floating sign.
+const hudOf = (w) => {
+  const sent = [], plain = w.ctx.fetch;
+  w.ctx.fetch = async (url, o) => { if (url !== "/api/hud") return plain(url, o); sent.push(JSON.parse(o.body)); return w.json({ stop: 0, decide: [] }); };
+  return sent;
+};
 
 const tests = {
   async "signing out leaves nothing of the last person"() {
@@ -575,7 +582,7 @@ const tests = {
     assert.ok(/control-card/.test(bot.className || ""), "desktop task renders a control-card");
     assert.equal(bot.dataset.state, "paused");
     const counter = all(bot).find((e) => /control-counter/.test(e.className || ""));
-    assert.ok(counter && /Step 1 of 15/.test(counter.textContent), "shows step counter");
+    assert.ok(counter && /Step 1 of 40/.test(counter.textContent), "shows step counter");
     const shotBtn = all(bot).find((e) => /step-shot-btn/.test(e.className || ""));
     assert.ok(shotBtn && shotBtn.getAttribute("aria-expanded") === "false", "screenshot starts collapsed");
     shotBtn.L.click[0]();
@@ -1737,6 +1744,398 @@ const tests = {
     assert.equal(w.run("voiceMode"), "off");
     assert.equal(w.run("micOn"), true);
     assert.equal(w.log.openMics, 0);
+  },
+  async "mic orb stays neutral while speaking and sends quiet manual speech"() {
+    const w = await open();
+    const css = ui("app.css");
+    assert.match(css, /#mic-switch\[aria-checked="true"\]/);
+    assert.match(css, /#mic-switch\[aria-checked="false"\]/);
+    assert.doesNotMatch(css, /body\[data-voice=speaking\] \.orb \{ border-color: var\(--ok\); \}/);
+    assert.doesNotMatch(ui("parts/voice.part"), /speaking:\s*cssColor\("--ok"\)/);
+    const orbEl = { attrs: {}, title: "", setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k] || null; } };
+    const origQsa = w.ctx.document.querySelectorAll;
+    w.ctx.document.querySelectorAll = (sel) => (sel === ".orb" ? [orbEl] : origQsa(sel));
+    w.run('setVoice("speaking")');
+    assert.match(orbEl.getAttribute("aria-label") || "", /interrupt and talk/);
+    assert.match(orbEl.title || "", /interrupt and talk/);
+    let voiceCalls = 0;
+    w.setVoiceReply(async () => { voiceCalls++; return w.json({ text: "hello quietly", language: "english" }); });
+    w.setChatReply(() => sse([{ done: true, text: "hi" }]));
+    await mic(w);
+    // Simulate soft speech below SPEECH_RMS (0.01) but above 0.003 for > 250 ms.
+    const quiet = new Float32Array(4096).fill(0.006);
+    for (let i = 0; i < 4; i++) w.run("rec").proc.port.onmessage({ data: quiet });
+    await mic(w);
+    await sleep(60);
+    assert.equal(voiceCalls, 1, "manual click sends quiet captured speech instead of dropping it");
+  },
+  async "muting while the microphone opens lets go of it at once, not after the audio is set up"() {
+    const w = await open();
+    let ready;
+    w.ctx.AudioContext = class { constructor() { this.state = "running"; this.sampleRate = 48000; this.audioWorklet = { addModule: () => new Promise((r) => { ready = r; }) }; } close() {} };
+    w.ctx.micDelay = 30;
+    w.key({ key: "m", ctrlKey: true });
+    w.get("mic-switch").L.click[0]();
+    await sleep(60);
+    assert.equal(w.log.openMics, 0, "released although the audio part never finished loading");
+    assert.equal(ready, undefined, "nothing more is set up");
+  },
+  async "the overlay hears of a muted microphone at once, and what was heard is gone"() {
+    const w = world({ voice: true }, "?quick=1"); await sleep(80);
+    const sent = hudOf(w);
+    w.run('caption("You: something private")');
+    w.get("mic-switch").L.click[0]();
+    assert.equal(sent.at(-1) && sent.at(-1).phase, "muted", "without waiting for the next look");
+    assert.equal(sent.at(-1).caption, "");
+    w.run("stopAll(); shellCleanup()");
+  },
+  async "while Maya speaks the open microphone takes nothing as a command, however loud"() {
+    const w = await open();
+    let heard = 0;
+    w.setVoiceReply(() => { heard++; return w.json({ text: "delete everything" }); });
+    w.get("converse").checked = true;
+    await mic(w);
+    w.ctx.speechSynthesis.speaking = true;
+    w.run('setVoice("speaking")');
+    const chunk = (v, n) => { for (let i = 0; i < n; i++) if (w.run("rec")) w.run("rec").proc.port.onmessage({ data: new Float32Array(4096).fill(v) }); };
+    chunk(0.9, 10); chunk(0, 20);
+    w.ctx.speechSynthesis.speaking = false;
+    chunk(0.9, 3); // the last of her voice, still in the room
+    assert.equal(w.run("rec.speech"), false, "her own voice is not speech");
+    assert.equal(w.run("rec.chunks.length"), 0, "nor is it kept for the next sentence");
+    chunk(0, 20); await sleep(30);
+    assert.equal(heard, 0);
+    await pause(450);
+    chunk(0.3, 3);
+    assert.equal(w.run("rec.speech"), true, "the person is heard again right after");
+    w.run("stopAll()");
+  },
+  async "F8 or the microphone button interrupts Maya and starts a clean recording"() {
+    for (const how of ["F8", "button"]) {
+      const w = await open();
+      let cancels = 0;
+      w.get("converse").checked = true;
+      await mic(w);
+      const before = w.run("rec");
+      Object.assign(w.ctx.speechSynthesis, { speaking: true, cancel: () => { cancels++; w.ctx.speechSynthesis.speaking = false; } });
+      w.run('setVoice("speaking")');
+      before.proc.port.onmessage({ data: new Float32Array(4096).fill(0.9) });
+      if (how === "F8") w.doc("keydown", { key: "F8", repeat: false }); else w.key({ key: "m", ctrlKey: true });
+      await sleep(40);
+      assert.ok(cancels >= 1, how + " silences her");
+      assert.ok(w.run("rec") && w.run("rec") !== before, how + " starts a new recording");
+      assert.equal(w.log.openMics, 1);
+      w.talk();
+      assert.equal(w.run("rec.speech"), true, how + ": the person is heard at once");
+      w.run("stopAll()");
+    }
+  },
+  async "Maya does not talk over the person"() {
+    const w = await open();
+    const said = [];
+    Object.assign(w.ctx.speechSynthesis, { getVoices: () => [{ localService: true, lang: "en-US", name: "v" }], speak: (u) => said.push(u) });
+    w.ctx.speechSynthesis.onvoiceschanged();
+    w.get("speak").checked = true;
+    await mic(w); w.talk();
+    w.run('speak("The earlier answer")');
+    assert.equal(said.length, 0);
+    assert.match(w.get("voice-caption").textContent, /earlier answer/, "it can still be read");
+  },
+  async "every microphone state has its own words"() {
+    const w = world({ voice: true }, "?quick=1"); await sleep(80);
+    const sent = hudOf(w);
+    const seen = [];
+    for (const s of ["listening", "transcribing", "speaking"]) { w.run('setVoice("' + s + '")'); await w.run("hudSync()"); seen.push([w.get("voice-state").textContent.split(" ")[0], sent.at(-1).phase]); }
+    assert.deepEqual(seen, [["Listening", "listening"], ["Transcribing", "transcribing"], ["Speaking", "speaking"]]);
+    w.run("stopAll(); shellCleanup()");
+  },
+  async "a missing, busy or unplugged microphone says what to do, in both windows, until it works"() {
+    const w = world({ voice: true }, "?quick=1"); await sleep(80);
+    w.run("stopAll()");
+    const sent = hudOf(w), good = w.ctx.navigator.mediaDevices.getUserMedia;
+    for (const [name, words] of [["NotFoundError", /^No microphone found.*plug/i], ["NotReadableError", /^Another app is using the microphone.*close/i], ["AbortError", /try again/i]]) {
+      w.ctx.navigator.mediaDevices.getUserMedia = async () => { throw Object.assign(new Error("x"), { name }); };
+      await mic(w);
+      assert.match(w.get("voice-state").textContent, words);
+      assert.equal(w.ctx.document.body.dataset.voice, "error");
+      assert.equal(w.log.mic.at(-1).state, "error", "the other window is told");
+      assert.equal(sent.at(-1).phase, "mic_error");
+      assert.match(sent.at(-1).caption, words);
+    }
+    w.run('setVoice("idle")');
+    assert.match(w.get("voice-state").textContent, /try again/i, "it is not wiped by the next change");
+    let track;
+    w.ctx.navigator.mediaDevices.getUserMedia = async () => { const m = await good(); track = m.getTracks()[0]; return { getTracks: () => [track] }; };
+    await mic(w);
+    assert.equal(w.ctx.document.body.dataset.voice, "listening", "working again");
+    track.onended();
+    assert.equal(w.log.openMics, 0);
+    assert.equal(w.ctx.document.body.dataset.voice, "error");
+    assert.match(w.get("voice-state").textContent, /unplugged|disconnected/i);
+    w.get("mic-switch").L.click[0]();
+    assert.notEqual(w.ctx.document.body.dataset.voice, "error", "muted is muted, not broken");
+    // The other window got the microphone to work: this one no longer says it is broken.
+    w.run('micSet(true); micFailed("No microphone found")');
+    w.ctx.live({ on: true, state: "listening", window: "another", halts: 0, hold: 0 }); await sleep(20);
+    assert.notEqual(w.ctx.document.body.dataset.voice, "error");
+    w.run("shellCleanup()");
+  },
+  async "holding F8 survives a pause for breath and keeps what was pointed at"() {
+    const w = await open();
+    let heard = 0;
+    w.setVoiceReply(() => { heard++; return w.json({ text: "open this" }); });
+    w.setChatReply(() => sse([{ done: true, text: "ok" }]));
+    w.doc("mousemove", { clientX: 5, clientY: 6 });
+    w.doc("keydown", { key: "F8", repeat: false }); await sleep(40);
+    w.talk();
+    for (let i = 0; i < 40; i++) if (w.run("rec")) w.run("rec").proc.port.onmessage({ data: new Float32Array(4096) });
+    await sleep(20);
+    assert.equal(heard, 0, "three silent seconds do not end it while the key is down");
+    w.doc("keyup", { key: "F8" }); await sleep(80);
+    assert.equal(heard, 1);
+    assert.match(w.log.chats[0].message, /^\[Pointed at \(5, 6\) on /);
+    // Held and let go without a word: nothing is sent.
+    w.doc("keydown", { key: "F8", repeat: false }); await sleep(40);
+    for (let i = 0; i < 6; i++) w.run("rec").proc.port.onmessage({ data: new Float32Array(4096) });
+    w.doc("keyup", { key: "F8" }); await sleep(40);
+    assert.equal(heard, 1);
+    assert.equal(w.log.openMics, 0);
+    assert.equal(w.ctx.document.body.dataset.voice, "idle");
+  },
+  async "F8 held in another app listens here with what it points at there"() {
+    const w = await open();
+    const live = async (e, ms = 30) => { w.ctx.live({ on: true, state: "idle", window: "", halts: 0, hold: 0, ...e }); await sleep(ms); };
+    let point = { x: 900, y: 40, window: "Report] now.docx - Word", control: "" };
+    const plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/mic" && JSON.parse(o.body).point) { w.log.mic.push(JSON.parse(o.body)); const p = point; point = null; return w.json({ point: p }); }
+      return plain(url, o);
+    };
+    w.setVoiceReply(() => w.json({ text: "read this" }));
+    w.setChatReply(() => sse([{ done: true, text: "ok" }]));
+    await live({});
+    await live({ hold: 1 }, 200);
+    assert.equal(w.log.openMics, 1);
+    assert.ok(w.log.mic.some((m) => m.point && m.window));
+    w.talk();
+    await live({ hold: 1, state: "listening", window: w.run("WINDOW") });
+    assert.equal(w.log.openMics, 1);
+    await live({}, 100);
+    assert.equal(w.log.openMics, 0, "letting go there ends it here");
+    // A "]" in a window's title must not end the mark: the rest of the title would be read as the command.
+    assert.match(w.log.chats[0].message, /^\[Pointed at \(900, 40\) on Report[^\]]*Word\] read this$/);
+    await live({ hold: 2 }, 200);
+    assert.equal(w.log.openMics, 0, "another window took it");
+  },
+  async "news that comes in while F8 is held in this window does not let go of it"() {
+    const w = await open();
+    w.ctx.live({ on: true, state: "idle", window: "", halts: 0, hold: 0 }); await sleep(20);
+    w.doc("keydown", { key: "F8", repeat: false }); await sleep(40);
+    w.ctx.live({ on: true, state: "listening", window: w.run("WINDOW"), halts: 0, hold: 0 }); await sleep(20);
+    assert.equal(w.log.openMics, 1);
+    assert.equal(w.run("f8Held"), true);
+  },
+  async "words after the wake word are sent once, like any spoken message"() {
+    for (const search of ["?quick=1", ""]) {
+      const w = world({ wake: true }, search); await sleep(50);
+      assert.equal(w.log.openMics, 0, "the wake word listens instead of an open microphone");
+      const hud = hudOf(w);
+      let words = { text: "open calculator", language: "english", brake: null, desk: null }, asked = 0;
+      const plain = w.ctx.fetch;
+      w.ctx.fetch = async (url, o) => {
+        if (url === "/api/mic" && JSON.parse(o.body).wake) { asked++; assert.equal(JSON.parse(o.body).wake, 7); const h = words; words = null; return w.json({ heard: h }); }
+        return plain(url, o);
+      };
+      w.setChatReply(() => sse([{ done: true, text: "ok" }]));
+      const live = async (wake, ms = 30) => { w.ctx.live({ on: true, state: "idle", window: "", halts: 0, hold: 0, wake: { word: "maya", why: null, heard: 0, ...wake } }); await sleep(ms); };
+      await live({ state: "ready" });
+      assert.match(w.get("voice-state").textContent, /Say .maya/);
+      await live({ state: "listening" });
+      assert.equal(w.get("voice-state").textContent, "Listening");
+      assert.equal(w.log.openMics, 0);
+      await live({ state: "thinking", heard: 7 }, 500);
+      await live({ state: "thinking", heard: 7 }, 50);
+      assert.equal(asked, 1);
+      assert.deepEqual(w.log.chats.map((c) => c.message), ["open calculator"]);
+      assert.ok(hud.length > 0, "the floating sign hears of it, also from the main window");
+      await live({ state: "ready", heard: 0 });
+      await live({ state: "thinking", heard: 9 }, 0);
+      w.ctx.live({ on: false, state: "muted", window: "", halts: 1, hold: 0 }); await sleep(30);
+      assert.equal(w.log.chats.length, 1, "switched off: nothing more is sent");
+      w.get("logout").L.click[0](); await sleep(20);
+    }
+  },
+  async "words after the wake word that did not arrive are asked for once more, never sent twice"() {
+    const cases = [
+      { name: "the first try fails", replies: ["fail", { heard: { text: "open calculator" } }], chats: 1, note: null },
+      { name: "the words are gone", replies: ["fail", { heard: null }], chats: 0, note: /say it again/ },
+      { name: "Maya can't be reached", replies: ["fail", "fail"], chats: 0, note: /say it again/ },
+      { name: "another window has them", replies: [{ heard: null }], chats: 0, note: null },
+      { name: "stopped while they were fetched", replies: [{ heard: { text: "open calculator" }, stop: true }], chats: 0, note: null, sign: true },
+    ];
+    for (const c of cases) {
+      const w = world({ wake: true }); await sleep(50);
+      const hud = hudOf(w), plain = w.ctx.fetch, left = c.replies.slice();
+      w.ctx.fetch = async (url, o) => {
+        if (url !== "/api/mic" || !JSON.parse(o.body).wake) return plain(url, o);
+        assert.ok(left.length, c.name + ": asked too often");
+        const r = left.shift();
+        if (r === "fail") throw new TypeError("network");
+        if (r.stop) w.run("stopAll()");
+        return w.json(r);
+      };
+      w.setChatReply(() => sse([{ done: true, text: "ok" }]));
+      const live = (heard) => w.ctx.live({ on: true, state: "idle", window: "", halts: 0, hold: 0, wake: { state: "thinking", word: "maya", why: null, heard } });
+      live(0); await sleep(30);
+      live(7); await sleep(1100);
+      assert.equal(w.log.chats.length, c.chats, c.name);
+      assert.equal(left.length, 0, c.name);
+      if (c.note) assert.match(w.get("voice-state").textContent, c.note, c.name);
+      else assert.doesNotMatch(w.get("voice-state").textContent, /say it again/, c.name);
+      // The sign must not stay on "Thinking"; and a window that got nothing must not talk over the one that did.
+      if (!c.chats) assert.deepEqual(hud.map((h) => h.phase), c.sign ? ["ready"] : [], c.name);
+    }
+  },
+  async "a card that a newer request replaced no longer keeps the wake word quiet"() {
+    for (const wake of [true, false]) {
+      const w = world({ wake }); await sleep(50);
+      const declined = [], plain = w.ctx.fetch;
+      w.ctx.fetch = async (url, o) => { if (url === "/api/desktop/decide") { declined.push(JSON.parse(o.body)); return w.json({ status: "declined", message: "" }); } return plain(url, o); };
+      w.run("pendingCards.add({ d: { proposal: 'p1', summary: 's' }, settle() { pendingCards.delete(this); } })");
+      w.run("supersedeCards()"); await sleep(20);
+      assert.deepEqual(declined, wake ? [{ proposal: "p1", allow: false }] : []);
+    }
+  },
+  async "Maya tells the wake word when she speaks and when she is done"() {
+    const w = world({ wake: true }); await sleep(50);
+    const said = [];
+    w.ctx.speechSynthesis.speak = (u) => said.push(u);
+    w.ctx.SpeechSynthesisUtterance = class {};
+    w.run("localVoice = { name: 'x', lang: 'en-US', localService: true }"); w.get("speak").checked = true;
+    const told = () => w.log.mic.filter((m) => "speaking" in m).map((m) => m.speaking);
+    w.run("speak('First answer.')"); w.run("speak('Second answer.')"); await sleep(10);
+    said[0].onend(); await sleep(500);
+    assert.ok(told().every((s) => s === true), "the first one was replaced: she still speaks");
+    said[1].onend(); await sleep(500);
+    assert.equal(told().at(-1), false);
+  },
+  async "the wake word is set in Settings and its problem is shown there"() {
+    const w = await open(), sent = [], plain = w.ctx.fetch;
+    let reply = { on: false, word: "maya", threshold: 0.5, model: null, state: "off", why: null };
+    w.ctx.fetch = async (url, o) => {
+      if (url !== "/api/wake") return plain(url, o);
+      if (o.method === "POST") { sent.push(JSON.parse(o.body)); reply = { ...reply, ...sent.at(-1), state: "error", why: "The wake word needs openwakeword" }; }
+      return w.json(reply);
+    };
+    await w.run("loadWake()");
+    assert.equal(w.get("wake-form").hidden, false);
+    assert.equal(w.get("wake-sensitivity").value, 50);
+    w.get("wake-on").checked = true; w.get("wake-sensitivity").value = "70"; w.get("wake-model").value = "C:\\m\\maya.onnx";
+    w.get("wake-form").L.submit[0]({ preventDefault() {} }); await sleep(30);
+    assert.deepEqual(sent, [{ on: true, word: "maya", threshold: 0.3, model: "C:\\m\\maya.onnx" }]);
+    assert.match(w.get("wake-status").textContent, /openwakeword/);
+  },
+  async "with an online model the name of the window pointed at stays here"() {
+    const w = await open();
+    w.get("chat-cloud").checked = true;
+    w.setVoiceReply(() => w.json({ text: "explain this" }));
+    w.setChatReply(() => sse([{ done: true, text: "ok" }]));
+    w.doc("keydown", { key: "F8", repeat: false }); await sleep(40); w.talk();
+    w.doc("keyup", { key: "F8" }); await sleep(60);
+    assert.equal(w.log.chats[0].message, "explain this");
+  },
+  async "a spoken stop or pause goes to the brake, not to the model"() {
+    const say = async (w, reply) => { w.setVoiceReply(() => w.json(reply)); await mic(w); w.talk(); await mic(w); await sleep(60); };
+    const busy = async () => { const w = await open(); w.setChatReply((c) => endless(c)); w.get("chat-input").value = "long"; w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40); return w; };
+    let w = await busy();
+    await say(w, { text: "Stop.", brake: "stop", desk: false });
+    assert.ok(w.log.chats[0].signal.aborted, "the running answer ends");
+    assert.equal(w.log.chats.length, 1, "and the word is not a new question");
+    // Pause: the task's own stream stays, because its card says what happens next.
+    w = await busy();
+    await say(w, { text: "Pause", brake: "pause", desk: true });
+    assert.ok(!w.log.chats[0].signal.aborted);
+    assert.equal(w.log.chats.length, 1);
+    w.run("stopAll()");
+    // The task runs in the other window.
+    w = await open();
+    await say(w, { text: "Stop", brake: "stop", desk: true });
+    assert.equal(w.log.chats.length, 0);
+    // A paused task is let go.
+    w = await open(); w.run("pausedHud = true");
+    await say(w, { text: "Cancel", brake: "stop", desk: false });
+    assert.ok(w.log.fetches.includes("/api/control/forget"));
+    assert.equal(w.run("pausedHud"), false);
+    // With nothing running it is an ordinary word.
+    w = await open(); w.setChatReply(() => sse([{ done: true, text: "ok" }]));
+    await say(w, { text: "Stop", brake: "stop", desk: false });
+    assert.equal(w.log.chats.length, 1);
+  },
+  async "Guide mode is switched here, follows the other window, and its card says nothing was pressed"() {
+    const w = await open({ local_files: true });
+    const b = w.get("guide-switch"), sent = [];
+    const plain = w.ctx.fetch;
+    let refuse = false;
+    w.ctx.fetch = async (url, o) => {
+      if (url !== "/api/desktop/mode") return plain(url, o);
+      sent.push(JSON.parse(o.body));
+      return refuse ? w.json({ error: "Not here" }, 403) : w.json(sent.at(-1));
+    };
+    assert.equal(b.hidden, false);
+    await b.L.click[0]();
+    assert.deepEqual(sent, [{ guide: true }]);
+    assert.equal(b.getAttribute("aria-pressed"), "true");
+    w.ctx.live({ on: true, state: "idle", window: "", halts: 0, hold: 0, guide: false }); await sleep(20);
+    assert.equal(b.getAttribute("aria-pressed"), "false");
+    refuse = true;
+    await b.L.click[0]();
+    assert.equal(b.getAttribute("aria-pressed"), "false", "a refused switch does not look switched");
+    assert.match(w.run("CONTROL_STATE_LABEL.guide"), /nothing was (pressed|clicked)/i);
+    assert.equal((await open()).get("guide-switch").hidden, true, "only on the laptop Maya runs on");
+  },
+  async "a task paused from the pill does not say the person took control"() {
+    for (const [cause, title] of [["user_paused", "Paused"], ["user_takeover", "Paused \u00b7 You took control"]]) {
+      const w = await open(), plain = w.ctx.fetch;
+      w.ctx.fetch = async (url, o) => (url === "/api/control" ? sse([{ done: true, status: "paused", cause, text: "Paused.", can_continue: true }]) : plain(url, o));
+      const bot = w.ctx.document.createElement("div");
+      await w.run("runControl")(bot, "p");
+      assert.equal(all(bot).find((e) => e.className === "control-title").textContent, title);
+    }
+  },
+  async "SkyDive control card keeps continuous step numbering on resume"() {
+    const w = await open({ features: ["chat"] });
+    const plain = w.ctx.fetch;
+    w.ctx.fetch = async (url, o) => {
+      if (url === "/api/dispatch") return w.json({ jobs: [], goals: [], chat: [], problems: [], desktop: { proposal: "p2", summary: "Carry on from step 16", expires_in: 60 } });
+      if (url === "/api/desktop/decide") return w.json({ status: "allowed", control: true, message: "Working" });
+      if (url === "/api/control") {
+        return sse([
+          { step_offset: 15, max_steps: 55 },
+          { step: 16, thought: "Keep going", did: "Clicked Search" },
+          { done: true, status: "done", text: "Finished.", can_continue: false },
+        ]);
+      }
+      return plain(url, o);
+    };
+    const btn = (name) => all(w.get("chat-log")).filter((e) => e.textContent === name && e.L && e.L.click).at(-1);
+    w.get("chat-input").value = "continue";
+    w.get("chat-form").L.submit[0]({ preventDefault() {} }); await sleep(40);
+    btn("Allow once").L.click[0]({ isTrusted: true }); await sleep(80);
+    const bot = w.get("chat-log").children.at(-1);
+    const counter = all(bot).find((e) => /control-counter/.test(e.className || ""));
+    assert.equal(counter.textContent, "Step 16 of 55");
+  },
+  async "the history says a file change is done, not that it was allowed"() {
+    const w = await open(), plain = w.ctx.fetch;
+    const actions = [{ unix_time: 1, proposal: "files", summary: "My files: added a.md", status: "done" }, { unix_time: 1, proposal: "p1", summary: "Open Notepad", status: "done" }];
+    w.ctx.fetch = async (url, o) => (url === "/api/actions" ? w.json({ actions }) : plain(url, o));
+    await w.run("loadActions")();
+    actions.push({ unix_time: 1, proposal: "files", user: "ravi", summary: "Team files: added b.md", status: "done" }, { unix_time: 1, proposal: "files", user: "mina", summary: "Team files: added b.md", status: "done" }, { unix_time: 1, proposal: "files", summary: "Team files: marked b.md confidential", status: "failed" });
+    await w.run("loadActions")();
+    const [file, app, ravi, mina, failed] = w.get("actions-list").children.map((c) => c.textContent);
+    assert(ravi.includes("Done · ravi · Team files: added b.md") && mina.includes("Done · mina · "), "whose change it was: " + ravi + " / " + mina);
+    assert(failed.includes("Failed · Team files: marked"), failed);
+    assert(file.includes("Done · My files: added a.md") && app.includes("Allowed · Open Notepad"), file + " / " + app);
   },
 };
 

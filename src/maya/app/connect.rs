@@ -240,7 +240,7 @@ fn call(space: &Path, params: &Value) -> Result<Value, Wrong> {
     let what = if name == "find_files" { "looked for" } else { "read" };
     let clean: String = given.unwrap_or("nothing").chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
     // Without a record it doesn't happen.
-    app_action(space, "app", &format!("A connected app {what}: {clean}"), if done.is_ok() { "done" } else { "failed" })
+    app_action(space, "app", &format!("A connected app {what}: {clean}"), if done.is_ok() { "done" } else { "failed" }, &serde_json::Value::Null)
         .map_err(|_| wrong("500 Internal Server Error", -32603, "Maya couldn't write its action log"))?;
     let (text, failed) = done.map_or_else(|e| (e, true), |t| (t, false));
     Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))

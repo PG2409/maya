@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -237,6 +238,8 @@ impl Drop for Running {
 
 pub struct LlamaServer {
     run: Running,
+    /// After `run`: the place is free only when the program has ended.
+    slot: Option<Slot>,
     port: u16,
     key: String,
     context: usize,
@@ -259,9 +262,9 @@ fn context_for(on_card: bool) -> usize {
 }
 
 /// Everything llama.cpp is started with, except the port, the key and the files.
-fn launch_args(bytes: u64, vram: u64, force_cpu: bool, has_reader: bool) -> Vec<String> {
+fn launch_args(context: usize, bytes: u64, vram: u64, force_cpu: bool, has_reader: bool) -> Vec<String> {
     let on_card = on_card(bytes, vram, force_cpu);
-    let context = context_for(on_card).to_string();
+    let context = context.to_string();
     let mut args = vec!["-c", &context, "-np", "1", "--cache-ram", "0", "--offline", "--no-ui", "--reasoning-budget", "0"];
     if has_reader {
         // Qwen's own advice is at least 1,024 per picture; a model read from disk would need minutes for that.
@@ -277,6 +280,96 @@ fn launch_args(bytes: u64, vram: u64, force_cpu: bool, has_reader: bool) -> Vec<
     args.into_iter().map(str::to_string).collect()
 }
 
+/// Everything `files` is started with, except the port, the key and the paths. `tuned`: with the newer flags.
+fn all_args(files: &Gguf, vram: u64, force_cpu: bool, tuned: bool) -> Vec<String> {
+    let on_card = on_card(files.bytes, vram, force_cpu);
+    let mut args = launch_args(context_of(files, on_card), files.bytes, vram, force_cpu, files.reader.is_some());
+    args.extend(own_args(files).iter().map(|a| a.to_string()));
+    args.extend(tuned_args(files, on_card && tuned).into_iter().map(str::to_string));
+    args
+}
+
+/// The big model's chat memory is small enough for 16K although the model itself is not on the card.
+fn context_of(files: &Gguf, on_card: bool) -> usize {
+    context_for(on_card || is_system2(files))
+}
+
+/// Starts the message about too little memory, so the page can show it as it is.
+pub const LOW_MEMORY: &str = "Not enough free memory for this model";
+
+/// 10.5 GB: with less, Windows starts to page while System 2 answers.
+const SYSTEM2_MEMORY: u64 = 21 << 29;
+
+fn enough_memory(files: &Gguf, free: u64) -> Result<(), String> {
+    if !is_system2(files) || free >= SYSTEM2_MEMORY {
+        return Ok(());
+    }
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+    Err(format!("{LOW_MEMORY}: {:.1} GB is free and it needs {:.1} GB. Close programs you don't need, such as the browser, and try again.", gb(free), gb(SYSTEM2_MEMORY)))
+}
+
+/// Free memory and free card memory, once neither rises any more: Windows takes a moment to give back what
+/// the model before this one held.
+fn settled(mut look: impl FnMut() -> (u64, u64), pause: Duration) -> (u64, u64) {
+    const SAME: u64 = 64 << 20;
+    let mut last = look();
+    for _ in 0..20 {
+        std::thread::sleep(pause);
+        let now = look();
+        if now.0 <= last.0 + SAME && now.1 <= last.1 + SAME {
+            return now;
+        }
+        last = now;
+    }
+    last
+}
+
+fn free_now() -> (u64, u64) {
+    #[cfg(windows)]
+    let card = sri_hal::windows_hal::card_free_for_all().unwrap_or(0);
+    #[cfg(not(windows))]
+    let card = 0;
+    (crate::doctor::DoctorEngine::probe_system_ram().1 as u64, card)
+}
+
+/// The one llama.cpp model this program may run: 0 none, 1 any model, 2 System 2.
+static RUNNING: AtomicU8 = AtomicU8::new(0);
+
+/// Whether System 2 is in memory now, so that other heavy work should stay small.
+pub fn system2_runs() -> bool {
+    RUNNING.load(Ordering::SeqCst) == 2
+}
+
+/// Held as long as a model's program lives. The queue already gives models their turn; this makes two at once
+/// impossible whichever way a model is started.
+struct Slot(&'static AtomicU8);
+
+impl Slot {
+    fn take(place: &'static AtomicU8, system2: bool) -> Result<Self, String> {
+        match place.compare_exchange(0, if system2 { 2 } else { 1 }, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => Ok(Self(place)),
+            Err(_) => Err("Another model is still in memory, and this computer has room for one".into()),
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Inkling 2 Mini, the big model with experts that runs partly on the card and partly in memory.
+/// shortcut: by file name, like `is_qwen_9b`.
+fn is_system2(files: &Gguf) -> bool {
+    files.model.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("inkling-2-mini"))
+}
+
+/// Whether the big model, System 2, is in this folder.
+pub fn holds_system2(dir: &Path) -> bool {
+    Gguf::find(dir).is_some_and(|files| is_system2(&files))
+}
+
 fn is_qwen_9b(files: &Gguf) -> bool {
     files.model.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("qwen3.5-9b"))
 }
@@ -285,7 +378,14 @@ fn is_qwen_9b(files: &Gguf) -> bool {
 /// of the model off an 8 GB card: with it on the processor, text comes 2.6 times as fast (docs/PARETO.md).
 /// shortcut: by file name, ask the card's size when a bigger card has room for both.
 fn own_args(files: &Gguf) -> &'static [&'static str] {
-    if files.reader.is_some() && is_qwen_9b(files) { &["--no-mmproj-offload"] } else { &[] }
+    if is_system2(files) {
+        // Small steps through the prompt keep the table of positions small.
+        &["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "auto", "-ub", "64", "--no-mmproj-offload"]
+    } else if files.reader.is_some() && is_qwen_9b(files) {
+        &["--no-mmproj-offload"]
+    } else {
+        &[]
+    }
 }
 
 /// Flags that need a recent llama.cpp, for a model that belongs on the card.
@@ -298,7 +398,7 @@ fn tuned_args(files: &Gguf, on_card: bool) -> Vec<&'static str> {
     // Log level 4 is where llama.cpp says how many layers are on the card. It holds no words of the chat.
     let mut args = vec!["--load-mode", "none", "-lv", "4"];
     if is_qwen_9b(files) {
-        args.extend(["-ctk", "q8_0", "-ctv", "q8_0"]);
+        args.extend(["-ctk", "q8_0", "-ctv", "q8_0", "-fa", "auto"]);
     }
     args
 }
@@ -342,11 +442,15 @@ impl LlamaServer {
         use std::sync::atomic::{AtomicU64, Ordering};
         static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
         let program = program().ok_or(NO_PROGRAM)?;
+        let slot = Slot::take(&RUNNING, is_system2(files))?;
+        let (free, card) = settled(free_now, Duration::from_millis(250));
+        crate::maya::log::note(&format!("before the model starts: {:.1} GB of memory and {:.1} GB of the card are free", free as f64 / (1u64 << 30) as f64, card as f64 / (1u64 << 30) as f64));
+        enough_memory(files, free)?;
         let memory = crate::doctor::DoctorEngine::probe().memory;
         let vram = memory.total_vram_bytes as u64;
         let too_big_to_probe = files.bytes > vram + memory.total_ram_bytes as u64;
         let on_card = on_card(files.bytes, vram, force_cpu);
-        let context = context_for(on_card);
+        let context = context_of(files, on_card);
         // The port is free now and taken again at once; if another program is quicker, the start fails.
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let key = hex(&random_bytes(16)?);
@@ -359,7 +463,7 @@ impl LlamaServer {
         if let Some(r) = &files.reader {
             cmd.arg("-mm").arg(r);
         }
-        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]).args(launch_args(files.bytes, vram, force_cpu, files.reader.is_some())).args(own_args(files)).args(tuned_args(files, on_card && tuned));
+        cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]).args(all_args(files, vram, force_cpu, tuned));
         // The key goes in the environment: command lines can be read by other programs.
         cmd.env("LLAMA_API_KEY", &key).stdin(Stdio::null()).stdout(Stdio::null()).stderr(out);
         #[cfg(windows)]
@@ -383,7 +487,7 @@ impl LlamaServer {
         #[cfg(not(windows))]
         let run = Running { child };
         let gpu_error = if force_cpu { Some(crate::tefq_engine::STARTED_WITH_CPU.to_string()) } else { None };
-        let mut s = Self { run, port, key, context, gpu_error, card_note: None, log, source: Some((files.clone(), force_cpu)), too_big_to_probe };
+        let mut s = Self { run, slot: Some(slot), port, key, context, gpu_error, card_note: None, log, source: Some((files.clone(), force_cpu)), too_big_to_probe };
         let began = Instant::now();
         while !s.ready() {
             if s.run.child.try_wait().map_err(|e| e.to_string())?.is_some() {
@@ -458,6 +562,8 @@ impl LlamaServer {
             return Ok(());
         };
         crate::maya::log::error(&format!("llama.cpp stopped ({}); restarting", self.last_error()));
+        // Its program has ended, so its place is free for the new one.
+        self.slot = None;
         *self = Self::start(&files, force_cpu)?;
         Ok(())
     }
@@ -736,7 +842,7 @@ pub(crate) mod tests {
         });
         let child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         let run = Running { child, #[cfg(windows)] _job: None };
-        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, card_note: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
+        (LlamaServer { run, slot: None, port, key: "k1".into(), context: 8192, gpu_error: None, card_note: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
     }
 
     /// A stand-in that answers /health with `health` and anything else only after `chat_wait`.
@@ -772,7 +878,7 @@ pub(crate) mod tests {
         });
         let child = Command::new("cmd").args(["/c", if ended { "exit" } else { "ping -n 20 127.0.0.1 >nul" }]).spawn().unwrap();
         let run = Running { child, #[cfg(windows)] _job: None };
-        (LlamaServer { run, port, key: "k1".into(), context: 8192, gpu_error: None, card_note: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
+        (LlamaServer { run, slot: None, port, key: "k1".into(), context: 8192, gpu_error: None, card_note: None, log: "none".into(), source: None, too_big_to_probe: false }, t)
     }
 
     #[test]
@@ -868,7 +974,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_what_llama_cpp_is_started_with() {
-        let args = |gb: u64, cpu, reader| launch_args(gb << 30, 8 << 30, cpu, reader).join(" ");
+        let args = |gb: u64, cpu, reader| launch_args(context_for(on_card(gb << 30, 8 << 30, cpu)), gb << 30, 8 << 30, cpu, reader).join(" ");
         let same = "-np 1 --cache-ram 0 --offline --no-ui --reasoning-budget 0";
         let fit = "--fit-target 1536";
         assert_eq!(args(4, false, true), format!("-c 16384 {same} --image-min-tokens 1024 --image-max-tokens 2048 {fit}"));
@@ -939,6 +1045,60 @@ pub(crate) mod tests {
         assert!(!args("UI-TARS-1.5-7B-Q4_K_M.gguf", true).contains("-ctk"), "measured for one model only");
         assert!(args("Qwen3.5-9B-Q4_K_M.gguf", true).contains("-ctk q8_0 -ctv q8_0"));
         assert_eq!(args("Qwen3.5-9B-Q4_K_M.gguf", false), "", "one read from the disk has to stay mapped");
+    }
+
+    fn system(two: bool) -> Gguf {
+        let (model, bytes) = if two { ("Inkling-2-Mini-UD-IQ3_XXS.gguf", 12_302_658_944) } else { ("Qwen3.5-9B-Q4_K_M.gguf", 6_598_688_544) };
+        Gguf { model: model.into(), reader: Some("mmproj-F16.gguf".into()), bytes }
+    }
+
+    #[test]
+    fn test_the_two_systems_start_with_exactly_their_own_flags() {
+        let vram = 8_151 << 20;
+        let args = |two| format!(" {} ", all_args(&system(two), vram, false, true).join(" "));
+        for two in [false, true] {
+            let a = args(two);
+            for flag in ["-c 16384", "-ctk q8_0", "-ctv q8_0", "-fa auto", "-np 1", "--no-mmproj-offload", "--reasoning-budget 0"] {
+                assert_eq!(a.matches(&format!(" {flag} ")).count(), 1, "{flag} once in{a}");
+            }
+        }
+        assert!(args(true).contains(" -ub 64 ") && !args(false).contains("-ub"), "small steps only for the big one");
+        assert!(!args(true).contains("--load-mode none"), "it is bigger than the card, so Windows must be able to drop parts of it");
+        assert_eq!(context_of(&system(true), false), 16_384, "Maya counts with the same number the program got");
+    }
+
+    #[test]
+    fn test_the_big_model_needs_ten_and_a_half_gigabytes_free() {
+        let gib = |x: f64| (x * (1u64 << 30) as f64) as u64;
+        let no = enough_memory(&system(true), gib(1.33)).unwrap_err();
+        assert!(no.starts_with(LOW_MEMORY) && no.contains("1.3 GB") && no.contains("10.5 GB"), "{no}");
+        assert!(enough_memory(&system(true), gib(10.49)).is_err());
+        assert!(enough_memory(&system(true), gib(10.5)).is_ok());
+        assert!(enough_memory(&system(false), gib(0.5)).is_ok(), "System 1 lives on the card");
+    }
+
+    #[test]
+    fn test_one_model_at_a_time_and_the_big_one_is_known_to_run() {
+        static PLACE: AtomicU8 = AtomicU8::new(0);
+        let first = Slot::take(&PLACE, false).unwrap();
+        assert!(Slot::take(&PLACE, true).is_err_and(|e| e.contains("still in memory")), "System 2 never starts beside System 1");
+        assert_ne!(PLACE.load(Ordering::SeqCst), 2);
+        drop(first);
+        let second = Slot::take(&PLACE, true).unwrap();
+        assert_eq!(PLACE.load(Ordering::SeqCst), 2);
+        assert!(Slot::take(&PLACE, false).is_err(), "nor the other way round");
+        drop(second);
+        assert_eq!(PLACE.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_memory_is_counted_only_when_the_old_model_has_given_it_back() {
+        // Memory, then card: both still rising in the first looks.
+        let mut looks = [(1, 1), (4, 3), (9, 6), (9, 7), (9, 7), (0, 0)].map(|(r, c)| (r << 30, c << 30)).into_iter();
+        assert_eq!(settled(|| looks.next().unwrap(), Duration::ZERO), (9 << 30, 7 << 30));
+        let mut n = 0;
+        settled(|| { n += 1; (n << 30, 0) }, Duration::ZERO);
+        assert!(n < 50, "a computer that never comes to rest does not hold the start up");
     }
 
     #[test]

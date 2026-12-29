@@ -744,11 +744,12 @@ pub fn read_screen(_picture: bool) -> Result<crate::maya::screen::Seen, String> 
 /// Runs a fixed PowerShell script (never user text) and returns what it printed, or an error
 /// when it fails or runs past `secs`.
 pub fn powershell(script: &str, secs: u64) -> Result<String, String> {
-    powershell_fed(script, Vec::new(), secs)
+    powershell_fed(script, Vec::new(), secs, &|| false)
 }
 
-/// The same, with `input` for the script to read: pictures go this way, never through a file.
-pub fn powershell_fed(script: &str, input: Vec<u8>, secs: u64) -> Result<String, String> {
+/// The same, with `input` for the script to read: pictures go this way, never through a file. It ends
+/// as soon as `stopped` says so.
+pub fn powershell_fed(script: &str, input: Vec<u8>, secs: u64, stopped: &dyn Fn() -> bool) -> Result<String, String> {
     let mut child = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(std::process::Stdio::piped())
@@ -771,12 +772,12 @@ pub fn powershell_fed(script: &str, input: Vec<u8>, secs: u64) -> Result<String,
     let status = loop {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(st) => break st,
-            None if std::time::Instant::now() > deadline => {
+            None if stopped() || std::time::Instant::now() > deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("PowerShell took too long".into());
+                return Err(if stopped() { "stopped by you" } else { "PowerShell took too long" }.into());
             }
-            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     };
     let text = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();

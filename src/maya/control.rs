@@ -10,9 +10,11 @@
 //! off limits. Esc (anywhere) or the status pill's Stop ends the task at once.
 
 use crate::maya::computer::{self, Action};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Most steps one allowed task may take.
-pub const MAX_STEPS: usize = 15;
+pub const MAX_STEPS: usize = 40;
 pub const MAX_TASK_CHARS: usize = 500;
 const MAX_TYPE_CHARS: usize = 500;
 /// Items shown to the model per step: UI Automation items first, then OCR lines.
@@ -53,6 +55,8 @@ pub struct Observation {
     pub elements: Vec<Element>,
     /// PNG of the first window, only when the model can see pictures.
     pub picture: Option<Vec<u8>>,
+    /// What has the keyboard, when the app says so.
+    pub focus: Option<Element>,
 }
 
 /// One step that can't be taken back, with everything the user must see before it. Maya does it only
@@ -123,6 +127,10 @@ pub enum End {
     Stopped,
     /// The person moved the mouse or pressed a key.
     TookOver,
+    /// The person asked for a pause.
+    Paused,
+    /// Guide mode: what Maya would do next. Nothing was pressed.
+    Guided(String),
     Blocked(String),
     Failed(String),
     OutOfSteps,
@@ -137,6 +145,8 @@ pub fn end_message(end: &End) -> (&'static str, String) {
         End::Review(g) => ("review", format!("Ready for you to check. {} only after you approve: nothing has gone out yet.", g.what)),
         End::Stopped => ("stopped", "Stopped. You have the mouse and keyboard back. Say \u{201c}continue\u{201d} when Maya should carry on.".into()),
         End::TookOver => ("paused", "You used the mouse or keyboard, so Maya paused. Resume when you are ready, say what to do differently, or stop the task.".into()),
+        End::Paused => ("paused", "Paused. Resume when you are ready, say what to do differently, or stop the task.".into()),
+        End::Guided(did) => ("guide", format!("Guide mode, so nothing was pressed. Next, Maya would: {did}. Switch to Act to let her do it.")),
         End::Blocked(e) => ("blocked", format!("Maya stopped: {e}. This session is flagged.")),
         End::Failed(e) => ("failed", format!("Maya stopped: {e}.")),
         End::OutOfSteps => ("stopped", format!("Maya did {MAX_STEPS} steps and is not finished. Say \u{201c}continue\u{201d} to let it go on from here.")),
@@ -145,7 +155,7 @@ pub fn end_message(end: &End) -> (&'static str, String) {
 
 /// Whether "continue" can pick this task up again.
 pub fn can_continue(end: &End) -> bool {
-    matches!(end, End::Stopped | End::TookOver | End::Question(_) | End::OutOfSteps)
+    matches!(end, End::Stopped | End::Guided(_)) || pause_cause(end).is_some()
 }
 
 // ---------- the model's reply ----------
@@ -480,6 +490,7 @@ pub fn off_limits(title: &str, process: &str) -> bool {
     let t = title.trim().to_ascii_lowercase();
     let p = program(process);
     is_maya_window(title)
+        || is_maya_page(title)
         || OFF_LIMITS_PROCESSES.contains(&p.as_str())
         || OFF_LIMITS_PREFIXES.iter().any(|o| p.starts_with(o))
         || OFF_LIMITS_TITLES.iter().any(|o| if *o == "run" { t == "run" } else { t.contains(o) })
@@ -490,11 +501,22 @@ pub fn is_maya_window(title: &str) -> bool {
     matches!(title.trim(), "Maya" | "Ask Maya")
 }
 
+/// Maya open in a tab of an ordinary browser. Not one of her own windows, so it is never put aside, but
+/// her Allow and Approve buttons are in it.
+fn is_maya_page(title: &str) -> bool {
+    let t = title.replace('\u{200b}', "").replace('\u{2014}', "-").to_lowercase();
+    let browser = ["google chrome", "microsoft edge", "mozilla firefox"].iter().any(|b| t.trim_end().ends_with(b));
+    let page = t.split(" - ").next().unwrap_or_default();
+    browser && (matches!(page.trim(), "maya" | "ask maya") || (page.starts_with("maya and ") && page.contains(" more page")))
+}
+
 /// Why a desktop-control task paused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PauseCause {
     UserTakeover,
     StepLimit,
+    /// It can't go on without an answer.
     Stalled,
     UserPaused,
 }
@@ -505,11 +527,12 @@ pub struct Hand {
     /// Keys that were down before the task began, until they come up.
     old: Vec<u16>,
     down: bool,
+    mouse_moved: bool,
 }
 
 impl Hand {
     pub fn new(rest: (i32, i32), down: Vec<u16>) -> Self {
-        Self { rest, old: down, down: false }
+        Self { rest, old: down, down: false, mouse_moved: false }
     }
 
     /// One look, some 20 ms after the one before. `cursor` is `None` while Maya moves the mouse herself.
@@ -519,13 +542,184 @@ impl Hand {
         // Maya's own taps go down and up in one call, so two looks in a row never both see one.
         let held = down && self.down;
         self.down = down;
-        held || cursor.is_some_and(|c| mouse_took_over(self.rest, c))
+        let moved = cursor.is_some_and(|c| mouse_took_over(self.rest, c));
+        // Require two consecutive polls past the deadband so a single cursor race cannot falsely pause.
+        let user_mouse = moved && self.mouse_moved;
+        self.mouse_moved = moved;
+        held || user_mouse
     }
 
     /// Where Maya left the mouse.
     pub fn moved_by_maya(&mut self, to: (i32, i32)) {
         self.rest = to;
+        self.mouse_moved = false;
     }
+}
+
+/// A key or mouse button that is down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Down {
+    /// Virtual-key code, and whether it is an extended key.
+    Key(u16, bool),
+    Left,
+    Right,
+}
+
+/// Hands these to Windows in one go: what, and whether it goes down.
+type Press = Box<dyn Fn(&[(Down, bool)]) -> Result<(), String> + Send + Sync>;
+
+/// Everything Maya presses goes through here, so that one place can let go of all of it and shut the
+/// input. Dropping it lets go too, so an error, a timeout or a panic leaves no key down.
+pub struct Hands {
+    stopped: AtomicBool,
+    held: Mutex<Vec<Down>>,
+    press: Press,
+}
+
+impl Hands {
+    pub fn new(press: Press) -> Self {
+        Self { stopped: AtomicBool::new(false), held: Mutex::default(), press }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Runs `f` unless the task was stopped. The brake waits for the lock, so nothing goes in after it.
+    fn guarded<R>(&self, f: impl FnOnce(&mut Vec<Down>) -> Result<R, String>) -> Result<R, String> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.stopped() { Err("stopped by you".into()) } else { f(&mut held) }
+    }
+
+    /// All of these down together, then up again.
+    pub fn tap(&self, what: &[Down]) -> Result<(), String> {
+        self.guarded(|held| {
+            let before = held.len();
+            held.extend(what);
+            let all: Vec<_> = what.iter().map(|d| (*d, true)).chain(what.iter().rev().map(|d| (*d, false))).collect();
+            match (self.press)(&all) {
+                Ok(()) => held.truncate(before),
+                // Windows may have taken only the first of them.
+                Err(e) => {
+                    self.let_go(held);
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Down until the returned guard is dropped, or the brake is pulled.
+    pub fn hold(&self, what: Down) -> Result<Hold<'_>, String> {
+        self.guarded(|held| {
+            held.push(what);
+            (self.press)(&[(what, true)]).inspect_err(|_| self.let_go(held))
+        })?;
+        Ok(Hold(self))
+    }
+
+    /// What can't be let go now stays in the list for the next try.
+    fn let_go(&self, held: &mut Vec<Down>) {
+        let up: Vec<_> = held.iter().rev().map(|d| (*d, false)).collect();
+        if !up.is_empty() && (self.press)(&up).is_ok() {
+            held.clear();
+        }
+    }
+
+    fn release(&self) {
+        self.let_go(&mut self.held.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Lets go of everything at once, from any thread, and lets nothing more in.
+    pub fn brake(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.release();
+    }
+}
+
+impl Drop for Hands {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Something Maya holds down. Only one thing is ever held at a time (the pencil).
+pub struct Hold<'a>(&'a Hands);
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// F8: held to talk to Maya, also while she works.
+pub const TALK_KEY: u16 = 0x77;
+
+/// Keys that take nothing over: Esc (it has its own meaning), F8, the code Maya's typing uses, and the
+/// volume and media keys.
+fn takes_over(vk: u16) -> bool {
+    vk != 0x1B && vk != TALK_KEY && vk != 0xE7 && !(0xA6..=0xB7).contains(&vk)
+}
+
+/// One thing the mouse or keyboard did.
+pub enum Felt {
+    /// Virtual-key code, and whether it went down.
+    Key(u16, bool),
+    /// A mouse button or the wheel.
+    Button,
+    /// How far the mouse went.
+    Move(i32, i32),
+}
+
+/// Tells the person's input from Maya's by the mark Windows puts on injected events. Unlike `Hand` it
+/// also sees the person while Maya moves the mouse herself.
+#[derive(Default)]
+pub struct Physical {
+    /// Keys that were down before the task began, until they come up.
+    pub old: Vec<u16>,
+    moved: (i32, i32),
+    last_ms: u32,
+}
+
+impl Physical {
+    pub fn took_over(&mut self, what: Felt, injected: bool, ms: u32) -> bool {
+        if injected {
+            return false;
+        }
+        match what {
+            Felt::Button => true,
+            Felt::Key(k, true) => takes_over(k) && !self.old.contains(&k),
+            Felt::Key(k, false) => {
+                self.old.retain(|o| *o != k);
+                false
+            }
+            Felt::Move(x, y) => {
+                // Bumps of the desk far apart don't add up to a hand.
+                if ms.wrapping_sub(self.last_ms) > 1000 {
+                    self.moved = (0, 0);
+                }
+                self.last_ms = ms;
+                self.moved = (self.moved.0 + x, self.moved.1 + y);
+                mouse_took_over((0, 0), self.moved)
+            }
+        }
+    }
+}
+
+/// Why this end left the task waiting; None when it is over.
+pub fn pause_cause(end: &End) -> Option<PauseCause> {
+    match end {
+        End::TookOver => Some(PauseCause::UserTakeover),
+        End::Paused => Some(PauseCause::UserPaused),
+        End::OutOfSteps => Some(PauseCause::StepLimit),
+        End::Question(_) => Some(PauseCause::Stalled),
+        _ => None,
+    }
+}
+
+/// Whether a point is inside this rectangle: left, top, width, height.
+fn on_screen((x, y): (i32, i32), [left, top, w, h]: [i32; 4]) -> bool {
+    (left..left + w).contains(&x) && (top..top + h).contains(&y)
 }
 
 /// One top-level window, as Windows describes it.
@@ -601,8 +795,29 @@ pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
     if (is_chat_app(obs) || send_button(obs).is_some()) && (sends(step, obs) || matches!(step, Step::Type(s) if s.contains(['\n', '\r']))) {
         return Err(Problem::Refused("Maya never sends messages: the message is typed, so finish with done and the user approves it".into()));
     }
+    let enter = match step {
+        Step::Key(k) => k.split('+').any(|p| p == "enter"),
+        Step::Type(s) => s.contains(['\n', '\r']),
+        _ => false,
+    };
+    let space = matches!(step, Step::Key(k) if k == "space");
+    if let Some(f) = &obs.focus {
+        let form = matches!(f.kind.as_str(), "Edit" | "ComboBox") && !["search", "address", "find", "filter"].iter().any(|w| f.name.to_lowercase().contains(w));
+        if ((enter || space) && is_final(f)) || (enter && form && obs.elements.iter().any(|e| e.kind != "Text" && submits(e))) {
+            return Err(Problem::Refused("that would submit it, which the user approves: click the button itself instead".into()));
+        }
+    }
+    let title = obs.windows.first().map(String::as_str).unwrap_or_default();
+    let closes = match step {
+        Step::Key(k) => k == "ctrl+w" || k == "ctrl+f4",
+        Step::Click(n) | Step::DoubleClick(n) => obs.elements.get(n.wrapping_sub(1)).is_some_and(|e| e.kind == "Button" && e.name.trim().to_lowercase().starts_with("close")),
+        _ => false,
+    };
+    if closes && title.starts_with(['*', '\u{25cf}']) {
+        return Err(Problem::Refused("this window has work that is not saved; save it first, or ask_user".into()));
+    }
     if let Step::Key(k) = step {
-        let (del, enter) = (k.split('+').any(|p| p == "delete"), k.split('+').any(|p| p == "enter"));
+        let del = k.split('+').any(|p| p == "delete") || k == "ctrl+d";
         let title = obs.windows.first().map(|t| t.to_lowercase()).unwrap_or_default();
         if (del && program(&obs.process) == "explorer") || (enter && title.starts_with("delete ")) {
             return Err(Problem::Refused("deleting files is the user's to do; ask_user instead".into()));
@@ -617,17 +832,19 @@ pub fn check(step: &Step, obs: &Observation) -> Result<(), Problem> {
             if names_controls && !has_editable {
                 return Err(Problem::Refused("no editable field is focused; click an input box or press ctrl+l in a browser first".into()));
             }
-            let enter = matches!(step, Step::Type(s) if s.contains(['\n', '\r']));
+            // The keyboard is on something that takes no words: they would press buttons or move a list.
+            if let Some(f) = &obs.focus {
+                let page = f.kind == "Document" && f.value.contains("://");
+                if page || matches!(f.kind.as_str(), "Button" | "SplitButton" | "ListItem" | "DataItem" | "TreeItem" | "TabItem" | "MenuItem" | "Hyperlink" | "CheckBox" | "RadioButton") {
+                    return Err(Problem::Refused(format!("the keyboard is on {} \u{201c}{}\u{201d}, which takes no text; click an input box or press ctrl+l in a browser first", f.kind, short(&f.name, 40))));
+                }
+            }
             if enter && NO_ENTER_PROCESSES.contains(&program(&obs.process).as_str()) {
                 return Err(Problem::Refused("Enter can run a command in this program, so Maya doesn't press it there; click a button or item instead, or ask the user".into()));
             }
             Ok(())
         }),
         Step::Key(_) | Step::Scroll(_) => window().and_then(|()| {
-            let enter = match step {
-                Step::Key(k) => k.split('+').any(|k| k == "enter"),
-                _ => false,
-            };
             if enter && NO_ENTER_PROCESSES.contains(&program(&obs.process).as_str()) {
                 return Err(Problem::Refused("Enter can run a command in this program, so Maya doesn't press it there; click a button or item instead, or ask the user".into()));
             }
@@ -656,19 +873,29 @@ fn sends(step: &Step, obs: &Observation) -> bool {
     }
 }
 
-/// Buttons whose click can't be taken back.
-const FINAL_WORDS: [&str; 14] = [
-    "send", "delete", "delete permanently", "permanently delete", "empty recycle bin", "pay", "buy", "buy now", "place order", "place your order", "confirm order", "complete purchase", "purchase", "transfer",
+/// Buttons that hand something over to someone else.
+const SUBMIT_WORDS: [&str; 13] = [
+    "send", "submit", "post", "publish", "pay", "buy", "buy now", "place order", "place your order", "confirm order", "complete purchase", "purchase", "transfer",
 ];
+/// Buttons that throw something away.
+const DISCARD_WORDS: [&str; 8] = ["delete", "delete permanently", "permanently delete", "empty recycle bin", "don't save", "discard", "erase", "uninstall"];
 
 /// Does this item do something final when clicked?
 fn is_final(e: &Element) -> bool {
-    let name = e.name.trim().to_lowercase();
+    is_button_for(e, &DISCARD_WORDS) || submits(e)
+}
+
+fn submits(e: &Element) -> bool {
+    is_button_for(e, &SUBMIT_WORDS)
+}
+
+fn is_button_for(e: &Element, words: &[&str]) -> bool {
+    let name = e.name.trim().to_lowercase().replace('\u{2019}', "'");
     let word = |w: &str| name.strip_prefix(w).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
     let button = matches!(e.kind.as_str(), "Button" | "SplitButton" | "MenuItem" | "Hyperlink");
     // Words read off the picture can be a button too, but a sentence is not.
     let short_text = e.kind == "Text" && name.split_whitespace().count() <= 3;
-    (button || short_text) && FINAL_WORDS.iter().any(|w| word(w)) && !["feedback", "later", "option", "schedule"].iter().any(|no| name.contains(no))
+    (button || short_text) && words.iter().any(|w| word(w)) && !["feedback", "later", "option", "schedule"].iter().any(|no| name.contains(no))
 }
 
 /// The window's own Send button.
@@ -868,7 +1095,8 @@ done(\"what you did\")  - when the task is finished\n\
 ask_user(\"question\")  - when you need the user (a password, a choice, anything risky like deleting or buying)\n\
 After each step you are told whether the screen changed; if it did not, try another way. \
 Never send a message yourself: type it, then finish with done and the user approves it. \
-When the user says what to write, type their exact words. Never type passwords or payment details. Do one action per turn.\n\
+When the user says what to write, type their exact words. Never type passwords or payment details. Do one action per turn. \
+When searching in a browser, click the address/search bar and end type(\"query\\n\") with \\n so Enter submits the search.\n\
 Example:\nTask: tell Sam I am late on WhatsApp\nThought: I need Sam's chat in WhatsApp first.\nAction: open_chat(\"Sam\")\n\
 (next turn, after \"Opened the chat with Sam\")\nThought: The chat with Sam is open, so I write the message.\nAction: type(\"I am late\")\n\
 (next turn)\nThought: The message is written; the user will send it.\nAction: done(\"Wrote 'I am late' to Sam; press Enter to send\")\n\
@@ -909,6 +1137,11 @@ pub fn reply_tokens(system: &str) -> usize {
     if system.starts_with(&DRAW_RULES[..30]) { 1000 } else { 300 }
 }
 
+/// How a step is chosen. A little chance helps out of a dead end; the fixed seed gives the same answer to the same screen.
+pub fn step_config(system: &str) -> crate::tefq_engine::TefqGenerateConfig {
+    crate::tefq_engine::TefqGenerateConfig { max_tokens: reply_tokens(system), greedy: false, temperature: 0.15, seed: 42 }
+}
+
 /// Whether the window names enough of its own controls to choose the next step from the list alone. With icons
 /// among them the model may ask for the picture (`ICONS`), and gets it when its answer needs one.
 fn names_enough(obs: &Observation) -> bool {
@@ -936,6 +1169,18 @@ fn list_says_all(obs: &Observation) -> bool {
     let frame = |e: &&&Element| ["minimize", "maximize", "restore", "close"].contains(&e.name.trim().to_lowercase().as_str());
     let own = controls.len() - controls.iter().filter(frame).count();
     own >= 3 && controls.len() < MAX_UIA && controls.iter().all(|e| e.kind != "Canvas" && !(e.name.trim().is_empty() && e.value.trim().is_empty()))
+}
+
+/// Whether the active window is a browser and the task asks for visual content that a control list cannot show.
+fn browser_visual_task(task: &str, obs: &Observation) -> bool {
+    let is_browser = ["msedge", "chrome", "firefox", "brave"].contains(&program(&obs.process).as_str())
+        || ["edge", "chrome", "firefox"].iter().any(|b| find_open_browser(b, obs) == Some(1));
+    if !is_browser {
+        return false;
+    }
+    const VISUAL_WORDS: &[&str] = &["logo", "image", "images", "photo", "photos", "picture", "pictures", "icon", "icons", "video", "videos", "draw", "screenshot", "chart", "graph", "color", "colour", "thumbnail", "design"];
+    task.split(|c: char| !c.is_alphanumeric())
+        .any(|w| !w.is_empty() && VISUAL_WORDS.contains(&w.to_ascii_lowercase().as_str()))
 }
 
 /// (system, user) messages for one step.
@@ -981,6 +1226,9 @@ pub fn prompt(task: &str, history: &[String], obs: &Observation) -> (String, Str
     if history.is_empty() {
         u.push_str("(nothing yet)\n");
     }
+    if let Some(active) = obs.windows.first() {
+        u.push_str(&format!("\nActive window right now: \u{201c}{}\u{201d}. Only act on items in this window, or call switch(k) first.\n", short(active, 80)));
+    }
     u.push_str("\nWhat is the next action?");
     (RULES.to_string(), u)
 }
@@ -997,6 +1245,14 @@ pub trait Host {
     fn stopped(&mut self) -> bool;
     /// Whether it was the person's own mouse or keyboard that stopped it.
     fn took_over(&mut self) -> bool {
+        false
+    }
+    /// Whether the person asked for a pause rather than a stop.
+    fn paused(&mut self) -> bool {
+        false
+    }
+    /// Guide mode: marks what this step would act on. True when it is on, and the step is not done.
+    fn guide(&mut self, _step: &Step, _obs: &Observation) -> bool {
         false
     }
     /// Shows one step before it runs; false when nobody is watching any more.
@@ -1169,6 +1425,8 @@ fn open_chat(name: &str, host: &mut dyn Host) -> Result<String, String> {
 
 /// What Maya is told when a task goes on after the user had the mouse and keyboard.
 const TOOK_OVER: &str = "(the user took over for a while and may have done part of the task, or something else: look at the screen as it is now and do only what is left)";
+/// What Maya is told when continuing smoothly after hitting the step limit or pausing mid-task.
+const CONTINUE_STEPS: &str = "(continuing the same task from the previous step: stay in the right window and pick up where you left off without repeating earlier steps)";
 
 /// Whether these words only ask to go on with a task that was stopped (including steering phrases).
 pub fn is_continue(text: &str) -> bool {
@@ -1206,15 +1464,22 @@ fn back_and_forth(seen: &[String]) -> bool {
 /// Runs one allowed task to its end. `history` holds the steps of an earlier part of it, if the
 /// user took over, and afterwards the steps so far.
 pub fn carry_on(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> End {
-    match steps(task, history, host) {
+    carry_on_from(task, history, 0, true, host)
+}
+
+/// Continues an allowed task while preserving its step numbering and pause cause.
+pub fn carry_on_from(task: &str, history: &mut Vec<String>, step_offset: usize, from_takeover: bool, host: &mut dyn Host) -> End {
+    match steps(task, history, step_offset, from_takeover, host) {
         End::Stopped if host.took_over() => End::TookOver,
+        End::Stopped if host.paused() => End::Paused,
         end => end,
     }
 }
 
-fn steps(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> End {
-    if history.iter().any(|h| !is_note(h)) {
-        history.push(TOOK_OVER.into());
+fn steps(task: &str, history: &mut Vec<String>, step_offset: usize, from_takeover: bool, host: &mut dyn Host) -> End {
+    let has_prior = history.iter().any(|h| !is_note(h));
+    if has_prior {
+        history.push(if from_takeover { TOOK_OVER } else { CONTINUE_STEPS }.into());
     }
     // (contact, words) the task asks for: the goal check below ends the task once both are done.
     let goal = whatsapp_message(task);
@@ -1234,7 +1499,8 @@ fn steps(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> End {
     let mut told_new_file = false;
     // The plan of what Maya drew, for a step that adds to it.
     let mut drawn = String::new();
-    for n in 1..=MAX_STEPS {
+    for step_idx in 1..=MAX_STEPS {
+        let n = step_offset + step_idx;
         if host.stopped() {
             return End::Stopped;
         }
@@ -1242,8 +1508,9 @@ fn steps(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> End {
             Ok(o) => o,
             Err(e) => return End::Failed(format!("could not read the screen ({e})")),
         };
-        // Reading a picture can take many seconds. After a step that can't be seen to have worked, it is worth them.
-        let words_do = sure && names_enough(&obs);
+        // Reading a picture can take many seconds. Send it on resume step 1, on visual browser tasks, or when uncertain.
+        let force_pic = (step_idx == 1 && has_prior) || browser_visual_task(task, &obs);
+        let words_do = sure && !force_pic && names_enough(&obs);
         let icons = words_do && obs.picture.is_some() && !list_says_all(&obs);
         let listed;
         let shown = if words_do {
@@ -1322,6 +1589,9 @@ fn steps(task: &str, history: &mut Vec<String>, host: &mut dyn Host) -> End {
         let did = describe(&step, &obs);
         if !host.report(n, &thought, &did) || host.stopped() {
             return End::Stopped;
+        }
+        if !matches!(step, Step::Note(_) | Step::Wait) && host.guide(&step, &obs) {
+            return End::Guided(did);
         }
         let open_name = match &step {
             Step::Open(Action::App(name, ..)) => Some(*name),
@@ -1531,7 +1801,11 @@ pub fn draft(d: &computer::Draft, host: &mut dyn Host) -> End {
     if !host.report(1, "", &format!("Open a new email{to} in your browser")) || host.stopped() {
         return End::Stopped;
     }
-    if let Err(e) = host.act(&Step::Open(Action::Url(computer::compose_url(&d))), &Observation::default()) {
+    let open = Step::Open(Action::Url(computer::compose_url(&d)));
+    if host.guide(&open, &Observation::default()) {
+        return End::Guided(format!("open a new email{to}"));
+    }
+    if let Err(e) = host.act(&open, &Observation::default()) {
         return End::Failed(e);
     }
     let mut last = Observation::default();
@@ -1594,6 +1868,10 @@ pub fn approve(g: &Gate, host: &mut dyn Host) -> End {
         Ok(o) => o,
         Err(e) => return End::Failed(e),
     };
+    let button = obs.elements.iter().position(|e| obs.handles.first() == Some(&g.handle) && Some(&e.name) == g.button.as_ref());
+    if host.guide(&button.map_or(Step::Wait, |i| Step::Click(i + 1)), &obs) {
+        return End::Guided(g.what.clone());
+    }
     if obs.handles.first() != Some(&g.handle) {
         let Some(k) = obs.handles.iter().position(|h| *h == g.handle) else {
             return End::Failed(format!("\u{201c}{}\u{201d} is not open any more. Nothing was sent", short(&g.title, 60)));
@@ -1652,7 +1930,7 @@ pub fn approve(g: &Gate, host: &mut dyn Host) -> End {
 // ---------- reading the window ----------
 
 /// Window title, program name, UI Automation items and OCR lines of one window, as tab-separated
-/// lines (P = program, E = item, O = OCR line, I = picture, X = a part that failed). Placeholders are
+/// lines (P = program, E = item, F = what has the keyboard, O = OCR line, I = picture, X = a part that failed). Placeholders are
 /// filled with numbers only. Without the client-side providers, classic Win32 buttons show up as plain panes.
 const OBSERVE_PS: &str = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Runtime.WindowsRuntime; \
@@ -1676,7 +1954,11 @@ $val = ''; if (($kind -eq 'Edit' -or $kind -eq 'Document') -and -not $e.Current.
 if ($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $val = $p.Current.Value } \
 elseif ($e.TryGetCurrentPattern([Windows.Automation.TextPattern]::Pattern, [ref]$p)) { $val = $p.DocumentRange.GetText(4000) }; \
 $val = Clean $val; if ($val.Length -gt 4000) { $val = $val.Substring(0, 4000) } }; \
-\"E`t$kind`t$name`t$([int]$r.Left)`t$([int]$r.Top)`t$([int]$r.Width)`t$([int]$r.Height)`t$val\"; if (++$n -ge 300) { break } } \
+\"E`t$kind`t$name`t$([int]$r.Left)`t$([int]$r.Top)`t$([int]$r.Width)`t$([int]$r.Height)`t$val\"; if (++$n -ge 300) { break } }; \
+$e = $A::FocusedElement; if ($e -and $e.Current.ProcessId -eq {PID}) { $r = $e.Current.BoundingRectangle; if (-not $r.IsEmpty) { \
+$kind = $e.Current.ControlType.ProgrammaticName -replace 'ControlType\\.', ''; $val = ''; $p = $null; \
+if ($kind -eq 'Document' -and $e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $val = Clean $p.Current.Value; if ($val.Length -gt 200) { $val = $val.Substring(0, 200) } }; \
+\"F`t$kind`t$(Clean $e.Current.Name)`t$([int]$r.Left)`t$([int]$r.Top)`t$([int]$r.Width)`t$([int]$r.Height)`t$val\" } } \
 } catch { \"X`t\" + (Clean $_.Exception.Message) }; \
 {GRAB} \
 try { \
@@ -1693,7 +1975,7 @@ if ($eng) { foreach ($ln in (Wait-Op ($eng.RecognizeAsync($sb)) ([Windows.Media.
 $x1 = 1e9; $y1 = 1e9; $x2 = -1e9; $y2 = -1e9; foreach ($w in $ln.Words) { $b = $w.BoundingRect; $x1 = [Math]::Min($x1, $b.X); $y1 = [Math]::Min($y1, $b.Y); $x2 = [Math]::Max($x2, $b.X + $b.Width); $y2 = [Math]::Max($y2, $b.Y + $b.Height) }; \
 \"O`t$(Clean $ln.Text)`t$([int]($x1 + {L}))`t$([int]($y1 + {T}))`t$([int]($x2 - $x1))`t$([int]($y2 - $y1))\" } } \
 } catch { \"X`t\" + (Clean $_.Exception.Message) }; \
-if ({PIC}) { $s = [Math]::Min(1.0, 1024.0 / [Math]::Max($bmp.Width, $bmp.Height)); $small = New-Object System.Drawing.Bitmap $bmp, ([Math]::Max(1, [int]($bmp.Width * $s))), ([Math]::Max(1, [int]($bmp.Height * $s))); \
+if ({PIC}) { $s = [Math]::Min(1.0, {LONGEST} / [Math]::Max($bmp.Width, $bmp.Height)); $small = New-Object System.Drawing.Bitmap $bmp, ([Math]::Max(1, [int]($bmp.Width * $s))), ([Math]::Max(1, [int]($bmp.Height * $s))); \
 $ps = New-Object System.IO.MemoryStream; $small.Save($ps, [System.Drawing.Imaging.ImageFormat]::Png); \"I`t\" + [Convert]::ToBase64String($ps.ToArray()) }";
 
 /// The picture is taken by the script itself, or handed to it (one without Maya's windows in it).
@@ -1710,13 +1992,14 @@ fn script(grab: &str, hwnd: isize, pid: u32, rect: [i32; 4], picture: bool) -> S
         .replace("{T}", &rect[1].to_string())
         .replace("{W}", &rect[2].max(1).to_string())
         .replace("{H}", &rect[3].max(1).to_string())
+        .replace("{LONGEST}", &crate::maya::screen::LONGEST.to_string())
         .replace("{PIC}", if picture { "$true" } else { "$false" })
 }
 
 /// (program, items, picture) from the script's lines. OCR lines that repeat an item's name are dropped.
-fn parse_observation(raw: &str) -> (String, Vec<Element>, Option<Vec<u8>>) {
+fn parse_observation(raw: &str) -> (String, Vec<Element>, Option<Vec<u8>>, Option<Element>) {
     let mut process = String::new();
-    let (mut uia, mut ocr, mut picture) = (Vec::new(), Vec::new(), None);
+    let (mut uia, mut ocr, mut picture, mut focus) = (Vec::new(), Vec::new(), None, None);
     for line in raw.lines() {
         let f: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
         let rect = |i: usize| -> Option<[i32; 4]> { Some([f.get(i)?.parse().ok()?, f.get(i + 1)?.parse().ok()?, f.get(i + 2)?.parse().ok()?, f.get(i + 3)?.parse().ok()?]) };
@@ -1731,6 +2014,9 @@ fn parse_observation(raw: &str) -> (String, Vec<Element>, Option<Vec<u8>>) {
                 if let Some(r) = rect(2) {
                     ocr.push(Element { kind: "Text".into(), name: f[1].trim().to_string(), value: String::new(), rect: r });
                 }
+            }
+            Some("F") if f.len() == 7 || f.len() == 8 => {
+                focus = rect(3).map(|r| Element { kind: f[1].to_string(), name: f[2].trim().to_string(), value: f.get(7).unwrap_or(&"").trim().to_string(), rect: r });
             }
             Some("I") => picture = f.get(1).and_then(|b| std_b64_decode(b.trim())),
             _ => {}
@@ -1748,7 +2034,7 @@ fn parse_observation(raw: &str) -> (String, Vec<Element>, Option<Vec<u8>>) {
     let room = MAX_ELEMENTS - uia.len();
     let fresh: Vec<Element> = ocr.into_iter().filter(|o| !uia.iter().any(|e| e.name.eq_ignore_ascii_case(&o.name))).take(room).collect();
     uia.extend(fresh);
-    (process, uia, picture)
+    (process, uia, picture, focus)
 }
 
 /// Standard base64 (what PowerShell's ToBase64String writes).
@@ -1772,7 +2058,7 @@ fn short(s: &str, n: usize) -> String {
 // ---------- the real mouse and keyboard ----------
 
 #[cfg(windows)]
-pub use win::{bring, browser_tab, look_at, see_screen, Desk};
+pub use win::{bring, browser_tab, esc_down, look_at, see_screen, watch_talk_key, Desk};
 
 /// The words for a model that was asked about the screen.
 #[cfg(any(windows, test))]
@@ -1801,21 +2087,28 @@ fn screen_words(windows: &[String], process: &str, items: &[Element]) -> String 
 
 #[cfg(windows)]
 mod win {
-    use super::{is_app_window, is_maya_window, off_limits, vk, Action, Element, Facts, Hand, Observation, Step};
+    use super::{is_app_window, is_maya_window, off_limits, on_screen, takes_over, vk, Action, Down, Element, Facts, Felt, Hand, Hands, Observation, Physical, Step};
+    use crate::maya::voice::{PointerContext, TalkKey};
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
-    use std::time::Duration;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, RGN_DIFF};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_ESCAPE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW, PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowDisplayAffinity, SetWindowsHookExW, UnhookWindowsHookEx, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
         SetCursorPos, SetForegroundWindow, SetProcessDPIAware, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW,
+        KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PM_REMOVE, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, LWA_ALPHA, SetLayeredWindowAttributes,
     };
 
     /// Windows a task may see: at most this many in the list.
@@ -1884,7 +2177,7 @@ mod win {
         let wins = windows(true, 200);
         let seen = Observation { windows: wins.iter().map(|w| w.1.clone()).collect(), ..Observation::default() };
         let Some(k) = super::find_open_browser(name, &seen) else { return false };
-        bring(wins[k - 1].0 as isize).is_ok() && press("ctrl+t").is_ok()
+        bring(wins[k - 1].0 as isize).is_ok() && press(&new_hands(), "ctrl+t").is_ok()
     }
 
     fn cursor() -> (i32, i32) {
@@ -1894,24 +2187,29 @@ mod win {
         (p.x, p.y)
     }
 
-    /// Keys that are down now. Left out: mouse buttons, Esc (it has its own meaning), the code Maya's typing
-    /// uses, and the volume and media keys, which don't take anything over.
+    /// Keys that are down now and take something over. Mouse buttons are left out.
     fn keys_down() -> Vec<u16> {
         // SAFETY: reads the key state; no pointers.
         let down = |k: &u16| unsafe { GetAsyncKeyState(i32::from(*k)) } as u16 & 0x8000 != 0;
-        (0x08..=0xFEu16).filter(|k| *k != VK_ESCAPE && *k != 0xE7 && !(0xA6..=0xB7).contains(k)).filter(down).collect()
+        (0x08..=0xFEu16).filter(|k| takes_over(*k)).filter(down).collect()
     }
 
-    fn press(combo: &str) -> Result<(), String> {
-        let codes: Vec<(u16, bool)> = combo.split('+').filter_map(vk).collect();
-        let ext = |e: bool| if e { KEYEVENTF_EXTENDEDKEY } else { 0 };
-        let up: Vec<INPUT> = codes.iter().rev().map(|&(c, e)| key(c, 0, ext(e) | KEYEVENTF_KEYUP)).collect();
-        let mut seq: Vec<INPUT> = codes.iter().map(|&(c, e)| key(c, 0, ext(e))).collect();
-        seq.extend(&up);
-        send(&seq).inspect_err(|_| {
-            // Windows may have taken only the first of them: no key of Maya's stays down.
-            let _ = send(&up);
-        })
+    /// Hands that press on this computer.
+    fn new_hands() -> Hands {
+        Hands::new(Box::new(|what| {
+            let inputs: Vec<INPUT> = what.iter().map(|&(d, down)| match (d, down) {
+                (Down::Key(code, ext), _) => key(code, 0, if ext { KEYEVENTF_EXTENDEDKEY } else { 0 } | if down { 0 } else { KEYEVENTF_KEYUP }),
+                (Down::Left, true) => mouse(MOUSEEVENTF_LEFTDOWN, 0),
+                (Down::Left, false) => mouse(MOUSEEVENTF_LEFTUP, 0),
+                (Down::Right, true) => mouse(MOUSEEVENTF_RIGHTDOWN, 0),
+                (Down::Right, false) => mouse(MOUSEEVENTF_RIGHTUP, 0),
+            }).collect();
+            send(&inputs)
+        }))
+    }
+
+    fn press(hands: &Hands, combo: &str) -> Result<(), String> {
+        hands.tap(&combo.split('+').filter_map(vk).map(|(code, ext)| Down::Key(code, ext)).collect::<Vec<_>>())
     }
 
     fn send(inputs: &[INPUT]) -> Result<(), String> {
@@ -1962,14 +2260,14 @@ mod win {
 
     /// The window's title, what it says of its items, and the words read in it.
     /// `shot` is a picture taken before, instead of one taken now.
-    fn read(h: HWND, title: String, picture: bool, shot: Option<Vec<u8>>) -> Result<Observation, String> {
+    fn read(h: HWND, title: String, picture: bool, shot: Option<Vec<u8>>, stopped: &dyn Fn() -> bool) -> Result<Observation, String> {
         let mut pid = 0u32;
         // SAFETY: the handle is only looked up; pid is a valid out pointer.
         unsafe { GetWindowThreadProcessId(h, &mut pid) };
         let grab = if shot.is_some() { super::GRAB_FED } else { super::GRAB };
-        let raw = crate::maya::computer::powershell_fed(&super::script(grab, h as isize, pid, rect(h), picture), shot.unwrap_or_default(), 30)?;
-        let (process, elements, picture) = super::parse_observation(&raw);
-        Ok(Observation { windows: vec![title], handles: vec![h as isize], process, elements, picture })
+        let raw = crate::maya::computer::powershell_fed(&super::script(grab, h as isize, pid, rect(h), picture), shot.unwrap_or_default(), 30, stopped)?;
+        let (process, elements, picture, focus) = super::parse_observation(&raw);
+        Ok(Observation { windows: vec![title], handles: vec![h as isize], process, elements, picture, focus })
     }
 
     /// One window as it is now, brought to the front so that it can be read.
@@ -1982,7 +2280,47 @@ mod win {
             let _unseen = Unseen::start();
             Shot::take(rect(h))?
         };
-        read(h, title(h), false, Some(shot.encode(i32::MAX, Kind::Png)?))
+        read(h, title(h), false, Some(shot.encode(i32::MAX, Kind::Png)?), &|| false)
+    }
+
+    /// Tells `tell` what is under the mouse when F8 is held in any app, and None when it comes up. The app
+    /// in front still gets its F8.
+    pub fn watch_talk_key(tell: impl Fn(Option<PointerContext>) + Send + 'static) {
+        std::thread::spawn(move || {
+            let (began, mut talk, mut at) = (Instant::now(), TalkKey::default(), None);
+            loop {
+                // SAFETY: reads the key state; no pointers.
+                let down = unsafe { GetAsyncKeyState(i32::from(super::TALK_KEY)) } as u16 & 0x8000 != 0;
+                if down {
+                    // Where the mouse was when the key went down, not where it is by now.
+                    at.get_or_insert_with(under_mouse);
+                }
+                match talk.look(down, began.elapsed()) {
+                    Some(true) => tell(at.clone()),
+                    Some(false) => tell(None),
+                    None => {}
+                }
+                if !down {
+                    at = None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+    }
+
+    /// Esc is down, or was pressed since the last look, in any app.
+    pub fn esc_down() -> bool {
+        // SAFETY: reads the key state; no pointers.
+        unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) != 0 }
+    }
+
+    fn under_mouse() -> PointerContext {
+        let (x, y) = cursor();
+        // SAFETY: plain values; the handle is only looked up.
+        let over = title(unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) });
+        // The brackets end the mark that carries this.
+        let window = if over == "MayaHud" { "Maya".into() } else { super::short(&over.replace('[', "(").replace(']', ")"), 120) };
+        PointerContext { x, y, window, control: String::new() }
     }
 
     /// Brings a window Maya worked in back to the front.
@@ -2029,8 +2367,8 @@ mod win {
             // SAFETY: as in `read`.
             unsafe { GetWindowThreadProcessId(front, &mut pid) };
             // Read at full size: small letters are lost in the smaller picture.
-            let raw = crate::maya::computer::powershell_fed(&super::script(super::GRAB_FED, front as isize, pid, area, false), shot.encode(i32::MAX, Kind::Png)?, 30)?;
-            let (process, items, _) = super::parse_observation(&raw);
+            let raw = crate::maya::computer::powershell_fed(&super::script(super::GRAB_FED, front as isize, pid, area, false), shot.encode(i32::MAX, Kind::Png)?, 30, &|| false)?;
+            let (process, items, ..) = super::parse_observation(&raw);
             (process, items)
         };
         let titles: Vec<String> = wins.into_iter().map(|w| w.1).collect();
@@ -2049,12 +2387,130 @@ mod win {
     /// Whether Maya moves the mouse at this moment, and where she left it since the last look.
     type MayasMouse = (bool, Option<(i32, i32)>);
 
+    /// What the input hooks need; they run on one thread of their own.
+    struct Feel {
+        hands: Arc<Hands>,
+        taken: Arc<AtomicBool>,
+        /// Set once the person's own input counts as taking over.
+        armed: Arc<AtomicBool>,
+        body: Physical,
+    }
+
+    thread_local! {
+        static FEEL: RefCell<Option<Feel>> = const { RefCell::new(None) };
+    }
+
+    /// Pulls the brake and notes how long that took since the key or button.
+    fn brake(hands: &Hands, why: &'static str, waited: Duration) {
+        if hands.stopped() {
+            return;
+        }
+        let t = Instant::now();
+        hands.brake();
+        let ms = (waited + t.elapsed()).as_millis();
+        // Written elsewhere: a hook that waits for the disk would slow every key of the person's.
+        std::thread::spawn(move || crate::maya::log::note(&format!("computer task halted by {why}: input shut and keys released in {ms} ms")));
+    }
+
+    /// One event of the real mouse or keyboard, before any app gets it.
+    fn feel(what: Felt, injected: bool, ms: u32) {
+        let esc = !injected && matches!(what, Felt::Key(VK_ESCAPE, true));
+        let pull = FEEL.with(|f| {
+            let mut f = f.try_borrow_mut().ok()?;
+            let f = f.as_mut()?;
+            if !f.armed.load(Ordering::SeqCst) {
+                // The hand is still on its way from the button that allowed the task.
+                match what {
+                    Felt::Key(k, true) if !injected && !f.body.old.contains(&k) => f.body.old.push(k),
+                    Felt::Key(k, false) => f.body.old.retain(|o| *o != k),
+                    _ => {}
+                }
+                return esc.then(|| (f.hands.clone(), "Esc"));
+            }
+            let took = f.body.took_over(what, injected, ms);
+            if took && !f.hands.stopped() {
+                f.taken.store(true, Ordering::SeqCst);
+            }
+            (took || esc).then(|| (f.hands.clone(), if esc { "Esc" } else { "the person's own input" }))
+        });
+        if let Some((hands, why)) = pull {
+            // SAFETY: reads the clock the event was stamped with.
+            brake(&hands, why, Duration::from_millis(u64::from(unsafe { GetTickCount() }.wrapping_sub(ms))));
+        }
+    }
+
+    unsafe extern "system" fn on_key(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code >= 0 {
+            // SAFETY: Windows passes a KBDLLHOOKSTRUCT to a keyboard hook.
+            let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
+            feel(Felt::Key(k.vkCode as u16, matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN)), k.flags & LLKHF_INJECTED != 0, k.time);
+        }
+        // SAFETY: hands the event on unchanged.
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
+    }
+
+    unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if code >= 0 {
+            // SAFETY: Windows passes a MSLLHOOKSTRUCT to a mouse hook.
+            let m = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
+            // The cursor is still where it was: the event says where it goes.
+            let what = if w as u32 == WM_MOUSEMOVE { let at = cursor(); Felt::Move(m.pt.x - at.0, m.pt.y - at.1) } else { Felt::Button };
+            feel(what, m.flags & LLMHF_INJECTED != 0, m.time);
+        }
+        // SAFETY: hands the event on unchanged.
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
+    }
+
+    /// Starts the hooks; the thread that runs them, or None when Windows allows none (then the looks
+    /// every few milliseconds still see Esc and the hand).
+    fn start_hooks(feel: Feel) -> Option<u32> {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            FEEL.set(Some(feel));
+            // SAFETY: the hooks live as long as this thread's message loop and are removed after it.
+            unsafe {
+                // The hook counts real pixels on every screen, so the cursor has to be asked for in the same way.
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let mut msg: MSG = std::mem::zeroed();
+                // Makes this thread's message queue, so that the end can be posted to it.
+                PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                let here = GetModuleHandleW(std::ptr::null());
+                let hooks = [SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), here, 0), SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), here, 0)];
+                let _ = tell.send(hooks.iter().any(|h| !h.is_null()).then(|| GetCurrentThreadId()));
+                if hooks.iter().any(|h| !h.is_null()) {
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+                }
+                for h in hooks.into_iter().filter(|h| !h.is_null()) {
+                    UnhookWindowsHookEx(h);
+                }
+            }
+        });
+        told.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    }
+
+    /// Looks for Esc and `stopped` until the task is done. Also there when no hook could be set.
+    fn watch_stop(hands: Arc<Hands>, done: Arc<AtomicBool>, stopped: impl Fn() -> bool + Send + 'static) {
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) && !hands.stopped() {
+                // SAFETY: reads the key state; no pointers.
+                if super::key_seen(unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } as u16) {
+                    brake(&hands, "Esc (seen by a look)", Duration::ZERO);
+                } else if stopped() {
+                    brake(&hands, "Stop", crate::maya::hud::since_stop().unwrap_or_default());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+    }
+
     /// The real computer for one task: watches Esc, puts Maya's windows aside and brings them back.
     pub struct Desk {
-        esc: Arc<AtomicBool>,
+        hands: Arc<Hands>,
         done: Arc<AtomicBool>,
         /// The person took the mouse or keyboard back.
         taken: Arc<AtomicBool>,
+        armed: Arc<AtomicBool>,
+        hooks: Option<u32>,
         mouse: Arc<Mutex<MayasMouse>>,
         hidden: Vec<isize>,
     }
@@ -2064,20 +2520,12 @@ mod win {
         pub fn start(stopped: impl Fn() -> bool + Send + 'static) -> Desk {
             // SAFETY: process-wide DPI awareness, so window, item and cursor positions are all real pixels.
             unsafe { SetProcessDPIAware() };
-            let (esc, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-            let (e, d) = (esc.clone(), done.clone());
+            let (hands, done, taken, armed) = (Arc::new(new_hands()), Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
             // A tap from before this task does not count.
             // SAFETY: reads the key state; no pointers.
             unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) };
-            std::thread::spawn(move || {
-                while !d.load(Ordering::SeqCst) {
-                    // SAFETY: reads the key state; no pointers.
-                    if super::key_seen(unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) } as u16) || stopped() {
-                        e.store(true, Ordering::SeqCst);
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            });
+            watch_stop(hands.clone(), done.clone(), stopped);
+            let hooks = start_hooks(Feel { hands: hands.clone(), taken: taken.clone(), armed: armed.clone(), body: Physical { old: keys_down(), ..Physical::default() } });
             let mut hidden = Vec::new();
             for h in enum_top_windows() {
                 // SAFETY: handles came from EnumWindows; minimizing in a separate pass avoids mutating Z-order mid-walk.
@@ -2089,13 +2537,12 @@ mod win {
                 }
             }
             std::thread::sleep(Duration::from_millis(300));
-            Desk { esc, done, taken: Arc::default(), mouse: Arc::default(), hidden }
+            Desk { hands, done, taken, armed, hooks, mouse: Arc::default(), hidden }
         }
 
         /// From now on the person's own mouse or keyboard stops the task, as Esc does.
-        /// shortcut: while Maya draws, only a key or Esc is seen, compare with the stroke when that is not enough.
         pub fn watch_hand(&self) {
-            let (esc, done, taken, mouse) = (self.esc.clone(), self.done.clone(), self.taken.clone(), self.mouse.clone());
+            let (hands, done, taken, armed, mouse) = (self.hands.clone(), self.done.clone(), self.taken.clone(), self.armed.clone(), self.mouse.clone());
             std::thread::spawn(move || {
                 // The hand is still on its way from the button that allowed the task.
                 for _ in 0..75 {
@@ -2104,8 +2551,9 @@ mod win {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                armed.store(true, Ordering::SeqCst);
                 let mut hand = Hand::new(cursor(), keys_down());
-                while !done.load(Ordering::SeqCst) {
+                while !done.load(Ordering::SeqCst) && !hands.stopped() {
                     let at = {
                         // Held while reading, so a move of Maya's can't begin in between.
                         let mut m = mouse.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2115,8 +2563,11 @@ mod win {
                         (!m.0).then(cursor)
                     };
                     if hand.took_over(at, &keys_down()) {
-                        taken.store(true, Ordering::SeqCst);
-                        esc.store(true, Ordering::SeqCst);
+                        // Esc or Stop may have come first: then it is a stop, not a pause.
+                        if !hands.stopped() {
+                            taken.store(true, Ordering::SeqCst);
+                        }
+                        brake(&hands, "the person's own input (seen by a look)", Duration::ZERO);
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -2135,19 +2586,48 @@ mod win {
         }
 
         pub fn esc_pressed(&self) -> bool {
-            self.esc.load(Ordering::SeqCst)
+            self.hands.stopped()
+        }
+
+        /// Waits, but not longer than the task runs.
+        pub fn rest(&self, ms: u64) {
+            let until = Instant::now() + Duration::from_millis(ms);
+            while !self.hands.stopped() && Instant::now() < until {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
+            }
+        }
+
+        /// Guide mode: a frame around what this step would act on, for a moment.
+        pub fn show(&self, step: &Step, obs: &Observation) {
+            let at = match step {
+                Step::Click(n) | Step::DoubleClick(n) | Step::RightClick(n) => obs.elements.get(n.wrapping_sub(1)).map(|e| e.rect),
+                Step::Draw(_) => super::canvas(obs).map(|c| c.rect),
+                Step::Type(_) => obs.focus.as_ref().map(|f| f.rect),
+                Step::Switch(k) => obs.handles.get(k.wrapping_sub(1)).map(|&h| rect(h as HWND)),
+                _ => None,
+            };
+            if let Some(r) = at {
+                frame(r, || { self.rest(20); !self.hands.stopped() }, 2500);
+            }
         }
 
         pub fn observe(&mut self, picture: bool) -> Result<Observation, String> {
             let wins = app_windows();
             let mut obs = Observation { windows: wins.iter().map(|w| w.1.clone()).collect(), handles: wins.iter().map(|w| w.0 as isize).collect(), ..Observation::default() };
             let Some((h, title)) = wins.first() else { return Ok(obs) };
-            let seen = read(*h, title.clone(), picture, None)?;
-            (obs.process, obs.elements, obs.picture) = (seen.process, seen.elements, seen.picture);
+            let seen = read(*h, title.clone(), picture, None, &|| self.hands.stopped())?;
+            (obs.process, obs.elements, obs.picture, obs.focus) = (seen.process, seen.elements, seen.picture, seen.focus);
             Ok(obs)
         }
 
         pub fn act(&mut self, step: &Step, obs: &Observation) -> Result<(), String> {
+            // The task loop asks before every step; this holds whatever the loop does.
+            if crate::maya::hud::is_guide() {
+                return Err("Guide mode is on, so Maya presses nothing".into());
+            }
+            if self.hands.stopped() {
+                return Err("stopped by you".into());
+            }
             if let Some(&h) = obs.handles.first() {
                 if !matches!(step, Step::Open(_) | Step::OpenChat(_) | Step::Switch(_) | Step::Wait | Step::Note(_) | Step::Done(_) | Step::AskUser(_)) {
                     front_or_err(h as HWND)?;
@@ -2157,37 +2637,39 @@ mod win {
             if matches!(step, Step::Click(_) | Step::DoubleClick(_) | Step::RightClick(_) | Step::Scroll(_) | Step::Draw(_)) {
                 mouse((true, None));
                 let done = self.input(step, obs);
+                // Let Windows settle the cursor position before handing movement detection back.
+                std::thread::sleep(Duration::from_millis(50));
                 mouse((false, Some(cursor())));
                 done?;
             } else {
                 self.input(step, obs)?;
             }
             // Let the app redraw before the next look.
-            std::thread::sleep(Duration::from_millis(if matches!(step, Step::Open(_)) { 2500 } else { 700 }));
+            self.rest(if matches!(step, Step::Open(_)) { 2500 } else { 700 });
             Ok(())
         }
 
         fn input(&self, step: &Step, obs: &Observation) -> Result<(), String> {
             let target_h = obs.handles.first().map_or(std::ptr::null_mut(), |&h| h as HWND);
             match step {
-                Step::Click(n) => click(target_h, &obs.process, &obs.elements[n - 1], MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1)?,
-                Step::DoubleClick(n) => click(target_h, &obs.process, &obs.elements[n - 1], MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 2)?,
-                Step::RightClick(n) => click(target_h, &obs.process, &obs.elements[n - 1], MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 1)?,
+                Step::Click(n) => click(&self.hands, target_h, &obs.process, &obs.elements[n - 1], Down::Left, 1)?,
+                Step::DoubleClick(n) => click(&self.hands, target_h, &obs.process, &obs.elements[n - 1], Down::Left, 2)?,
+                Step::RightClick(n) => click(&self.hands, target_h, &obs.process, &obs.elements[n - 1], Down::Right, 1)?,
                 Step::Type(s) => {
                     let h = obs.handles.first().map_or(std::ptr::null_mut(), |&h| h as HWND);
-                    let esc = Arc::clone(&self.esc);
-                    super::type_text(s, || !esc.load(Ordering::SeqCst), |ch| {
+                    let hands = &self.hands;
+                    super::type_text(s, || !hands.stopped(), |ch| {
                         // A click by the user can bring another window to the front mid-word.
                         // SAFETY: reads the foreground window; no pointers.
                         if unsafe { GetForegroundWindow() } != h {
                             return Err(format!("\u{201c}{}\u{201d} is no longer in front, so Maya stopped typing", title(h)));
                         }
                         if ch == '\n' {
-                            return send(&[key(0x0D, 0, 0), key(0x0D, 0, KEYEVENTF_KEYUP)]);
+                            return press(hands, "enter");
                         }
                         let mut buf = [0u16; 2];
                         for &u in ch.encode_utf16(&mut buf).iter() {
-                            send(&[key(0, u, KEYEVENTF_UNICODE), key(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)])?;
+                            hands.guarded(|_| send(&[key(0, u, KEYEVENTF_UNICODE), key(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]))?;
                         }
                         std::thread::sleep(Duration::from_millis(8));
                         Ok(())
@@ -2199,26 +2681,28 @@ mod win {
                     let tool = c.name.to_lowercase();
                     if !tool.contains("pencil") && !tool.contains("brush") {
                         if let Some(pencil) = obs.elements.iter().find(|e| e.name == "Pencil") {
-                            click(target_h, &obs.process, pencil, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1)?;
-                            std::thread::sleep(Duration::from_millis(300));
+                            click(&self.hands, target_h, &obs.process, pencil, Down::Left, 1)?;
+                            self.rest(300);
                         }
                     }
                     let h = obs.handles.first().map_or(std::ptr::null_mut(), |&h| h as HWND);
                     for points in super::strokes(shapes, c.rect[2], c.rect[3]) {
                         let points: Vec<(i32, i32)> = points.iter().map(|p| (c.rect[0] + p.0, c.rect[1] + p.1)).collect();
-                        if !stroke(h, &points, || self.esc.load(Ordering::SeqCst))? {
+                        if !stroke(&self.hands, h, &points)? {
                             return Ok(());
                         }
                     }
                 }
-                Step::Key(combo) => press(combo)?,
+                Step::Key(combo) => press(&self.hands, combo)?,
                 Step::Scroll(down) => {
-                    if let Some(&h) = obs.handles.first() {
-                        let r = rect(h as HWND);
-                        // SAFETY: moves the cursor to the middle of the window Maya works in.
-                        unsafe { SetCursorPos(r[0] + r[2] / 2, r[1] + r[3] / 2) };
-                    }
-                    send(&[mouse(MOUSEEVENTF_WHEEL, if *down { -360 } else { 360 })])?;
+                    self.hands.guarded(|_| {
+                        if let Some(&h) = obs.handles.first() {
+                            let r = rect(h as HWND);
+                            // SAFETY: moves the cursor to the middle of the window Maya works in.
+                            unsafe { SetCursorPos(r[0] + r[2] / 2, r[1] + r[3] / 2) };
+                        }
+                        send(&[mouse(MOUSEEVENTF_WHEEL, if *down { -360 } else { 360 })])
+                    })?;
                 }
                 Step::Open(Action::Installed(name, id)) if id.is_empty() => {
                     let app = crate::maya::computer::find_app(name).ok_or_else(|| format!("{name} is not on the Start menu"))?;
@@ -2235,7 +2719,7 @@ mod win {
                     }
                     front_or_err(h)?;
                 }
-                Step::Wait => std::thread::sleep(Duration::from_secs(2)),
+                Step::Wait => self.rest(2000),
                 Step::Note(_) | Step::Done(_) | Step::AskUser(_) => {}
                 Step::OpenChat(_) => return Err("open_chat runs as several checked steps in the task loop".into()),
             }
@@ -2243,28 +2727,73 @@ mod win {
         }
     }
 
-    /// Moves the mouse as a hand would: apps that draw follow these moves, not a cursor that jumps.
-    fn mouse_to(x: i32, y: i32) -> Result<(), String> {
+    /// All screens together: left, top, width, height.
+    fn screens() -> [i32; 4] {
         // SAFETY: reads the size of all screens together; no pointers.
-        let [left, top, w, h] = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| unsafe { GetSystemMetrics(m) });
+        [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| unsafe { GetSystemMetrics(m) })
+    }
+
+    /// Screens of different sizes leave corners that belong to none of them.
+    fn is_on_a_screen(x: i32, y: i32) -> bool {
+        // SAFETY: plain values.
+        on_screen((x, y), screens()) && !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_null()
+    }
+
+    /// Draws a frame around `at` that the mouse goes through, for `ms`. `go_on` waits a little and says
+    /// whether to stay.
+    fn frame([x, y, w, h]: [i32; 4], go_on: impl Fn() -> bool, ms: u64) {
+        let class: Vec<u16> = "MayaGuide\0".encode_utf16().collect();
+        const EDGE: i32 = 4;
+        let (x, y, w, h) = (x - EDGE, y - EDGE, w + 2 * EDGE, h + 2 * EDGE);
+        // SAFETY: a window of this thread, made and destroyed here; Windows owns the region once it is set.
+        unsafe {
+            let here = GetModuleHandleW(std::ptr::null());
+            let brush = CreateSolidBrush(0x0028_4ED9);
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.hInstance = here;
+            wc.lpszClassName = class.as_ptr();
+            wc.hbrBackground = brush;
+            // The class keeps the first brush for good; a later one is not needed.
+            if RegisterClassW(&wc) == 0 {
+                DeleteObject(brush);
+            }
+            let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let win = CreateWindowExW(style, class.as_ptr(), std::ptr::null(), WS_POPUP, x, y, w, h, std::ptr::null_mut(), std::ptr::null_mut(), here, std::ptr::null());
+            if win.is_null() {
+                return;
+            }
+            let (ring, hole) = (CreateRectRgn(0, 0, w, h), CreateRectRgn(EDGE, EDGE, w - EDGE, h - EDGE));
+            CombineRgn(ring, ring, hole, RGN_DIFF);
+            DeleteObject(hole);
+            SetWindowRgn(win, ring, 1);
+            SetLayeredWindowAttributes(win, 0, 255, LWA_ALPHA);
+            SetWindowDisplayAffinity(win, WDA_EXCLUDEFROMCAPTURE);
+            ShowWindow(win, SW_SHOWNOACTIVATE);
+            let until = Instant::now() + Duration::from_millis(ms);
+            let mut msg: MSG = std::mem::zeroed();
+            while go_on() && Instant::now() < until {
+                while PeekMessageW(&mut msg, win, 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+            DestroyWindow(win);
+        }
+    }
+
+    /// Moves the mouse as a hand would: apps that draw follow these moves, not a cursor that jumps.
+    fn mouse_to(hands: &Hands, x: i32, y: i32) -> Result<(), String> {
+        let [left, top, w, h] = screens();
         // Windows counts 65536 places across; half a pixel more lands inside the pixel.
         let place = |v: i32, from: i32, size: i32| ((i64::from(v - from) * 2 + 1) * 32768 / i64::from(size.max(1))) as i32;
         let mut m = mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0);
         m.Anonymous.mi.dx = place(x, left, w);
         m.Anonymous.mi.dy = place(y, top, h);
-        send(&[m])
-    }
-
-    /// The button never stays down, whatever ends the stroke.
-    struct Pressed;
-    impl Drop for Pressed {
-        fn drop(&mut self) {
-            let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
-        }
+        hands.guarded(|_| send(&[m]))
     }
 
     /// One line of the pencil in window `h`; false when the user stopped it.
-    fn stroke(h: HWND, points: &[(i32, i32)], stopped: impl Fn() -> bool) -> Result<bool, String> {
+    fn stroke(hands: &Hands, h: HWND, points: &[(i32, i32)]) -> Result<bool, String> {
         let pause = |ms| std::thread::sleep(Duration::from_millis(ms));
         let Some(&(x, y)) = points.first() else { return Ok(true) };
         // SAFETY: plain values; reads which window is in front and which lies at this point.
@@ -2272,17 +2801,16 @@ mod win {
         if !clear {
             return Err(format!("something is in front of \u{201c}{}\u{201d}, so Maya stopped drawing", title(h)));
         }
-        mouse_to(x, y)?;
+        mouse_to(hands, x, y)?;
         pause(8);
-        send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
-        let _pressed = Pressed;
+        let _pressed = hands.hold(Down::Left)?;
         pause(8);
         for &(x, y) in &points[1..] {
             // SAFETY: reads the foreground window; no pointers.
-            if stopped() || unsafe { GetForegroundWindow() } != h {
+            if hands.stopped() || unsafe { GetForegroundWindow() } != h {
                 return Ok(false);
             }
-            mouse_to(x, y)?;
+            mouse_to(hands, x, y)?;
             pause(8);
         }
         Ok(true)
@@ -2290,8 +2818,11 @@ mod win {
 
     /// Clicks the middle of an item, only if the allowed target window itself is still in front
     /// and directly under the cursor (blocking pop-over / off-limits window races).
-    fn click(target: HWND, target_proc: &str, e: &Element, down: u32, up: u32, times: usize) -> Result<(), String> {
+    fn click(hands: &Hands, target: HWND, target_proc: &str, e: &Element, button: Down, times: usize) -> Result<(), String> {
         let (x, y) = e.center();
+        if !is_on_a_screen(x, y) {
+            return Err(format!("\u{201c}{}\u{201d} is outside the screen", e.name));
+        }
         let verify = || -> Result<(), String> {
             // SAFETY: WindowFromPoint/GetAncestor/GetForegroundWindow take plain values.
             let (front, root) = unsafe { (GetForegroundWindow(), GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT)) };
@@ -2305,14 +2836,15 @@ mod win {
             Ok(())
         };
         verify()?;
-        // SAFETY: moves the cursor to the verified element center.
-        unsafe { SetCursorPos(x, y) };
+        hands.guarded(|_| {
+            // SAFETY: moves the cursor to the verified element center.
+            unsafe { SetCursorPos(x, y) };
+            Ok(())
+        })?;
         std::thread::sleep(Duration::from_millis(60));
         for _ in 0..times {
             verify()?;
-            send(&[mouse(down, 0), mouse(up, 0)]).inspect_err(|_| {
-                let _ = send(&[mouse(up, 0)]);
-            })?;
+            hands.tap(&[button])?;
             std::thread::sleep(Duration::from_millis(60));
         }
         Ok(())
@@ -2321,6 +2853,12 @@ mod win {
     impl Drop for Desk {
         fn drop(&mut self) {
             self.done.store(true, Ordering::SeqCst);
+            // The watching threads may hold on to these hands a moment longer.
+            self.hands.brake();
+            if let Some(id) = self.hooks {
+                // SAFETY: ends the message loop of the thread that has the hooks.
+                unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
+            }
             // Someone who is typing keeps the keyboard.
             let how = if self.took_over() { SW_SHOWNOACTIVATE } else { SW_RESTORE };
             for &h in &self.hidden {
@@ -2328,6 +2866,41 @@ mod win {
                 unsafe { ShowWindow(h as HWND, how) };
             }
         }
+    }
+
+    /// The real way from Stop to released keys, with hands that only write down what they would press.
+    #[cfg(test)]
+    #[test]
+    fn test_the_brake_answers_stop_within_50_ms() {
+        let _one = crate::maya::hud::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut took: Vec<Duration> = (0..40).map(|_| {
+            let up = Arc::new(Mutex::new(None));
+            let seen = up.clone();
+            let hands = Arc::new(Hands::new(Box::new(move |what| {
+                if what.iter().any(|w| !w.1) {
+                    seen.lock().unwrap().get_or_insert_with(Instant::now);
+                }
+                Ok(())
+            })));
+            let done = Arc::<AtomicBool>::default();
+            let before = crate::maya::hud::stops();
+            watch_stop(hands.clone(), done.clone(), move || crate::maya::hud::stops() > before);
+            let _held = hands.hold(Down::Key(0x11, false)).unwrap();
+            std::thread::sleep(Duration::from_millis(12));
+            let pressed = Instant::now();
+            crate::maya::hud::press_stop();
+            while !hands.stopped() || up.lock().unwrap().is_none() {
+                assert!(pressed.elapsed() < Duration::from_secs(2), "never stopped");
+                std::thread::yield_now();
+            }
+            done.store(true, Ordering::SeqCst);
+            let at = up.lock().unwrap().unwrap();
+            at.saturating_duration_since(pressed)
+        }).collect();
+        took.sort();
+        println!("stop to released keys: median {:?}, slowest {:?} of {}", took[took.len() / 2], took[took.len() - 1], took.len());
+        // The median, so that a busy computer does not fail it.
+        assert!(took[took.len() / 2] <= Duration::from_millis(50), "{took:?}");
     }
 
     /// Live check on a throwaway form this test creates (no other window is read or touched). Needs
@@ -2364,13 +2937,13 @@ $k = New-Object Windows.Forms.Timer; $k.Interval = 40000; $k.Add_Tick({ $f.Close
             // SAFETY: h is the test form's handle; pid is a valid out pointer.
             unsafe { GetWindowThreadProcessId(h, &mut pid) };
             let raw = crate::maya::computer::powershell(&super::super::script(super::super::GRAB, hwnd, pid, rect(h), true), 30).unwrap();
-            let (process, elements, pic) = super::super::parse_observation(&raw);
+            let (process, elements, pic, _) = super::super::parse_observation(&raw);
             println!("{}\n{process} {elements:?} picture {} bytes", raw.lines().filter(|l| !l.starts_with("I\t")).collect::<Vec<_>>().join("\n"), pic.as_ref().map_or(0, Vec::len));
             assert_eq!(process, "powershell");
             assert!(pic.is_some_and(|p| p.starts_with(b"\x89PNG")));
             let button = elements.iter().position(|e| e.kind == "Button" && e.name == "Press me").unwrap() + 1;
             let field = elements.iter().position(|e| e.kind == "Edit").unwrap() + 1;
-            let obs = Observation { windows: vec![title(h)], handles: vec![hwnd], process, elements, picture: None };
+            let obs = Observation { windows: vec![title(h)], handles: vec![hwnd], process, elements, picture: None, focus: None };
             desk.act(&Step::Click(field), &obs).unwrap();
             desk.act(&Step::Type("hi".into()), &obs).unwrap();
             desk.act(&Step::Click(button), &obs).unwrap();
@@ -2459,6 +3032,7 @@ mod tests {
             process: "msedge".into(),
             elements: vec![el("Edit", "Address and search bar", "mail.google.com/?body=I%20am%20at%20home"), el("ListItem", to, ""), el("Edit", "Message Body", body), el("Button", "Send \u{202a}(Ctrl-Enter)\u{202c}", ""), el("Button", "More send options", "")],
             picture: None,
+            focus: None,
         };
         Mail { screen, acted: Vec::new(), sends: true, left: None, checks: Vec::new(), behind: Vec::new() }
     }
@@ -2548,7 +3122,7 @@ mod tests {
     fn test_a_page_with_many_buttons_keeps_its_fields_and_send() {
         let mut raw: String = (0..200).map(|i| format!("E\tButton\tB{i}\t0\t{i}\t9\t9\t\n")).collect();
         raw += "E\tEdit\tMessage Body\t0\t0\t9\t9\tI am at home\nE\tButton\tSend\t0\t0\t9\t9\t\nO\thello\t0\t0\t9\t9\n";
-        let (_, els, _) = parse_observation(&raw);
+        let (_, els, ..) = parse_observation(&raw);
         assert_eq!(els.len(), MAX_UIA + 1);
         assert!(els.iter().any(|e| e.value == "I am at home") && els.iter().any(|e| e.name == "Send") && els[0].name == "B0");
         let words = screen_words(&["Paris - Edge".into()], "msedge", &[el("Document", "Paris", "https://example.com/paris"), els[0].clone(), el("Text", "Eiffel Tower", "")]);
@@ -2622,6 +3196,7 @@ mod tests {
                 Element { kind: "Document".into(), name: "".into(), rect: [0, 60, 800, 500], ..Default::default() },
             ],
             picture: None,
+            focus: None,
         }
     }
 
@@ -2718,7 +3293,7 @@ mod tests {
     #[test]
     fn test_observation_lines_parse_and_merge() {
         let raw = "P\tnotepad\r\nE\tMenuItem\tFile\t10\t30\t40\t20\nE\tEdit\t\t0\t60\t800\t500\nE\tbad\tline\nO\tFile\t11\t31\t30\t18\nO\tHello world\t5\t70\t100\t20\nO\t \t1\t1\t1\t1\nI\tiVBORw0KGgo=\n";
-        let (process, els, pic) = parse_observation(raw);
+        let (process, els, pic, _) = parse_observation(raw);
         assert_eq!(process, "notepad");
         assert_eq!(els.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["File", "", "Hello world"], "OCR 'File' repeats an item");
         assert_eq!(els[2].kind, "Text");
@@ -2961,7 +3536,7 @@ mod tests {
 
         // The picture stands last in Paint's long list and must not fall off its end.
         let many: String = (0..90).map(|i| format!("E\tButton\tb{i}\t1\t1\t9\t9\t\n")).collect();
-        let (_, items, _) = parse_observation(&format!("P\tmspaint\n{many}E\tCanvas\tUsing Brush tool on Canvas\t384\t300\t1152\t648\t\n"));
+        let (_, items, ..) = parse_observation(&format!("P\tmspaint\n{many}E\tCanvas\tUsing Brush tool on Canvas\t384\t300\t1152\t648\t\n"));
         assert!(items.iter().any(|e| e.kind == "Canvas"));
     }
 
@@ -3265,6 +3840,20 @@ mod tests {
     }
 
     #[test]
+    fn test_steps_are_chosen_with_little_chance_and_the_same_seed() {
+        let c = step_config(RULES);
+        assert!(!c.greedy && (0.15..=0.2).contains(&c.temperature) && c.seed == step_config(RULES).seed);
+        assert_eq!(c.max_tokens, reply_tokens(RULES));
+    }
+
+    #[test]
+    fn test_no_picture_for_the_model_is_over_1024_pixels() {
+        assert_eq!(crate::maya::screen::LONGEST, 1024);
+        assert!(OBSERVE_PS.contains("{LONGEST}") && !OBSERVE_PS.contains("1024.0"), "one limit for both ways to look");
+        assert!(script(GRAB, 0, 0, [0; 4], true).contains("[Math]::Min(1.0, 1024 / "));
+    }
+
+    #[test]
     fn test_mouse_takeover_deadband_24px() {
         assert!(!mouse_took_over((100, 100), (124, 124)));
         assert!(mouse_took_over((100, 100), (125, 100)));
@@ -3360,12 +3949,70 @@ mod tests {
         assert!(h.took_over(at, &[0x0D]), "a hand holds it longer");
         let mut h = Hand::new((100, 100), Vec::new());
         assert!(!h.took_over(Some((124, 100)), &[]), "a bumped desk");
-        assert!(h.took_over(Some((125, 100)), &[]));
+        assert!(!h.took_over(Some((125, 100)), &[]), "one jitter poll must not pause");
+        assert!(!h.took_over(Some((100, 100)), &[]), "returning inside deadband resets debounce");
+        assert!(!h.took_over(Some((125, 100)), &[]));
+        assert!(h.took_over(Some((125, 100)), &[]), "two consecutive polls trigger takeover");
         let mut h = Hand::new((100, 100), Vec::new());
         assert!(!h.took_over(None, &[]), "Maya is moving it");
         h.moved_by_maya((900, 500));
         assert!(!h.took_over(Some((900, 500)), &[]));
+        assert!(!h.took_over(Some((900, 400)), &[]));
         assert!(h.took_over(Some((900, 400)), &[]));
+    }
+
+    #[test]
+    fn test_browser_visual_task_keeps_screenshot() {
+        let el = |kind: &str, name: &str| Element { kind: kind.into(), name: name.into(), rect: [10, 10, 50, 25], ..Default::default() };
+        let browser = Observation {
+            windows: vec!["New tab - Profile 1 - Microsoft\u{200b} Edge".into()],
+            process: "msedge".into(),
+            elements: vec![el("Button", "New Tab"), el("Edit", "Address"), el("Button", "Refresh")],
+            picture: Some(vec![1]),
+            ..Default::default()
+        };
+        assert!(browser_visual_task("open edge and find dau Institute logo", &browser));
+        assert!(!browser_visual_task("open edge and read the logon guide", &browser));
+        assert!(!browser_visual_task("open edge and find dau Institute logo", &obs()));
+    }
+
+    #[test]
+    fn test_continue_from_out_of_steps_uses_offset_and_picture() {
+        struct Watch {
+            f: Fake,
+            prompts: Vec<String>,
+            steps: Vec<usize>,
+        }
+        impl Host for Watch {
+            fn observe(&mut self) -> Result<Observation, String> { self.f.observe() }
+            fn think(&mut self, s: &str, user: &str, p: Option<&[u8]>) -> Result<String, String> {
+                self.prompts.push(user.into());
+                self.f.think(s, user, p)
+            }
+            fn act(&mut self, step: &Step, obs: &Observation) -> Result<(), String> { self.f.act(step, obs) }
+            fn stopped(&mut self) -> bool { self.f.stopped() }
+            fn report(&mut self, n: usize, t: &str, d: &str) -> bool {
+                self.steps.push(n);
+                self.f.report(n, t, d)
+            }
+        }
+        let el = |kind: &str, name: &str| Element { kind: kind.into(), name: name.into(), rect: [10, 10, 50, 25], ..Default::default() };
+        let mut f = fake(vec!["Action: click(1)", "Action: done(\"ok\")"]);
+        f.screen = Observation {
+            windows: vec!["New tab - Microsoft Edge".into()],
+            process: "msedge".into(),
+            elements: vec![el("Button", "New"), el("Button", "Save"), el("Edit", "Address")],
+            picture: Some(vec![1]),
+            ..Default::default()
+        };
+        let mut history = vec!["open(\"edge\")".into()];
+        let mut w = Watch { f, prompts: Vec::new(), steps: Vec::new() };
+        assert_eq!(carry_on_from("open edge and read docs", &mut history, 15, false, &mut w), End::Done("ok".into()));
+        assert_eq!(w.steps, vec![16]);
+        assert_eq!(w.f.looked[0], (true, true), "step 1 after continue must send a screenshot");
+        assert!(w.prompts[0].contains(CONTINUE_STEPS), "{}", w.prompts[0]);
+        assert!(!w.prompts[0].contains(TOOK_OVER), "{}", w.prompts[0]);
+        assert!(w.prompts[0].contains("Active window right now: \u{201c}New tab - Microsoft Edge\u{201d}"), "{}", w.prompts[0]);
     }
 
     #[test]
@@ -3393,6 +4040,217 @@ mod tests {
         }
         for no in ["continue", "continue, ", "Continue, but ", "continue the story", "resume tips for students", "but use the blue one"] {
             assert_eq!(steering(no), None, "{no}");
+        }
+    }
+
+    type Sent = std::sync::Arc<std::sync::Mutex<Vec<(Down, bool)>>>;
+
+    /// Hands that write down what they would send to Windows; `refuse` counts sends that Windows turns down.
+    fn hands(refuse: usize) -> (Hands, Sent) {
+        let sent = Sent::default();
+        let (log, left) = (sent.clone(), std::sync::Mutex::new(refuse));
+        let hands = Hands::new(Box::new(move |what| {
+            log.lock().unwrap().extend(what);
+            let mut left = left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err("not accepted".into());
+            }
+            Ok(())
+        }));
+        (hands, sent)
+    }
+
+    /// What is still down after these events.
+    fn still_down(sent: &Sent) -> Vec<Down> {
+        let mut down = Vec::new();
+        for &(d, goes_down) in sent.lock().unwrap().iter() {
+            if goes_down { down.push(d) } else { down.retain(|x| *x != d) }
+        }
+        down
+    }
+
+    const CTRL: Down = Down::Key(0x11, false);
+    const S: Down = Down::Key(0x53, false);
+
+    #[test]
+    fn test_no_key_or_button_stays_down_after_an_error_or_a_panic() {
+        // Windows took the keys down but refused the rest.
+        let (h, sent) = hands(1);
+        assert!(h.tap(&[CTRL, S]).is_err());
+        assert_eq!(sent.lock().unwrap()[4..], [(S, false), (CTRL, false)], "both are let go once more");
+        // An early return and a panic in the middle of a drag.
+        let (h, sent) = hands(0);
+        let step = || -> Result<(), String> {
+            let _held = h.hold(Down::Left)?;
+            Err("the window went away".into())
+        };
+        assert!(step().is_err());
+        assert_eq!(still_down(&sent), []);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = h.hold(Down::Left);
+            panic!("a step that goes wrong");
+        }));
+        assert!(r.is_err());
+        assert_eq!(still_down(&sent), []);
+        // Letting go failed too: the end of the task tries again.
+        let (h, sent) = hands(2);
+        assert!(h.tap(&[CTRL]).is_err());
+        let before = sent.lock().unwrap().len();
+        drop(h);
+        assert_eq!(sent.lock().unwrap()[before..], [(CTRL, false)]);
+    }
+
+    #[test]
+    fn test_the_brake_lets_go_at_once_and_nothing_goes_in_after_it() {
+        let (h, sent) = hands(0);
+        let held = h.hold(Down::Left);
+        assert_eq!(still_down(&sent), [Down::Left]);
+        h.brake();
+        assert!(h.stopped());
+        assert_eq!(still_down(&sent), [], "released by the brake, not by the step that is still running");
+        let n = sent.lock().unwrap().len();
+        drop(held);
+        assert!(h.tap(&[CTRL, S]).is_err() && h.hold(Down::Right).is_err());
+        assert_eq!(sent.lock().unwrap().len(), n, "no input after the stop, and no second release");
+    }
+
+    #[test]
+    fn test_windows_own_mark_tells_the_persons_hand_from_mayas() {
+        let mut p = Physical::default();
+        assert!(!p.took_over(Felt::Move(900, 0), true, 0) && !p.took_over(Felt::Button, true, 0) && !p.took_over(Felt::Key(0x41, true), true, 0), "Maya's own input");
+        assert!(p.took_over(Felt::Key(0x41, true), false, 0), "one tap is enough");
+        assert!(p.took_over(Felt::Button, false, 0));
+        assert!(!p.took_over(Felt::Key(0x77, true), false, 0), "F8 is how the person talks to Maya");
+        assert!(!p.took_over(Felt::Key(0xAF, true), false, 0), "volume");
+        // Enter still down from allowing the task, repeating; then pressed anew.
+        let mut p = Physical { old: vec![0x0D], ..Default::default() };
+        assert!(!p.took_over(Felt::Key(0x0D, true), false, 0) && !p.took_over(Felt::Key(0x0D, false), false, 0));
+        assert!(p.took_over(Felt::Key(0x0D, true), false, 0));
+        // 24 px is a bumped desk; more is a hand, also in small moves.
+        let mut p = Physical::default();
+        assert!(!p.took_over(Felt::Move(12, 0), false, 0) && !p.took_over(Felt::Move(12, 0), false, 10));
+        assert!(p.took_over(Felt::Move(1, 0), false, 20));
+        let mut p = Physical::default();
+        assert!(!p.took_over(Felt::Move(20, 0), false, 0) && !p.took_over(Felt::Move(20, 0), false, 5000), "two bumps, seconds apart");
+    }
+
+    #[test]
+    fn test_submitting_posting_and_throwing_work_away_wait_for_the_user() {
+        for name in ["Submit", "Submit form", "Post", "Publish", "Don't save", "Don\u{2019}t Save", "Discard", "Discard changes", "Uninstall"] {
+            assert!(is_final(&el("Button", name, "")), "{name}");
+        }
+        for name in ["Posts", "Submissions", "Save", "Publisher"] {
+            assert!(!is_final(&el("Button", name, "")), "{name}");
+        }
+        let form = |focus: Option<Element>| {
+            let mut o = obs();
+            o.windows[0] = "Job application - Edge".into();
+            o.process = "msedge".into();
+            o.elements = vec![el("Edit", "Address and search bar", ""), el("Edit", "Full name", ""), el("Button", "Submit", "")];
+            o.focus = focus;
+            o
+        };
+        let refused = |s: Step, o: &Observation| matches!(check(&s, o), Err(Problem::Refused(_)));
+        let (name, bar, submit) = (Some(el("Edit", "Full name", "")), Some(el("Edit", "Address and search bar", "")), Some(el("Button", "Submit", "")));
+        assert!(refused(Step::Key("enter".into()), &form(name.clone())), "Enter in a form's field submits it");
+        assert!(refused(Step::Type("Sam\n".into()), &form(name.clone())));
+        assert!(!refused(Step::Type("Sam".into()), &form(name)));
+        assert!(!refused(Step::Type("flats in pune\n".into()), &form(bar)), "a search is no form");
+        for k in ["enter", "space"] {
+            assert!(refused(Step::Key(k.into()), &form(submit.clone())), "{k} presses the button that has the keyboard");
+        }
+        // Files, and windows with work that is not saved.
+        let mut o = obs();
+        o.process = "explorer".into();
+        assert!(refused(Step::Key("ctrl+d".into()), &o), "the other delete key of File Explorer");
+        let mut o = obs();
+        o.elements.push(el("Button", "Close", ""));
+        assert!(!refused(Step::Key("ctrl+w".into()), &o) && !refused(Step::Click(3), &o));
+        o.windows[0] = "*Untitled - Notepad".into();
+        assert!(refused(Step::Key("ctrl+w".into()), &o) && refused(Step::Key("ctrl+f4".into()), &o) && refused(Step::Click(3), &o));
+    }
+
+    #[test]
+    fn test_typing_needs_a_field_that_has_the_keyboard() {
+        let mut o = obs();
+        let ok = |o: &Observation| check(&Step::Type("hi".into()), o).is_ok();
+        assert!(ok(&o), "an app that does not say");
+        for (kind, may) in [("Edit", true), ("Document", true), ("ComboBox", true), ("Pane", true), ("Button", false), ("ListItem", false), ("Hyperlink", false), ("MenuItem", false)] {
+            o.focus = Some(el(kind, "x", ""));
+            assert_eq!(ok(&o), may, "{kind}");
+        }
+        o.focus = Some(el("Document", "Paris", "https://example.com/paris"));
+        assert!(!ok(&o), "a web page itself takes no words");
+        let raw = "P\tnotepad\nE\tEdit\tNote\t0\t0\t9\t9\thi\nF\tButton\tSave\t1\t2\t30\t40\n";
+        assert_eq!(parse_observation(raw).3, Some(Element { kind: "Button".into(), name: "Save".into(), value: String::new(), rect: [1, 2, 30, 40] }));
+        assert!(OBSERVE_PS.contains("FocusedElement"));
+    }
+
+    #[test]
+    fn test_mayas_page_in_an_ordinary_browser_is_off_limits() {
+        for t in ["Maya - Google Chrome", "Maya and 3 more pages - Personal - Microsoft\u{200b} Edge", "Ask Maya \u{2014} Mozilla Firefox", "Maya - Personal - Microsoft Edge"] {
+            assert!(off_limits(t, "msedge"), "{t}: Maya must never press her own Allow");
+        }
+        for t in ["Maya civilization - Wikipedia - Google Chrome", "Maya Angelou - Personal - Microsoft Edge", "Maya - Blender"] {
+            assert!(!off_limits(t, "chrome"), "{t}");
+        }
+    }
+
+    #[test]
+    fn test_guide_mode_marks_the_target_and_presses_nothing() {
+        struct Guide(Fake, Vec<Step>);
+        impl Host for Guide {
+            fn observe(&mut self) -> Result<Observation, String> { self.0.observe() }
+            fn think(&mut self, s: &str, u: &str, p: Option<&[u8]>) -> Result<String, String> { self.0.think(s, u, p) }
+            fn act(&mut self, s: &Step, o: &Observation) -> Result<(), String> { self.0.act(s, o) }
+            fn stopped(&mut self) -> bool { false }
+            fn guide(&mut self, s: &Step, _: &Observation) -> bool { self.1.push(s.clone()); true }
+            fn report(&mut self, _: usize, _: &str, _: &str) -> bool { true }
+        }
+        for (reply, step) in [("Action: click(1)", Step::Click(1)), ("Action: open_chat(\"Sam\")", Step::OpenChat("Sam".into())), ("Action: key(\"ctrl+s\")", Step::Key("ctrl+s".into()))] {
+            let mut h = Guide(fake(vec![reply]), Vec::new());
+            let end = run_task("save it", &mut h);
+            assert!(matches!(&end, End::Guided(_)), "{end:?}");
+            assert_eq!((h.0.acted, h.1), (vec![], vec![step]));
+            assert!(can_continue(&end) && end_message(&end).1.contains("nothing was pressed"));
+        }
+        // Drafts and approved sends press nothing either.
+        let mut h = Guide(fake(vec![]), Vec::new());
+        assert!(matches!(draft(&computer::Draft { to: Some("a@b.com".into()), body: "hi".into(), ..Default::default() }, &mut h), End::Guided(_)));
+        let mut screen = compose("a@b.com", "hi").screen;
+        let g = gate("Send this email", &screen, "hi", None).unwrap();
+        std::mem::swap(&mut h.0.screen, &mut screen);
+        assert!(matches!(approve(&g, &mut h), End::Guided(_)));
+        assert!(h.0.acted.is_empty());
+    }
+
+    #[test]
+    fn test_every_pause_has_its_cause_and_can_go_on() {
+        struct Asked(Fake);
+        impl Host for Asked {
+            fn observe(&mut self) -> Result<Observation, String> { self.0.observe() }
+            fn think(&mut self, s: &str, u: &str, p: Option<&[u8]>) -> Result<String, String> { self.0.think(s, u, p) }
+            fn act(&mut self, s: &Step, o: &Observation) -> Result<(), String> { self.0.act(s, o) }
+            fn stopped(&mut self) -> bool { !self.0.acted.is_empty() }
+            fn paused(&mut self) -> bool { self.stopped() }
+            fn report(&mut self, _: usize, _: &str, _: &str) -> bool { true }
+        }
+        let end = run_task("save it", &mut Asked(fake(vec!["Action: key(\"ctrl+s\")"])));
+        assert_eq!((&end, pause_cause(&end)), (&End::Paused, Some(PauseCause::UserPaused)));
+        assert!(can_continue(&end) && end_message(&end).0 == "paused");
+        assert_eq!(pause_cause(&End::TookOver), Some(PauseCause::UserTakeover));
+        assert_eq!(pause_cause(&End::OutOfSteps), Some(PauseCause::StepLimit));
+        assert_eq!(pause_cause(&End::Question("?".into())), Some(PauseCause::Stalled));
+        assert_eq!(pause_cause(&End::Stopped), None);
+    }
+
+    #[test]
+    fn test_a_point_outside_the_screens_is_never_clicked() {
+        // Two screens, the second to the left of the first.
+        let all = [-1920, 0, 3840, 1080];
+        for (p, on) in [((0, 0), true), ((-1920, 1079), true), ((1919, 500), true), ((1920, 500), false), ((-1921, 5), false), ((5, 1080), false)] {
+            assert_eq!(on_screen(p, all), on, "{p:?}");
         }
     }
 }

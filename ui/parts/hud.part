@@ -98,8 +98,8 @@ $("pw-form").addEventListener("submit", async (ev) => {
     } else if (card) {
       state = { phase: "confirm", caption: "", confirm: { proposal: card.d.proposal, summary: card.d.summary, expires_in: Math.max(0, Math.ceil((card.end - Date.now()) / 1000)) } };
     } else {
-      const phase = voiceState === "speaking" ? "speaking" : voiceState === "listening" ? "listening" : chatAbort || voiceState !== "idle" ? "thinking" : pausedHud ? "paused" : "ready";
-      let caption = $("voice-caption").textContent;
+      const phase = ["speaking", "listening", "transcribing"].includes(voiceState) ? voiceState : chatAbort || voiceState !== "idle" ? "thinking" : pausedHud ? "paused" : !micOn ? "muted" : micError ? "mic_error" : "ready";
+      let caption = phase === "mic_error" ? micError : $("voice-caption").textContent;
       if (!caption && pausedHud) caption = "Paused \u00b7 Resume in Maya";
       if (!caption && chatAbort && hudBody && hudBody.textContent !== "…") caption = hudBody.textContent.slice(-160);
       state = { phase, caption: caption.slice(0, 300) };

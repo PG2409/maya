@@ -280,6 +280,7 @@ pub(super) fn me(app: &AppState, ctx: &Ctx) -> Value {
         "python": app.python().is_some(),
         "voice": app.voice_on.load(Ordering::Relaxed),
         "mic": app.mic_on(&ctx.user_id),
+        "wake": app.wake_chosen(ctx),
         "can_set_up": may_set_up(app, ctx).is_ok(),
         "first_run": may_change_online(app, ctx).is_ok() && !run_mode::chosen(&app.root, ctx.kind, &ctx.space),
         "pictures": app.pictures(),

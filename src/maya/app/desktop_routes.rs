@@ -11,11 +11,27 @@ pub(super) const PROPOSAL_SECS: u64 = 60;
 /// Decided proposals are kept this long, so a retried "Allow" still finds its outcome.
 pub(super) const PROPOSAL_KEEP_SECS: u64 = 600;
 
+/// Saved window and step state carried across `continue` / `Resume`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ResumeState {
+    pub(super) last_hwnd: Option<isize>,
+    pub(super) prior_steps: usize,
+    pub(super) from_takeover: bool,
+}
+
+/// Resumed task plus its history and continuation metadata.
+pub(super) struct ResumedTask {
+    pub(super) task: String,
+    pub(super) history: Vec<String>,
+    pub(super) resume: ResumeState,
+}
+
 pub(super) struct Proposal {
     pub(super) token: String,
     pub(super) action: computer::Action,
     /// What was already done, when this goes on with a task the user took over.
     pub(super) history: Vec<String>,
+    pub(super) resume: ResumeState,
     pub(super) summary: String,
     pub(super) created: Instant,
     pub(super) outcome: Option<Value>,
@@ -28,6 +44,10 @@ pub(super) struct Paused {
     pub(super) task: String,
     pub(super) history: Vec<String>,
     pub(super) question: Option<String>,
+    pub(super) last_hwnd: Option<isize>,
+    pub(super) prior_steps: usize,
+    /// Why it waits; None after a plain Stop.
+    pub(super) cause: Option<control::PauseCause>,
     pub(super) at: Instant,
 }
 
@@ -36,10 +56,10 @@ pub(super) struct Paused {
 pub(super) type PausedDesktopSession = Paused;
 
 /// Resumes a paused desktop session with an optional steering note or attached reference image context.
-pub(super) fn session_resume(app: &AppState, ctx: &Ctx, text: &str, note: Option<&str>) -> Option<(String, Vec<String>)> {
-    let (task, mut history, question) = paused_task(app, ctx)?;
+pub(super) fn session_resume(app: &AppState, ctx: &Ctx, text: &str, note: Option<&str>) -> Option<ResumedTask> {
+    let (task, mut history, question, resume) = paused_task(app, ctx)?;
     if let Some(updated) = reply_to_chat_question(&task, question.as_deref(), text) {
-        return Some((updated, history));
+        return Some(ResumedTask { task: updated, history, resume });
     }
     let said = control::steering(text);
     let note = note.or(said.as_deref());
@@ -49,7 +69,7 @@ pub(super) fn session_resume(app: &AppState, ctx: &Ctx, text: &str, note: Option
         } else if !text.trim().is_empty() && !control::is_continue(text) {
             history.push(format!("(user steering: {})", text.trim()));
         }
-        return Some((task, history));
+        return Some(ResumedTask { task, history, resume });
     }
     None
 }
@@ -57,10 +77,17 @@ pub(super) fn session_resume(app: &AppState, ctx: &Ctx, text: &str, note: Option
 /// How long "continue" can pick up a stopped task.
 pub(super) const PAUSED_SECS: u64 = 30 * 60;
 
-pub(super) fn paused_task(app: &AppState, ctx: &Ctx) -> Option<(String, Vec<String>, Option<String>)> {
+pub(super) fn paused_task(app: &AppState, ctx: &Ctx) -> Option<(String, Vec<String>, Option<String>, ResumeState)> {
     let mut map = app.paused.lock().ok()?;
     map.retain(|_, p| p.at.elapsed().as_secs() < PAUSED_SECS);
-    map.get(&ctx.token).map(|p| (p.task.clone(), p.history.clone(), p.question.clone()))
+    map.get(&ctx.token).map(|p| {
+        (
+            p.task.clone(),
+            p.history.clone(),
+            p.question.clone(),
+            ResumeState { last_hwnd: p.last_hwnd, prior_steps: p.prior_steps, from_takeover: p.cause == Some(control::PauseCause::UserTakeover) },
+        )
+    })
 }
 
 /// If the paused task asked which WhatsApp chat to open and the user replied with a contact name,
@@ -141,12 +168,12 @@ pub(super) fn desktop_offer(app: &AppState, ctx: &Ctx, no_file_named: bool, text
     }
     let paused = session_resume(app, ctx, text, None);
     // Check company rules against both the resumed task and any new steering words in `text`.
-    if let Some((task, history)) = &paused {
-        desktop_rules(app, ctx, task)?;
-        if task.as_str() != text {
+    if let Some(resumed) = &paused {
+        desktop_rules(app, ctx, &resumed.task)?;
+        if resumed.task.as_str() != text {
             desktop_rules(app, ctx, text)?;
         }
-        return Ok(new_proposal(app, ctx, computer::Action::Control(task.clone()), history.clone()));
+        return Ok(new_proposal_with_resume(app, ctx, computer::Action::Control(resumed.task.clone()), resumed.history.clone(), resumed.resume));
     }
     let action = match computer::parse(text) {
         // Offered only if Windows has an app by that name; otherwise the text is ordinary chat.
@@ -189,7 +216,16 @@ pub(super) fn desktop_rules(app: &AppState, ctx: &Ctx, text: &str) -> Result<(),
 }
 
 pub(super) fn new_proposal(app: &AppState, ctx: &Ctx, action: computer::Action, history: Vec<String>) -> Option<Value> {
+    new_proposal_with_resume(app, ctx, action, history, ResumeState::default())
+}
+
+pub(super) fn new_proposal_with_resume(app: &AppState, ctx: &Ctx, action: computer::Action, history: Vec<String>, resume: ResumeState) -> Option<Value> {
     let summary = match &action {
+        computer::Action::Control(task) if resume.prior_steps > 0 => format!(
+            "Carry on from step {} with: {task} (up to {} more steps; press Esc to stop)",
+            resume.prior_steps + 1,
+            control::MAX_STEPS
+        ),
         computer::Action::Control(task) if !history.is_empty() => format!("Carry on from your screen as it is now with: {task} (up to {} steps; press Esc to stop)", control::MAX_STEPS),
         a => computer::describe(a),
     };
@@ -222,7 +258,7 @@ pub(super) fn new_proposal(app: &AppState, ctx: &Ctx, action: computer::Action, 
             }
         }
     }
-    map.insert(id, Proposal { token: ctx.token.clone(), action, history, summary, created: Instant::now(), outcome: None, seen: None });
+    map.insert(id, Proposal { token: ctx.token.clone(), action, history, resume, summary, created: Instant::now(), outcome: None, seen: None });
     Some(out)
 }
 
@@ -238,15 +274,22 @@ pub(super) fn supersede(app: &AppState, ctx: &Ctx) {
 
 /// One line per decision in this space (allowed, declined, stale, expired, blocked, failed). Stays on this laptop.
 pub(super) fn audit_action(ctx: &Ctx, id: &str, summary: &str, outcome: &Value) {
-    if let Err(e) = app_action(&ctx.space, id, summary, outcome["status"].as_str().unwrap_or_default()) {
+    if let Err(e) = app_action(&ctx.space, id, summary, outcome["status"].as_str().unwrap_or_default(), &outcome["cause"]) {
         eprintln!("action log {}: {e}", ctx.space.display());
     }
 }
 
-pub(super) fn app_action(space: &Path, id: &str, summary: &str, status: &str) -> std::io::Result<()> {
-    let line = json!({ "unix_time": now_unix(), "proposal": id, "summary": summary, "status": status });
-    std::fs::create_dir_all(space)?;
-    writeln!(std::fs::OpenOptions::new().create(true).append(true).open(space.join("actions.jsonl"))?, "{line}")
+pub(super) fn app_action(space: &Path, id: &str, summary: &str, status: &str, cause: &Value) -> std::io::Result<()> {
+    let line = json!({ "unix_time": now_unix(), "proposal": id, "summary": summary, "status": status, "cause": cause });
+    append_line(&space.join("actions.jsonl"), &line)
+}
+
+/// Written in one piece, so two people's lines can't mix.
+pub(super) fn append_line(file: &Path, line: &Value) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(format!("{line}\n").as_bytes())
 }
 
 #[derive(Deserialize)]
@@ -279,6 +322,10 @@ pub(super) struct DecideReq {
 /// The user's decision on one proposal. Runs the action at most once.
 pub(super) fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<Value, Refusal> {
     let req: DecideReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
+    // Whatever presses Allow now, it may be Maya's own hand.
+    if req.allow && app.leases.taken(Path::new(DESK)) {
+        return Err(refuse(Status::Conflict, "Maya has the mouse and keyboard now, so nothing can be allowed. Stop the task or wait for it to finish, then ask again."));
+    }
     let mut map = locked(&app.proposals)?;
     let Some(p) = map.get_mut(&req.proposal) else {
         return Err(refuse(Status::Gone, "This request has expired. Ask again."));
@@ -305,6 +352,8 @@ pub(super) fn desktop_decide(app: &AppState, ctx: &Ctx, body: &[u8]) -> Result<V
         }
     } else if !req.allow {
         json!({ "status": "declined", "message": if matches!(p.action, computer::Action::Approve(_)) { "Cancelled. Nothing was sent; the draft is still in its window." } else { "Cancelled. Nothing was opened." } })
+    } else if app.guide.load(Ordering::SeqCst) && !matches!(p.action, computer::Action::Screen | computer::Action::Control(_) | computer::Action::Draft(_) | computer::Action::Approve(_)) {
+        json!({ "status": "guide", "message": format!("Guide mode, so nothing was opened. Maya would: {}. Switch to Act and ask again.", p.summary) })
     } else if matches!(p.action, computer::Action::Control(_) | computer::Action::Draft(_) | computer::Action::Approve(_)) {
         // The task itself runs in /api/control, streamed to the window that allowed it.
         json!({ "status": "allowed", "control": true, "message": "Maya is using your computer. Press Esc to stop." })
@@ -368,6 +417,27 @@ pub(super) struct ControlReq {
     pub(super) proposal: String,
 }
 
+/// The lease of whoever uses the mouse and keyboard.
+pub(super) const DESK: &str = "desk";
+
+#[derive(Deserialize)]
+pub(super) struct ModeReq {
+    pub(super) guide: bool,
+}
+
+/// Guide: Maya shows where she would click. Act: she does it. One switch for every window.
+pub(super) fn desktop_mode(app: &AppState, body: &[u8]) -> Result<Value, Refusal> {
+    if !app.local_files {
+        return Err(refuse(Status::Forbidden, "Desktop actions work only when Maya runs on this laptop"));
+    }
+    let req: ModeReq = parse(body).map_err(|e| refuse(Status::BadRequest, &e))?;
+    app.guide.store(req.guide, Ordering::SeqCst);
+    // The mouse and keyboard themselves ask here.
+    crate::maya::hud::set_mode(if req.guide { crate::maya::hud::OverlayMode::Guide } else { crate::maya::hud::OverlayMode::Act });
+    app.tell_windows(|_| {});
+    Ok(json!({ "guide": req.guide }))
+}
+
 /// RAII guard for the single `desk` lease so only one computer-control task runs at a time,
 /// and the lease is always released when the task finishes, stops, or unwinds.
 struct DeskLease<'a> {
@@ -379,7 +449,7 @@ impl<'a> DeskLease<'a> {
     fn acquire(leases: &'a crate::maya::supervise::Leases, holder: &str) -> Result<Self, String> {
         leases
             // Freed when the task ends. Fifteen steps with a slow model can take longer than ten minutes.
-            .take(Path::new("desk"), holder, Duration::from_secs(3600))
+            .take(Path::new(DESK), holder, Duration::from_secs(3600))
             .map_err(|_| "Maya is already using your computer for another task. Wait for it to finish or press Esc to stop it.".to_string())?;
         Ok(Self { leases, holder: holder.to_string() })
     }
@@ -458,9 +528,9 @@ pub(super) fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx
         if thinks && engine.is_none() {
             return json_err(w, "503 Service Unavailable", "No model is loaded");
         }
-        (p.action.clone(), p.history.clone())
+        (p.action.clone(), p.history.clone(), p.resume)
     };
-    let (action, mut history) = task;
+    let (action, mut history, resume) = task;
     let action_summary = action.clone();
     // Only one computer-control task may hold the `desk` lease at a time.
     let desk_holder = format!("desk:{}", req.proposal);
@@ -476,10 +546,11 @@ pub(super) fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx
     // A new task replaces the one that was stopped.
     lock(&app.paused)?.remove(&ctx.token);
     sse_start(w)?;
-    let (end, wrote) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_on_desk(app, engine, ctx, &action, &mut history, w)
+    sse(w, &json!({ "step_offset": resume.prior_steps, "max_steps": resume.prior_steps + control::MAX_STEPS }));
+    let (end, wrote, last_hwnd, last_step) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_on_desk(app, engine, ctx, &action, &mut history, resume, w)
     }))
-    .unwrap_or_else(|_| (control::End::Failed("the computer task stopped unexpectedly".into()), None));
+    .unwrap_or_else(|_| (control::End::Failed("the computer task stopped unexpectedly".into()), None, resume.last_hwnd, resume.prior_steps));
     let task = if let computer::Action::Control(task) = action { Some(task) } else { None };
     let can_continue = task.is_some() && control::can_continue(&end);
     if let (true, Some(task)) = (can_continue, task) {
@@ -488,7 +559,10 @@ pub(super) fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx
             history.push("(nothing was done yet)".into());
         }
         let question = if let control::End::Question(q) = &end { Some(q.clone()) } else { None };
-        lock(&app.paused)?.insert(ctx.token.clone(), Paused { task, history, question, at: Instant::now() });
+        lock(&app.paused)?.insert(
+            ctx.token.clone(),
+            Paused { task, history, question, last_hwnd, prior_steps: last_step, cause: control::pause_cause(&end), at: Instant::now() },
+        );
     }
     // What was written waits for "send that". Where Maya can send it, the user is asked right away.
     let waits = if let control::End::Review(g) = &end { Some(g.clone()) } else { wrote };
@@ -508,7 +582,8 @@ pub(super) fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx
     }
     let (status, message) = control::end_message(&end);
     record_desk_board(ctx, &req.proposal, &action_summary, status, &message);
-    let outcome = json!({ "status": status, "message": message });
+    let cause = control::pause_cause(&end);
+    let outcome = json!({ "status": status, "message": message, "cause": cause });
     if let Ok(mut map) = app.proposals.lock() {
         if let Some(p) = map.get_mut(&req.proposal) {
             audit_action(ctx, &req.proposal, &p.summary, &outcome);
@@ -521,33 +596,38 @@ pub(super) fn control_run<W: Write>(app: &AppState, engine: Option<&Engine>, ctx
         _ => "ready",
     };
     let _ = crate::maya::hud::report(hud_phase, &message, None);
-    sse(w, &json!({ "done": true, "status": status, "text": message, "can_continue": can_continue, "desktop": offer }));
+    sse(w, &json!({ "done": true, "status": status, "text": message, "cause": cause, "can_continue": can_continue, "desktop": offer }));
     Ok(())
 }
 
-/// How it ended, and the words it left in a window.
+/// How it ended, the words it left in a window, last active window handle, and last step number.
 #[cfg(windows)]
-pub(super) fn run_on_desk<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, action: &computer::Action, history: &mut Vec<String>, w: &mut W) -> (control::End, Option<control::Gate>) {
+pub(super) fn run_on_desk<W: Write>(app: &AppState, engine: Option<&Engine>, ctx: &Ctx, action: &computer::Action, history: &mut Vec<String>, resume: ResumeState, w: &mut W) -> (control::End, Option<control::Gate>, Option<isize>, usize) {
     let picture = app.pictures();
     let hud_stop = crate::maya::hud::report("thinking", "Using your computer \u{b7} Esc to stop", None).map_or(0, |r| r.0);
-    let desk = control::Desk::start(move || crate::maya::hud::stops() > hud_stop);
+    let hud_pause = crate::maya::hud::pauses();
+    let desk = control::Desk::start(move || crate::maya::hud::stops() > hud_stop || crate::maya::hud::pauses() > hud_pause);
     // Not while a draft opens or an approved message goes out: those are over in seconds, and half of one helps nobody.
     if matches!(action, computer::Action::Control(_)) {
         desk.watch_hand();
+        // Return to the window Maya was working in instead of whatever sat underneath Maya.
+        if let Some(h) = resume.last_hwnd {
+            let _ = control::bring(h);
+        }
     }
-    let mut host = DeskHost { app, engine, space: &ctx.space, w, desk, picture, hud_stop, caption: String::new(), gone: false, wrote: None };
+    let mut host = DeskHost { app, engine, space: &ctx.space, w, desk, picture, hud_stop, hud_pause, caption: String::new(), gone: false, wrote: None, last_hwnd: resume.last_hwnd, last_step: resume.prior_steps };
     let end = match action {
-        computer::Action::Control(task) => control::carry_on(task, history, &mut host),
+        computer::Action::Control(task) => control::carry_on_from(task, history, resume.prior_steps, resume.from_takeover, &mut host),
         computer::Action::Draft(d) => control::draft(d, &mut host),
         computer::Action::Approve(g) => control::approve(g, &mut host),
         _ => control::End::Failed("this is not a computer task".into()),
     };
-    (end, host.wrote)
+    (end, host.wrote, host.last_hwnd, host.last_step)
 }
 
 #[cfg(not(windows))]
-pub(super) fn run_on_desk<W: Write>(_: &AppState, _: Option<&Engine>, _: &Ctx, _: &computer::Action, _: &mut Vec<String>, _: &mut W) -> (control::End, Option<control::Gate>) {
-    (control::End::Failed("using the mouse and keyboard works on Windows only".into()), None)
+pub(super) fn run_on_desk<W: Write>(_: &AppState, _: Option<&Engine>, _: &Ctx, _: &computer::Action, _: &mut Vec<String>, resume: ResumeState, _: &mut W) -> (control::End, Option<control::Gate>, Option<isize>, usize) {
+    (control::End::Failed("using the mouse and keyboard works on Windows only".into()), None, resume.last_hwnd, resume.prior_steps)
 }
 
 /// What the user sees while the model chooses the next step.
@@ -567,9 +647,12 @@ pub(super) struct DeskHost<'a, W: Write> {
     pub(super) desk: control::Desk,
     pub(super) picture: bool,
     pub(super) hud_stop: u64,
+    pub(super) hud_pause: u64,
     pub(super) caption: String,
     pub(super) gone: bool,
     pub(super) wrote: Option<control::Gate>,
+    pub(super) last_hwnd: Option<isize>,
+    pub(super) last_step: usize,
 }
 
 #[cfg(windows)]
@@ -584,13 +667,17 @@ impl<W: Write> DeskHost<'_, W> {
 impl<W: Write> control::Host for DeskHost<'_, W> {
     fn observe(&mut self) -> Result<control::Observation, String> {
         // The first look after a pause can run out of time while Windows brings its parts back from the disk.
-        self.desk.observe(self.picture).or_else(|e| if self.desk.esc_pressed() { Err(e) } else { self.desk.observe(self.picture) })
+        let obs = self.desk.observe(self.picture).or_else(|e| if self.desk.esc_pressed() { Err(e) } else { self.desk.observe(self.picture) })?;
+        if let Some(&h) = obs.handles.first() {
+            self.last_hwnd = Some(h);
+        }
+        Ok(obs)
     }
 
     fn think(&mut self, system: &str, user: &str, picture: Option<&[u8]>) -> Result<String, String> {
         let engine = self.engine.ok_or("no model is loaded")?;
         let msgs = [OpenAiChatMessage { role: "system".into(), content: system.into() }, OpenAiChatMessage { role: "user".into(), content: user.into() }];
-        let cfg = TefqGenerateConfig { max_tokens: control::reply_tokens(system), greedy: true, temperature: 0.0, seed: 42 };
+        let cfg = control::step_config(system);
         let (w, esc, hud_stop) = (&mut *self.w, &self.desk, self.hud_stop);
         let (began, mut shown, mut caption) = (Instant::now(), 0, self.caption.clone());
         // Every token: still watched, no Esc, no Stop on the pill (and the pill stays up).
@@ -643,7 +730,7 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
     }
 
     fn settle(&mut self) {
-        std::thread::sleep(Duration::from_millis(1200));
+        self.desk.rest(1200);
     }
 
     fn wrote(&mut self, left: control::Gate) {
@@ -661,7 +748,21 @@ impl<W: Write> control::Host for DeskHost<'_, W> {
         self.desk.took_over()
     }
 
+    fn paused(&mut self) -> bool {
+        // A Stop that came as well wins.
+        crate::maya::hud::pauses() > self.hud_pause && crate::maya::hud::stops() == self.hud_stop
+    }
+
+    fn guide(&mut self, step: &control::Step, obs: &control::Observation) -> bool {
+        let on = crate::maya::hud::is_guide();
+        if on {
+            self.desk.show(step, obs);
+        }
+        on
+    }
+
     fn report(&mut self, n: usize, thought: &str, did: &str) -> bool {
+        self.last_step = n;
         self.caption = format!("Step {n}: {did} \u{b7} Esc to stop");
         if !sse(self.w, &json!({ "step": n, "thought": thought, "did": did })) {
             self.gone = true;
@@ -715,13 +816,18 @@ mod tests {
                 task: "fill out the form".into(),
                 history: vec!["Opened Edge".into()],
                 question: None,
+                last_hwnd: Some(42),
+                prior_steps: 15,
+                cause: Some(control::PauseCause::StepLimit),
                 at: Instant::now(),
             },
         );
-        let resumed = session_resume(&app, &ctx, "continue with this", Some("attached reference screenshot"));
-        let (task, hist) = resumed.unwrap();
-        assert_eq!(task, "fill out the form");
-        assert!(hist.iter().any(|h| h.contains("attached reference screenshot")), "{hist:?}");
+        let resumed = session_resume(&app, &ctx, "continue with this", Some("attached reference screenshot")).unwrap();
+        assert_eq!(resumed.task, "fill out the form");
+        assert_eq!(resumed.resume.last_hwnd, Some(42));
+        assert_eq!(resumed.resume.prior_steps, 15);
+        assert!(!resumed.resume.from_takeover);
+        assert!(resumed.history.iter().any(|h| h.contains("attached reference screenshot")), "{:?}", resumed.history);
         let _ = std::fs::remove_dir_all(&app.root);
     }
 
@@ -732,9 +838,21 @@ mod tests {
         let app = AppState::open(dir.clone()).unwrap();
         let ctx = Ctx { token: "t".into(), user_id: "u1".into(), name: "u1".into(), kind: AccountKind::Personal, space: app.root.clone(), flagged: None };
         assert!(session_resume(&app, &ctx, "continue, but use Edge", None).is_none(), "nothing is paused: an ordinary message");
-        app.paused.lock().unwrap().insert("t".into(), Paused { task: "fill out the form".into(), history: vec!["Opened Chrome".into()], question: None, at: Instant::now() });
-        let (task, history) = session_resume(&app, &ctx, "continue, but use Edge", None).unwrap();
-        assert_eq!((task.as_str(), history.last().map(String::as_str)), ("fill out the form", Some("(user steering: use Edge)")));
+        app.paused.lock().unwrap().insert(
+            "t".into(),
+            Paused {
+                task: "fill out the form".into(),
+                history: vec!["Opened Chrome".into()],
+                question: None,
+                last_hwnd: None,
+                prior_steps: 3,
+                cause: Some(control::PauseCause::UserTakeover),
+                at: Instant::now(),
+            },
+        );
+        let resumed = session_resume(&app, &ctx, "continue, but use Edge", None).unwrap();
+        assert_eq!((resumed.task.as_str(), resumed.history.last().map(String::as_str)), ("fill out the form", Some("(user steering: use Edge)")));
+        assert_eq!((resumed.resume.prior_steps, resumed.resume.from_takeover), (3, true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

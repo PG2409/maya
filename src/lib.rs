@@ -454,6 +454,15 @@ fn read_http(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Offline Lock holds here too: a model on another computer gets nothing while it is on.
+fn ollama_allowed(endpoint: &str, lock: impl FnOnce() -> maya::gateway::OfflineLock) -> Result<(), String> {
+    let host = endpoint.rsplit_once(':').map_or(endpoint, |(host, _)| host);
+    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") && lock().is_on() {
+        return Err(maya::gateway::OFFLINE_LOCKED.into());
+    }
+    Ok(())
+}
+
 pub fn ollama_request(
     endpoint: &str,
     path: &str,
@@ -466,6 +475,7 @@ pub fn ollama_request(
     if endpoint.contains('/') {
         return Err("Ollama endpoint must be host:port".into());
     }
+    ollama_allowed(endpoint, || maya::gateway::OfflineLock::load(&maya::app::AppState::default_root()))?;
     let mut stream = TcpStream::connect(endpoint)
         .map_err(|e| format!("connecting to Ollama at {endpoint}: {e}"))?;
     stream
@@ -672,4 +682,26 @@ pub fn load_config(path: &Path) -> Result<RouterConfig, String> {
         return Err("invalid router configuration".into());
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_offline_lock_stops_a_model_on_another_computer_but_not_the_one_here() {
+        let dir = std::env::temp_dir().join(format!("sri_ollama_lock_{}", std::process::id()));
+        let lock = maya::gateway::OfflineLock::load(&dir);
+        let allowed = |e: &str| ollama_allowed(e, || lock.clone());
+        lock.set(&dir, false, "test", "test").unwrap();
+        assert!(allowed("192.168.1.9:11434").is_ok());
+        lock.set(&dir, true, "test", "test").unwrap();
+        for here in ["127.0.0.1:11434", "localhost:11434", "[::1]:11434", "localhost"] {
+            assert!(allowed(here).is_ok(), "{here}");
+        }
+        for away in ["192.168.1.9:11434", "models.example.com:80", "localhost.example.com:80", "127.0.0.1.example.com:80", ""] {
+            assert_eq!(allowed(away).unwrap_err(), maya::gateway::OFFLINE_LOCKED, "{away}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

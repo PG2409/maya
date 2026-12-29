@@ -11,11 +11,14 @@ use std::time::Duration;
 const REPLY_LIMIT: Duration = Duration::from_secs(300);
 
 const SIDECAR: &str = include_str!("whisper.py");
+/// The wake-word helper, run by `app/wake.rs`.
+pub const WAKE: &str = include_str!("wake.py");
 
 pub struct Sidecar {
     child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// None for a helper that speaks on its own: a thread reads it.
+    stdout: Option<BufReader<ChildStdout>>,
     limit: Duration,
 }
 
@@ -28,7 +31,8 @@ impl Drop for Sidecar {
     }
 }
 
-fn read_json(r: &mut BufReader<ChildStdout>) -> Result<serde_json::Value, String> {
+fn read_json(r: &mut Option<BufReader<ChildStdout>>) -> Result<serde_json::Value, String> {
+    let r = r.as_mut().ok_or("this helper is not asked")?;
     let mut line = String::new();
     if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
         return Err("speech sidecar exited".into());
@@ -56,7 +60,7 @@ impl Sidecar {
     fn spawn(mut cmd: Command, limit: Duration) -> Result<Self, String> {
         let mut child = cmd.spawn().map_err(|e| format!("could not start the Python helper: {e}"))?;
         let stdin = child.stdin.take().ok_or("no sidecar stdin")?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("no sidecar stdout")?);
+        let stdout = Some(BufReader::new(child.stdout.take().ok_or("no sidecar stdout")?));
         Ok(Self { child: Arc::new(Mutex::new(child)), stdin, stdout, limit })
     }
 
@@ -68,11 +72,35 @@ impl Sidecar {
         Ok(self)
     }
 
+    /// Starts a helper that speaks on its own: `heard` gets each line, and None when it has ended.
+    /// It returns false when nobody listens any more.
+    pub fn talking(python: &Path, script: &str, args: &[&std::ffi::OsStr], heard: impl Fn(Option<serde_json::Value>) -> bool + Send + 'static) -> Result<Self, String> {
+        let mut s = Self::spawn(Self::command(python, script, args), Duration::from_secs(5))?;
+        let mut lines = s.stdout.take();
+        std::thread::spawn(move || {
+            while let Ok(e) = read_json(&mut lines) {
+                if !heard(Some(e)) {
+                    return;
+                }
+            }
+            heard(None);
+        });
+        Ok(s)
+    }
+
+    /// Sends one JSON line.
+    pub fn tell(&mut self, order: &serde_json::Value) -> Result<(), String> {
+        self.timed(|s| s.send(order))
+    }
+
+    fn send(&mut self, line: &serde_json::Value) -> Result<(), String> {
+        writeln!(self.stdin, "{line}").and_then(|()| self.stdin.flush()).map_err(|e| e.to_string())
+    }
+
     /// Sends one JSON request line and reads one JSON reply line.
     pub fn ask(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
         self.timed(|s| {
-            writeln!(s.stdin, "{req}").map_err(|e| e.to_string())?;
-            s.stdin.flush().map_err(|e| e.to_string())?;
+            s.send(req)?;
             read_json(&mut s.stdout)
         })
     }
@@ -211,8 +239,54 @@ pub fn format_point_and_talk(transcript: &str, ptr: Option<&PointerContext>) -> 
     format!("[Pointed at ({}, {}) on {target}] {text}", p.x, p.y)
 }
 
+/// The mark `format_point_and_talk` put before the words, and the words.
+pub fn pointed(text: &str) -> (Option<&str>, &str) {
+    match text.strip_prefix("[Pointed at ").and_then(|t| t.split_once("] ")) {
+        Some((at, said)) => (Some(at), said),
+        None => (None, text),
+    }
+}
+
+/// "stop" or "pause" when that is all that was said: it goes to the brake, not to the model.
+pub fn brake(text: &str) -> Option<&'static str> {
+    let text = pointed(text).1.to_lowercase();
+    let mut words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !["maya", "hey", "ok", "okay", "please", "now", "it", "that", "everything"].contains(w));
+    let first = words.next()?;
+    if words.any(|w| w != first) {
+        return None;
+    }
+    match first {
+        "stop" | "cancel" => Some("stop"),
+        "pause" => Some("pause"),
+        _ => None,
+    }
+}
+
+/// Tells when F8 is held long enough to mean "listen": a tap belongs to the app in front.
+#[derive(Default)]
+pub struct TalkKey {
+    down: Option<Duration>,
+    held: bool,
+}
+
+impl TalkKey {
+    /// One look at the key, `now` counted from any fixed moment. Some(true): it is held now; Some(false): it came up.
+    pub fn look(&mut self, down: bool, now: Duration) -> Option<bool> {
+        if !down {
+            self.down = None;
+            return std::mem::take(&mut self.held).then_some(false);
+        }
+        let since = *self.down.get_or_insert(now);
+        if self.held || now.saturating_sub(since) < Duration::from_millis(250) {
+            return None;
+        }
+        self.held = true;
+        Some(true)
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -285,6 +359,166 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(8) && v.sidecar.is_none(), "waited {:?}", t.elapsed());
     }
 
+    /// Stand-ins for the two packages: the first loud sound is the word. Then the real script runs.
+    pub(crate) const PRETEND: &str = r#"
+import sys, types, threading, time, json, numpy as np
+for name in ("onnxruntime", "openwakeword", "openwakeword.model", "sounddevice"):
+    sys.modules[name] = types.ModuleType(name)
+class Model:
+    def __init__(self, wakeword_models, inference_framework): pass
+    def predict(self, x): return {"maya": 0.9 if np.abs(x).max() > 9000 else 0.0}
+sys.modules["openwakeword.model"].Model = Model
+class Mic:
+    def __init__(self, blocksize, callback, **_): self.n, self.cb, self.on = blocksize, callback, False
+    def start(self):
+        self.on = True
+        threading.Thread(target=self.run, daemon=True).start()
+    def run(self):
+        # quiet, the word, (a pause and) a command, quiet
+        for amp, count in SOUND:
+            for _ in range(count):
+                if not self.on: return
+                self.cb((np.ones(self.n) * amp).astype(np.int16).tobytes(), self.n, None, None)
+                time.sleep(0.001)
+        while self.on:
+            self.cb(bytes(self.n * 2), self.n, None, None)
+            time.sleep(0.001)
+    def abort(self): self.on = False
+    def close(self): pass
+sys.modules["sounddevice"].RawInputStream = Mic
+"#;
+
+    /// The real wake.py against pretend sound. Runs when SRI_PYTHON points at a Python with numpy; skipped otherwise.
+    #[test]
+    fn test_the_wake_helper_records_the_command_and_closes_the_microphone_when_paused() {
+        let Some(python) = std::env::var_os("SRI_PYTHON").map(PathBuf::from) else {
+            eprintln!("skipped: set SRI_PYTHON to a Python with numpy");
+            return;
+        };
+        let start = |sound: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let script = format!("SOUND = {sound}\n{PRETEND}\n{WAKE}");
+            let args: [&std::ffi::OsStr; 3] = ["none.onnx".as_ref(), "maya".as_ref(), "0.5".as_ref()];
+            let s = Sidecar::talking(&python, &script, &args, move |e| tx.send(e).is_ok()).unwrap();
+            (s, rx)
+        };
+        type Lines = std::sync::mpsc::Receiver<Option<serde_json::Value>>;
+        let next = |rx: &Lines| rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+        let name = |rx: &Lines| next(rx)["event"].as_str().unwrap().to_string();
+        let order = |c: &str| serde_json::json!({ "cmd": c });
+        // In one breath, and with a second of silence after the word.
+        for sound in ["[(0, 20), (12000, 4), (6000, 10)]", "[(0, 20), (12000, 4), (0, 12), (6000, 10)]"] {
+            let (mut s, rx) = start(sound);
+            assert_eq!(name(&rx), "ready");
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "it starts with the microphone closed");
+            s.tell(&order("resume")).unwrap();
+            assert_eq!(name(&rx), "open");
+            let wake = next(&rx);
+            assert_eq!((wake["event"].as_str(), wake["word"].as_str()), (Some("wake"), Some("maya")));
+            let done = next(&rx);
+            assert_eq!(done["event"], "command", "{sound}");
+            let wav = crate::maya::crypto::unhex(done["wav_hex"].as_str().unwrap()).unwrap();
+            assert!(check_wav(&wav).is_ok());
+            let loud = wav[44..].as_chunks::<2>().0.iter().filter(|b| i16::from_le_bytes(**b) == 6000).count();
+            assert_eq!(loud, 10 * 1280, "no word of the command is lost");
+            s.tell(&order("pause")).unwrap();
+            assert_eq!(name(&rx), "shut");
+            drop(s);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), None);
+        }
+        // The word and then nothing; and a pause in the middle of a command throws it away.
+        let (mut s, rx) = start("[(0, 20), (12000, 1)]");
+        s.tell(&order("resume")).unwrap();
+        assert_eq!([name(&rx), name(&rx), name(&rx), name(&rx)], ["ready", "open", "wake", "nothing"]);
+        drop(s);
+        let (mut s, rx) = start("[(0, 20), (12000, 100000)]");
+        s.tell(&order("resume")).unwrap();
+        assert_eq!([name(&rx), name(&rx), name(&rx)], ["ready", "open", "wake"]);
+        s.tell(&order("pause")).unwrap();
+        s.tell(&order("stop")).unwrap();
+        let rest: Vec<_> = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(10)).unwrap()).collect();
+        assert!(rest.iter().all(|e| e["event"] == "shut"), "{rest:?}");
+    }
+
+    /// The model remembers the last seconds of sound; the word in them must not wake her a second time.
+    #[test]
+    fn test_a_word_already_heard_does_not_wake_the_helper_again() {
+        let Some(python) = std::env::var_os("SRI_PYTHON").map(PathBuf::from) else {
+            eprintln!("skipped: set SRI_PYTHON to a Python with numpy");
+            return;
+        };
+        // (what this version can do, whether silence pushes the word out of its memory)
+        let kinds = [
+            ("new", "class P:\n    def reset(self): Model.held = 0\nModel.preprocessor = P()\nModel.reset = lambda s: s.preprocessor.reset()", 0),
+            ("old: reset() keeps the sound", "Model.reset = lambda s: None", 1),
+            ("no reset()", "", 1),
+            ("reset() fails", "class P:\n    def reset(self): raise ValueError\nModel.preprocessor = P()\nModel.reset = lambda s: s.preprocessor.reset()", 1),
+        ];
+        std::thread::scope(|all| {
+            for (kind, can, fades) in kinds {
+                let python = &python;
+                all.spawn(move || {
+                    let memory = format!("Model.held = 0\ndef predict(self, x):\n    Model.held = 16 if np.abs(x).max() > 9000 else max(0, Model.held - {fades})\n    return {{'maya': 0.9 if Model.held else 0.0}}\nModel.predict = predict\n{can}");
+                    let script = format!("SOUND = [(0, 20), (12000, 1)]\n{PRETEND}\n{memory}\n{WAKE}");
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let mut s = Sidecar::talking(python, &script, &["m.onnx".as_ref(), "maya".as_ref(), "0.5".as_ref()], move |e| tx.send(e).is_ok()).unwrap();
+                    s.tell(&serde_json::json!({ "cmd": "resume" })).unwrap();
+                    for want in ["ready", "open", "wake", "nothing"] {
+                        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap()["event"], want, "{kind}");
+                    }
+                    assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "{kind}: it woke again");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn test_the_wake_helper_names_the_model_files_that_are_missing() {
+        let Some(python) = std::env::var_os("SRI_PYTHON").map(PathBuf::from) else {
+            eprintln!("skipped: set SRI_PYTHON to a Python with numpy");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("maya_wake_files_{}", std::process::id()));
+        let package = dir.join("package");
+        std::fs::create_dir_all(package.join("resources").join("models")).unwrap();
+        let fails = |error: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let broken = format!("sys.modules['openwakeword'].__path__ = [{:?}]\ndef init(self, **_): {error}\nModel.__init__ = init", package.display().to_string());
+            let script = format!("SOUND = []\n{PRETEND}\n{broken}\n{WAKE}");
+            let _s = Sidecar::talking(&python, &script, &[dir.join("maya.onnx").as_os_str(), "maya".as_ref(), "0.5".as_ref()], move |e| tx.send(e).is_ok()).unwrap();
+            let e = rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+            assert_eq!((e["event"].as_str(), e["again"].as_bool()), (Some("error"), Some(false)));
+            e["message"].as_str().unwrap().to_string()
+        };
+        let both = fails("raise RuntimeError('NO_SUCHFILE')");
+        assert!(both.contains("melspectrogram.onnx") && both.contains("embedding_model.onnx") && both.contains(&dir.display().to_string()), "{both}");
+        // A version that tries to fetch them is still refused, and says the same.
+        let fetches = fails("import socket; socket.create_connection(('127.0.0.1', 9))");
+        assert!(fetches.contains("melspectrogram.onnx"), "{fetches}");
+        // One beside the model, one inside the package: then it is something else, and that is what it says.
+        std::fs::write(dir.join("melspectrogram.onnx"), "x").unwrap();
+        let one = fails("raise RuntimeError('NO_SUCHFILE')");
+        assert!(!one.contains("melspectrogram.onnx") && one.contains("embedding_model.onnx"), "{one}");
+        std::fs::write(package.join("resources").join("models").join("embedding_model.onnx"), "x").unwrap();
+        let other = fails("raise RuntimeError('bad graph')");
+        assert!(other.contains("bad graph") && !other.contains("embedding_model.onnx"), "{other}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_the_wake_helper_names_the_missing_package() {
+        let Some(python) = std::env::var_os("SRI_PYTHON").map(PathBuf::from) else {
+            eprintln!("skipped: set SRI_PYTHON to a Python");
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let script = format!("import importlib.util\nimportlib.util.find_spec = lambda m: None\n{WAKE}");
+        let _s = Sidecar::talking(&python, &script, &["m.onnx".as_ref(), "maya".as_ref(), "0.5".as_ref()], move |e| tx.send(e).is_ok()).unwrap();
+        let e = rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+        assert!(e["event"] == "error" && e["message"].as_str().unwrap().contains("openwakeword, sounddevice"), "{e}");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), None);
+    }
+
     #[test]
     fn test_a_stuck_helper_is_stopped_at_the_limit() {
         let mut s = helper("Start-Sleep 20", Duration::from_secs(3));
@@ -304,10 +538,32 @@ mod tests {
     }
 
     #[test]
+    fn test_f8_has_to_be_held_and_always_comes_up() {
+        let ms = Duration::from_millis;
+        let mut k = TalkKey::default();
+        assert_eq!([k.look(true, ms(0)), k.look(true, ms(200)), k.look(false, ms(220))], [None, None, None], "a tap is the app's own F8");
+        assert_eq!([k.look(true, ms(300)), k.look(true, ms(560)), k.look(true, ms(900))], [None, Some(true), None]);
+        assert_eq!([k.look(false, ms(920)), k.look(false, ms(940))], [Some(false), None]);
+    }
+
+    #[test]
+    fn test_only_a_bare_stop_or_pause_is_a_brake() {
+        for t in ["Stop.", "stop stop stop", "Maya, please stop it!", "Cancel", "[Pointed at (1, 2) on Edge] stop"] {
+            assert_eq!(brake(t), Some("stop"), "{t}");
+        }
+        assert_eq!(brake("OK, pause."), Some("pause"));
+        for t in ["", "stop the music in Edge", "don't stop", "pause at the second page", "cancel or stop", "hello"] {
+            assert_eq!(brake(t), None, "{t}");
+        }
+    }
+
+    #[test]
     fn test_format_point_and_talk_includes_cursor_context() {
         let p = PointerContext { x: 420, y: 180, window: "Edge".into(), control: "Search".into() };
         let msg = format_point_and_talk("click this", Some(&p));
         assert!(msg.contains("(420, 180)") && msg.contains("Search in Edge") && msg.ends_with("click this"), "{msg}");
+        assert_eq!(pointed(&msg), (Some("(420, 180) on Search in Edge"), "click this"));
+        assert_eq!(pointed("hello"), (None, "hello"));
         assert_eq!(format_point_and_talk("hello", None), "hello");
     }
 }

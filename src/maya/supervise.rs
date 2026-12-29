@@ -188,6 +188,17 @@ impl Leases {
         self.map().retain(|_, c| c.agent != holder);
     }
 
+    /// Whether anyone has this now.
+    pub fn taken(&self, path: &Path) -> bool {
+        self.map().get(&key(path)).is_some_and(|c| !c.is_expired(now_ms()))
+    }
+
+    /// Whether anyone has this file, or a file inside this folder, now.
+    pub fn taken_within(&self, path: &Path) -> bool {
+        let (now, key) = (now_ms(), key(path));
+        self.map().iter().any(|(k, c)| k.starts_with(&key) && !c.is_expired(now))
+    }
+
     pub fn holds(&self, holder: &str) -> bool {
         let now = now_ms();
         self.map().values().any(|c| c.agent == holder && !c.is_expired(now))

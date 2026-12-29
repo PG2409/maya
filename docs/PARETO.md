@@ -212,3 +212,16 @@ chat needs, in steps of 256 tokens (`kv_cap_for`). One prompt of 78,000 characte
   The probe does not count the faster reading of smaller chat memory.
 - **The text depends on card memory, before and after this change.** Experts on the card are added first, so rounding differs.
   The old build gave three different texts at four card limits.
+## Two systems on 8 GB card and 16 GB memory (2026-12-29)
+
+llama.cpp build 12806, release build of Maya, a browser and an editor open, a download running.
+
+| System 1, Qwen3.5-9B Q4_K_M, 16K | Runs | Median |
+|---|---|---|
+| Text, 200 tokens | 48.2 / 49.9 / 50.2 | 49.9 tokens/s |
+| Picture of 1,024 x 576 to the first token, reader on the processor | 10.43 / 10.36 / 11.21 | 10.43 s |
+
+- Start: 10 to 12 s. Highest card use 5,545 MiB. Lowest free memory 1.0 GB, from 3.5 GB before the start.
+- **System 2, Inkling 2 Mini: not measured.** The file was not here yet, and the start was refused: 3.5 GB was free and it needs 10.5 GB.
+- **"See screen" pictures went from 1,600 to 1,024 px** at the owner's request. Its effect on answers was not measured.
+- **Desktop steps now use temperature 0.15 with a fixed seed**, at the owner's request. The 16/20 and 29/30 above were measured at 0.
